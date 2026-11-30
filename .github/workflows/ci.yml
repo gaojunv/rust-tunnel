@@ -114,7 +114,7 @@ jobs:
       # 不该把「windres 在不在」押在一条可能变化的传递依赖上。显式列出同时也让
       # windres 这个真实需求在文件里可见，而不是只写 gcc。
       - name: Install mingw-w64 toolchain (gcc + windres)
-        uses: awalsh128/cache-apt-pkgs-action@v1
+        uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
           version: 1.0
