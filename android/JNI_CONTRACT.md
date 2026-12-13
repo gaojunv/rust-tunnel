@@ -49,7 +49,7 @@ Kotlin 侧必须自己 `runOnUiThread`。
 |---|---|
 | `onState(json: String)` | 控制通道/会话状态变化（结构见 §5），节流后可每秒多次 |
 | `onFrameInfo(width: Int, height: Int, display: Int)` | 远端画面逻辑尺寸变化（用于把触摸坐标映射到远端像素） |
-| `onDisplays(json: String)` | 显示器列表 `[{"id":0,"width":1920,"height":1080,"primary":true}]` |
+| `onDisplays(json: String)` | 显示器列表 `[{"id":28510623,"width":3840,"height":2160,"primary":true}]`。**`id` 是平台定义的不透明值**（Windows 为 xcap 的 HMONITOR 句柄），不是 0 基下标；当前显示器必须按 `id` 精确匹配，不能假定从 0 开始 |
 | `onClipboard(text: String)` | 远端剪贴板内容 |
 | `onCursor(shape: Int)` | 光标形状（协议 v9 判别式：0=Arrow…）；`-1` 表示未知 |
 | `onSessionEnded(reason: String)` | 会话结束原因 |
@@ -82,7 +82,7 @@ Kotlin 侧必须自己 `runOnUiThread`。
   "reason": null,
   "remote_width": 1920,
   "remote_height": 1080,
-  "display": 0,
+  "display": 28510623,
   "fps": 30,
   "kbps": 2400,
   "path": "relay|direct|punch",
@@ -90,6 +90,11 @@ Kotlin 侧必须自己 `runOnUiThread`。
   "error": null
 }
 ```
+
+- `remote_width/remote_height` 是**编码帧**尺寸（可能小于显示器物理像素），只用于
+  contain 渲染几何；输入坐标必须按 `onDisplays` 的显示器尺寸换算（见 §6）。
+- `display` 是当前显示器的不透明 id（与 `onDisplays` 同一套）。**会话初期可能是 0**
+  （引擎默认值、尚未选择），Kotlin 必须以 `onDisplays` 为准，不要用不在列表里的 id 查尺寸。
 
 ## 6. 渲染
 
@@ -107,7 +112,10 @@ Kotlin 侧必须自己 `runOnUiThread`。
 - 渲染线程由 Rust 拥有（持有一个专用线程 + `EGL_NO_CONTEXT` 初始化的主线程无关上下文）；
   `on_frame` / `on_patch` 只把消息投进**同一条有界 FIFO**（整帧容量 16、补丁容量 32，
   满则丢最旧；控制消息永不淘汰），**绝不阻塞引擎**。
-- 触摸映射由 Kotlin 用 `onFrameInfo` 的尺寸 + SurfaceView 的显示矩形计算。
+- 触摸映射分两步：先用 `onFrameInfo` 的尺寸 + SurfaceView 的显示矩形算 contain 画面内的
+  **比例**，再乘 `onDisplays` 里**所选显示器的物理像素尺寸**得到 `nativeSendMouseMove` 的
+  坐标。**不能用帧尺寸当输入坐标**：画质降档 / 高 DPI / 主机未开原生分辨率时帧尺寸比
+  显示器小（如 1920×1080 vs 3840×2160），注入端按显示器全局坐标落点，整体会偏移。
 
 ### 6.1 脏矩形补丁（协议 v6 `RegionUpdate`）
 

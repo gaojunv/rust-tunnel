@@ -92,6 +92,23 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     val frameRate by HostController.frameRate.collectAsState()
     val cursor by HostController.cursorShape.collectAsState()
 
+    // 所选显示器的物理像素尺寸（输入坐标系）。在组合期读取，变化时由下面的 effect 更新。
+    // id 对不上时（快照里可能是默认 0 或列表更新瞬间）回退主显示器/第一台：**绝不能**
+    // 回退到编码帧尺寸，那会让输入落点整体偏移。
+    val inputDisplay = displays.firstOrNull { it.id == currentDisplay }
+        ?: displays.firstOrNull { it.primary }
+        ?: displays.firstOrNull()
+
+    // **必须用 LaunchedEffect 而不是 AndroidView.update**：update 只在视图布局时触发，
+    // `onDisplays` 晚于会话页首次组合到达时不会重跑（实测会导致输入坐标一直按编码帧尺寸算，
+    // 落点整体偏移）。effect 以尺寸为 key，显示器列表/所选显示器/编码帧变化都会重新执行。
+    LaunchedEffect(frameInfo.width, frameInfo.height) {
+        views.inputView?.setRemoteSize(frameInfo.width, frameInfo.height)
+    }
+    LaunchedEffect(inputDisplay?.width, inputDisplay?.height) {
+        views.inputView?.setInputSize(inputDisplay?.width ?: 0, inputDisplay?.height ?: 0)
+    }
+
     // ── 输入模式 / 灵敏度 ────────────────────────────────────────────────
     val initialPointer = remember(context) { hasPointerDevice(context) }
     val initialMode = remember {
@@ -384,7 +401,14 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                 }
             },
             update = {
+                // 渲染 contain 几何用**编码帧**尺寸，输入坐标用**所选显示器**的物理像素：
+                // 两者在高 DPI / 画质降档 / 主机没开原生分辨率时差一个缩放因子，混用会让
+                // 远端鼠标落点整体偏移（GUI 控制端同样用 DisplayInfo，见 client-gui `input_target_size`）。
                 views.inputView?.setRemoteSize(frameInfo.width, frameInfo.height)
+                views.inputView?.setInputSize(
+                    inputDisplay?.width ?: 0,
+                    inputDisplay?.height ?: 0,
+                )
             },
         )
 
@@ -410,6 +434,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     state = state,
                     frameWidth = frameInfo.width,
                     frameHeight = frameInfo.height,
+                    displayWidth = inputDisplay?.width ?: 0,
+                    displayHeight = inputDisplay?.height ?: 0,
                     display = currentDisplay,
                     cursor = cursor,
                     zoom = zoom,
