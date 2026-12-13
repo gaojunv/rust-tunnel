@@ -46,6 +46,11 @@ aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法�
 - 关键帧：`kVTEncodeFrameOptionKey_ForceKeyFrame`；`MaxKeyFrameInterval` 设大，避免周期性 IDR。
 - 输出 AVCC → Annex B；关键帧前置 SPS/PPS(/VPS)。
 - 质量地板：`MaxAllowedFrameQP = 20`（对齐 Windows `MAX_QP`）。
+- **异步流水线（原生 4K 的关键）**：VT 的单帧「提交 → 等完成」延迟（真机 4K **~35 ms**，
+  与码率/QP/H.264·H.265 无关）只有 ~28 fps。`submit_only` + `next_packet` 提交本帧、取回
+  最老一帧后：4K **H.265 ~47 fps（深度 1）**、4K **H.264 ~33 fps（深度 2）**、1080p ~188 fps。
+  深度由 `pipeline_depth()` 自适应；IDR 仍走精确同步路径（先丢掉在途 P 帧），起流水时
+  返回空包；**在途帧每帧新建输入/转换缓冲，绝不复用**。
 - 纯逻辑模块（Annex B / 颜色 / 变化检测）在 Windows 上可直接单测。
 
 验收：
@@ -59,18 +64,37 @@ aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法�
 
 - `SCStream` 持续采集：CVPixelBuffer/IOSurface（BGRA），多显示器。
 - 变化检测 320×180 网格，`changed` / `changed_permille`；静止时跳过编码。
-- **GPU 零拷贝**：`capture_gpu` 把完整物理帧的 `CVPixelBuffer` 直接交给
-  `VtEncoder::encode_pixel_buffer`；尺寸/格式不一致时用复用的 `VTPixelTransferSession`
-  在 GPU 上缩放并转 `420v`（BT.709 limited），不做整帧 CPU 拷贝。
+- **GPU 零拷贝**：`SCStreamConfiguration.width/height` **建流时就按 `max_encode_width`
+  输出**（GPU 内缩放：默认 1920、原生分辨率 3840），`capture_gpu` 给出的 `CVPixelBuffer`
+  通常已等于编码尺寸，`VtEncoder::encode_pixel_buffer` **零拷贝直通**；编码宽度上限变化
+  （如 codec 回退到 VP9）会重建采集流。不要退回「采集 4K、每帧再做一次
+  `VTPixelTransferSession` 缩到 1080p」：真机（M4 + 4K TV）实测多付 ~3 ms/帧。
 - 变化检测走 SCK 的 `SCStreamFrameInfoDirtyRects` 附件（有则用），否则用复用的
   `VTPixelTransferSession` 缩到 **320×180**，只锁约 225 KB；补丁路径按矩形
   `scale_bgra_region_strided` 只读脏区间，不再拷整帧。
 - GPU 失败/不可用时回退 CPU `capture()`；`CaptureInfo.gpu_capture` 按最近一帧如实上报。
 - 脏矩形：网格 → 连通域 → 合并 → 目标坐标 NV12 补丁；进入 H.264/H.265 补丁模式。
 - `NSCursor.currentSystemCursor` 形状映射（协议 v9 的 `CursorShape`）。
-- `capture_info`：后端 `"ScreenCaptureKit"`、是否 GPU 路径、回退计数。
+- `capture_info` 只读**快照**（`MacCaptureScreen::telemetry`），不再抢采集锁——会话循环
+  每秒内联读一次，而采集任务在锁内最多阻塞一个 `FRAME_WAIT`（20 ms）。
+- **`displays()` 用 CoreGraphics 同步枚举**（`CGGetActiveDisplayList` + `CGDisplayBounds`）：
+  引擎每 5 秒在 `select!` 里内联调用；SCK 的 `SCShareableContent` 枚举实测 **70–80 ms**，
+  会把输入注入/采集节拍每 5 秒冻住一次（Windows 的 `EnumDisplayMonitors` 是亚毫秒）。
+  首次调用 ~35 ms（建立显示列表，一次性），之后 **~0.13 ms**；**不查 TCC**（预检本身
+  每次也要几十毫秒），缺权限由采集路径报错。
+- **原生分辨率按采集像素算码率与补丁尺寸**：`DisplayInfo` 是输入映射用的**逻辑点**
+  （4K 屏 1920×1080），采集像素是 3840×2160。适配层实现
+  `ScreenSource::encode_pixels()` 返回 `display_physical_size`（2 秒缓存）；引擎据此给
+  原生 4K 档位码率 ×4、补丁目标帧缓冲用同一尺寸，否则补丁每拍「尺寸不符，回到全帧」。
 
 验收：真 Mac 上 1080p/4K 帧率、静止带宽、补丁模式进出门槛、双显示器坐标。
+
+本机真机读数（M4 + Mi TV 4K，`capture-probe`，release）：`list` 第 2 次起 **0.13 ms**
+（改前每拍 70–80 ms）；`gpu 4 1920` 采集 **~3.4–4.1 ms/帧**、VT 编码 **~13 ms/帧**
+（H.264/H.265 接近），每帧 ~16–17 ms；4K 原生用流水线（`stream`）：H.265 深度 1
+**~47 fps**、H.264 深度 2 **~33 fps**（同步路径只有 ~28 fps）；4K 采集 ~4.6 ms/帧。
+4K 原生会话的档位码率按采集像素 ×4（Balanced 24 Mbps / Hd 40 Mbps），设置项
+`remote_native_resolution` 默认关闭，4K 面板上开启后现在也能跑满 30 fps。
 
 ### 阶段 C：系统音频（已完成，真机待验）
 
@@ -174,9 +198,59 @@ cargo clippy -p rust-tunnel-client-gui --target aarch64-apple-darwin \
 
 已有 `macos::permissions()` 探测；新增能力必须沿用同一套 UI 提示与设置跳转，不能静默失败。
 
+**授权只能由用户在系统设置里完成**：系统没有脚本一键授权（`tccutil` 只支持 reset，
+TCC.db 受 SIP 保护，PPPC 不能预授 Screen Recording，见 `MACOS-UNATTENDED.md` §1.4）。
+
+- 用 `scripts/bundle-macos.sh` 打包成固定 bundle id（`com.rust-tunnel.client`）的 `.app`：
+  程序会**自动出现在**「屏幕录制」/「辅助功能」列表里，用户只需拨开关。本地开发：
+  ```bash
+  GUI_BIN=target/debug/rust-tunnel-client-gui VERSION=v0.28.0 SKIP_DMG=1 \
+    bash scripts/bundle-macos.sh
+  open dist/RustTunnel.app
+  ```
+- 界面上的「请求授权」按钮会触发系统弹窗（屏幕录制走 `CGRequestScreenCaptureAccess`，
+  辅助功能走 `AXIsProcessTrustedWithOptions` + `kAXTrustedCheckOptionPrompt`）；
+  之前拒绝过时系统不会重复弹，需用旁边的「打开系统设置」手动打开。
+- 本地开发也可以把权限授给启动它的终端（responsible process），之后重建二进制不用
+  重新选择——但这是 TCC 对 responsible process 的归属，不是 `.app` 身份。
+- 跨重建保留授权需要稳定签名身份：ad-hoc 签名的 cdhash 每次都变，TCC 记录会失效；
+  用 `security find-identity -v -p codesigning` 选一个身份后设置
+  `MACOS_SIGN_IDENTITY="<身份名>"`（打包脚本会用它签名）。
+
 ## 5. 版本与发布
 
 - 数据面协议不变（v12），0.27.x 与新版本可互控。
 - 功能完成时把 `crates/client` / `client-gui` / `win-platform` / `win-service` 同步抬到
   0.28.0，并让 `v0.28.0` 与 `gui-v0.28.0` 指向同一版本。
 - 服务端 `MIN_REMOTE_CLIENT_VERSION` 无需变动（macOS 能力不影响控制面门控）。
+
+### GitHub CI 签名（自签 + Secrets）
+
+`release-client-gui.yml` 的 `build-gui-macos` 支持用本机自签证书签名发布产物：
+
+- 需要的 3 个仓库 secrets：`MACOS_SIGN_P12_BASE64`（p12 的 base64）、
+  `MACOS_SIGN_P12_PASSWORD`（p12 密码）、`MACOS_SIGN_IDENTITY`（身份名，本项目是
+  `RustTunnel Local Signing`）。
+- 本机导出（用强密码）：
+
+  ```bash
+  # 从登录钥匙串导出身份（会提示输入 p12 密码）
+  security export -t identities -f pkcs12 \
+    -k "$HOME/Library/Keychains/login.keychain-db" -o /tmp/rusttunnel-signing.p12
+  base64 -i /tmp/rusttunnel-signing.p12 | tr -d '\n' | pbcopy
+  ```
+
+  也可以从已有的 p12 用 `openssl pkcs12 -in old.p12 -nodes` 转出后重新加密。
+- workflow 行为：有 secret 时导入临时钥匙串，签名 **`.app` 和裸二进制**；没有 secret
+  时回退 ad-hoc（本地/无 secret 仓库不受影响）。
+- **自更新 caveat**：macOS GUI 自更新是把下载的裸二进制 rename 进
+  `.app/Contents/MacOS/`，所以裸二进制必须用同一证书签，**并且显式传
+  `--identifier com.rust-tunnel.client`**——否则 `codesign` 默认拿文件名当 identifier，
+  与 `.app` 的 designated requirement（`identifier "com.rust-tunnel.client"`）对不上，
+  更新后 TCC 授权仍会失效。替换后 bundle 封印（`_CodeSignature/CodeResources`）也会
+  失效，`codesign --verify --deep` 会报错，但 TCC 按主执行文件签名匹配；更干净的做法是
+  以后改成整包 `.app` 更新。
+- 安全：p12 是私钥，只放 repo secret（或被保护环境的 secret），绝不提交；自签只适合
+  内部/尝鲜，公开分发建议 Developer ID + 公证。
+- DR 稳定性：`identifier "com.rust-tunnel.client" and certificate leaf =
+  H"8f8c776aa8b36141a5b9876097436bf4e632dddb"`，同一证书重建不会失效。
