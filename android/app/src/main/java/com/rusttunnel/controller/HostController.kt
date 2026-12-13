@@ -347,7 +347,12 @@ object HostController {
         if (parsed.fps in 15..60 && _frameRate.value != parsed.fps) {
             _frameRate.value = parsed.fps
         }
-        if (parsed.display >= 0 && _display.value != parsed.display) {
+        // 只接受**列表里存在**的显示器 id：快照的 `selected_display` 在会话初期是 0
+        // （引擎默认值），拿它覆盖会破坏输入坐标与显示器尺寸的匹配。
+        if (parsed.display >= 0 &&
+            _display.value != parsed.display &&
+            _displays.value.any { it.id == parsed.display }
+        ) {
             _display.value = parsed.display
         }
         val sessionChanged = previous.session != parsed.session
@@ -373,6 +378,12 @@ object HostController {
         val parsed = StateParser.parseDisplays(json)
         if (parsed.isNotEmpty()) {
             _displays.value = parsed
+            // 当前显示器必须落在列表里：引擎的快照 `selected_display` 在会话初期可能仍是
+            // 默认值 0，而显示器 id 来自平台（Windows 是 HMONITOR 值）。用一个不存在的 id
+            // 去找输入尺寸会失败，输入坐标就会退回编码帧尺寸 → 鼠标落点整体偏移。
+            if (parsed.none { it.id == _display.value }) {
+                _display.value = parsed.firstOrNull { it.primary }?.id ?: parsed.first().id
+            }
         }
     }
 

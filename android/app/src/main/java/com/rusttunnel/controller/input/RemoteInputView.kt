@@ -21,8 +21,17 @@ import kotlin.math.min
  * 坐标换算分两步：
  * 1. 本视图的本地缩放/平移（`scale`/`tx`/`ty`，只作用于 [bindSurface] 绑定的渲染视图）；
  * 2. Rust 渲染按 contain 适配把远端画面居中缩放（[contentRect]）。
- * 最终发给 Rust 的永远是**远端像素坐标**；[toRemote] 会把坐标钳制到画面内，[toRemoteInside]
- * 则在指针落在黑边（contain 矩形外）时返回 `null`（悬停/滚轮/鼠标点击不产生事件）。
+ *
+ * **渲染几何与输入坐标系是两套尺寸**（绝不能混用）：
+ * - [setRemoteSize] 收的是 `onFrameInfo` 的**编码帧尺寸**（如 1920×1080），只用来算
+ *   contain 矩形，与 Rust 渲染器的适配规则一致；
+ * - [setInputSize] 收的是所选显示器的**物理像素尺寸**（`onDisplays` 的 width/height，如
+ *   3840×2160），最终发给 Rust 的坐标落在这个坐标系里——被控端注入端（`enigo` /
+ *   `SendInput`）用的是显示器全局坐标，按编码帧尺寸发会让落点整体偏移（「流畅」档/高 DPI/
+ *   `native_resolution` 关闭时的缩放因子同阶）。尺寸未知时回退到帧尺寸。
+ *
+ * [toRemote] 会把坐标钳制到画面内，[toRemoteInside] 则在指针落在黑边（contain 矩形外）时
+ * 返回 `null`（悬停/滚轮/鼠标点击不产生事件）。
  *
  * 手势契约（Touch 模式，与重构前逐行为一致）：
  * - 单指轻点 → 左键点按；单指拖动 → 左键拖动；长按 → 右键点按；
@@ -53,9 +62,16 @@ class RemoteInputView(context: Context) : View(context) {
 
     var listener: Listener? = null
 
+    /** 远端**编码帧**尺寸（渲染 contain 几何用，来自 `onFrameInfo`）。 */
     var remoteWidth: Int = 0
         private set
     var remoteHeight: Int = 0
+        private set
+
+    /** 远端**输入坐标系**尺寸（所选显示器物理像素，来自 `onDisplays`）；0 = 未知，回退帧尺寸。 */
+    var inputWidth: Int = 0
+        private set
+    var inputHeight: Int = 0
         private set
 
     /** 本地缩放变化回调（只用于界面角标，不影响远端）。 */
@@ -224,7 +240,7 @@ class RemoteInputView(context: Context) : View(context) {
         applyTransform()
     }
 
-    /** 远端画面逻辑尺寸变化时调用（`onFrameInfo`）。 */
+    /** 远端**编码帧**尺寸变化时调用（`onFrameInfo`），只影响 contain 几何。 */
     fun setRemoteSize(width: Int, height: Int) {
         if (remoteWidth == width && remoteHeight == height) return
         remoteWidth = width.coerceAtLeast(0)
@@ -233,6 +249,28 @@ class RemoteInputView(context: Context) : View(context) {
         clampPan()
         applyTransform()
     }
+
+    /**
+     * 远端**输入坐标系**尺寸变化时调用（`onDisplays` 里所选显示器的物理像素）。
+     *
+     * 与 [setRemoteSize] 分开：屏幕是 4K/2K 而编码帧被压到 1920 宽时，两者差一个缩放因子，
+     * 用帧尺寸发绝对坐标会让鼠标落点整体偏移。`0` 表示未知（回退帧尺寸）。
+     */
+    fun setInputSize(width: Int, height: Int) {
+        val w = width.coerceAtLeast(0)
+        val h = height.coerceAtLeast(0)
+        if (inputWidth == w && inputHeight == h) return
+        inputWidth = w
+        inputHeight = h
+        clampVirtualCursor()
+    }
+
+    /** 输入坐标系宽度：优先所选显示器的物理像素，未知时回退编码帧宽度。 */
+    private fun targetWidth(): Int = if (inputWidth > 0 && inputHeight > 0) inputWidth else remoteWidth
+
+    /** 输入坐标系高度：优先所选显示器的物理像素，未知时回退编码帧高度。 */
+    private fun targetHeight(): Int =
+        if (inputWidth > 0 && inputHeight > 0) inputHeight else remoteHeight
 
     fun resetZoom() {
         scale = 1f
@@ -884,23 +922,28 @@ class RemoteInputView(context: Context) : View(context) {
 
     // ── 虚拟光标 ────────────────────────────────────────────────────────────
 
-    /** 相对位移（View 像素）→ 远端像素，累加到虚拟光标并发出绝对坐标。 */
+    /** 相对位移（View 像素）→ 输入坐标系像素，累加到虚拟光标并发出绝对坐标。 */
     private fun moveVirtualBy(viewDx: Float, viewDy: Float) {
         val rect = contentRect() ?: return
         ensureVirtualCursor()
         if (!virtualValid) return
-        // 手指位移先除以「contain base × 本地缩放」换成远端像素，再乘灵敏度。
-        val factor = sensitivity / (rect[2] * scale)
-        val maxX = (remoteWidth - 1).coerceAtLeast(0).toFloat()
-        val maxY = (remoteHeight - 1).coerceAtLeast(0).toFloat()
-        virtualX = (virtualX + viewDx * factor).coerceIn(0f, maxX)
-        virtualY = (virtualY + viewDy * factor).coerceIn(0f, maxY)
+        // 手指位移先换成「画面比例」（除以实际绘制尺寸，含 contain base 与本地缩放），
+        // 再乘输入坐标系尺寸。横纵分开算：显示器的宽高比与编码帧可能有偶数取整差异。
+        val drawWidth = remoteWidth * rect[2] * scale
+        val drawHeight = remoteHeight * rect[2] * scale
+        if (drawWidth <= 0f || drawHeight <= 0f) return
+        val targetW = targetWidth()
+        val targetH = targetHeight()
+        val maxX = (targetW - 1).coerceAtLeast(0).toFloat()
+        val maxY = (targetH - 1).coerceAtLeast(0).toFloat()
+        virtualX = (virtualX + viewDx / drawWidth * targetW * sensitivity).coerceIn(0f, maxX)
+        virtualY = (virtualY + viewDy / drawHeight * targetH * sensitivity).coerceIn(0f, maxY)
         listener?.onRemoteMove(virtualX, virtualY)
     }
 
-    /** 只把虚拟光标当前位置同步给远端；返回是否成功（远端尺寸未知时失败）。 */
+    /** 只把虚拟光标当前位置同步给远端；返回是否成功（输入尺寸未知时失败）。 */
     private fun sendVirtualMove(): Boolean {
-        if (remoteWidth <= 0 || remoteHeight <= 0) return false
+        if (targetWidth() <= 0 || targetHeight() <= 0) return false
         ensureVirtualCursor()
         if (!virtualValid) return false
         listener?.onRemoteMove(virtualX, virtualY)
@@ -908,22 +951,26 @@ class RemoteInputView(context: Context) : View(context) {
     }
 
     /**
-     * 虚拟光标初值：最近一次绝对移动的位置；还没有则取远端画面中心。
-     * `setRemoteSize` 会在尺寸变化时重新钳制。
+     * 虚拟光标初值：最近一次绝对移动的位置；还没有则取**输入坐标系**中心。
+     * `setRemoteSize` / `setInputSize` 会在尺寸变化时重新钳制。
      */
     private fun ensureVirtualCursor() {
-        if (remoteWidth <= 0 || remoteHeight <= 0) {
+        val targetW = targetWidth()
+        val targetH = targetHeight()
+        if (targetW <= 0 || targetH <= 0) {
             virtualValid = false
             return
         }
         if (virtualValid) return
-        virtualX = ((remoteWidth - 1) / 2f).coerceAtLeast(0f)
-        virtualY = ((remoteHeight - 1) / 2f).coerceAtLeast(0f)
+        virtualX = ((targetW - 1) / 2f).coerceAtLeast(0f)
+        virtualY = ((targetH - 1) / 2f).coerceAtLeast(0f)
         virtualValid = true
     }
 
     private fun clampVirtualCursor() {
-        if (remoteWidth <= 0 || remoteHeight <= 0) {
+        val targetW = targetWidth()
+        val targetH = targetHeight()
+        if (targetW <= 0 || targetH <= 0) {
             virtualValid = false
             return
         }
@@ -931,8 +978,8 @@ class RemoteInputView(context: Context) : View(context) {
             ensureVirtualCursor()
             return
         }
-        virtualX = virtualX.coerceIn(0f, (remoteWidth - 1).toFloat())
-        virtualY = virtualY.coerceIn(0f, (remoteHeight - 1).toFloat())
+        virtualX = virtualX.coerceIn(0f, (targetW - 1).toFloat())
+        virtualY = virtualY.coerceIn(0f, (targetH - 1).toFloat())
     }
 
     private fun sendLeftClickVirtual() {
@@ -989,14 +1036,16 @@ class RemoteInputView(context: Context) : View(context) {
         )
     }
 
-    /** 视图坐标（未叠加本地缩放前）→ 远端像素坐标；总是钳制到画面内。 */
+    /**
+     * 视图坐标（未叠加本地缩放前）→ **输入坐标系**（显示器物理像素）坐标；
+     * 先按画面比例换算，再乘 [targetWidth]/[targetHeight]，总是钳制到画面内。
+     */
     private fun toRemote(x: Float, y: Float): Pair<Float, Float>? {
         val rect = contentRect() ?: return null
         val surfaceX = (x - tx) / scale
         val surfaceY = (y - ty) / scale
-        val remoteX = ((surfaceX - rect[0]) / rect[2]).coerceIn(0f, remoteWidth - 1f)
-        val remoteY = ((surfaceY - rect[1]) / rect[2]).coerceIn(0f, remoteHeight - 1f)
-        return remoteX to remoteY
+        val (fx, fy) = surfaceFraction(surfaceX, surfaceY, rect) ?: return null
+        return fractionToTarget(fx, fy)
     }
 
     /**
@@ -1017,8 +1066,35 @@ class RemoteInputView(context: Context) : View(context) {
         ) {
             return null
         }
-        val remoteX = ((surfaceX - left) / base).coerceIn(0f, remoteWidth - 1f)
-        val remoteY = ((surfaceY - top) / base).coerceIn(0f, remoteHeight - 1f)
+        val (fx, fy) = surfaceFraction(surfaceX, surfaceY, rect) ?: return null
+        return fractionToTarget(fx, fy)
+    }
+
+    /**
+     * 视图（未叠加本地缩放前）坐标 → contain 画面内的比例 `[0, 1]`。
+     * 编码帧的宽高比与显示器一致，故同一比例在两种坐标系里指向同一个物理点。
+     */
+    private fun surfaceFraction(
+        surfaceX: Float,
+        surfaceY: Float,
+        rect: FloatArray,
+    ): Pair<Float, Float>? {
+        val drawWidth = remoteWidth * rect[2]
+        val drawHeight = remoteHeight * rect[2]
+        if (drawWidth <= 0f || drawHeight <= 0f) return null
+        val fx = ((surfaceX - rect[0]) / drawWidth).coerceIn(0f, 1f)
+        val fy = ((surfaceY - rect[1]) / drawHeight).coerceIn(0f, 1f)
+        return fx to fy
+    }
+
+    /** 画面比例 → 输入坐标系像素（钳制到 `[0, 尺寸-1]`，与注入端的局部坐标上限一致）。 */
+    private fun fractionToTarget(fx: Float, fy: Float): Pair<Float, Float> {
+        val targetW = targetWidth()
+        val targetH = targetHeight()
+        val maxX = (targetW - 1).coerceAtLeast(0).toFloat()
+        val maxY = (targetH - 1).coerceAtLeast(0).toFloat()
+        val remoteX = (fx * targetW).coerceIn(0f, maxX)
+        val remoteY = (fy * targetH).coerceIn(0f, maxY)
         return remoteX to remoteY
     }
 

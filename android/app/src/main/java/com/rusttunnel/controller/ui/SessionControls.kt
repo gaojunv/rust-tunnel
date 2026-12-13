@@ -426,6 +426,8 @@ fun SessionStatsCard(
     state: ControllerState,
     frameWidth: Int,
     frameHeight: Int,
+    displayWidth: Int,
+    displayHeight: Int,
     display: Int,
     cursor: Int,
     zoom: Float,
@@ -467,6 +469,12 @@ fun SessionStatsCard(
             if (expanded) {
                 Spacer(Modifier.height(4.dp))
                 StatLine("画面", if (frameWidth > 0) "${frameWidth}×${frameHeight}" else "—")
+                // 编码帧尺寸 vs 显示器物理尺寸：两者不同时输入坐标按后者换算，是排查光标
+                // 落点偏移的第一现场。
+                StatLine(
+                    "显示器尺寸",
+                    if (displayWidth > 0) "${displayWidth}×${displayHeight}" else "—",
+                )
                 StatLine("会话", sessionText(state))
                 StatLine("编码", codecText(state.codec))
                 StatLine("路径", pathText(state.path))
