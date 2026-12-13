@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
                         forwardedKeys.remove(code)
                         Native.sendKey(handle, code, false, modifiers)
                     }
+
+                    // 长按重复已由反复到来的 ACTION_DOWN 承载；ACTION_MULTIPLE 显式忽略，
+                    // 避免同一次重复被发送两遍（也不参与 forwardedKeys 的按下/抬起配对）。
+                    KeyEvent.ACTION_MULTIPLE -> Unit
                 }
                 return true
             }

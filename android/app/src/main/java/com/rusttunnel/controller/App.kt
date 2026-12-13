@@ -14,6 +14,8 @@ class App : Application() {
         instance = this
         HostController.attach(this)
         Native.load()
+        // 配置齐全且开启「启动时自动连接」时在后台线程拉起宿主（内部自起线程）。
+        HostController.autoStartIfConfigured(this)
     }
 
     companion object {
