@@ -1,0 +1,438 @@
+# Android 平板远程控制器（控制端 / 真机测试）
+
+> 目标：把 Android 平板作为 **rust-tunnel 远程控制端**，连接服务端后控制内网里的
+> Windows GUI 客户端。平板**只控制、不被控**（不开放任何本机被控端口）。
+>
+> **线上协议不变**：数据面 `SESSION_PROTO_VERSION = 12`，与桌面端同版本；控制通道
+> `protocol_version = 2`。Android 侧没有修改 `crates/remote`，因此 Windows 被控端
+> 不需要为 Android 端做任何协议升级，但数据面要求两端同为 **v12**（Windows 客户端
+> 0.24.0 及以上）。
+>
+> 已验证设备：小米平板 9 Pro Max（M367FC），Android 17 / SDK 37，2272×3408 @ 400 dpi，
+> arm64，无线 ADB。被控端：Windows（示例 hostname `HOME-PC`），GUI 客户端
+> `allow_remote = Auto`。
+>
+> **验证状态（2026-12-13）**：控制器代码、构建脚本与测试脚本已就绪；本文档中的真机
+> 性能数字留空，待按 §5 测试矩阵在目标平板上实测后补充。
+
+## 1. 组成
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| Kotlin / Compose UI | `android/app`（包名 `com.rusttunnel.controller`） | 设备列表、配置、会话页、输入手势、工具条 |
+| JNI 桥 + 渲染 | `crates/android-jni`（`libandroid_jni.so`） | JNI 方法、EGL/GLES 渲染线程、NV12 补丁合成、键码映射、状态 JSON |
+| 无头控制器宿主 | `crates/controller-core` | 控制通道重连、远程控制引擎、状态聚合 |
+| 硬解 | `crates/android-video` | MediaCodec `video/avc` / `video/hevc` → 紧包 NV12 |
+
+- 两侧唯一接口真源：`android/JNI_CONTRACT.md`。任何签名改动都要同步 Kotlin、Rust 与契约。
+- 渲染由 Rust 持有专用 EGL/GLES 线程；Kotlin 只负责 `SurfaceView` 生命周期与触摸坐标换算。
+- VP9 走软件解码（默认回退路径）；H.264 / H.265 在本机 MediaCodec **创建式探测**成功时
+  才向被控端声明，协商顺序 `H.265 → H.264 → VP9`。
+
+## 2. 环境与构建
+
+### 2.1 工具链
+
+本机（Windows + Git Bash）默认目录布局（与 `scripts/build-android-apk.sh` 一致，可覆盖）：
+
+| 变量 | 默认值 |
+|---|---|
+| `JAVA_HOME` | `/c/Android/jdk17`（JDK 17） |
+| `ANDROID_HOME` / `ANDROID_SDK_ROOT` | `/c/Android/Sdk` |
+| `ANDROID_NDK_HOME` | `/c/Android/Sdk/ndk/29.0.14206865` |
+
+Gradle 工程：wrapper 8.11.1、AGP 8.10.1、Kotlin 2.1.20、`compileSdk = 36`、
+`targetSdk = 36`、`minSdk = 26`、`abiFilters = arm64-v8a, x86_64`。
+
+前置（缺一不可）：
+
+- `cargo-ndk`：`cargo install cargo-ndk`
+- Rust targets：`rustup target add aarch64-linux-android x86_64-linux-android`
+- `rustup component add llvm-tools`（libvpx 的 build.rs 用 `llvm-nm` / `llvm-objcopy`）
+- 构建机上的 `git` / `make` / `perl`；x86_64 目标另需 `nasm` 或 `yasm`
+  （libvpx 的 x86 汇编是 NASM 语法；只编 arm64 也建议先装好，避免默认双 ABI 构建失败）
+- NDK / 工程路径不要含空格
+
+### 2.2 构建 APK
+
+```bash
+# 真机性能测试推荐：Rust 用 release，Gradle 仍打 debug 签名包（可直接 adb install -r）
+PROFILE=release GRADLE_TASK=assembleDebug bash scripts/build-android-apk.sh
+```
+
+流程：`cargo ndk` 交叉编译 `crates/android-jni` → 把 `libandroid_jni.so` 复制到
+`android/app/src/main/jniLibs/<abi>/` → `./gradlew assembleDebug`。
+
+- 默认（`PROFILE=debug`）产物：`android/app/build/outputs/apk/debug/app-debug.apk`。
+- **首次构建很慢**：`libvpx` 没有 Android 预编译包，会从源码构建（vendored v1.16.0）。
+  之后走 Cargo 缓存。
+- `SKIP_NATIVE=1`：跳过 cargo-ndk，直接复用 `jniLibs/` 里已有的 `.so`，只跑 Gradle
+  （改 Kotlin/UI 时最快）。
+- `STRIP=0`：保留原生符号（需要 `llvm-addr2line` 定位原生崩溃时用）；默认 `STRIP=1`
+  会把 `.so` 从 ~105 MB 裁到 ~19 MB。
+- 只编某个 ABI / 只编 Rust：见 `scripts/build-android-libvpx.sh` 的用法。
+
+产物体积异常或原生库看起来是旧版本时，先确认 APK 里确实有当前 ABI 的库：
+
+```bash
+unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep lib/arm64-v8a/libandroid_jni.so
+```
+
+### 2.3 无线 ADB 配对 / 连接
+
+Android 11+ 的「开发者选项 → 无线调试」会分别给出**配对端口**与**连接端口**，两者不同：
+
+```bash
+# 1) 首次配对（平板端会弹配对码）
+adb pair 192.168.1.50:37123
+# 也可一次给全：adb pair 192.168.1.50:37123 123456
+
+# 2) 配对成功后连接（端口是无线调试页面的「IP 地址和端口」）
+adb connect 192.168.1.50:5555
+adb devices -l
+```
+
+- 之后重启 adb 服务通常只需 `adb connect`，不需要重新配对。
+- 设备可能以 **mDNS serial** 出现（如 `adb-<序列号>-<随机串>._adb-tls-connect._tcp`），
+  也可能以 `IP:port` 出现。多设备时用 `SERIAL=` 显式指定，例如：
+
+```bash
+SERIAL=adb-XXXXXX-YYYYYY._adb-tls-connect._tcp bash scripts/android-adb-test.sh logcat 200
+```
+
+- Windows 上 mDNS 发现不一定可用；直接用 `IP:port` 最稳。
+- 平板与电脑必须在同一局域网；VPN / 代理 / 访客网络常导致 ADB 掉线。
+
+## 3. 使用
+
+### 3.1 配置页
+
+| 字段 | 说明 |
+|---|---|
+| 服务器地址 | `host:port`，服务端控制通道端口（示例 `192.168.1.10:3000`，以服务端实际监听为准） |
+| 客户端 token | 服务端 Web 管理里的 `client_token` / 接入口令 |
+| 客户端名 | **每台平板必须唯一**。服务端按客户端名唯一标识，同名客户端会互相踢下线 |
+| 使用 TLS | 默认开启；控制通道加密 |
+| 不安全模式 | 默认开启，接受自签名证书（服务端默认自签，建议保持开启） |
+| 启动时自动启动 | 默认开启（`Prefs.autoStart`）。配置齐全时冷启动自动拉起宿主 |
+
+宿主运行中，服务器 / token / 客户端名 / TLS 字段会锁定；要修改先「停止宿主」。
+底部「启动宿主 / 停止宿主」控制进程级控制通道；旋转屏幕、切前后台都不会重建宿主
+（句柄挂在 `Application` 上）。
+
+### 3.2 自动启动行为
+
+- App **冷启动**时，若配置完整且 `autoStart = true`，会在 IO 线程自动启动宿主并注册到
+  服务端（`HostController.autoStartIfConfigured`）。
+- 用户在配置页**手动停止**后，本次进程内不再自动拉起（`suppressAutoStart`），需要手动点
+  「启动宿主」。
+- 自动启动**只拉起宿主，不自动连接任何被控设备**；连接仍由用户在设备列表里点选。
+- 宿主运行在应用进程内（没有前台服务）。长时间无人值守时，系统的极端省电策略可能回收
+  进程；长稳测试建议保持前台，或把 App 加入电池优化白名单。
+
+### 3.3 设备列表与连接
+
+- 顶部显示控制通道状态（`connecting` / `connected` / 失败原因）。
+- 「可被控的客户端」列表来自服务端推送；每项显示客户端名 / 平台 / 显示器数 / rd_id。
+- 点一项发起会话：被控端默认会弹「远程接入请求」，**需要被控端用户点「允许」**；
+  等待确认期间设备页显示进度卡片，可取消。
+- 被控端必须：已上线、在「远程」里打开「允许被远程控制」、与你连同一台服务端。
+- 服务端未启用 RustDesk 会合/中继时，列表会一直为空（界面会提示 capability 为 false）。
+- 数据面路径自动选择：打洞（`punch`）→ 直连（`direct`）→ 中继（`relay`），状态栏与统计
+  卡片会如实显示。
+
+### 3.4 会话页控制条
+
+顶部状态胶囊：目标名、路径、fps、断开。底部浮动控制条（4 秒无操作自动隐藏，点屏幕
+上/下边缘唤出）：
+
+| 控件 | 行为 |
+|---|---|
+| 画质 | 流畅 / 均衡 / 高清（`nativeSetQuality` 0=Balanced、1=Smooth、2=Hd） |
+| 帧率 | 30 / 60 fps（`nativeSetFrameRate`，被控端在线重配置，不重建编码器） |
+| 显示器 | 下拉选择（多显示器时） |
+| 输入模式 | 触控 / 触控板 / 锁定（分段按钮，立即生效并持久化） |
+| 键盘 | 显示 / 隐藏软键盘（提交文本，组合过程不发） |
+| 发送剪贴板 | 把本机剪贴板文本写到远端 |
+| 请求剪贴板 | 拉取远端剪贴板到本机 |
+| 锁屏 | 锁定远端屏幕（需二次确认；GUI 被控端锁屏后可能无法继续采集画面） |
+| 统计 | 开合统计卡片 |
+| 性能记录 | 每秒写一行 CSV 到应用外部私有目录（见 §5.4） |
+| 重置缩放 | 缩放 > 100% 时可点 |
+
+统计卡片字段：画面尺寸、会话状态、编码（vp9/h264/h265）、路径、帧率、码率、延迟、
+显示器、缩放、光标形状、音频能力。右上角统计卡片可开合。
+
+### 3.5 输入模式与手势
+
+输入模式持久化在 `Prefs.inputMode`（`touch` / `trackpad` / `lock`，默认 `touch`）。
+触控板/锁定的灵敏度 `Prefs.trackpadSensitivity`（0.5–2.5，默认 1.0）。
+
+**触控（Touch，默认）**
+
+| 手势 | 远端动作 |
+|---|---|
+| 单指点按 | 左键点按 |
+| 单指拖动 | 左键拖动 |
+| 长按 | 右键点按 |
+| 双指上下滑 | 滚轮 |
+| 双指轻点 | 右键点按 |
+| 双指捏合 | **本机**缩放 / 平移（不发给远端） |
+
+**触控板（Trackpad）**：整屏作为相对触控板；物理鼠标仍按绝对位置工作。
+
+| 手势 | 远端动作 |
+|---|---|
+| 单指拖动 | 移动虚拟光标 |
+| 单指点按 | 左键 |
+| 长按 | 右键 |
+| 双指点按 | 右键 |
+| 双指拖动 | 滚轮 |
+| 三指点按 | 中键 |
+
+**指针锁定（Lock）**：外接鼠标 `requestPointerCapture()` 做相对移动；`Esc` 或工具条退出；
+触摸仍按绝对位置工作。失焦 / 切页 / 会话结束会释放捕获并回收按键状态。
+
+**物理鼠标 / 触控板**（三种模式下都可用）：
+
+- 悬停移动（`onHoverEvent`）
+- 左 / 右 / 中键（`onGenericMotionEvent` + `onTouchEvent` 的 `SOURCE_MOUSE`）
+- 竖向与横向滚轮
+
+> 坐标统一按渲染画面的 contain 矩形换算成远端像素；落在黑边时不发送移动。
+
+### 3.6 物理键盘与软键盘
+
+- **物理键盘**：会话建立后，未映射的键交还系统，已映射的键按协议键位码直通（含修饰键
+  与长按自动重复）。中文输入由**远端 Windows 输入法**完成，平板只负责按键。
+- **软键盘**：只转发**已提交**的文本（`commitText`）；拼音/候选等组合过程不发，避免远端
+  被逐字拼音污染。退格 / 回车 / 方向键折算成一次「按下 + 抬起」。
+- 返回键永远留给系统/Compose（用于弹出断开确认）。
+
+## 4. 已知限制
+
+- **CapsLock / NumLock / PrintScreen** 没有协议键位码，无法透传。
+- **Ctrl+Alt+Del** 无法注入（Windows 安全注意序列不允许普通注入）。
+- 触控板 / 锁定模式的相对移动是**本机虚拟光标累加**，远端 OS 不参与指针加速曲线。
+- **非 Windows 被控端未验证**（Linux / macOS 被控端尚未做真机验收）。
+- **音频不转发**：协议 v11 有音频能力，但 Android 控制器本期未实现 `AudioSink`；统计卡片
+  会显示「音频 可用（本期不转发）」或「不可用」。
+- H.265 依赖平板 MediaCodec 是否真有 HEVC 解码器；探测失败会自动回 H.264 / VP9。
+- 宿主没有前台服务，极端省电策略下后台进程可能被回收。
+
+## 5. 测试
+
+### 5.1 测试脚本
+
+`scripts/android-adb-test.sh` 封装了常用 adb 操作，所有针对设备的调用都自动带
+`-s "$SERIAL"`。
+
+```bash
+# 一次性环境
+export ADB="C:/Android/Sdk/platform-tools/adb.exe"   # 可选；不设则自动查找
+export SERIAL="192.168.1.50:5555"                    # 多设备时建议显式指定
+
+bash scripts/android-adb-test.sh connect 192.168.1.50:5555
+bash scripts/android-adb-test.sh install             # 默认 app-debug.apk，-r 覆盖
+bash scripts/android-adb-test.sh launch
+bash scripts/android-adb-test.sh screenshot shot-01.png
+bash scripts/android-adb-test.sh logcat 800
+bash scripts/android-adb-test.sh stats               # → ./android-stats/*.csv
+bash scripts/android-adb-test.sh meminfo
+bash scripts/android-adb-test.sh gfxinfo
+bash scripts/android-adb-test.sh top
+bash scripts/android-adb-test.sh key HOME
+bash scripts/android-adb-test.sh key KEYCODE_VOLUME_UP
+bash scripts/android-adb-test.sh text "hello world"  # 空格自动转 %s，仅单行 ASCII
+bash scripts/android-adb-test.sh all                 # install + launch + screenshot + logcat + stats
+```
+
+| 子命令 | 说明 |
+|---|---|
+| `connect [IP:PORT]` | `adb connect` 并列出设备（省略地址则只列出） |
+| `install [APK]` | 安装 APK（默认 debug 产物，`-r` 覆盖） |
+| `launch` / `stop` | 启动 / force-stop 应用 |
+| `screenshot [OUT]` | 截图（默认 `screenshot-<时间戳>.png`） |
+| `logcat [LINES]` | 过滤 `rust_tunnel` / `android_jni` / `MediaCodec` / `AndroidRuntime`（默认 400 行） |
+| `stats` | 拉取性能 CSV 到 `./android-stats/` |
+| `meminfo` / `gfxinfo` / `top` | 内存 / 渲染 / CPU 快照 |
+| `key <KEYCODE>` / `text <STRING>` | 注入按键 / 文本 |
+| `all` | 串行执行安装、启动、截图、日志、CSV |
+| `help` | 打印用法 |
+
+### 5.2 测试矩阵
+
+| 类别 | 用例 |
+|---|---|
+| 输入 · 键盘 | 字母/数字/标点、Shift 组合、Ctrl/Cmd 组合、方向/Home/End、F1–F12、长按重复、中文输入法上屏 |
+| 输入 · 鼠标 | 左/右/中键、左键拖动、竖向/横向滚轮、悬停移动、光标形状跟随（I 型/手型/缩放） |
+| 输入 · 触控 | 单指点按/拖动、长按右键、双指滚动、双指轻点右键、双指捏合本机缩放 |
+| 输入 · 触控板 | 单指移动、点按左键、长按/双指点按右键、双指拖动滚轮、三指点按中键、灵敏度 0.5/1.0/2.5 |
+| 输入 · 锁定 | 外接鼠标相对移动、Esc 退出、失焦释放、触摸仍绝对 |
+| 输入 · 软键盘 | 中文整段上屏、退格、回车、组合过程不发送 |
+| 画质 | 1080p / 4K、H.264 / H.265 / VP9、30 / 60 fps、流畅/均衡/高清三档 |
+| 性能 | fps、kbps、延迟（ms）、路径（direct/punch/relay）、`top` CPU、`meminfo` 内存 |
+| 稳定性 | 连续 20–30 分钟、前后台切换、横竖屏、锁屏/解锁平板、断网重连、重连被控端 |
+
+### 5.3 记录表模板
+
+| 场景 | 路径 | 编码 | 分辨率 | fps | kbps | 延迟(ms) | 备注 |
+|---|---|---|---|---|---|---|---|
+| 静态桌面 | direct | h264 | 1920×1080 | 30 |  |  |  |
+| 拖动窗口 | punch | h265 | 1920×1080 | 60 |  |  |  |
+| 视频播放 | relay | h265 | 3840×2160 | 60 |  |  |  |
+| 全屏滚动 | direct | h264 | 3840×2160 | 60 |  |  |  |
+| 20 分钟长稳 |  |  |  |  |  |  |  |
+
+> 数据来源：会话页统计卡片 + `scripts/android-adb-test.sh stats` 拉取的 CSV。
+> 记录前用 `PROFILE=release` 构建，debug Rust 的帧率和延迟没有参考价值。
+
+### 5.4 性能 CSV
+
+会话页打开「性能记录」后，每秒写一行到：
+
+```
+/sdcard/Android/data/com.rusttunnel.controller/files/stats/session-<时间戳>.csv
+```
+
+列定义（顺序固定）：
+
+```
+timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
+```
+
+- `timestamp_iso`：本机时间（ISO-8601）。
+- `path`：`direct` / `punch` / `relay`。
+- `codec`：`vp9` / `h264` / `h265`。
+- `input_mode`：`touch` / `trackpad` / `lock`。
+
+拉取：`bash scripts/android-adb-test.sh stats`（落到 `./android-stats/`），或手工
+`adb pull /sdcard/Android/data/com.rusttunnel.controller/files/stats/ ./android-stats/`。
+
+### 5.5 H.265 前提
+
+H.265 需要**两端同时满足**：
+
+1. **被控端（Windows GUI）**打开 `prefer_h265`：设置 → 远程控制 → 「优先 H.265」
+   （默认开启；无人值守实例看 `host.toml` 的 `prefer_h265`）。Windows 端还需可用的
+   HEVC 硬件编码器（NVENC / QSV / MF），否则会回 H.264。
+2. **Android 平板**有可用的 HEVC 解码器：`crates/android-video` 用
+   `AMediaCodec_createDecoderByType("video/hevc")` 做**创建式探测**，能建出来才会在
+   `CodecOffer` 里声明 H.265；建不出来自动回 H.264。控制器侧 `prefer_h265` 默认为 `true`。
+
+确认方式：会话统计卡片「编码」显示 `h265` 即生效；显示 `h264` / `vp9` 说明有一端不满足。
+
+## 6. 排障
+
+### 6.1 原生库未加载
+
+配置页出现红色「原生库未加载」卡片，或 logcat 里有 `UnsatisfiedLinkError`：
+
+1. 确认 APK 里有对应 ABI 的库（见 §2.2 的 `unzip -l`）。设备是 arm64，必须有
+   `lib/arm64-v8a/libandroid_jni.so`。
+2. 用 `scripts/build-android-apk.sh` 正常构建，而不是只跑 `SKIP_NATIVE=1`（后者要求
+   `jniLibs/` 里已经有 `.so`）。
+3. 看具体原因：
+
+```bash
+bash scripts/android-adb-test.sh logcat 800
+adb logcat -d | grep -iE 'android_jni|UnsatisfiedLink|dlopen'
+```
+
+### 6.2 无线 ADB 断连
+
+```bash
+adb devices -l          # 看 offline / unauthorized
+adb kill-server && adb start-server
+adb connect <IP:5555>
+```
+
+- 平板与电脑需同一局域网；VPN / 代理 / 访客网络会导致掉线。
+- 首次连接要 `adb pair`，日常重连只需 `adb connect`；配对端口与连接端口不同。
+- 多设备时脚本自动取第一个 `device`，不确定就用 `SERIAL=` 指定。
+
+### 6.3 App 闪退 / 异常
+
+```bash
+# 脚本已过滤 Rust 与 AndroidRuntime 关键字
+bash scripts/android-adb-test.sh logcat 1000
+
+# 只看崩溃栈
+adb logcat -d -v time | grep -A 40 'FATAL EXCEPTION'
+```
+
+- Rust 侧日志 tag 为 `rust_tunnel`（经 logcat writer 输出），可看到控制通道、协商、
+  MediaCodec 探测结果。
+- 原生崩溃定位：用 `STRIP=0` 重新构建，再用 NDK 的 `llvm-addr2line` 解析地址。
+
+### 6.4 性能 CSV 拉不到
+
+- 先确认会话页「性能记录」已打开，并跑了几秒。
+- 远端目录：`adb shell ls -1 /sdcard/Android/data/com.rusttunnel.controller/files/stats`。
+- 拉取：`bash scripts/android-adb-test.sh stats`；目录落到本机 `./android-stats/`。
+- 若目录为空，多为未开启记录或会话尚未进入 `active`。
+
+## 7. 2026-12-13 真机测试记录
+
+设备：小米平板 9 Pro Max（M367FC，Android 17 / SDK 37，2272×3408@400dpi，arm64）；
+被控端：Windows 11 + RTX 5070 Ti（GUI 0.27.0，`allow_remote=true`，接入确认=自动接受）；
+服务端：`www.gaojun.top:8080`；数据面：**局域网直连（Direct）**。
+
+### 7.1 实测性能（1920×1080，H.264 4:2:0，30 fps）
+
+性能 CSV 连续 10 秒：
+
+```text
+timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
+2026-12-13T13:09:25.612Z,30,6343,9,direct,h264,0,touch
+2026-12-13T13:09:26.615Z,30,5940,8,direct,h264,0,touch
+2026-12-13T13:09:27.617Z,30,5737,12,direct,h264,0,touch
+2026-12-13T13:09:28.619Z,30,6699,11,direct,h264,0,touch
+2026-12-13T13:09:29.620Z,30,6000,10,direct,h264,0,touch
+2026-12-13T13:09:30.622Z,30,6399,9,direct,h264,0,touch
+2026-12-13T13:09:31.624Z,30,6061,8,direct,h264,0,touch
+2026-12-13T13:09:32.625Z,30,5932,7,direct,h264,0,touch
+2026-12-13T13:09:33.627Z,30,5887,6,direct,h264,0,touch
+2026-12-13T13:09:34.629Z,30,5755,7,direct,h264,0,touch
+```
+
+结论：30 fps 稳定，5.7–6.7 Mbps，端到端 6–12 ms；主机侧 `encode_width=1920`、
+`encode_ms≈4`、出站队列深度 0。
+
+### 7.2 输入验证
+
+- 鼠标/触摸点击：在平板点远端 GUI 的「远程」标签，画面从「日志」切到「远程」，
+  说明坐标映射与左键注入正确。
+- 物理键盘：`adb shell input keyevent H E L L O` 打进了远端记事本的「另存为」
+  文件名框（`hello.txt`），随后 `KEYCODE_ESCAPE` 取消；字母/符号/Esc 通路有效。
+- **Win/Meta 键被 Android 系统消费**（会打开平板应用抽屉，不会转发到远端）；
+  CapsLock / NumLock / PrintScreen / Ctrl+Alt+Del 同样无法透传（见 §4）。
+- 触控板/锁定模式的控制条已就位；由于测试中会话被网络波动打断，物理触控板的
+  悬停/左右中键/滚轮仍建议按 §5.2 手工过一遍。
+
+### 7.3 稳定性问题与结论
+
+1. **4K 原生分辨率会把平板解码压垮**：被控端 `remote_native_resolution=true` 时
+   编码 3840×2160，平板 MediaCodec `decode_ms≈45`、出站队列满，主机 5 秒收不到
+   会话 ack 后主动结束（`对端心跳超时 last_ack_ms≈5s`）。把被控端
+   `remote_native_resolution` 关掉（1920×1080）后恢复稳定。
+   **Android 控制器建议固定 1080p**；不要在平板会话里开原生 4K。
+2. **App 切后台会结束会话**：按 Meta 键打开平板应用抽屉后，控制器侧 ack 停止，
+   主机 5 秒后结束会话。使用时应保持会话页在前台。
+3. **控制通道会随平板 Wi-Fi 漫游断开**：平板和 PC 虽连同一个 SSID，但 BSSID
+   不同（mesh 两个节点）；平板的控制通道 TCP 会间歇断开，主机侧表现为会话 ack
+   超时。建议把平板固定到 PC 所在 AP、关闭路由器的 AP/客户端隔离，或把 PC 接网线。
+4. **hbbs 登记缺失**：曾出现控制器 `PunchHoleRequest` 被服务端以 `IdNotExist`
+   拒绝（主机在 hbbs 的对端表里不存在），打洞和中继都失败。在服务端 RustDesk 页面
+   关闭再重开（重启 hbbs）后恢复。若再次出现，先查服务端 RustDesk 在线列表里
+   是否能看到主机 ID。
+5. **aTrust 会单向阻断入站**：本机卸载 Sangfor aTrust 前，PC→平板 ping 通、平板→PC
+   TCP 超时；卸载后平板→PC TCP 直连恢复。若重装/策略变化，优先检查 aTrust 过滤驱动
+   （可能需要重启彻底卸载）。
+
+### 7.4 本次根据测试做的 UI 调整
+
+- 控制条最大宽度 1000dp → **1340dp**，1363dp 平板上「锁屏/统计/重置缩放/更多」
+  不再被裁掉（实测 1340dp 时最后一项「更多」右边缘 3216px，屏幕宽 3408px，仍有余量）。
+- 统计卡片最大宽度 **380dp**，不再横跨整屏遮挡远端画面。
+- 工具栏自动隐藏 4s → **6s**，减少测试/操作时误隐藏。

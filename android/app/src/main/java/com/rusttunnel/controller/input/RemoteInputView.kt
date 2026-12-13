@@ -3,6 +3,7 @@ package com.rusttunnel.controller.input
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PointF
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -11,26 +12,43 @@ import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * 覆盖在渲染 Surface 之上的透明手势层，把触摸翻译成远端的鼠标/滚轮事件。
+ * 覆盖在渲染 Surface 之上的透明输入层，把触摸 / 物理鼠标翻译成远端的鼠标事件。
  *
- * 手势映射（契约 §4）：
- * - 单指轻点 → 左键点按
- * - 单指拖动 → 左键拖动
- * - 长按 → 右键点按
- * - 双指上下滑 → 滚轮（1.0 = 一格）
- * - 双指轻点 → 右键点按
- * - 双指捏合 → **本机**缩放/平移（只变换 [bindSurface] 绑定的渲染视图，不发任何事件）
+ * 协议侧只有**绝对** `MouseMove`、`MouseButton`、`Wheel`、`Key`（见 `crates/remote/src/screen.rs`
+ * 的 `InputEvent`），因此触控板与指针锁定都只能在本机维护一个虚拟光标、把相对位移累加后
+ * 发绝对坐标。
  *
- * 坐标换算：本视图与 Surface 同尺寸，Rust 按 contain 适配把远端画面画在中央；
- * 本视图再叠加本地缩放/平移（`scale`/`tx`/`ty`）。最终发给 Rust 的是**远端像素坐标**。
+ * 坐标换算分两步：
+ * 1. 本视图的本地缩放/平移（`scale`/`tx`/`ty`，只作用于 [bindSurface] 绑定的渲染视图）；
+ * 2. Rust 渲染按 contain 适配把远端画面居中缩放（[contentRect]）。
+ * 最终发给 Rust 的永远是**远端像素坐标**；[toRemote] 会把坐标钳制到画面内，[toRemoteInside]
+ * 则在指针落在黑边（contain 矩形外）时返回 `null`（悬停/滚轮/鼠标点击不产生事件）。
+ *
+ * 手势契约（Touch 模式，与重构前逐行为一致）：
+ * - 单指轻点 → 左键点按；单指拖动 → 左键拖动；长按 → 右键点按；
+ * - 双指上下滑 → 滚轮（1.0 = 一格）；双指轻点 → 右键点按；
+ * - 双指捏合 → **本机**缩放/平移（只变换 Surface，不发事件）。
+ *
+ * Trackpad 模式（整屏当触控板，虚拟光标）：
+ * - 单指拖动 → 相对移动；单指点按 → 左键；长按 → 右键；
+ * - 双指拖动 → 滚轮（横向 + 纵向）；双指轻点（<400ms）→ 右键；双指捏合**不**缩放；
+ * - 三指点按（<300ms）→ 中键。触控板模式不修改 Surface 的变换。
+ *
+ * Lock 模式：物理鼠标被 `requestPointerCapture()` 捕获，用 `AXIS_RELATIVE_X/Y`（缺省回退
+ * `event.x/y`）做相对移动；触摸仍走上面的绝对手势。失焦/切页/会话结束必须释放捕获并回收按键。
  */
 @SuppressLint("ClickableViewAccessibility")
 class RemoteInputView(context: Context) : View(context) {
-    /** 手势回调（都由 [HostController] 直接转发给原生层）。 */
+    /** 手势回调（都由 `SessionScreen` 直接转发给 [com.rusttunnel.controller.HostController]）。 */
     interface Listener {
+        /** 远端像素绝对坐标。 */
         fun onRemoteMove(x: Float, y: Float)
+
+        /** 0=左 1=右 2=中。 */
         fun onRemoteButton(button: Int, pressed: Boolean)
-        fun onRemoteWheel(dy: Float)
+
+        /** 一格 = 1.0；`dy > 0` 向上、`dx > 0` 向右（与 Windows `WHEEL_DELTA` 同号）。 */
+        fun onRemoteWheel(dx: Float, dy: Float)
     }
 
     var listener: Listener? = null
@@ -43,8 +61,40 @@ class RemoteInputView(context: Context) : View(context) {
     /** 本地缩放变化回调（只用于界面角标，不影响远端）。 */
     var onZoomChanged: ((Float) -> Unit)? = null
 
+    /** 内部状态回写 UI（目前只在指针捕获意外丢失、回退 Touch 时触发）。 */
+    var onModeChanged: ((InputMode) -> Unit)? = null
+
+    /** 本地缩放倍率（只读，SessionScreen 用于角标/按钮状态）。 */
     val zoomScale: Float
         get() = scale
+
+    /** 触控板/锁定的相对移动灵敏度，0.5..2.5，默认 1.0。 */
+    var sensitivity: Float = 1f
+        set(value) {
+            if (value.isNaN()) return
+            field = value.coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
+        }
+
+    /**
+     * 输入模式。setter 立即生效：
+     * - 进入 [InputMode.Lock] 时申请焦点与指针捕获（失败自动回退 [InputMode.Touch] 并回调）；
+     * - 离开 Lock 时释放捕获；
+     * - 任何切换都会回收未抬起的按键与进行中的手势，避免远端卡键。
+     */
+    var inputMode: InputMode = InputMode.Touch
+        set(value) {
+            if (field == value) return
+            val previous = field
+            field = value
+            resetTouchGesture()
+            resetTrackpadGesture()
+            mouseWheelAccumX = 0f
+            mouseWheelAccumY = 0f
+            if (previous == InputMode.Lock) leaveLockInternal()
+            releaseAllButtons()
+            if (value == InputMode.Lock) enterLockInternal()
+            invalidate()
+        }
 
     private var surfaceView: View? = null
 
@@ -56,9 +106,22 @@ class RemoteInputView(context: Context) : View(context) {
     private val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
     private val wheelStep = 56f * resources.displayMetrics.density
 
-    private enum class Mode { Idle, OneFinger, TwoFinger, Transform, Wheel, Ignore }
+    /** 远端已按下的键（含物理鼠标与触摸手势），任何失焦/切模式都要成对抬起。 */
+    private val pressedButtons = mutableSetOf<Int>()
 
-    private var mode = Mode.Idle
+    // ── 虚拟光标（Trackpad / Lock 共用）───────────────────────────────────────
+    private var virtualX = 0f
+    private var virtualY = 0f
+    private var virtualValid = false
+
+    // ── 物理鼠标滚轮累积（一格 = 1.0）─────────────────────────────────────────
+    private var mouseWheelAccumX = 0f
+    private var mouseWheelAccumY = 0f
+
+    // ── Touch 模式手势状态 ───────────────────────────────────────────────────
+    private enum class TouchMode { Idle, OneFinger, TwoFinger, Transform, Wheel, Ignore }
+
+    private var touchMode = TouchMode.Idle
     private var downTime = 0L
     private var downX = 0f
     private var downY = 0f
@@ -77,7 +140,10 @@ class RemoteInputView(context: Context) : View(context) {
     private val anchorSurface = PointF()
 
     private val longPressRunnable = Runnable {
-        if (mode == Mode.OneFinger && !moved) {
+        if (inputMode != InputMode.Trackpad &&
+            touchMode == TouchMode.OneFinger &&
+            !moved
+        ) {
             longPressFired = true
             sendRightClick(lastTouchX, lastTouchY)
         }
@@ -85,6 +151,64 @@ class RemoteInputView(context: Context) : View(context) {
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
+
+    /** onTouchEvent 的鼠标分支是否已按下了左键（保证取消时抬起）。 */
+    private var mouseTouchLeftDown = false
+
+    // ── Trackpad 模式手势状态 ────────────────────────────────────────────────
+    private enum class TrackpadMode { Idle, One, Two, Three, Ignore }
+
+    private var tpMode = TrackpadMode.Idle
+    private var tpDownTime = 0L
+    private var tpDownX = 0f
+    private var tpDownY = 0f
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpMoved = false
+    private var tpLongPressFired = false
+    private var tpSuppressTap = false
+    private val tpStartCentroid = PointF()
+    private var tpLastCentroidX = 0f
+    private var tpLastCentroidY = 0f
+    private var tpTwoStartTime = 0L
+    private var tpTwoStartDist = 1f
+    private var tpTwoMoved = false
+    private var tpThreeStartTime = 0L
+    private var tpThreeMoved = false
+    private var tpWheelAccumX = 0f
+    private var tpWheelAccumY = 0f
+
+    private val trackpadLongPressRunnable = Runnable {
+        if (inputMode == InputMode.Trackpad &&
+            tpMode == TrackpadMode.One &&
+            !tpMoved
+        ) {
+            tpLongPressFired = true
+            sendRightClickVirtual()
+        }
+    }
+
+    // ── 指针捕获（Lock 模式）─────────────────────────────────────────────────
+    /**
+     * `true` 表示本次捕获释放是**主动**的（切模式/失焦/销毁），此时系统回调
+     * [onPointerCaptureChange]`(false)` 不应该再回退一次，否则会重复回调 UI。
+     */
+    private var captureReleaseExpected = true
+
+    /**
+     * `View.requestPointerCapture()` 没有返回值，捕获失败不会同步告知；申请后延迟复查
+     * 一次，若窗口仍有焦点却始终没拿到捕获，就回退 Touch，避免界面停在「锁定」但
+     * 鼠标事件被吞掉的状态。
+     */
+    private val captureCheckRunnable = Runnable {
+        if (inputMode == InputMode.Lock &&
+            isAttachedToWindow &&
+            hasWindowFocus() &&
+            !hasPointerCapture()
+        ) {
+            fallbackToTouch()
+        }
+    }
 
     init {
         isClickable = true
@@ -105,6 +229,7 @@ class RemoteInputView(context: Context) : View(context) {
         if (remoteWidth == width && remoteHeight == height) return
         remoteWidth = width.coerceAtLeast(0)
         remoteHeight = height.coerceAtLeast(0)
+        clampVirtualCursor()
         clampPan()
         applyTransform()
     }
@@ -117,15 +242,294 @@ class RemoteInputView(context: Context) : View(context) {
         onZoomChanged?.invoke(scale)
     }
 
+    /**
+     * 会话结束/页面销毁时调用：释放指针捕获、回收所有按下的键、回到 [InputMode.Touch]。
+     *
+     * 这里**不**回调 [onModeChanged]——调用方（会话页）自己会重置持久化状态。
+     */
+    fun exitPointerCapture() {
+        resetTouchGesture()
+        resetTrackpadGesture()
+        releaseAllButtons()
+        if (inputMode == InputMode.Lock) {
+            captureReleaseExpected = true
+            if (hasPointerCapture()) releasePointerCapture()
+            isFocusable = false
+            isFocusableInTouchMode = false
+            clearFocus()
+            inputMode = InputMode.Touch
+        } else if (hasPointerCapture()) {
+            captureReleaseExpected = true
+            releasePointerCapture()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (inputMode == InputMode.Lock && !hasPointerCapture()) {
+            enterLockInternal()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressRunnable)
+        removeCallbacks(trackpadLongPressRunnable)
+        resetTouchGesture()
+        resetTrackpadGesture()
+        releaseAllButtons()
+        captureReleaseExpected = true
+        if (hasPointerCapture()) releasePointerCapture()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            resetTouchGesture()
+            resetTrackpadGesture()
+            releaseAllButtons()
+            if (inputMode == InputMode.Lock) {
+                // 契约：失焦只释放捕获、回收按键，**不改模式**；回前台时再申请。
+                captureReleaseExpected = true
+                if (hasPointerCapture()) releasePointerCapture()
+            }
+        } else if (inputMode == InputMode.Lock && !hasPointerCapture()) {
+            // 回到前台时重新申请一次捕获；失败回退。
+            enterLockInternal()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clampPan()
         applyTransform()
     }
 
-    // ── 手势 ────────────────────────────────────────────────────────────────
+    // ── 指针捕获 ────────────────────────────────────────────────────────────
+
+    private fun enterLockInternal() {
+        captureReleaseExpected = false
+        isFocusable = true
+        isFocusableInTouchMode = true
+        requestFocus()
+        // 未附着：onAttachedToWindow 再补；已附着但窗口没焦点：onWindowFocusChanged(true) 再补。
+        // 这两种都不算「捕获失败」，不能回退——否则页面刚创建时切到 Lock 会被误判。
+        if (!isAttachedToWindow || !hasWindowFocus()) return
+        requestPointerCapture()
+        removeCallbacks(captureCheckRunnable)
+        postDelayed(captureCheckRunnable, POINTER_CAPTURE_CHECK_MS)
+    }
+
+    private fun leaveLockInternal() {
+        captureReleaseExpected = true
+        removeCallbacks(captureCheckRunnable)
+        if (hasPointerCapture()) releasePointerCapture()
+        isFocusable = false
+        isFocusableInTouchMode = false
+        clearFocus()
+    }
+
+    /** 捕获失败/意外丢失：回到 Touch 并通知 UI（UI 才好把分段按钮切回去）。 */
+    private fun fallbackToTouch() {
+        if (inputMode != InputMode.Lock) return
+        captureReleaseExpected = true
+        removeCallbacks(captureCheckRunnable)
+        if (hasPointerCapture()) releasePointerCapture()
+        isFocusable = false
+        isFocusableInTouchMode = false
+        clearFocus()
+        releaseAllButtons()
+        inputMode = InputMode.Touch // setter：previous=Lock → leaveLockInternal（不会重复回调）
+        onModeChanged?.invoke(InputMode.Touch)
+    }
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        if (hasCapture) {
+            captureReleaseExpected = false
+            removeCallbacks(captureCheckRunnable)
+            return
+        }
+        // 窗口已失焦时捕获被收回属于可预期（见 onWindowFocusChanged），回前台会自动重申请。
+        // 只有在窗口仍有焦点、又不是我们主动释放时，才当成意外丢失回退 Touch。
+        if (inputMode == InputMode.Lock && !captureReleaseExpected && hasWindowFocus()) {
+            fallbackToTouch()
+        }
+    }
+
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (inputMode != InputMode.Lock) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                // 指针捕获下优先用相对轴；两者都为 0 时退回 event.x/y（也是相对位移）。
+                val relativeX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                val relativeY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+                if (relativeX != 0f || relativeY != 0f) {
+                    moveVirtualBy(relativeX, relativeY)
+                } else if (event.x != 0f || event.y != 0f) {
+                    moveVirtualBy(event.x, event.y)
+                }
+            }
+
+            MotionEvent.ACTION_BUTTON_PRESS -> handleLockedButton(event, pressed = true)
+            MotionEvent.ACTION_BUTTON_RELEASE -> handleLockedButton(event, pressed = false)
+            // 捕获态下 event.x/y 是相对量，滚轮不能再做「黑边内」判定。
+            MotionEvent.ACTION_SCROLL -> handleMouseWheel(event, requireInside = false)
+            // 捕获被系统打断：释放捕获、回收按键，并回退 Touch（让 UI 与实际状态一致）。
+            MotionEvent.ACTION_CANCEL -> fallbackToTouch()
+        }
+        return true
+    }
+
+    // ── 物理鼠标（所有模式生效，Lock 除外）──────────────────────────────────
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (inputMode == InputMode.Lock) return super.onHoverEvent(event)
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                // 悬停：只有落在 contain 矩形内才发；黑边不发。
+                sendAbsoluteInside(event.x, event.y)
+                true
+            }
+
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                // 契约：离开只做状态清理，不发任何事件。
+                super.onHoverEvent(event)
+                true
+            }
+
+            else -> super.onHoverEvent(event)
+        }
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (inputMode == InputMode.Lock) return super.onGenericMotionEvent(event)
+        if (!isPointerMotionSource(event)) return super.onGenericMotionEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> {
+                handleMouseWheel(event, requireInside = true)
+                return true
+            }
+
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                handleAbsoluteButton(event, pressed = true)
+                return true
+            }
+
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                handleAbsoluteButton(event, pressed = false)
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                // 按住拖动 / 部分设备的悬停移动会走这里。
+                sendAbsoluteInside(event.x, event.y)
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    /**
+     * 物理鼠标触发的 `onTouchEvent`（主键按下/抬起常走 ACTION_DOWN/UP）。
+     * Lock 模式下不走这里——那时由 [onCapturedPointerEvent] 接管相对移动。
+     */
+    private fun handleMouseTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!mouseTouchLeftDown && sendAbsoluteInside(event.x, event.y)) {
+                    mouseTouchLeftDown = true
+                    pressButton(BUTTON_LEFT)
+                }
+            }
+
+            MotionEvent.ACTION_MOVE -> sendAbsoluteInside(event.x, event.y)
+
+            MotionEvent.ACTION_UP -> {
+                sendAbsoluteInside(event.x, event.y)
+                if (mouseTouchLeftDown) {
+                    mouseTouchLeftDown = false
+                    releaseButton(BUTTON_LEFT)
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                // 无论是否落在画面内，取消时必须抬起左键。
+                if (mouseTouchLeftDown) {
+                    mouseTouchLeftDown = false
+                    releaseButton(BUTTON_LEFT)
+                }
+            }
+
+            MotionEvent.ACTION_BUTTON_PRESS -> handleAbsoluteButton(event, pressed = true)
+            MotionEvent.ACTION_BUTTON_RELEASE -> handleAbsoluteButton(event, pressed = false)
+        }
+        return true
+    }
+
+    /** 绝对坐标鼠标按键：按下要求指针在 content 矩形内；抬起总是放行（防卡键）。 */
+    private fun handleAbsoluteButton(event: MotionEvent, pressed: Boolean) {
+        val button = remoteButtonFor(event.actionButton) ?: return
+        if (pressed) {
+            if (!sendAbsoluteInside(event.x, event.y)) return
+            pressButton(button)
+        } else {
+            releaseButton(button)
+        }
+    }
+
+    /** 指针捕获态鼠标按键：不依赖屏幕坐标，按下前先把虚拟光标同步给远端。 */
+    private fun handleLockedButton(event: MotionEvent, pressed: Boolean) {
+        val button = remoteButtonFor(event.actionButton) ?: return
+        if (pressed) {
+            sendVirtualMove()
+            pressButton(button)
+        } else {
+            releaseButton(button)
+        }
+    }
+
+    /**
+     * 滚轮：把 `AXIS_VSCROLL` / `AXIS_HSCROLL`（一格 = 1.0）累积成整格发出。
+     * `requireInside` 为 `true` 时指针落在黑边直接丢弃。
+     */
+    private fun handleMouseWheel(event: MotionEvent, requireInside: Boolean) {
+        if (requireInside && toRemoteInside(event.x, event.y) == null) return
+        val vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (vertical == 0f && horizontal == 0f) return
+        mouseWheelAccumX += horizontal
+        mouseWheelAccumY += vertical
+        val dx = mouseWheelAccumX.toInt()
+        val dy = mouseWheelAccumY.toInt()
+        if (dx != 0) mouseWheelAccumX -= dx
+        if (dy != 0) mouseWheelAccumY -= dy
+        if (dx != 0 || dy != 0) listener?.onRemoteWheel(dx.toFloat(), dy.toFloat())
+    }
+
+    private fun remoteButtonFor(actionButton: Int): Int? = when (actionButton) {
+        MotionEvent.BUTTON_PRIMARY -> BUTTON_LEFT
+        MotionEvent.BUTTON_SECONDARY -> BUTTON_RIGHT
+        MotionEvent.BUTTON_TERTIARY -> BUTTON_MIDDLE
+        else -> null
+    }
+
+    // ── 触摸入口 ────────────────────────────────────────────────────────────
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (isMouseEvent(event)) {
+            // Lock 模式下鼠标由指针捕获处理；这里的残余鼠标触摸事件直接吞掉。
+            if (inputMode == InputMode.Lock) return true
+            return handleMouseTouch(event)
+        }
+        return when (inputMode) {
+            InputMode.Trackpad -> handleTrackpadTouch(event)
+            // Lock 的触摸仍按绝对位置工作，手势语义与 Touch 一致。
+            InputMode.Touch, InputMode.Lock -> handleTouchEvent(event)
+        }
+    }
+
+    private fun handleTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> handleDown(event)
             MotionEvent.ACTION_POINTER_DOWN -> if (event.pointerCount == 2) handleSecondDown(event)
@@ -137,8 +541,10 @@ class RemoteInputView(context: Context) : View(context) {
         return true
     }
 
+    // ── Touch 模式手势（逐行为沿用重构前实现）────────────────────────────────
+
     private fun handleDown(event: MotionEvent) {
-        mode = Mode.OneFinger
+        touchMode = TouchMode.OneFinger
         downTime = System.currentTimeMillis()
         downX = event.x
         downY = event.y
@@ -157,10 +563,10 @@ class RemoteInputView(context: Context) : View(context) {
         removeCallbacks(longPressRunnable)
         if (leftDown) {
             leftDown = false
-            listener?.onRemoteButton(BUTTON_LEFT, false)
+            releaseButton(BUTTON_LEFT)
         }
         val centroid = centroid(event)
-        mode = Mode.TwoFinger
+        touchMode = TouchMode.TwoFinger
         moved = false
         suppressTap = false
         twoStartTime = System.currentTimeMillis()
@@ -173,8 +579,8 @@ class RemoteInputView(context: Context) : View(context) {
     }
 
     private fun handleMove(event: MotionEvent) {
-        when (mode) {
-            Mode.OneFinger -> {
+        when (touchMode) {
+            TouchMode.OneFinger -> {
                 lastTouchX = event.x
                 lastTouchY = event.y
                 if (!moved && hypot(event.x - downX, event.y - downY) > touchSlop) {
@@ -183,14 +589,14 @@ class RemoteInputView(context: Context) : View(context) {
                 }
                 if (moved && !longPressFired && !leftDown) {
                     leftDown = true
-                    listener?.onRemoteButton(BUTTON_LEFT, true)
+                    pressButton(BUTTON_LEFT)
                 }
                 if (!longPressFired) {
                     sendMove(event.x, event.y)
                 }
             }
 
-            Mode.TwoFinger -> {
+            TouchMode.TwoFinger -> {
                 val distance = spacing(event)
                 val centroid = centroid(event)
                 val distanceDelta = abs(distance - twoStartDist)
@@ -199,20 +605,20 @@ class RemoteInputView(context: Context) : View(context) {
                     centroid.y - twoStartCentroid.y,
                 )
                 if (distanceDelta > touchSlop * 1.2f) {
-                    mode = Mode.Transform
+                    touchMode = TouchMode.Transform
                     moved = true
                     handleTransform(event)
                 } else if (moveDelta > touchSlop) {
-                    mode = Mode.Wheel
+                    touchMode = TouchMode.Wheel
                     moved = true
                     wheelAccum = 0f
                     lastCentroidY = centroid.y
                 }
             }
 
-            Mode.Transform -> handleTransform(event)
-            Mode.Wheel -> handleWheel(event)
-            Mode.Idle, Mode.Ignore -> Unit
+            TouchMode.Transform -> handleTransform(event)
+            TouchMode.Wheel -> handleWheel(event)
+            TouchMode.Idle, TouchMode.Ignore -> Unit
         }
     }
 
@@ -237,27 +643,28 @@ class RemoteInputView(context: Context) : View(context) {
         val notches = wheelAccum.toInt()
         if (notches != 0) {
             wheelAccum -= notches
-            listener?.onRemoteWheel(notches.toFloat())
+            // 触摸双指滚动只有纵向分量。
+            listener?.onRemoteWheel(0f, notches.toFloat())
         }
     }
 
     private fun handlePointerUp(event: MotionEvent) {
-        if (mode == Mode.TwoFinger && !moved &&
+        if (touchMode == TouchMode.TwoFinger && !moved &&
             System.currentTimeMillis() - twoStartTime < TWO_FINGER_TAP_TIMEOUT_MS
         ) {
             val centroid = centroid(event)
             sendRightClick(centroid.x, centroid.y)
             suppressTap = true
         }
-        mode = Mode.Ignore
+        touchMode = TouchMode.Ignore
     }
 
     private fun handleUp(event: MotionEvent) {
         removeCallbacks(longPressRunnable)
-        if (mode == Mode.OneFinger) {
+        if (touchMode == TouchMode.OneFinger) {
             if (leftDown) {
                 leftDown = false
-                listener?.onRemoteButton(BUTTON_LEFT, false)
+                releaseButton(BUTTON_LEFT)
             } else if (
                 !moved &&
                 !longPressFired &&
@@ -268,19 +675,21 @@ class RemoteInputView(context: Context) : View(context) {
                 sendLeftClick(event.x, event.y)
             }
         }
-        mode = Mode.Idle
-        moved = false
-        longPressFired = false
-        suppressTap = false
+        resetTouchGesture()
     }
 
     private fun cancelGesture() {
+        resetTouchGesture()
+    }
+
+    /** 清空 Touch 手势状态；若触摸手势还按着左键，先成对抬起。 */
+    private fun resetTouchGesture() {
         removeCallbacks(longPressRunnable)
         if (leftDown) {
             leftDown = false
-            listener?.onRemoteButton(BUTTON_LEFT, false)
+            releaseButton(BUTTON_LEFT)
         }
-        mode = Mode.Idle
+        touchMode = TouchMode.Idle
         moved = false
         longPressFired = false
         suppressTap = false
@@ -289,6 +698,277 @@ class RemoteInputView(context: Context) : View(context) {
     override fun performClick(): Boolean {
         super.performClick()
         return true
+    }
+
+    // ── Trackpad 模式手势（相对触控板）──────────────────────────────────────
+
+    private fun handleTrackpadTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> trackpadDown(event)
+            MotionEvent.ACTION_POINTER_DOWN -> trackpadPointerDown(event)
+            MotionEvent.ACTION_MOVE -> trackpadMove(event)
+            MotionEvent.ACTION_POINTER_UP -> trackpadPointerUp(event)
+            MotionEvent.ACTION_UP -> trackpadUp()
+            MotionEvent.ACTION_CANCEL -> trackpadCancel()
+        }
+        return true
+    }
+
+    private fun trackpadDown(event: MotionEvent) {
+        removeCallbacks(trackpadLongPressRunnable)
+        tpMode = TrackpadMode.One
+        tpDownTime = System.currentTimeMillis()
+        tpDownX = event.x
+        tpDownY = event.y
+        tpLastX = event.x
+        tpLastY = event.y
+        tpMoved = false
+        tpLongPressFired = false
+        tpSuppressTap = false
+        ensureVirtualCursor()
+        // 长按判定与 Touch 模式共用系统超时。
+        postDelayed(trackpadLongPressRunnable, longPressTimeout)
+    }
+
+    private fun trackpadPointerDown(event: MotionEvent) {
+        removeCallbacks(trackpadLongPressRunnable)
+        val count = event.pointerCount
+        // 单指已经拖动过，就不再算作双指/三指点按。
+        val alreadyMoved = tpMoved ||
+            (tpMode == TrackpadMode.Two && tpTwoMoved) ||
+            (tpMode == TrackpadMode.Three && tpThreeMoved)
+        val centroid = centroid(event)
+        when {
+            count == 2 -> {
+                tpMode = TrackpadMode.Two
+                tpTwoMoved = alreadyMoved
+                tpTwoStartTime = System.currentTimeMillis()
+                tpTwoStartDist = spacing(event)
+                tpStartCentroid.set(centroid.x, centroid.y)
+                tpLastCentroidX = centroid.x
+                tpLastCentroidY = centroid.y
+                tpWheelAccumX = 0f
+                tpWheelAccumY = 0f
+            }
+
+            count == 3 -> {
+                tpMode = TrackpadMode.Three
+                tpThreeMoved = alreadyMoved
+                tpThreeStartTime = System.currentTimeMillis()
+                tpStartCentroid.set(centroid.x, centroid.y)
+            }
+
+            else -> tpMode = TrackpadMode.Ignore
+        }
+    }
+
+    private fun trackpadMove(event: MotionEvent) {
+        when (tpMode) {
+            TrackpadMode.One -> {
+                val dx = event.x - tpLastX
+                val dy = event.y - tpLastY
+                tpLastX = event.x
+                tpLastY = event.y
+                if (!tpMoved && hypot(event.x - tpDownX, event.y - tpDownY) > touchSlop) {
+                    tpMoved = true
+                    removeCallbacks(trackpadLongPressRunnable)
+                }
+                if (tpMoved && !tpLongPressFired) {
+                    moveVirtualBy(dx, dy)
+                }
+            }
+
+            TrackpadMode.Two -> {
+                val centroid = centroid(event)
+                if (!tpTwoMoved) {
+                    val distance = spacing(event)
+                    val moveDelta = hypot(
+                        centroid.x - tpStartCentroid.x,
+                        centroid.y - tpStartCentroid.y,
+                    )
+                    // 双指捏合不再缩放，但捏合也算「动过」，不能当轻点。
+                    if (moveDelta > touchSlop || abs(distance - tpTwoStartDist) > touchSlop * 1.2f) {
+                        tpTwoMoved = true
+                    }
+                }
+                val dxPixels = centroid.x - tpLastCentroidX
+                val dyPixels = centroid.y - tpLastCentroidY
+                tpLastCentroidX = centroid.x
+                tpLastCentroidY = centroid.y
+                // 只有真正开始拖动后才发滚轮：双指轻点期间的小幅抖动不能产生滚动。
+                if (tpTwoMoved) {
+                    // 向右滑 → 正向横向滚轮；向上滑（y 变小）→ 正向纵向滚轮。
+                    tpWheelAccumX += dxPixels / wheelStep
+                    tpWheelAccumY += (-dyPixels) / wheelStep
+                    emitTrackpadWheel()
+                }
+            }
+
+            TrackpadMode.Three -> {
+                if (!tpThreeMoved) {
+                    val centroid = centroid(event)
+                    val moveDelta = hypot(
+                        centroid.x - tpStartCentroid.x,
+                        centroid.y - tpStartCentroid.y,
+                    )
+                    if (moveDelta > touchSlop) tpThreeMoved = true
+                }
+            }
+
+            TrackpadMode.Idle, TrackpadMode.Ignore -> Unit
+        }
+    }
+
+    private fun trackpadPointerUp(event: MotionEvent) {
+        removeCallbacks(trackpadLongPressRunnable)
+        when {
+            event.pointerCount == 2 && tpMode == TrackpadMode.Two -> {
+                if (!tpTwoMoved &&
+                    System.currentTimeMillis() - tpTwoStartTime < TWO_FINGER_TAP_TIMEOUT_MS
+                ) {
+                    sendRightClickVirtual()
+                    tpSuppressTap = true
+                }
+                tpMode = TrackpadMode.Ignore
+            }
+
+            event.pointerCount == 3 && tpMode == TrackpadMode.Three -> {
+                if (!tpThreeMoved &&
+                    System.currentTimeMillis() - tpThreeStartTime < THREE_FINGER_TAP_TIMEOUT_MS
+                ) {
+                    sendMiddleClickVirtual()
+                    tpSuppressTap = true
+                }
+                tpMode = TrackpadMode.Ignore
+            }
+
+            else -> tpMode = TrackpadMode.Ignore
+        }
+    }
+
+    private fun trackpadUp() {
+        removeCallbacks(trackpadLongPressRunnable)
+        if (tpMode == TrackpadMode.One) {
+            if (!tpMoved && !tpLongPressFired && !tpSuppressTap &&
+                System.currentTimeMillis() - tpDownTime < longPressTimeout
+            ) {
+                sendLeftClickVirtual()
+            }
+        }
+        resetTrackpadGesture()
+    }
+
+    private fun trackpadCancel() {
+        resetTrackpadGesture()
+    }
+
+    private fun resetTrackpadGesture() {
+        removeCallbacks(trackpadLongPressRunnable)
+        tpMode = TrackpadMode.Idle
+        tpMoved = false
+        tpLongPressFired = false
+        tpSuppressTap = false
+        tpTwoMoved = false
+        tpThreeMoved = false
+        tpWheelAccumX = 0f
+        tpWheelAccumY = 0f
+    }
+
+    private fun emitTrackpadWheel() {
+        val dx = tpWheelAccumX.toInt()
+        val dy = tpWheelAccumY.toInt()
+        if (dx != 0) tpWheelAccumX -= dx
+        if (dy != 0) tpWheelAccumY -= dy
+        if (dx != 0 || dy != 0) listener?.onRemoteWheel(dx.toFloat(), dy.toFloat())
+    }
+
+    // ── 虚拟光标 ────────────────────────────────────────────────────────────
+
+    /** 相对位移（View 像素）→ 远端像素，累加到虚拟光标并发出绝对坐标。 */
+    private fun moveVirtualBy(viewDx: Float, viewDy: Float) {
+        val rect = contentRect() ?: return
+        ensureVirtualCursor()
+        if (!virtualValid) return
+        // 手指位移先除以「contain base × 本地缩放」换成远端像素，再乘灵敏度。
+        val factor = sensitivity / (rect[2] * scale)
+        val maxX = (remoteWidth - 1).coerceAtLeast(0).toFloat()
+        val maxY = (remoteHeight - 1).coerceAtLeast(0).toFloat()
+        virtualX = (virtualX + viewDx * factor).coerceIn(0f, maxX)
+        virtualY = (virtualY + viewDy * factor).coerceIn(0f, maxY)
+        listener?.onRemoteMove(virtualX, virtualY)
+    }
+
+    /** 只把虚拟光标当前位置同步给远端；返回是否成功（远端尺寸未知时失败）。 */
+    private fun sendVirtualMove(): Boolean {
+        if (remoteWidth <= 0 || remoteHeight <= 0) return false
+        ensureVirtualCursor()
+        if (!virtualValid) return false
+        listener?.onRemoteMove(virtualX, virtualY)
+        return true
+    }
+
+    /**
+     * 虚拟光标初值：最近一次绝对移动的位置；还没有则取远端画面中心。
+     * `setRemoteSize` 会在尺寸变化时重新钳制。
+     */
+    private fun ensureVirtualCursor() {
+        if (remoteWidth <= 0 || remoteHeight <= 0) {
+            virtualValid = false
+            return
+        }
+        if (virtualValid) return
+        virtualX = ((remoteWidth - 1) / 2f).coerceAtLeast(0f)
+        virtualY = ((remoteHeight - 1) / 2f).coerceAtLeast(0f)
+        virtualValid = true
+    }
+
+    private fun clampVirtualCursor() {
+        if (remoteWidth <= 0 || remoteHeight <= 0) {
+            virtualValid = false
+            return
+        }
+        if (!virtualValid) {
+            ensureVirtualCursor()
+            return
+        }
+        virtualX = virtualX.coerceIn(0f, (remoteWidth - 1).toFloat())
+        virtualY = virtualY.coerceIn(0f, (remoteHeight - 1).toFloat())
+    }
+
+    private fun sendLeftClickVirtual() {
+        if (!sendVirtualMove()) return
+        performClick()
+        pressButton(BUTTON_LEFT)
+        releaseButton(BUTTON_LEFT)
+    }
+
+    private fun sendRightClickVirtual() {
+        if (!sendVirtualMove()) return
+        pressButton(BUTTON_RIGHT)
+        releaseButton(BUTTON_RIGHT)
+    }
+
+    private fun sendMiddleClickVirtual() {
+        if (!sendVirtualMove()) return
+        pressButton(BUTTON_MIDDLE)
+        releaseButton(BUTTON_MIDDLE)
+    }
+
+    // ── 按键状态回收 ────────────────────────────────────────────────────────
+
+    private fun pressButton(button: Int) {
+        if (pressedButtons.add(button)) listener?.onRemoteButton(button, true)
+    }
+
+    private fun releaseButton(button: Int) {
+        if (pressedButtons.remove(button)) listener?.onRemoteButton(button, false)
+    }
+
+    private fun releaseAllButtons() {
+        if (pressedButtons.isEmpty()) return
+        val snapshot = pressedButtons.toList()
+        pressedButtons.clear()
+        for (button in snapshot) listener?.onRemoteButton(button, false)
     }
 
     // ── 坐标换算与本地变换 ──────────────────────────────────────────────────
@@ -309,7 +989,7 @@ class RemoteInputView(context: Context) : View(context) {
         )
     }
 
-    /** 视图坐标（未叠加本地缩放前）→ 远端像素坐标。 */
+    /** 视图坐标（未叠加本地缩放前）→ 远端像素坐标；总是钳制到画面内。 */
     private fun toRemote(x: Float, y: Float): Pair<Float, Float>? {
         val rect = contentRect() ?: return null
         val surfaceX = (x - tx) / scale
@@ -319,21 +999,58 @@ class RemoteInputView(context: Context) : View(context) {
         return remoteX to remoteY
     }
 
+    /**
+     * 仅当指针落在 contain 矩形内（黑边之外）才换算；否则返回 `null`。
+     * 悬停/滚轮/鼠标点击用它，避免在黑边上产生「贴边」的假移动/假点击。
+     */
+    private fun toRemoteInside(x: Float, y: Float): Pair<Float, Float>? {
+        val rect = contentRect() ?: return null
+        val surfaceX = (x - tx) / scale
+        val surfaceY = (y - ty) / scale
+        val left = rect[0]
+        val top = rect[1]
+        val base = rect[2]
+        val right = left + remoteWidth * base
+        val bottom = top + remoteHeight * base
+        if (surfaceX < left - EDGE_EPSILON || surfaceX > right + EDGE_EPSILON ||
+            surfaceY < top - EDGE_EPSILON || surfaceY > bottom + EDGE_EPSILON
+        ) {
+            return null
+        }
+        val remoteX = ((surfaceX - left) / base).coerceIn(0f, remoteWidth - 1f)
+        val remoteY = ((surfaceY - top) / base).coerceIn(0f, remoteHeight - 1f)
+        return remoteX to remoteY
+    }
+
+    /** 绝对移动（触摸手势用，钳制到画面内，保持重构前行为）。 */
     private fun sendMove(x: Float, y: Float) {
         val (remoteX, remoteY) = toRemote(x, y) ?: return
+        virtualX = remoteX
+        virtualY = remoteY
+        virtualValid = true
         listener?.onRemoteMove(remoteX, remoteY)
+    }
+
+    /** 绝对移动（物理鼠标用，黑边内才发）；返回是否发出。 */
+    private fun sendAbsoluteInside(x: Float, y: Float): Boolean {
+        val (remoteX, remoteY) = toRemoteInside(x, y) ?: return false
+        virtualX = remoteX
+        virtualY = remoteY
+        virtualValid = true
+        listener?.onRemoteMove(remoteX, remoteY)
+        return true
     }
 
     private fun sendLeftClick(x: Float, y: Float) {
         sendMove(x, y)
-        listener?.onRemoteButton(BUTTON_LEFT, true)
-        listener?.onRemoteButton(BUTTON_LEFT, false)
+        pressButton(BUTTON_LEFT)
+        releaseButton(BUTTON_LEFT)
     }
 
     private fun sendRightClick(x: Float, y: Float) {
         sendMove(x, y)
-        listener?.onRemoteButton(BUTTON_RIGHT, true)
-        listener?.onRemoteButton(BUTTON_RIGHT, false)
+        pressButton(BUTTON_RIGHT)
+        releaseButton(BUTTON_RIGHT)
     }
 
     private fun applyTransform() {
@@ -388,6 +1105,18 @@ class RemoteInputView(context: Context) : View(context) {
         return PointF(sumX / event.pointerCount, sumY / event.pointerCount)
     }
 
+    private fun isMouseEvent(event: MotionEvent): Boolean {
+        val source = event.source
+        if ((source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
+        return event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+    }
+
+    private fun isPointerMotionSource(event: MotionEvent): Boolean {
+        val source = event.source
+        return (source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+            (source and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+    }
+
     companion object {
         const val BUTTON_LEFT = 0
         const val BUTTON_RIGHT = 1
@@ -395,6 +1124,15 @@ class RemoteInputView(context: Context) : View(context) {
 
         private const val MIN_SCALE = 1f
         private const val MAX_SCALE = 8f
+        private const val MIN_SENSITIVITY = 0.5f
+        private const val MAX_SENSITIVITY = 2.5f
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 400L
+        private const val THREE_FINGER_TAP_TIMEOUT_MS = 300L
+
+        /** 申请指针捕获后的复查延迟（系统回调可能晚一两帧）。 */
+        private const val POINTER_CAPTURE_CHECK_MS = 300L
+
+        /** contain 矩形边界的容差（View 像素），避免整数取整把边缘一个像素判成黑边。 */
+        private const val EDGE_EPSILON = 0.5f
     }
 }

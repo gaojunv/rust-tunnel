@@ -11,27 +11,16 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,14 +28,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -57,10 +47,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.rusttunnel.controller.HostController
 import com.rusttunnel.controller.Native
+import com.rusttunnel.controller.Prefs
+import com.rusttunnel.controller.input.InputMode
 import com.rusttunnel.controller.input.RemoteInputView
 import com.rusttunnel.controller.input.RemoteTextInputView
-import com.rusttunnel.controller.model.ControllerState
-import com.rusttunnel.controller.model.RemoteDisplay
+import com.rusttunnel.controller.input.hasPointerDevice
+import com.rusttunnel.controller.stats.StatsRecorder
+import java.io.File
+import kotlinx.coroutines.delay
+
+/** 无操作 4 秒后自动隐藏工具条（契约 §6）；锁定模式例外，见下。 */
+private const val AUTO_HIDE_DELAY_MS = 6_000L
 
 /** 会话页持有的原生 View 引用（在 [AndroidView] 的 factory 里填充）。 */
 private class SessionViewRefs {
@@ -70,16 +67,23 @@ private class SessionViewRefs {
 }
 
 /**
- * 会话页：全屏渲染 Surface + 顶部/底部半透明工具条。
+ * 会话页：全屏渲染 Surface + 浮动可折叠工具栏。
  *
  * - Surface 的创建/销毁/Activity 前后台都走 `nativeSetSurface(handle, surface|null)`；
- * - 手势层（[RemoteInputView]）覆盖整个 Surface，负责把触摸换算成远端像素坐标；
- * - 全部工具条按钮都直接调用 [HostController]（内部再进 JNI）。
+ * - 手势层（[RemoteInputView]）覆盖整个 Surface，按 [InputMode] 翻译触摸/鼠标事件；
+ * - 顶部是状态胶囊（断开 / 目标 / 路径 / fps / 延迟），底部是浮动控制条；
+ * - 工具栏 4 秒无操作自动隐藏，点顶部/底部边缘或「工具栏」小胶囊唤出；
+ * - 性能记录每秒把会话状态写进 CSV（[StatsRecorder]）。
  */
 @Composable
 fun SessionScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val prefs = remember(context) { Prefs(context) }
+    val recorder = remember { StatsRecorder() }
+    val views = remember { SessionViewRefs() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val state by HostController.state.collectAsState()
     val frameInfo by HostController.frameInfo.collectAsState()
     val displays by HostController.displays.collectAsState()
@@ -88,14 +92,103 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     val frameRate by HostController.frameRate.collectAsState()
     val cursor by HostController.cursorShape.collectAsState()
 
-    val views = remember { SessionViewRefs() }
-    val lifecycleOwner = LocalLifecycleOwner.current
+    // ── 输入模式 / 灵敏度 ────────────────────────────────────────────────
+    val initialPointer = remember(context) { hasPointerDevice(context) }
+    val initialMode = remember {
+        val saved = parseInputMode(prefs.inputMode)
+        // 没有外接鼠标时锁定模式无意义，本次会话回退到触控板（下次有鼠标仍可重新选锁定）。
+        if (saved == InputMode.Lock && !initialPointer) InputMode.Trackpad else saved
+    }
+    var inputMode by remember { mutableStateOf(initialMode) }
+    var sensitivity by remember { mutableStateOf(prefs.trackpadSensitivity.coerceIn(0.5f, 2.5f)) }
+    var pointerAvailable by remember { mutableStateOf(initialPointer) }
 
-    var statsVisible by remember { mutableStateOf(true) }
+    // ── 工具栏 / 统计 / 记录状态 ─────────────────────────────────────────
+    var chromeVisible by remember { mutableStateOf(true) }
+    var interactTick by remember { mutableIntStateOf(0) }
+    var statsVisible by remember { mutableStateOf(false) }
     var zoom by remember { mutableStateOf(1f) }
     var confirmDisconnect by remember { mutableStateOf(false) }
     var confirmLock by remember { mutableStateOf(false) }
-    var displayMenuOpen by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var recordingFile by remember { mutableStateOf<File?>(null) }
+
+    /** 工具栏上的任何操作都刷新自动隐藏计时。 */
+    fun pokeChrome() {
+        interactTick++
+        chromeVisible = true
+    }
+
+    fun toggleKeyboard() {
+        val text = views.textView
+        if (text == null) {
+            HostController.info("键盘输入视图尚未就绪")
+        } else if (text.isKeyboardVisible()) {
+            text.hideKeyboard()
+        } else {
+            text.showKeyboard()
+        }
+    }
+
+    fun applySensitivity(value: Float) {
+        val clamped = value.coerceIn(0.5f, 2.5f)
+        sensitivity = clamped
+        prefs.trackpadSensitivity = clamped
+        views.inputView?.sensitivity = clamped
+    }
+
+    fun toggleRecording() {
+        if (recording) {
+            recorder.stop()
+            recording = false
+            HostController.info("性能记录已停止")
+            return
+        }
+        val file = recorder.start(
+            context = context,
+            stateProvider = { HostController.state.value },
+            modeProvider = { inputMode.name.lowercase() },
+        )
+        if (file == null) {
+            HostController.info("无法创建性能记录文件（存储不可用？）")
+        } else {
+            recordingFile = file
+            recording = true
+            HostController.info("性能记录已开始：${file.name}")
+        }
+    }
+
+    // 模式/灵敏度变化同步到原生手势层，并持久化输入模式。
+    LaunchedEffect(inputMode) {
+        views.inputView?.inputMode = inputMode
+        prefs.inputMode = inputMode.name.lowercase()
+    }
+    LaunchedEffect(sensitivity) {
+        views.inputView?.sensitivity = sensitivity
+    }
+
+    // 4 秒无操作自动隐藏。锁定模式下不隐藏（指针被捕获后无法再唤出）；
+    // 统计卡片打开时也不隐藏，否则数值刚出现就消失，无法持续观察。
+    LaunchedEffect(chromeVisible, interactTick, inputMode, statsVisible) {
+        if (chromeVisible && inputMode != InputMode.Lock && !statsVisible) {
+            delay(AUTO_HIDE_DELAY_MS)
+            chromeVisible = false
+        }
+    }
+
+    // 每次工具栏出现时重新探测外接鼠标（可能刚插上/拔掉）。
+    LaunchedEffect(chromeVisible) {
+        if (chromeVisible) pointerAvailable = hasPointerDevice(context)
+    }
+
+    // 会话结束时停止记录、释放指针捕获。
+    LaunchedEffect(state.session) {
+        if (state.session != "active") {
+            recorder.stop()
+            recording = false
+            views.inputView?.exitPointerCapture()
+        }
+    }
 
     fun attachSurface() {
         val surface = views.surfaceView?.holder?.surface ?: return
@@ -126,8 +219,18 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> detachSurface()
-                Lifecycle.Event.ON_START -> attachSurface()
+                Lifecycle.Event.ON_STOP -> {
+                    detachSurface()
+                    views.inputView?.exitPointerCapture()
+                }
+
+                Lifecycle.Event.ON_START -> {
+                    attachSurface()
+                    // exitPointerCapture() 会把原生视图重置成 Touch；回到前台时按 UI 状态重新下发。
+                    views.inputView?.inputMode = inputMode
+                    views.inputView?.sensitivity = sensitivity
+                }
+
                 else -> Unit
             }
         }
@@ -138,12 +241,58 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    // 页面销毁：停止记录并释放指针捕获。
+    DisposableEffect(Unit) {
+        onDispose {
+            recorder.stop()
+            views.inputView?.exitPointerCapture()
+        }
+    }
+
     // 光标形状跟随（协议 v9；只影响本机指针图标）。
     LaunchedEffect(cursor) {
         views.inputView?.pointerIcon = pointerIconFor(context, cursor)
     }
 
-    BackHandler(enabled = true) { confirmDisconnect = true }
+    BackHandler(enabled = true) {
+        if (!chromeVisible) pokeChrome() else confirmDisconnect = true
+    }
+
+    val bar = SessionBarState(
+        quality = quality,
+        frameRate = frameRate,
+        display = currentDisplay,
+        displays = displays,
+        inputMode = inputMode,
+        pointerAvailable = pointerAvailable,
+        sensitivity = sensitivity,
+        zoom = zoom,
+        statsVisible = statsVisible,
+        recording = recording,
+    )
+    val actions = SessionBarActions(
+        onQuality = { pokeChrome(); HostController.setQuality(it) },
+        onFrameRate = { pokeChrome(); HostController.setFrameRate(it) },
+        onSelectDisplay = { pokeChrome(); HostController.selectDisplay(it) },
+        onInputMode = { pokeChrome(); inputMode = it },
+        onSensitivity = { pokeChrome(); applySensitivity(it) },
+        onKeyboard = { pokeChrome(); toggleKeyboard() },
+        onSendClipboard = {
+            pokeChrome()
+            val text = readClipboardText(context)
+            if (text == null) {
+                HostController.info("本机剪贴板为空或不是文本")
+            } else {
+                HostController.sendClipboard(text)
+                HostController.info("已发送本机剪贴板（${text.length} 字）")
+            }
+        },
+        onRequestClipboard = { pokeChrome(); HostController.requestClipboard() },
+        onLockScreen = { pokeChrome(); confirmLock = true },
+        onToggleStats = { pokeChrome(); statsVisible = !statsVisible },
+        onResetZoom = { pokeChrome(); views.inputView?.resetZoom() },
+        onToggleRecording = { pokeChrome(); toggleRecording() },
+    )
 
     Box(
         modifier = modifier
@@ -160,6 +309,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     val text = RemoteTextInputView(ctx)
 
                     input.bindSurface(surface)
+                    input.inputMode = inputMode
+                    input.sensitivity = sensitivity
                     input.listener = object : RemoteInputView.Listener {
                         override fun onRemoteMove(x: Float, y: Float) {
                             HostController.sendMouseMove(x, y)
@@ -169,9 +320,14 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                             HostController.sendMouseButton(button, pressed)
                         }
 
-                        override fun onRemoteWheel(dy: Float) {
-                            HostController.sendWheel(dy)
+                        override fun onRemoteWheel(dx: Float, dy: Float) {
+                            HostController.sendWheel(dx, dy)
                         }
+                    }
+                    input.onModeChanged = { mode ->
+                        inputMode = mode
+                        prefs.inputMode = mode.name.lowercase()
+                        pokeChrome()
                     }
                     input.onZoomChanged = { zoom = it }
 
@@ -232,14 +388,6 @@ fun SessionScreen(modifier: Modifier = Modifier) {
             },
         )
 
-        SessionTopBar(
-            state = state,
-            statsVisible = statsVisible,
-            onToggleStats = { statsVisible = !statsVisible },
-            onDisconnect = { confirmDisconnect = true },
-            modifier = Modifier.align(Alignment.TopCenter),
-        )
-
         if (frameInfo.width == 0) {
             Text(
                 text = "等待画面…",
@@ -249,55 +397,62 @@ fun SessionScreen(modifier: Modifier = Modifier) {
             )
         }
 
-        if (statsVisible) {
-            StatsPanel(
+        if (chromeVisible) {
+            SessionStatusPill(
                 state = state,
-                frameWidth = frameInfo.width,
-                frameHeight = frameInfo.height,
-                display = currentDisplay,
-                cursor = cursor,
-                zoom = zoom,
+                recording = recording,
+                onDisconnect = { confirmDisconnect = true },
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+
+            if (statsVisible) {
+                SessionStatsCard(
+                    state = state,
+                    frameWidth = frameInfo.width,
+                    frameHeight = frameInfo.height,
+                    display = currentDisplay,
+                    cursor = cursor,
+                    zoom = zoom,
+                    inputMode = inputMode,
+                    recording = recording,
+                    recordingFile = recordingFile,
+                    onToggleRecording = actions.onToggleRecording,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 62.dp, end = 10.dp),
+                )
+            }
+
+            SessionControlBar(
+                bar = bar,
+                actions = actions,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        } else {
+            // 隐藏态：顶部/底部边缘轻点唤出工具栏，另有一个浮动小胶囊。
+            Box(
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 10.dp),
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .pointerInput(Unit) { detectTapGestures { pokeChrome() } },
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(34.dp)
+                    .pointerInput(Unit) { detectTapGestures { pokeChrome() } },
+            )
+            ChromeRevealPill(
+                onReveal = { pokeChrome() },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 12.dp),
             )
         }
-
-        SessionBottomBar(
-            modifier = Modifier.align(Alignment.BottomCenter),
-            quality = quality,
-            frameRate = frameRate,
-            display = currentDisplay,
-            displays = displays,
-            displayMenuOpen = displayMenuOpen,
-            onDisplayMenuOpenChange = { displayMenuOpen = it },
-            zoom = zoom,
-            onQuality = { HostController.setQuality(it) },
-            onFrameRate = { HostController.setFrameRate(it) },
-            onSelectDisplay = { HostController.selectDisplay(it) },
-            onLockScreen = { confirmLock = true },
-            onSendClipboard = {
-                val text = readClipboardText(context)
-                if (text == null) {
-                    HostController.info("本机剪贴板为空或不是文本")
-                } else {
-                    HostController.sendClipboard(text)
-                    HostController.info("已发送本机剪贴板（${text.length} 字）")
-                }
-            },
-            onRequestClipboard = { HostController.requestClipboard() },
-            onKeyboard = {
-                val text = views.textView
-                if (text == null) {
-                    HostController.info("键盘输入视图尚未就绪")
-                } else if (text.isKeyboardVisible()) {
-                    text.hideKeyboard()
-                } else {
-                    text.showKeyboard()
-                }
-            },
-            onResetZoom = { views.inputView?.resetZoom() },
-        )
     }
 
     if (confirmDisconnect) {
@@ -330,196 +485,11 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     }
 }
 
-@Composable
-private fun SessionTopBar(
-    state: ControllerState,
-    statsVisible: Boolean,
-    onToggleStats: () -> Unit,
-    onDisconnect: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = Color(0xB3111820),
-        contentColor = Color.White,
-    ) {
-        Row(
-            modifier = Modifier
-                .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ToolChip(label = "断开", onClick = onDisconnect)
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = state.target?.takeIf { it.isNotBlank() } ?: "远程会话",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(Color(0xFF4ADE80))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = buildString {
-                            append("已连接")
-                            state.path?.let { append(" · ").append(pathText(it)) }
-                            if (state.fps > 0) append(" · ").append(state.fps).append(" fps")
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.75f),
-                    )
-                }
-            }
-            ToolChip(
-                label = "统计",
-                selected = statsVisible,
-                onClick = onToggleStats,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SessionBottomBar(
-    modifier: Modifier = Modifier,
-    quality: Int,
-    frameRate: Int,
-    display: Int,
-    displays: List<RemoteDisplay>,
-    displayMenuOpen: Boolean,
-    onDisplayMenuOpenChange: (Boolean) -> Unit,
-    zoom: Float,
-    onQuality: (Int) -> Unit,
-    onFrameRate: (Int) -> Unit,
-    onSelectDisplay: (Int) -> Unit,
-    onLockScreen: () -> Unit,
-    onSendClipboard: () -> Unit,
-    onRequestClipboard: () -> Unit,
-    onKeyboard: () -> Unit,
-    onResetZoom: () -> Unit,
-) {
-    val displayItems = displays.ifEmpty { listOf(RemoteDisplay(display, 0, 0, true)) }
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = Color(0xB3111820),
-        contentColor = Color.White,
-    ) {
-        Row(
-            modifier = Modifier
-                .imePadding()
-                .navigationBarsPadding()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(0.dp),
-        ) {
-            ToolChip(label = "流畅", selected = quality == 1, onClick = { onQuality(1) })
-            ToolChip(label = "均衡", selected = quality == 0, onClick = { onQuality(0) })
-            ToolChip(label = "高清", selected = quality == 2, onClick = { onQuality(2) })
-
-            Spacer(Modifier.width(10.dp))
-            ToolChip(label = "30 fps", selected = frameRate == 30, onClick = { onFrameRate(30) })
-            ToolChip(label = "60 fps", selected = frameRate == 60, onClick = { onFrameRate(60) })
-
-            Spacer(Modifier.width(10.dp))
-            Box {
-                ToolChip(
-                    label = "显示器 ${display + 1}/${displayItems.size}",
-                    onClick = { onDisplayMenuOpenChange(true) },
-                )
-                DropdownMenu(
-                    expanded = displayMenuOpen,
-                    onDismissRequest = { onDisplayMenuOpenChange(false) },
-                ) {
-                    displayItems.forEach { item ->
-                        DropdownMenuItem(
-                            text = { Text(item.label) },
-                            onClick = {
-                                onDisplayMenuOpenChange(false)
-                                onSelectDisplay(item.id)
-                            },
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.width(10.dp))
-            ToolChip(label = "锁屏", onClick = onLockScreen)
-            ToolChip(label = "发送剪贴板", onClick = onSendClipboard)
-            ToolChip(label = "请求剪贴板", onClick = onRequestClipboard)
-            ToolChip(label = "键盘", onClick = onKeyboard)
-            ToolChip(
-                label = "重置缩放",
-                enabled = zoom > 1.001f,
-                onClick = onResetZoom,
-            )
-            Spacer(Modifier.width(4.dp))
-        }
-    }
-}
-
-@Composable
-private fun StatsPanel(
-    state: ControllerState,
-    frameWidth: Int,
-    frameHeight: Int,
-    display: Int,
-    cursor: Int,
-    zoom: Float,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier,
-        color = Color(0xC40B1018),
-        contentColor = Color.White,
-        shape = RoundedCornerShape(10.dp),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = "会话统计",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.7f),
-            )
-            StatRow("画面", if (frameWidth > 0) "${frameWidth}×${frameHeight}" else "—")
-            StatRow("会话", sessionText(state))
-            StatRow("编码", codecText(state.codec))
-            StatRow("路径", pathText(state.path))
-            StatRow("帧率", if (state.fps > 0) "${state.fps} fps" else "—")
-            StatRow("码率", formatKbps(state.kbps))
-            StatRow("延迟", state.latencyMs?.let { "$it ms" } ?: "—")
-            StatRow("显示器", "${display + 1}")
-            StatRow("缩放", "${(zoom * 100).toInt()}%")
-            StatRow("光标", cursorText(cursor))
-            StatRow("音频", if (state.audioAvailable) "可用（本期不转发）" else "不可用")
-        }
-    }
-}
-
-@Composable
-private fun StatRow(label: String, value: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.6f),
-            modifier = Modifier.width(52.dp),
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White,
-        )
-    }
-}
-
-private fun formatKbps(kbps: Int): String = when {
-    kbps <= 0 -> "—"
-    kbps >= 1000 -> String.format(java.util.Locale.US, "%.1f Mbps", kbps / 1000f)
-    else -> "$kbps kbps"
+/** 持久化字符串 → [InputMode]；非法值回退触控（契约 §1）。 */
+private fun parseInputMode(value: String): InputMode = when (value.lowercase()) {
+    "trackpad" -> InputMode.Trackpad
+    "lock" -> InputMode.Lock
+    else -> InputMode.Touch
 }
 
 private fun pointerIconFor(context: Context, shape: Int): PointerIcon = PointerIcon.getSystemIcon(

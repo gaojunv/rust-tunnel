@@ -32,12 +32,31 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_INSECURE, true)
         set(value) = sp.edit().putBoolean(KEY_INSECURE, value).apply()
 
+    /** 启动时自动连接宿主（配置齐全时）。 */
+    var autoStart: Boolean
+        get() = sp.getBoolean(KEY_AUTO_START, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_START, value).apply()
+
+    /** 输入模式："touch" / "trackpad" / "lock"。 */
+    var inputMode: String
+        get() = sp.getString(KEY_INPUT_MODE, DEFAULT_INPUT_MODE) ?: DEFAULT_INPUT_MODE
+        set(value) = sp.edit().putString(KEY_INPUT_MODE, value).apply()
+
+    /** 触控板/锁定模式的相对移动灵敏度（0.5..2.5）。 */
+    var trackpadSensitivity: Float
+        get() = sp.getFloat(KEY_TRACKPAD_SENSITIVITY, 1.0f)
+        set(value) = sp.edit().putFloat(KEY_TRACKPAD_SENSITIVITY, value).apply()
+
     companion object {
         const val DEFAULT_CLIENT_NAME = "android-tablet"
+        const val DEFAULT_INPUT_MODE = "touch"
         private const val KEY_SERVER = "server"
         private const val KEY_TOKEN = "token"
         private const val KEY_CLIENT_NAME = "client_name"
         private const val KEY_TLS = "tls"
         private const val KEY_INSECURE = "tls_insecure"
+        private const val KEY_AUTO_START = "auto_start"
+        private const val KEY_INPUT_MODE = "input_mode"
+        private const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
     }
 }

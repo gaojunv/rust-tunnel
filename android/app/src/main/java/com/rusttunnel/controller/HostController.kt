@@ -37,6 +37,10 @@ object HostController {
     private val _handle = MutableStateFlow(0L)
     val handle: StateFlow<Long> = _handle.asStateFlow()
 
+    /** 自动启动进行中（宿主尚未就绪）。 */
+    private val _starting = MutableStateFlow(false)
+    val starting: StateFlow<Boolean> = _starting.asStateFlow()
+
     private val _state = MutableStateFlow(ControllerState())
     val state: StateFlow<ControllerState> = _state.asStateFlow()
 
@@ -70,6 +74,19 @@ object HostController {
     @Volatile
     private var lastEndNoticeAt = 0L
 
+    /** `stop()` 后置位，本次进程运行内不再自动拉起宿主（用户手动启动会复位）。 */
+    @Volatile
+    private var suppressAutoStart = false
+
+    /** 自动启动参数快照（在锁内读取，避免线程里再碰 SharedPreferences）。 */
+    private data class AutoStartArgs(
+        val server: String,
+        val token: String,
+        val clientName: String,
+        val tls: Boolean,
+        val insecure: Boolean,
+    )
+
     fun attach(context: Context) {
         if (!::appContext.isInitialized) {
             appContext = context.applicationContext
@@ -77,6 +94,55 @@ object HostController {
     }
 
     fun isRunning(): Boolean = _handle.value != 0L
+
+    /**
+     * 启动时自动连接：配置齐全且未被本次运行禁止时，在后台线程拉起宿主。
+     *
+     * 只读 [Prefs]；`start()` 会建 Tokio runtime，不能在主线程调用，因此这里自起线程。
+     * 重复调用安全：已在启动 / 已运行 / 已禁止时直接返回。
+     */
+    fun autoStartIfConfigured(context: Context) {
+        attach(context)
+        val args = synchronized(startLock) {
+            if (_handle.value != 0L || _starting.value || suppressAutoStart) {
+                return@synchronized null
+            }
+            val prefs = Prefs(context.applicationContext)
+            if (!prefs.autoStart) return@synchronized null
+            val server = prefs.server.trim()
+            val token = prefs.token
+            val clientName = prefs.clientName.trim()
+            if (server.isEmpty() || token.isEmpty() || clientName.isEmpty()) {
+                return@synchronized null
+            }
+            _starting.value = true
+            AutoStartArgs(server, token, clientName, prefs.tls, prefs.insecure)
+        } ?: return
+
+        val thread = Thread({
+            try {
+                val error = start(
+                    server = args.server,
+                    token = args.token,
+                    clientName = args.clientName,
+                    tls = args.tls,
+                    insecure = args.insecure,
+                )
+                if (error != null) {
+                    _events.tryEmit(Event.Error(error))
+                }
+            } finally {
+                _starting.value = false
+            }
+        }, "rust-tunnel-autostart").apply { isDaemon = true }
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            // 线程都起不来时兜底归位，避免界面永远停在「启动中」。
+            _starting.value = false
+            _events.tryEmit(Event.Error("自动启动失败：${t.message ?: t.javaClass.simpleName}"))
+        }
+    }
 
     /**
      * 启动宿主。返回 `null` 表示成功，否则返回可直接展示的错误文案。
@@ -110,6 +176,8 @@ object HostController {
             return Native.lastError?.let { "启动失败：$it" } ?: "启动失败（地址或 token 无效？）"
         }
         _handle.value = handle
+        // 手动启动成功即恢复自动启动资格（`stop()` 曾禁止过）。
+        suppressAutoStart = false
         _state.value = ControllerState(connection = "connecting")
         _frameInfo.value = FrameInfo(0, 0, 0)
         _displays.value = emptyList()
@@ -124,6 +192,8 @@ object HostController {
 
     /** 停止宿主；建议在 IO 线程调用（`nativeStop` 最多等待数秒收尾）。 */
     fun stop() {
+        // 用户显式停止后，本次进程运行内不再自动拉起。
+        suppressAutoStart = true
         synchronized(startLock) {
             val handle = _handle.value
             if (handle == 0L) return
@@ -165,10 +235,13 @@ object HostController {
         Native.mouseButton(handle, button, pressed, _display.value)
     }
 
-    fun sendWheel(dy: Float) {
+    fun sendWheel(dy: Float) = sendWheel(0f, dy)
+
+    /** 横向 + 纵向滚轮（一格 = 1.0）。 */
+    fun sendWheel(dx: Float, dy: Float) {
         val handle = _handle.value
         if (handle == 0L) return
-        Native.wheel(handle, 0f, dy)
+        Native.wheel(handle, dx, dy)
     }
 
     fun sendKey(code: Int, pressed: Boolean, modifiers: Int) {
