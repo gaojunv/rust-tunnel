@@ -414,6 +414,22 @@ fn print_monitors(report: &mut Report, monitors: &[MonitorInfo]) {
             ),
             None => report!(report, "      SDR 白点: 查询失败（HDR 转换将只做 sRGB 传输函数）"),
         }
+        // 转换器每 5 s 在采集线程上复查一次，耗时必须足够小（毫秒级）。
+        let started = Instant::now();
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let t = Instant::now();
+            let _ = capture::sdr_white_level(&monitor.device_name);
+            samples.push(t.elapsed());
+        }
+        if let Some(median) = median(&samples) {
+            report!(
+                report,
+                "      SDR 白点查询耗时: 中位 {:.3} ms（10 次，含首次 {:.2} ms）",
+                median.as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0 / 10.0,
+            );
+        }
     }
 }
 
@@ -568,20 +584,25 @@ fn probe_gpu_textures(report: &mut Report, source: &mut dyn CaptureSource) {
         Some(device) => report!(report, "  采集设备: {}", device.adapter.name),
         None => report!(report, "  采集设备: 未提供（后端不支持 GPU 纹理）"),
     }
-    for index in 0..3 {
+    let mut durations = Vec::new();
+    for index in 0..30 {
         let started = Instant::now();
         match source.capture_texture() {
-            Ok(texture) => report!(
-                report,
-                "  #{:02} {:6.2} ms {}x{} 格式={:?} subresource={} adapter={}",
-                index + 1,
-                started.elapsed().as_secs_f64() * 1000.0,
-                texture.width,
-                texture.height,
-                texture_format(&texture.texture),
-                texture.subresource,
-                texture.device.adapter.name,
-            ),
+            Ok(texture) => {
+                let elapsed = started.elapsed();
+                durations.push(elapsed);
+                report!(
+                    report,
+                    "  #{:02} {:6.2} ms {}x{} 格式={:?} subresource={} adapter={}",
+                    index + 1,
+                    elapsed.as_secs_f64() * 1000.0,
+                    texture.width,
+                    texture.height,
+                    texture_format(&texture.texture),
+                    texture.subresource,
+                    texture.device.adapter.name,
+                );
+            }
             Err(err) => {
                 report!(
                     report,
@@ -592,6 +613,14 @@ fn probe_gpu_textures(report: &mut Report, source: &mut dyn CaptureSource) {
                 break;
             }
         }
+    }
+    if let Some(median) = median(&durations) {
+        report!(
+            report,
+            "  中位数 {:.2} ms（{} 帧）",
+            median.as_secs_f64() * 1000.0,
+            durations.len()
+        );
     }
     // HDR 帧数非零 = 本后端确实在做 FP16→BGRA8 色调映射（而不是退回 BitBlt）。
     let stats = source.stats();
