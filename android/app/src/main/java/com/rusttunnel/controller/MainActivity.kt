@@ -1,5 +1,6 @@
 package com.rusttunnel.controller
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -27,6 +28,41 @@ class MainActivity : ComponentActivity() {
                 AppRoot()
             }
         }
+        handleDebugIntent(intent)
+    }
+
+    /**
+     * 单例 Activity 的新 intent（`adb shell am start -n ... --es rt_debug_target HOME-PC`）。
+     *
+     * 压测参数（目标对端 / 帧率 / 画质 / 记录秒数）走 intent extra，省掉在平板上逐个点
+     * 工具条按钮——同一组参数要反复跑多轮时，手点既慢又容易点偏。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDebugIntent(intent)
+    }
+
+    /** 解析压测 intent；非压测启动（普通点图标）时什么都不做。 */
+    private fun handleDebugIntent(intent: Intent?) {
+        intent ?: return
+        if (intent.getStringExtra("rt_debug_action") == "stop") {
+            HostController.stopDebugRun()
+            return
+        }
+        val target = intent.getStringExtra("rt_debug_target")?.trim().orEmpty()
+        if (target.isEmpty()) return
+        HostController.setDebugPlan(
+            HostController.DebugPlan(
+                target = target,
+                fps = intent.getIntExtra("rt_debug_fps", 0),
+                quality = intent.getIntExtra("rt_debug_quality", -1),
+                display = intent.getIntExtra("rt_debug_display", -1),
+                record = intent.getBooleanExtra("rt_debug_record", true),
+                seconds = intent.getIntExtra("rt_debug_seconds", 0),
+                mode = intent.getIntExtra("rt_debug_mode", 0),
+            ),
+        )
     }
 
     /**

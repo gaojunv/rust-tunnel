@@ -121,6 +121,15 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeStart<'
         .with_download_dir(dir)
         .with_tls(tls != 0, tls_insecure != 0);
     logcat::install(&config.log_level);
+    // 诊断：debug 级别下打开引擎的分阶段延迟汇总（每秒一行 stage p50/p99/max），
+    // 慢帧还会打 `controller_decode_slow`（submit/output/readback/color 四段）。
+    // 压测取数：`adb logcat -s rust-tunnel`（logcat 标签固定为 `rust-tunnel`）。
+    // 生产（info）不打开；需要现场诊断时把 `ControllerConfig` 的日志级别设为 debug。
+    if config.log_level == "debug" {
+        rust_tunnel_remote::latency::set_mode(rust_tunnel_remote::latency::Mode::Summary);
+        // 每帧都打解码四段细分（submit/output/readback/color），用于定位平板解码耗时构成。
+        rust_tunnel_remote::controller::set_slow_decode_threshold_us(1);
+    }
 
     // 硬解优先：**创建式探测**，真的能建出 MediaCodec 解码器才声明对应 codec。
     // 探测失败时 `CodecOffer` 里不出现该 codec，协商自动回退（H.265 → H.264 → VP9），

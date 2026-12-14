@@ -60,6 +60,52 @@ data class ControllerState(
     val codec: String? = null,
     val selfRdId: String? = null,
     val capability: Boolean? = null,
+    // ── 压测监控（控制器侧；无样本时为 null） ─────────────────────────────
+    val decodeMs: Int? = null,
+    val e2eMs: Int? = null,
+    val jitterMs: Int? = null,
+    val decodeDropped: Int? = null,
+    val decodePackets: Int? = null,
+    val decodePatches: Int? = null,
+    val decodeBacklog: Int? = null,
+    val decodeHardware: Boolean? = null,
+    val decodeBackend: String? = null,
+    // ── 压测监控（被控端编码侧） ────────────────────────────────────────
+    val encodeWidth: Int = 0,
+    val encodeHeight: Int = 0,
+    val encodeMs: Int? = null,
+    val captureUs: Int? = null,
+    val encodeFps: Int? = null,
+    val encodeKbps: Int? = null,
+    val keyframes: Int? = null,
+    val idrBytes: Long? = null,
+    val changedPermille: Int? = null,
+    // ── 可靠层（仅 UDP 打洞路径） ──────────────────────────────────────
+    val transportRto: Int? = null,
+    val transportFastRetransmit: Int? = null,
+    val transportOutOfOrder: Int? = null,
+    // ── 被控端整机遥测（HostStats） ──────────────────────────────────────
+    val hostCapture: String? = null,
+    val hostEncoder: String? = null,
+    val hostGpuCapture: Boolean? = null,
+    val hostGpuEncode: Boolean? = null,
+    val hostNative: Boolean? = null,
+    val hostCaptureUs: Int? = null,
+    val hostEncodeMs: Int? = null,
+    val hostFps: Int? = null,
+    val hostSentKbps: Int? = null,
+    val hostBitrateKbps: Int? = null,
+    val hostSkipped: Int? = null,
+    val hostKeyframes: Int? = null,
+    val hostIdrBytes: Long? = null,
+    val hostChangedPermille: Int? = null,
+    val hostPatchMode: Boolean? = null,
+    val hostOutQueueDepth: Int? = null,
+    val hostOutQueueSkips: Int? = null,
+    val hostDisplayWidth: Int = 0,
+    val hostDisplayHeight: Int = 0,
+    val hostEncodeWidth: Int = 0,
+    val hostEncodeHeight: Int = 0,
 ) {
     /** 会话已建立、应当进入画面页。 */
     val isActiveSession: Boolean
@@ -97,6 +143,54 @@ object StateParser {
             codec = obj.nullableString("codec", previous.codec),
             selfRdId = obj.nullableString("self_rd_id", previous.selfRdId),
             capability = obj.nullableBoolean("capability", previous.capability),
+            decodeMs = obj.nullableInt("decode_ms", previous.decodeMs),
+            e2eMs = obj.nullableInt("e2e_ms", previous.e2eMs),
+            jitterMs = obj.nullableInt("jitter_ms", previous.jitterMs),
+            decodeDropped = obj.nullableInt("decode_dropped", previous.decodeDropped),
+            decodePackets = obj.nullableInt("decode_packets", previous.decodePackets),
+            decodePatches = obj.nullableInt("decode_patches", previous.decodePatches),
+            decodeBacklog = obj.nullableInt("decode_backlog", previous.decodeBacklog),
+            decodeHardware = obj.nullableBoolean("decode_hardware", previous.decodeHardware),
+            decodeBackend = obj.nullableString("decode_backend", previous.decodeBackend),
+            encodeWidth = obj.intOr("encode_width", previous.encodeWidth),
+            encodeHeight = obj.intOr("encode_height", previous.encodeHeight),
+            encodeMs = obj.nullableInt("encode_ms", previous.encodeMs),
+            captureUs = obj.nullableInt("capture_us", previous.captureUs),
+            encodeFps = obj.nullableInt("encode_fps", previous.encodeFps),
+            encodeKbps = obj.nullableInt("encode_kbps", previous.encodeKbps),
+            keyframes = obj.nullableInt("keyframes", previous.keyframes),
+            idrBytes = obj.nullableLong("idr_bytes", previous.idrBytes),
+            changedPermille = obj.nullableInt("changed_permille", previous.changedPermille),
+            transportRto = obj.nullableInt("transport_rto", previous.transportRto),
+            transportFastRetransmit = obj.nullableInt(
+                "transport_fast_retransmit",
+                previous.transportFastRetransmit,
+            ),
+            transportOutOfOrder = obj.nullableInt("transport_out_of_order", previous.transportOutOfOrder),
+            hostCapture = obj.nullableString("host_capture", previous.hostCapture),
+            hostEncoder = obj.nullableString("host_encoder", previous.hostEncoder),
+            hostGpuCapture = obj.nullableBoolean("host_gpu_capture", previous.hostGpuCapture),
+            hostGpuEncode = obj.nullableBoolean("host_gpu_encode", previous.hostGpuEncode),
+            hostNative = obj.nullableBoolean("host_native", previous.hostNative),
+            hostCaptureUs = obj.nullableInt("host_capture_us", previous.hostCaptureUs),
+            hostEncodeMs = obj.nullableInt("host_encode_ms", previous.hostEncodeMs),
+            hostFps = obj.nullableInt("host_fps", previous.hostFps),
+            hostSentKbps = obj.nullableInt("host_sent_kbps", previous.hostSentKbps),
+            hostBitrateKbps = obj.nullableInt("host_bitrate_kbps", previous.hostBitrateKbps),
+            hostSkipped = obj.nullableInt("host_skipped", previous.hostSkipped),
+            hostKeyframes = obj.nullableInt("host_keyframes", previous.hostKeyframes),
+            hostIdrBytes = obj.nullableLong("host_idr_bytes", previous.hostIdrBytes),
+            hostChangedPermille = obj.nullableInt(
+                "host_changed_permille",
+                previous.hostChangedPermille,
+            ),
+            hostPatchMode = obj.nullableBoolean("host_patch_mode", previous.hostPatchMode),
+            hostOutQueueDepth = obj.nullableInt("host_out_queue_depth", previous.hostOutQueueDepth),
+            hostOutQueueSkips = obj.nullableInt("host_out_queue_skips", previous.hostOutQueueSkips),
+            hostDisplayWidth = obj.intOr("host_display_width", previous.hostDisplayWidth),
+            hostDisplayHeight = obj.intOr("host_display_height", previous.hostDisplayHeight),
+            hostEncodeWidth = obj.intOr("host_encode_width", previous.hostEncodeWidth),
+            hostEncodeHeight = obj.intOr("host_encode_height", previous.hostEncodeHeight),
         )
     }
 
@@ -161,6 +255,12 @@ private fun JSONObject.nullableInt(key: String, fallback: Int?): Int? {
     if (!has(key)) return fallback
     if (isNull(key)) return null
     return optInt(key, fallback ?: 0)
+}
+
+private fun JSONObject.nullableLong(key: String, fallback: Long?): Long? {
+    if (!has(key)) return fallback
+    if (isNull(key)) return null
+    return optLong(key, fallback ?: 0L)
 }
 
 private fun JSONObject.boolOr(key: String, fallback: Boolean): Boolean {

@@ -17,16 +17,19 @@
 //!   重试仍失败才把错误交给调用方。
 
 use super::{
-    find_output, texture_dimensions, BgraReader, CaptureBackend, CaptureCounters, CaptureSource,
-    CapturedFrame, CapturedTexture, ChangeReport, DirtyGrid, MonitorInfo, TexturePool,
-    FIRST_FRAME_TIMEOUT, NEXT_FRAME_POLL_TIMEOUT,
+    create_pool_texture, find_output, texture_dimensions, BgraReader, CaptureBackend,
+    CaptureCounters, CaptureSource, CapturedFrame, CapturedTexture, ChangeReport, DirtyGrid,
+    MonitorInfo, SourceFormats, TexturePool, FIRST_FRAME_TIMEOUT, NEXT_FRAME_POLL_TIMEOUT,
 };
+use super::hdr::HdrToSdr;
 use crate::d3d11;
 use crate::WinVideoError;
 use std::sync::Arc;
 use windows::core::Interface as _;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -47,6 +50,8 @@ struct DxgiSource {
     hmonitor: HMONITOR,
     /// BGRA 读回器（staging 纹理缓存）。
     reader: BgraReader,
+    /// 当前复制会话是否是「跳过 `DuplicateOutput1`」的 legacy 模式（重建时保持）。
+    legacy: bool,
     /// 最近一次成功采集的帧。
     last: Option<CapturedFrame>,
     /// 持久 BGRA 纹理池（GPU 路径）；尺寸/格式变化时重建。
@@ -58,6 +63,20 @@ struct DxgiSource {
     last_texture: Option<CapturedTexture>,
     /// 「超时 / 无新帧 / 复用上一帧」的累计次数（[`CaptureCounters::no_new_frame`]）。
     no_new_frame: u64,
+    /// 经 HDR→SDR 色调映射的帧数（[`CaptureCounters::hdr_frames`]）。
+    hdr_frames: u64,
+    /// HDR（FP16 scRGB）→ SDR BGRA8 色调映射器；只有桌面是 HDR 时才会构造。
+    ///
+    /// 为什么需要它：无人值守实例（SYSTEM）用不了 WGC，回退 DXGI 后 HDR 显示器
+    /// 拿到的是 `R16G16B16A16_FLOAT`（即使 `DuplicateOutput1` 请求了 BGRA8，DWM
+    /// 也不做色调映射）。修复前这里直接判「格式不受支持」，实例回退 GDI `BitBlt`
+    /// 实测 **~200 ms/帧、4 fps**。
+    hdr: Option<HdrToSdr>,
+    /// CPU 回读路径的 HDR 中间纹理（BGRA8，尺寸变化重建）。
+    ///
+    /// `capture()`（CPU 回读）在 HDR 桌面上同样要先做一次色调映射，否则
+    /// `BgraReader` 会因 FP16 格式报错；GPU 路径不经过它。
+    hdr_bgra: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
 /// `AcquireNextFrame` 的一次结果（把「超时/丢失」从错误路径里分出来）。
@@ -135,6 +154,7 @@ impl CaptureSource for DxgiSource {
     fn stats(&self) -> CaptureCounters {
         CaptureCounters {
             no_new_frame: self.no_new_frame,
+            hdr_frames: self.hdr_frames,
         }
     }
 }
@@ -198,15 +218,69 @@ impl DxgiSource {
         let texture: ID3D11Texture2D = resource
             .cast()
             .map_err(|err| WinVideoError::Capture(format!("桌面资源转 D3D11 纹理失败: {err}")))?;
-        let (width, height, bgra) =
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` 是刚取到的有效纹理；`desc` 指向本栈帧。
+        unsafe { texture.GetDesc(&raw mut desc) };
+        let read = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            // HDR 桌面：先色调映射到 BGRA8，再走既有的 BGRA 回读。这条是 CPU 路径
+            // （VP9/编码器不支持 GPU 输入时的降级），每帧多一次 GPU 转换 + 回读，
+            // 但远好于退回 GDI BitBlt 的 200 ms。
+            let target = self.hdr_bgra_texture(desc.Width, desc.Height)?;
+            self.hdr_converter()?.convert(&texture, &target)?;
+            self.hdr_frames = self.hdr_frames.saturating_add(1);
             self.reader
-                .read(&self.d3d.device, &self.d3d.context, &texture)?;
+                .read(&self.d3d.device, &self.d3d.context, &target)
+        } else {
+            self.reader
+                .read(&self.d3d.device, &self.d3d.context, &texture)
+        };
+        let (width, height, bgra) = read?;
         Ok(CapturedFrame {
             width,
             height,
             bgra,
             backend: CaptureBackend::Dxgi,
         })
+    }
+
+    /// 取得（或按尺寸重建）CPU 回读路径的 HDR 中间 BGRA 纹理。
+    fn hdr_bgra_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D, WinVideoError> {
+        let stale = self
+            .hdr_bgra
+            .as_ref()
+            .is_none_or(|(cached_width, cached_height, _)| {
+                *cached_width != width || *cached_height != height
+            });
+        if stale {
+            let texture = create_pool_texture(
+                &self.d3d.device,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            )?;
+            self.hdr_bgra = Some((width, height, texture));
+        }
+        self.hdr_bgra
+            .as_ref()
+            .map(|(_, _, texture)| texture.clone())
+            .ok_or_else(|| WinVideoError::Config("HDR 中间纹理缺失".to_owned()))
+    }
+
+    /// 取得（或惰性构造）HDR→SDR 转换器。
+    ///
+    /// 构造失败（`d3dcompiler_47.dll` 缺失或着色器编译失败）时错误会一路交给
+    /// 调用方，由上层回退 GDI `BitBlt`——与修复前一致，不会把采集链路弄断。
+    fn hdr_converter(&mut self) -> Result<&mut HdrToSdr, WinVideoError> {
+        if self.hdr.is_none() {
+            self.hdr = Some(HdrToSdr::new(&self.d3d)?);
+        }
+        self.hdr
+            .as_mut()
+            .ok_or_else(|| WinVideoError::Config("HDR 转换器缺失".to_owned()))
     }
 
     /// 读取已获取的桌面资源到池纹理，然后无条件 `ReleaseFrame`。
@@ -242,6 +316,10 @@ impl DxgiSource {
     }
 
     /// 把桌面资源拷贝到池纹理（不负责 `ReleaseFrame`）。
+    ///
+    /// SDR 桌面是 `CopyResource`；HDR 桌面（源为 FP16 scRGB）先经 [`HdrToSdr`]
+    /// 色调映射到 **BGRA8** 池纹理——池按 BGRA8 建，下游（变化检测 / NVENC / MFT /
+    /// wgpu 上屏）拿到的仍是与 SDR 桌面完全相同的格式。
     fn copy_resource(
         &mut self,
         resource: &IDXGIResource,
@@ -249,14 +327,23 @@ impl DxgiSource {
         let source: ID3D11Texture2D = resource
             .cast()
             .map_err(|err| WinVideoError::Capture(format!("桌面资源转 D3D11 纹理失败: {err}")))?;
-        let ((width, height), format) = texture_dimensions(&source)?;
+        let ((width, height), format) = texture_dimensions(&source, SourceFormats::AllowHdr)?;
+        let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
+        // HDR 源：池纹理按 BGRA8 建（色调映射的输出格式）；SDR 源沿用原格式
+        // （可能是 `_SRGB`，`CopyResource` 要求源/目标格式一致）。
+        let pool_format = if hdr {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            format
+        };
         if self
             .textures
             .as_ref()
-            .is_none_or(|pool| !pool.matches(width, height, format))
+            .is_none_or(|pool| !pool.matches(width, height, pool_format))
         {
-            self.textures = Some(TexturePool::new(&self.d3d.device, width, height, format)?);
+            self.textures =
+                Some(TexturePool::new(&self.d3d.device, width, height, pool_format)?);
         }
         let pool = self
             .textures
@@ -264,9 +351,15 @@ impl DxgiSource {
             .ok_or_else(|| WinVideoError::Config("DXGI 纹理池缺失".to_owned()))?;
         let (lease, target) = pool.acquire(&self.d3d.device)?;
 
-        // SAFETY: 两张纹理在同一设备上、尺寸与格式一致；拷贝在立即上下文上
-        // 同步完成，必须在 ReleaseFrame 之前。
-        unsafe { self.d3d.context.CopyResource(&target, &source) };
+        if hdr {
+            // 必须在 ReleaseFrame 之前完成：DXGI 释放后会复用那张桌面纹理。
+            self.hdr_converter()?.convert(&source, &target)?;
+            self.hdr_frames = self.hdr_frames.saturating_add(1);
+        } else {
+            // SAFETY: 两张纹理在同一设备上、尺寸与格式一致；拷贝在立即上下文上
+            // 同步完成，必须在 ReleaseFrame 之前。
+            unsafe { self.d3d.context.CopyResource(&target, &source) };
+        }
 
         Ok(CapturedTexture {
             device: self.d3d.clone(),
@@ -313,7 +406,7 @@ impl DxgiSource {
         let dxgi_device: IDXGIDevice = self.d3d.device.cast().map_err(|err| {
             WinVideoError::Capture(format!("D3D11 设备转 IDXGIDevice 失败: {err}"))
         })?;
-        self.duplication = create_duplication(&matched.output, &dxgi_device)
+        self.duplication = create_duplication(&matched.output, &dxgi_device, self.legacy)
             .map_err(|err| WinVideoError::Capture(format!("重建失败: {err}")))?;
         Ok(())
     }
@@ -322,31 +415,39 @@ impl DxgiSource {
 /// 创建桌面复制会话。
 ///
 /// 优先 `IDXGIOutput5::DuplicateOutput1` 并显式请求 `B8G8R8A8_UNORM`：SDR 桌面以及
-/// 愿意做格式转换的驱动会直接给出 8-bit BGRA。**注意**：本机（Windows 11 + HDR
-/// 显示器）实测 `DuplicateOutput1` 仍然返回 `R16G16B16A16_FLOAT`，即 DWM 不会替
-/// 调用方做 HDR→SDR 色调映射；这种桌面下 DXGI 后端会以「不支持的纹理格式」失败，
-/// 由上层回退 GDI `BitBlt`（WGC 主路径不受影响，DWM 会为 WGC 输出 BGRA）。
+/// 愿意做格式转换的驱动会直接给出 8-bit BGRA。但 **HDR 桌面不保证**：真机日志显示
+/// 无人值守实例（SYSTEM）回退到 `DuplicateOutput` 后拿到的是
+/// `R16G16B16A16_FLOAT`（即使 `DuplicateOutput1` 请求了 BGRA8，DWM 也可能不做
+/// 色调映射）。这种桌面由 HDR→SDR 转换器在 GPU 上转成 BGRA8（见 `copy_resource`），
+/// 不再回退 GDI `BitBlt`（WGC 主路径不受影响，DWM 会为 WGC 输出 BGRA）。
 /// 老系统/驱动没有 `IDXGIOutput5` 时退回 `DuplicateOutput`。
+///
+/// `legacy` 为 true 时直接走 `DuplicateOutput`：**无人值守实例（SYSTEM）在 HDR
+/// 桌面上 `DuplicateOutput1` 会失败**（真机日志回退到了 `DuplicateOutput`，随后
+/// 拿到 FP16），探针用这个开关复现那条路径，验证色调映射。
 fn create_duplication(
     output: &IDXGIOutput,
     device: &IDXGIDevice,
+    legacy: bool,
 ) -> Result<IDXGIOutputDuplication, WinVideoError> {
-    match output.cast::<IDXGIOutput5>() {
-        Ok(output5) => {
-            let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
-            // SAFETY: `output5`/`device` 有效且同属一块适配器；flags 必须为 0。
-            match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
-                Ok(duplication) => {
-                    tracing::debug!("DXGI 复制会话已按 B8G8R8A8_UNORM 建立");
-                    return Ok(duplication);
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "DuplicateOutput1 失败，回退 DuplicateOutput");
+    if !legacy {
+        match output.cast::<IDXGIOutput5>() {
+            Ok(output5) => {
+                let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                // SAFETY: `output5`/`device` 有效且同属一块适配器；flags 必须为 0。
+                match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+                    Ok(duplication) => {
+                        tracing::debug!("DXGI 复制会话已按 B8G8R8A8_UNORM 建立");
+                        return Ok(duplication);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "DuplicateOutput1 失败，回退 DuplicateOutput");
+                    }
                 }
             }
-        }
-        Err(err) => {
-            tracing::debug!(error = %err, "IDXGIOutput 不支持 IDXGIOutput5，回退 DuplicateOutput");
+            Err(err) => {
+                tracing::debug!(error = %err, "IDXGIOutput 不支持 IDXGIOutput5，回退 DuplicateOutput");
+            }
         }
     }
     let output1: IDXGIOutput1 = output.cast().map_err(|err| {
@@ -359,17 +460,29 @@ fn create_duplication(
 
 /// 打开指定显示器的 DXGI Desktop Duplication 采集源。
 pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinVideoError> {
+    open_with(monitor, false)
+}
+
+/// 打开采集源；`legacy` 为 true 时跳过 `DuplicateOutput1`，直接用 `DuplicateOutput`。
+///
+/// 无人值守实例（SYSTEM）在 HDR 桌面上就会落到 legacy 路径并拿到 FP16，探针靠它
+/// 复现同一条路径（见 [`create_duplication`] 的说明）。
+pub(super) fn open_with(
+    monitor: &MonitorInfo,
+    legacy: bool,
+) -> Result<Box<dyn CaptureSource>, WinVideoError> {
     let matched = find_output(monitor.hmonitor)?;
     let d3d = Arc::new(d3d11::create(Some(matched.adapter_index))?);
     let dxgi_device: IDXGIDevice = d3d
         .device
         .cast()
         .map_err(|err| WinVideoError::Capture(format!("D3D11 设备转 IDXGIDevice 失败: {err}")))?;
-    let duplication = create_duplication(&matched.output, &dxgi_device)?;
+    let duplication = create_duplication(&matched.output, &dxgi_device, legacy)?;
 
     tracing::info!(
         monitor = %monitor.device_name,
         adapter = %d3d.adapter.name,
+        legacy,
         "DXGI 桌面复制采集源已打开"
     );
     Ok(Box::new(DxgiSource {
@@ -377,10 +490,14 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
         duplication,
         hmonitor: monitor.hmonitor,
         reader: BgraReader::default(),
+        legacy,
         last: None,
         textures: None,
         change: super::change::TextureChangeTracker::new(),
         last_texture: None,
         no_new_frame: 0,
+        hdr_frames: 0,
+        hdr: None,
+        hdr_bgra: None,
     }))
 }

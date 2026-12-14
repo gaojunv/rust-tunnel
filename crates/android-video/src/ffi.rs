@@ -66,6 +66,13 @@ const KEY_MAX_INPUT_SIZE: &[u8] = b"max-input-size\0";
 const KEY_LOW_LATENCY: &[u8] = b"low-latency\0";
 /// `csd-0` 键（参数集）。
 const KEY_CSD0: &[u8] = b"csd-0\0";
+/// `operating-rate` 键（期望解码帧率，float）：告诉解码器以 60 fps 的节奏供给输入。
+///
+/// 部分 SoC 的解码器默认按「视频播放」的保守节奏调度，输出缓冲会多攒几帧才交；
+/// 显式给出 60 后它才按实时流配置内部流水线，降低单帧出帧延迟。
+const KEY_OPERATING_RATE: &[u8] = b"operating-rate\0";
+/// `priority` 键（int32）：0 = 实时优先级，让解码线程在系统负载下仍按时出帧。
+const KEY_PRIORITY: &[u8] = b"priority\0";
 /// `stride` 键（输出格式里的行步长）。
 const KEY_STRIDE: &[u8] = b"stride\0";
 /// `slice-height` 键（输出格式里的切片高度）。
@@ -159,6 +166,7 @@ extern "C" {
     fn AMediaFormat_new() -> *mut AMediaFormat;
     fn AMediaFormat_delete(format: *mut AMediaFormat) -> c_int;
     fn AMediaFormat_setInt32(format: *mut AMediaFormat, name: *const c_char, value: i32);
+    fn AMediaFormat_setFloat(format: *mut AMediaFormat, name: *const c_char, value: f32);
     fn AMediaFormat_setString(format: *mut AMediaFormat, name: *const c_char, value: *const c_char);
     fn AMediaFormat_setBuffer(
         format: *mut AMediaFormat,
@@ -645,6 +653,10 @@ fn configure_and_start(
         );
         AMediaFormat_setInt32(fmt, KEY_MAX_INPUT_SIZE.as_ptr().cast(), MAX_INPUT_SIZE);
         AMediaFormat_setInt32(fmt, KEY_LOW_LATENCY.as_ptr().cast(), 1);
+        // 60 fps 的期望节奏 + 实时优先级：不保证被所有解码器接受（不支持时静默忽略），
+        // 但在按播放节奏调度的解码器上能把输出流水线压到单帧延迟。
+        AMediaFormat_setFloat(fmt, KEY_OPERATING_RATE.as_ptr().cast(), 60.0);
+        AMediaFormat_setInt32(fmt, KEY_PRIORITY.as_ptr().cast(), 0);
         if !csd.is_empty() {
             AMediaFormat_setBuffer(
                 fmt,

@@ -32,7 +32,7 @@
 use super::{
     create_device_for, texture_dimensions, BgraReader, CaptureBackend, CaptureCounters,
     CaptureSource, CapturedFrame, CapturedTexture, ChangeReport, DirtyGrid, MonitorInfo,
-    TexturePool, FIRST_FRAME_TIMEOUT, NEXT_FRAME_POLL_TIMEOUT, POLL_INTERVAL,
+    SourceFormats, TexturePool, FIRST_FRAME_TIMEOUT, NEXT_FRAME_POLL_TIMEOUT, POLL_INTERVAL,
 };
 use crate::d3d11;
 use crate::WinVideoError;
@@ -182,6 +182,8 @@ impl CaptureSource for WgcSource {
     fn stats(&self) -> CaptureCounters {
         CaptureCounters {
             no_new_frame: self.no_new_frame,
+            // WGC 的帧池由 DWM 按 `B8G8R8A8_UNORM` 输出，不存在 HDR 转换。
+            hdr_frames: 0,
         }
     }
 }
@@ -238,7 +240,7 @@ impl WgcSource {
         // SAFETY: `access` 是帧表面的 DXGI 访问接口；请求的是 D3D11 纹理。
         let source: ID3D11Texture2D = unsafe { access.GetInterface() }
             .map_err(|err| WinVideoError::Capture(format!("帧表面不是 D3D11 纹理: {err}")))?;
-        let ((width, height), format) = texture_dimensions(&source)?;
+        let ((width, height), format) = texture_dimensions(&source, SourceFormats::BgraOnly)?;
 
         if self
             .textures

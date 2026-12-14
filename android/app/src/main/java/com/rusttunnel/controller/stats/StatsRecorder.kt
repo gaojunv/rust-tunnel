@@ -20,8 +20,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `Android/data/<包名>/files/stats/session-YYYYMMDD-HHmmss.csv`：
  *
  * ```text
- * timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
+ * timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode,
+ * decode_ms,e2e_ms,jitter_ms,decode_dropped,decode_packets,decode_patches,decode_backlog,
+ * decode_hw,decode_backend,encode_ms,capture_us,encode_fps,encode_kbps,keyframes,idr_bytes,
+ * changed_permille,encode_w,encode_h,transport_rto,transport_fast_retransmit,transport_ooo
  * ```
+ *
+ * 前 8 列保持契约原样（既有分析脚本不受影响）；后面是压测用的分阶段读数：
+ * `latency_ms` 是心跳 RTT，`e2e_ms` 才是「采集完成 → 本端解码完成」，`decode_ms` /
+ * `encode_ms` / `capture_us` 用来判断慢在采集、编码还是解码。
  *
  * 采样在独立 daemon 线程进行；写文件失败只停止记录并打一条 `Log.w`，
  * 绝不影响会话本身。取文件：`adb pull /sdcard/Android/data/com.rusttunnel.controller/files/stats/`。
@@ -132,7 +139,47 @@ class StatsRecorder {
             append(csvField(state.path)).append(',')
             append(csvField(state.codec)).append(',')
             append(state.display).append(',')
-            append(csvField(mode))
+            append(csvField(mode)).append(',')
+            append(state.decodeMs ?: "").append(',')
+            append(state.e2eMs ?: "").append(',')
+            append(state.jitterMs ?: "").append(',')
+            append(state.decodeDropped ?: "").append(',')
+            append(state.decodePackets ?: "").append(',')
+            append(state.decodePatches ?: "").append(',')
+            append(state.decodeBacklog ?: "").append(',')
+            append(state.decodeHardware?.let { if (it) 1 else 0 } ?: "").append(',')
+            append(csvField(state.decodeBackend)).append(',')
+            append(state.encodeMs ?: "").append(',')
+            append(state.captureUs ?: "").append(',')
+            append(state.encodeFps ?: "").append(',')
+            append(state.encodeKbps ?: "").append(',')
+            append(state.keyframes ?: "").append(',')
+            append(state.idrBytes ?: "").append(',')
+            append(state.changedPermille ?: "").append(',')
+            append(state.encodeWidth).append(',')
+            append(state.encodeHeight).append(',')
+            append(state.transportRto ?: "").append(',')
+            append(state.transportFastRetransmit ?: "").append(',')
+            append(state.transportOutOfOrder ?: "").append(',')
+            append(csvField(state.hostCapture)).append(',')
+            append(csvField(state.hostEncoder)).append(',')
+            append(state.hostGpuCapture?.let { if (it) 1 else 0 } ?: "").append(',')
+            append(state.hostGpuEncode?.let { if (it) 1 else 0 } ?: "").append(',')
+            append(state.hostNative?.let { if (it) 1 else 0 } ?: "").append(',')
+            append(state.hostCaptureUs ?: "").append(',')
+            append(state.hostEncodeMs ?: "").append(',')
+            append(state.hostFps ?: "").append(',')
+            append(state.hostSentKbps ?: "").append(',')
+            append(state.hostBitrateKbps ?: "").append(',')
+            append(state.hostSkipped ?: "").append(',')
+            append(state.hostKeyframes ?: "").append(',')
+            append(state.hostIdrBytes ?: "").append(',')
+            append(state.hostChangedPermille ?: "").append(',')
+            append(state.hostPatchMode?.let { if (it) 1 else 0 } ?: "").append(',')
+            append(state.hostOutQueueDepth ?: "").append(',')
+            append(state.hostOutQueueSkips ?: "").append(',')
+            append(state.hostDisplayWidth).append(',')
+            append(state.hostDisplayHeight)
         }
         writer.write(line)
         writer.newLine()
@@ -159,7 +206,16 @@ class StatsRecorder {
         private const val TAG = "StatsRecorder"
         private const val SAMPLE_INTERVAL_MS = 1000L
         private const val STOP_JOIN_TIMEOUT_MS = 500L
-        private const val HEADER = "timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode"
+        private const val HEADER =
+            "timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode," +
+                "decode_ms,e2e_ms,jitter_ms,decode_dropped,decode_packets,decode_patches," +
+                "decode_backlog,decode_hw,decode_backend,encode_ms,capture_us,encode_fps," +
+                "encode_kbps,keyframes,idr_bytes,changed_permille,encode_w,encode_h," +
+                "transport_rto,transport_fast_retransmit,transport_ooo," +
+                "host_capture,host_encoder,host_gpu_cap,host_gpu_enc,host_native," +
+                "host_capture_us,host_encode_ms,host_fps,host_sent_kbps,host_bitrate_kbps," +
+                "host_skipped,host_keyframes,host_idr_bytes,host_changed_permille,host_patch," +
+                "host_out_q,host_out_skips,host_display_w,host_display_h"
 
         private val fileNameFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
         private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {

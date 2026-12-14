@@ -4,6 +4,12 @@
 //! 耗时，把第一帧写成 32 位 BMP（负高度 = 自顶向下），最后分别强制尝试 DXGI
 //! 与 WGC，便于对比两个后端在本机上的可用性。
 //!
+//! `--dxgi` / `--legacy-dxgi` / `--wgc` 可把主源固定到某个后端：HDR 桌面在普通
+//! 用户会话里 `DuplicateOutput1` 通常直接给 BGRA8，只有 legacy `DuplicateOutput`
+//! （无人值守实例在 SYSTEM 下的实际路径）才会给 FP16——验证 HDR→SDR 色调映射
+//! 必须用 `--legacy-dxgi`。报告里的「桌面=HDR(...)」「HDR 转换 n 帧」与末尾的
+//! 合成 FP16 自检分别是显示器状态、转换路径生效与否的证据。
+//!
 //! # 为什么先打印进程身份
 //!
 //! 无人值守实例的混合采集只在**普通桌面（`Default`）**上用 WGC/DXGI；锁屏/登录界面
@@ -35,7 +41,17 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
+use windows::core::Interface as _;
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+};
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 #[cfg(windows)]
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 #[cfg(windows)]
@@ -53,16 +69,31 @@ use windows::Win32::UI::HiDpi::{
 #[cfg(windows)]
 const FRAME_COUNT: usize = 10;
 
+/// 探针主源用哪个采集后端。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedBackend {
+    /// `open_best`：WGC 优先，失败回退 DXGI。
+    Auto,
+    /// 强制 WGC（排障 WGC 主路径用）。
+    Wgc,
+    /// 强制 DXGI（验证 HDR→SDR 色调映射等 DXGI 专有路径用）。
+    Dxgi,
+    /// 强制 DXGI 的 legacy 模式（跳过 `DuplicateOutput1`）：无人值守实例在 HDR
+    /// 桌面上就走这条路径并拿到 FP16，用来复现并验证色调映射。
+    DxgiLegacy,
+}
+
 #[cfg(windows)]
 fn main() {
-    let (out, remaining) = match parse_args(std::env::args().skip(1)) {
+    let (out, backend, remaining) = match parse_args(std::env::args().skip(1)) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
         }
     };
-    if let Err(err) = run(out, remaining) {
+    if let Err(err) = run(out, backend, remaining) {
         eprintln!("采集探针失败: {err}");
         std::process::exit(1);
     }
@@ -73,15 +104,16 @@ fn main() {
     eprintln!("win-video-capture-probe 只能在 Windows 上运行");
 }
 
-/// 解析参数：只接受 `--out <路径>` 与 `--help`。
+/// 解析参数：接受 `--out <路径>`、`--dxgi`、`--legacy-dxgi`、`--wgc` 与 `--help`。
 ///
 /// 本二进制是诊断工具，参数写错时宁可报错也不要静默忽略——静默忽略会让现场
 /// 「以为指定了报告路径，实际写到了默认位置」。
 #[cfg(windows)]
 fn parse_args(
     args: impl IntoIterator<Item = String>,
-) -> Result<(Option<PathBuf>, Vec<String>), String> {
+) -> Result<(Option<PathBuf>, ForcedBackend, Vec<String>), String> {
     let mut out = None;
+    let mut backend = ForcedBackend::Auto;
     let mut remaining = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -92,19 +124,29 @@ fn parse_args(
                 };
                 out = Some(PathBuf::from(path));
             }
+            // 现场验证 HDR 桌面时 WGC 往往可用（普通用户进程），auto 会直接走 WGC、
+            // 根本碰不到 DXGI。`--dxgi` 让同一个探针覆盖 DXGI + HDR 色调映射。
+            "--dxgi" => backend = ForcedBackend::Dxgi,
+            // 复现无人值守实例（SYSTEM）在 HDR 桌面上的路径：`DuplicateOutput1`
+            // 失败回退 `DuplicateOutput`，拿到 FP16 纹理。
+            "--legacy-dxgi" => backend = ForcedBackend::DxgiLegacy,
+            "--wgc" => backend = ForcedBackend::Wgc,
             "--help" | "-h" => {
-                return Err("用法：win-video-capture-probe [--out <报告路径>]".to_owned());
+                return Err(
+                    "用法：win-video-capture-probe [--out <报告路径>] [--dxgi|--legacy-dxgi|--wgc]"
+                        .to_owned(),
+                );
             }
             other => remaining.push(other.to_owned()),
         }
     }
     if !remaining.is_empty() {
         return Err(format!(
-            "不认识的参数：{}\n用法：win-video-capture-probe [--out <报告路径>]",
+            "不认识的参数：{}\n用法：win-video-capture-probe [--out <报告路径>] [--dxgi|--legacy-dxgi|--wgc]",
             remaining.join(" ")
         ));
     }
-    Ok((out, remaining))
+    Ok((out, backend, remaining))
 }
 
 /// 探针报告：stdout + 可选的落盘文件。
@@ -188,18 +230,25 @@ fn default_report_path() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn run(out: Option<PathBuf>, _remaining: Vec<String>) -> Result<(), WinVideoError> {
+fn run(
+    out: Option<PathBuf>,
+    backend: ForcedBackend,
+    _remaining: Vec<String>,
+) -> Result<(), WinVideoError> {
     let mut report = Report::new(out);
     // **失败也要落盘**：探针最常见的用法就是在测试体失败时拿报告看原因（例如
     // Winlogon 上 WGC 打不开）。若这里用 `?` 直接返回，身份/显示器那几行就随
     // `report` 一起丢了。
-    let result = run_and_report(&mut report);
+    let result = run_and_report(&mut report, backend);
     report.finish();
     result
 }
 
 #[cfg(windows)]
-fn run_and_report(report: &mut Report) -> Result<(), WinVideoError> {
+fn run_and_report(
+    report: &mut Report,
+    backend: ForcedBackend,
+) -> Result<(), WinVideoError> {
     // 必须在枚举显示器与打开采集源之前：否则 150% 缩放的 4K 屏会被
     // `GetMonitorInfoW` 报成 2560x1440，而 WGC 实际采到 3840x2160。
     // 实例进程在 `run_app` 入口已经做过同一次声明，探针单独跑时必须自己补。
@@ -218,8 +267,13 @@ fn run_and_report(report: &mut Report) -> Result<(), WinVideoError> {
         .or_else(|| monitors.first())
         .ok_or_else(|| WinVideoError::Config("没有可用显示器".to_owned()))?;
 
-    report!(report, "\n== open_best ==");
-    let mut source = capture::open_best(monitor)?;
+    report!(report, "\n== 打开采集源 ==");
+    let mut source = match backend {
+        ForcedBackend::Auto => capture::open_best(monitor)?,
+        ForcedBackend::Wgc => capture::open_wgc(monitor)?,
+        ForcedBackend::Dxgi => capture::open_dxgi(monitor)?,
+        ForcedBackend::DxgiLegacy => capture::open_dxgi_legacy(monitor)?,
+    };
     report!(
         report,
         "  目标显示器: [{}] {} {}x{}",
@@ -228,7 +282,13 @@ fn run_and_report(report: &mut Report) -> Result<(), WinVideoError> {
         monitor.width,
         monitor.height
     );
+    report!(report, "  选择方式: {backend:?}");
     report!(report, "  实际后端: {}", source.backend());
+
+    // GPU 纹理先采：首次 `AcquireNextFrame` 最多等 2 秒，静止桌面也能拿到一帧；
+    // 放在 CPU 10 帧之后会被「已有 CPU 帧」的 10 ms 轮询超时挡住（静态画面必超时）。
+    report!(report, "\n== GPU 纹理采集（不落 CPU，阶段 2a）==");
+    probe_gpu_textures(report, source.as_mut());
 
     report!(report, "\n== 连续采集 {FRAME_COUNT} 帧 ==");
     let (durations, first_frame) = collect_frames(report, source.as_mut());
@@ -240,8 +300,26 @@ fn run_and_report(report: &mut Report) -> Result<(), WinVideoError> {
         None => report!(report, "  没有可写的帧"),
     }
 
-    report!(report, "\n== GPU 纹理采集（不落 CPU，阶段 2a）==");
-    probe_gpu_textures(report, source.as_mut());
+    // 合成 FP16 → BGRA8 自检：桌面没有 HDR 内容时 DWM 可能直接给 BGRA8，采不到
+    // FP16，这一步用同一份生产转换器在真 GPU 上验证色调映射本身。
+    report!(report, "\n== HDR→SDR 转换自检（合成 4K FP16 scRGB）==");
+    match capture::hdr_self_test() {
+        Ok(test) => {
+            let verdict = if test.white_g >= 200 && test.black_g <= 16 {
+                "通过"
+            } else {
+                "异常（白/黑像素不在 sRGB 白/黑附近，色调映射可能没生效）"
+            };
+            report!(
+                report,
+                "  4K 单帧（转换+GPU 同步）中位 {:.2} ms，白={} 黑={} → {verdict}",
+                test.median_ms,
+                test.white_g,
+                test.black_g
+            );
+        }
+        Err(err) => report!(report, "  不可用: {err}"),
+    }
 
     // 先释放首个采集源，再做两个后端的独立可用性对比，避免同时占用多个会话。
     drop(source);
@@ -302,13 +380,20 @@ fn current_thread_desktop_name() -> Option<String> {
 }
 
 /// 打印显示器列表。
+///
+/// 额外打印每块显示器的 DXGI 输出色彩空间：`G2084/PQ` 或 scRGB 都说明输出处于
+/// HDR 模式。**注意**：HDR 输出不等于复制层一定是 FP16——桌面上只有 SDR 内容时
+/// `DuplicateOutput` 仍可能给 BGRA8，所以报告里另有「HDR 转换 n 帧」与合成 FP16
+/// 自检来区分「HDR 路径生效」与「当前桌面本来就没走 FP16」。
 #[cfg(windows)]
 fn print_monitors(report: &mut Report, monitors: &[MonitorInfo]) {
     report!(report, "== 显示器（{} 块）==", monitors.len());
     for monitor in monitors {
+        let space = desktop_color_space(monitor.hmonitor);
+        let mode = describe_color_space(space);
         report!(
             report,
-            "  [{}] HMONITOR={:?} 位置=({}, {}) 尺寸={}x{} 主屏={} 设备={}",
+            "  [{}] HMONITOR={:?} 位置=({}, {}) 尺寸={}x{} 主屏={} 设备={} 桌面={mode} 色彩空间={space:?}",
             monitor.index,
             monitor.hmonitor,
             monitor.left,
@@ -319,6 +404,50 @@ fn print_monitors(report: &mut Report, monitors: &[MonitorInfo]) {
             monitor.device_name
         );
     }
+}
+
+/// 把 DXGI 输出色彩空间翻译成「桌面是不是 HDR」。
+///
+/// Desktop Duplication 在**任何** HDR 桌面（scRGB 或 HDR10 输出）上都给
+/// `R16G16B16A16_FLOAT`，所以两个 HDR 分支都标注出来；HDR10 输出（G2084/PQ）
+/// 在复制层同样是线性 scRGB，转换参数不变。
+#[cfg(windows)]
+fn describe_color_space(space: Option<DXGI_COLOR_SPACE_TYPE>) -> &'static str {
+    match space {
+        None => "未知",
+        Some(space) if space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => "HDR(scRGB)",
+        // 12 = RGB_FULL_G2084_NONE_P2020、14 = RGB_STUDIO_G2084_NONE_P2020。
+        Some(space) if space.0 == 12 || space.0 == 14 => "HDR(HDR10)",
+        Some(_) => "SDR",
+    }
+}
+
+/// 查询 HMONITOR 对应 DXGI 输出的桌面色彩空间（`IDXGIOutput6::GetDesc1`）。
+#[cfg(windows)]
+fn desktop_color_space(hmonitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<DXGI_COLOR_SPACE_TYPE> {
+    // SAFETY: 无参数，返回新建的 COM 对象。
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for index in 0.. {
+        // SAFETY: 枚举到末尾返回 DXGI_ERROR_NOT_FOUND，是正常终止条件。
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        for out_index in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(out_index) }) else {
+                break;
+            };
+            // SAFETY: `output` 是刚枚举出的有效 COM 对象。
+            let desc = unsafe { output.GetDesc() }.ok()?;
+            if desc.Monitor == hmonitor {
+                // 老系统没有 IDXGIOutput6 时拿不到色彩空间，按未知处理。
+                let output6: IDXGIOutput6 = output.cast().ok()?;
+                // SAFETY: `output6` 有效；`GetDesc1` 写入栈上结构。
+                let desc1 = unsafe { output6.GetDesc1() }.ok()?;
+                return Some(desc1.ColorSpace);
+            }
+        }
+    }
+    None
 }
 
 /// 连续采集并打印每帧耗时，返回耗时列表与第一帧。
@@ -400,7 +529,10 @@ fn write_bmp_report(report: &mut Report, frame: &CapturedFrame) -> Result<(), Wi
     Ok(())
 }
 
-/// 连续取 3 帧 GPU 纹理，打印尺寸、适配器与耗时。
+/// 连续取 3 帧 GPU 纹理，打印尺寸、**格式**、适配器与耗时。
+///
+/// 格式一栏是 HDR 修复的关键证据：HDR 桌面在 DXGI 上源是
+/// `R16G16B16A16_FLOAT`，经色调映射后交给下游的必须是 `B8G8R8A8_UNORM`。
 ///
 /// 失败只报告、不让探针退出：静止桌面下 WGC 可能不给新帧，属于预期情况。
 #[cfg(windows)]
@@ -414,11 +546,12 @@ fn probe_gpu_textures(report: &mut Report, source: &mut dyn CaptureSource) {
         match source.capture_texture() {
             Ok(texture) => report!(
                 report,
-                "  #{:02} {:6.2} ms {}x{} subresource={} adapter={}",
+                "  #{:02} {:6.2} ms {}x{} 格式={:?} subresource={} adapter={}",
                 index + 1,
                 started.elapsed().as_secs_f64() * 1000.0,
                 texture.width,
                 texture.height,
+                texture_format(&texture.texture),
                 texture.subresource,
                 texture.device.adapter.name,
             ),
@@ -433,9 +566,28 @@ fn probe_gpu_textures(report: &mut Report, source: &mut dyn CaptureSource) {
             }
         }
     }
+    // HDR 帧数非零 = 本后端确实在做 FP16→BGRA8 色调映射（而不是退回 BitBlt）。
+    let stats = source.stats();
+    report!(
+        report,
+        "  累计: 无新帧 {} 次，HDR 转换 {} 帧",
+        stats.no_new_frame,
+        stats.hdr_frames
+    );
 }
 
-/// 分别强制尝试 DXGI 与 WGC，打印可用性与首帧结果。
+/// 读取 GPU 纹理的 DXGI 格式（探针诊断用）。
+#[cfg(windows)]
+fn texture_format(
+    texture: &ID3D11Texture2D,
+) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `texture` 是采集源池里的有效纹理；`desc` 指向本栈帧。
+    unsafe { texture.GetDesc(&raw mut desc) };
+    desc.Format
+}
+
+/// 分别强制尝试 DXGI 与 WGC，打印可用性、首帧与 GPU 纹理结果。
 #[cfg(windows)]
 fn probe_forced_backends(report: &mut Report, monitor: &MonitorInfo) {
     report!(report, "\n== 强制 DXGI ==");
@@ -446,6 +598,9 @@ fn probe_forced_backends(report: &mut Report, monitor: &MonitorInfo) {
                 Ok(frame) => report!(report, "  首帧 {}x{}", frame.width, frame.height),
                 Err(err) => report!(report, "  首帧采集失败: {err}"),
             }
+            // GPU 纹理路径单独列出来：HDR 桌面的色调映射只在这条路径上（CPU
+            // 回读复用它，但耗时口径不同），必须能看到格式与耗时。
+            probe_gpu_textures(report, source.as_mut());
         }
         Err(err) => report!(report, "  DXGI 不可用: {err}"),
     }

@@ -7,7 +7,12 @@
 //!
 //! 除契约 §5 的最小字段集外，本模块还追加了 `peers`（在线客户端列表，含 `name`/`platform`/
 //! `rd_id`）、`quality`、`latency_ms`、`codec`、`session_id`、`self_rd_id`、`capability`、
-//! `connected`。Kotlin 侧按契约「忽略未知字段」处理即可。
+//! `connected`。
+//!
+//! **压测监控字段**（2026-12）：控制器侧解码/端到端读数与被控端编码侧读数一并序列化，供
+//! Android 的 `StatsRecorder` 每秒写进 CSV——没有这些字段时，「延迟高」只能看到心跳 RTT，
+//! 无法区分是采集/编码慢、链路排队、还是本机解码慢。字段全部为 `Option`，无会话时为 `null`，
+//! 不影响既有 UI（Kotlin 侧按契约忽略未知字段）。
 //!
 //! # 与原型的差异（有意为之）
 //!
@@ -80,6 +85,9 @@ pub(crate) fn state_json(
         })
         .collect();
 
+    // 被控端整机遥测（协议 v8 的 `HostStats`）：控制器侧收到的唯一一份「主机侧」读数，
+    // 压测时用它判断「帧率上不去」是采集/编码慢、还是出站队列背压。
+    let host = remote.host.as_ref();
     let value = json!({
         "connection": connection_str(&snap.connection),
         "session": session_str(snap.phase),
@@ -101,6 +109,53 @@ pub(crate) fn state_json(
         "self_rd_id": snap.rd_id,
         "capability": snap.capability,
         "connected": snap.is_connected(),
+        // ── 压测监控（控制器侧） ──
+        "decode_ms": remote.decode_ms,
+        "e2e_ms": remote.e2e_ms,
+        "jitter_ms": remote.jitter_ms,
+        "decode_dropped": remote.decode_dropped,
+        "decode_packets": remote.decode_packets,
+        "decode_patches": remote.decode_patches,
+        "decode_backlog": remote.decode_backlog,
+        "decode_hardware": remote.decode_hardware,
+        "decode_backend": remote.decode_backend,
+        "clock_offset_us": remote.clock_offset_us,
+        // ── 压测监控（被控端编码侧，经 HostStats/Encode 上报） ──
+        "encode_width": remote.encode_dims.map(|(w, _)| w),
+        "encode_height": remote.encode_dims.map(|(_, h)| h),
+        "encode_ms": remote.encode_ms,
+        "capture_us": remote.encode_capture_us,
+        "encode_fps": remote.encode_fps,
+        "encode_kbps": remote.encode_kbps,
+        "keyframes": remote.encode_keyframes,
+        "idr_bytes": remote.encode_idr_bytes,
+        "changed_permille": remote.encode_changed_permille,
+        // ── 压测监控（可靠层，仅 UDP 打洞路径有值） ──
+        "transport_rto": remote.transport_stats.as_ref().map(|s| s.rto),
+        "transport_fast_retransmit": remote.transport_stats.as_ref().map(|s| s.fast_retransmit),
+        "transport_out_of_order": remote.transport_stats.as_ref().map(|s| s.out_of_order),
+        // ── 被控端整机遥测（HostStats） ──
+        "host_capture": host.map(|h| h.capture_backend.clone()),
+        "host_encoder": host.map(|h| h.encoder_backend.clone()),
+        "host_gpu_capture": host.map(|h| h.gpu_capture),
+        "host_gpu_encode": host.map(|h| h.gpu_encode),
+        "host_native": host.map(|h| h.native_resolution),
+        "host_capture_us": host.map(|h| h.capture_us),
+        "host_encode_ms": host.map(|h| h.encode_ms),
+        "host_fps": host.map(|h| h.fps),
+        "host_sent_kbps": host.map(|h| h.sent_kbps),
+        "host_bitrate_kbps": host.map(|h| h.bitrate_kbps),
+        "host_skipped": host.map(|h| h.skipped),
+        "host_keyframes": host.map(|h| h.keyframes),
+        "host_idr_bytes": host.map(|h| h.idr_bytes),
+        "host_changed_permille": host.map(|h| h.changed_permille),
+        "host_patch_mode": host.map(|h| h.patch_mode),
+        "host_out_queue_depth": host.map(|h| h.out_queue_depth),
+        "host_out_queue_skips": host.map(|h| h.out_queue_skips),
+        "host_display_width": host.map(|h| h.display_width),
+        "host_display_height": host.map(|h| h.display_height),
+        "host_encode_width": host.map(|h| h.encode_width),
+        "host_encode_height": host.map(|h| h.encode_height),
     });
     value.to_string()
 }

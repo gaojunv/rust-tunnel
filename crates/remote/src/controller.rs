@@ -33,7 +33,7 @@ use crate::video::MAX_FRAME_DIM;
 use futures_util::StreamExt as _;
 use rust_tunnel_common::protocol::RemoteMode;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -119,6 +119,29 @@ const NO_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 /// 取 100 ms 与延迟诊断的默认慢帧阈值（`RUST_TUNNEL_LATENCY_SLOW_MS`）同量级，
 /// 又与「体感卡顿」的门槛相当。
 const SLOW_DECODE_US: u64 = 100_000;
+
+/// 慢解码阈值的运行期覆盖（0 = 用 [`SLOW_DECODE_US`]）。
+///
+/// 压测/诊断时希望**每一帧**都有 `submit/output/readback/color` 四段细分（例如安卓平板
+/// 12 ms 的 1080p 解码到底花在等 MediaCodec 出帧还是 NV12 打包），而默认 100 ms 阈值
+/// 只在真卡顿时才打。宿主（Android JNI）在 debug 日志级别下调用
+/// [`set_slow_decode_threshold_us`] 把它降到 1 µs，全部帧都记；生产路径不设置，行为不变。
+static SLOW_DECODE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
+
+/// 运行期覆盖慢解码阈值（微秒；0 = 恢复默认 100 ms）。
+pub fn set_slow_decode_threshold_us(us: u64) {
+    SLOW_DECODE_OVERRIDE_US.store(us, Ordering::Relaxed);
+}
+
+/// 当前生效的慢解码阈值（微秒）。
+fn slow_decode_threshold_us() -> u64 {
+    let override_us = SLOW_DECODE_OVERRIDE_US.load(Ordering::Relaxed);
+    if override_us == 0 {
+        SLOW_DECODE_US
+    } else {
+        override_us
+    }
+}
 
 /// 一条待解码的画面载荷（尚未解码）。
 #[derive(Debug)]
@@ -2701,7 +2724,7 @@ async fn decode_loop(
                     }
                     // 慢帧才打四段细分：空闲后的第一帧到底卡在 MFT 出帧、GPU 回读，
                     // 还是 CPU 转换，全在这一行里。默认实现（VP9）四项全 0。
-                    if decode_micros > SLOW_DECODE_US {
+                    if decode_micros > slow_decode_threshold_us() {
                         info!(
                             target: "latency",
                             "controller_decode_slow seq={} idle_ms={} dec_us={} submit_us={} output_us={} readback_us={} color_us={}",

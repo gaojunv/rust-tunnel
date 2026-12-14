@@ -52,10 +52,12 @@
 
 mod change;
 mod dxgi;
+mod hdr;
 mod patches;
 mod wgc;
 
 pub use change::{ChangeReport, DirtyGrid};
+pub use hdr::{hdr_self_test, HdrSelfTest};
 pub use patches::{extract_patches, extract_rects, PatchParams, PatchRect, Rect};
 
 use crate::d3d11;
@@ -162,6 +164,12 @@ pub struct CaptureCounters {
     /// 错误——采集源会复用上一帧（见模块文档），这里只记下发生了多少次，供上层
     /// 区分「真的没画面在动」与「采集链路卡住了」。
     pub no_new_frame: u64,
+    /// 经 HDR→SDR 色调映射的帧数（只有 DXGI 在 HDR 桌面上会累计）。
+    ///
+    /// 非零说明桌面是 HDR（DXGI 输出 `R16G16B16A16_FLOAT`）、且修复生效走的是
+    /// GPU 转换而不是 BitBlt 回退。排查「被控端帧率只有个位数」时，这个数与
+    /// [`Self::no_new_frame`] 一起就能定位是不是又退回了 BitBlt。
+    pub hdr_frames: u64,
 }
 
 /// 一帧采集结果。
@@ -193,8 +201,9 @@ const TEXTURE_POOL_SIZE: usize = 4;
 /// 因此「静止画面复用上一帧」不会让同一槽位被重复归还。
 ///
 /// 纹理格式只保证是 BGRA8（`B8G8R8A8_UNORM` / `_SRGB`），尺寸由 `width`/`height`
-/// 给出。后端不支持的格式（例如 HDR 的 `R16G16B16A16_FLOAT`）在
-/// [`CaptureSource::capture_texture`] 里直接报错，由调用方回退 CPU/GDI。
+/// 给出。**HDR 桌面**（DXGI 输出 `R16G16B16A16_FLOAT`）由 DXGI 后端先经 HDR→SDR
+/// 色调映射成 BGRA8 再放进池，因此下游拿到的格式不变；转换不可用时
+/// [`CaptureSource::capture_texture`] 报错，由调用方回退 CPU/GDI。
 pub struct CapturedTexture {
     /// 纹理所在的 D3D11 设备（与采集源是同一个 `Arc`）。
     pub device: Arc<d3d11::D3d11>,
@@ -443,15 +452,31 @@ fn create_pool_texture(
     texture.ok_or_else(|| WinVideoError::Capture("CreateTexture2D 返回空纹理".to_owned()))
 }
 
+/// 采集纹理可接受的源格式策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFormats {
+    /// 只接受 BGRA8（WGC 的帧池由我们自己按 BGRA8 创建，格式固定）。
+    BgraOnly,
+    /// 额外接受 HDR 桌面的 `R16G16B16A16_FLOAT`：DXGI 路径会先经 HDR→SDR
+    /// 色调映射成 BGRA8 再交给下游，所以格式校验实际发生在转换之后（转换器
+    /// 不可用时会自行报错，由上层回退 BitBlt）。
+    AllowHdr,
+}
+
 /// 校验采集纹理格式并读出尺寸。
 fn texture_dimensions(
     texture: &ID3D11Texture2D,
+    formats: SourceFormats,
 ) -> Result<((u32, u32), DXGI_FORMAT), WinVideoError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `texture` 是有效纹理；`desc` 指向本栈帧。
     unsafe { texture.GetDesc(&raw mut desc) };
-    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
-        let hint = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+    let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let accepted = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+        || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        || (hdr && formats == SourceFormats::AllowHdr);
+    if !accepted {
+        let hint = if hdr {
             "；这是 HDR 桌面的 DXGI 输出，需要 HDR→SDR 色调映射"
         } else {
             ""
@@ -694,6 +719,17 @@ pub fn open_wgc(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinVide
 /// [`WinVideoError`]。
 pub fn open_dxgi(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinVideoError> {
     dxgi::open(monitor)
+}
+
+/// 强制打开 **legacy** DXGI 采集源（跳过 `DuplicateOutput1`，探针/排障用）。
+///
+/// 无人值守实例（SYSTEM）在 HDR 桌面上会落到这条路径并拿到 FP16 纹理，
+/// 探针用它复现 HDR→SDR 色调映射。
+///
+/// # Errors
+/// 同 [`open_dxgi`]。
+pub fn open_dxgi_legacy(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinVideoError> {
+    dxgi::open_with(monitor, true)
 }
 
 /// 与指定 HMONITOR 对应的 DXGI 输出。

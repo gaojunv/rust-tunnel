@@ -147,6 +147,21 @@ pub(crate) fn pack_nv12(src: &[u8], geo: PlaneGeometry) -> Result<PackedNv12, &'
         .checked_mul(slice_height)
         .ok_or("NV12 UV 平面偏移溢出")?;
 
+    // 快路径：解码器输出的行步长与切片高度正好等于可见尺寸时（多数硬件解码器如此），
+    // 两个平面各自是一段连续内存，直接整块拷贝，省掉逐行 `extend_from_slice` 的调用开销。
+    // 4K 时 Y 平面就有 8.3 MB，逐行拷贝的边界检查与容量增长是实打实的 CPU 时间。
+    if row_stride == width && slice_height == height {
+        let uv_end = y_len.checked_add(uv_len).ok_or("NV12 总长度溢出")?;
+        let y_src = src.get(..y_len).ok_or("NV12 缓冲区不足以容纳 Y 平面")?;
+        let uv_src = src
+            .get(y_len..uv_end)
+            .ok_or("NV12 缓冲区不足以容纳 UV 平面")?;
+        return Ok(PackedNv12 {
+            y: y_src.to_vec(),
+            uv: uv_src.to_vec(),
+        });
+    }
+
     let mut y = Vec::with_capacity(y_len);
     for row in 0..height {
         let start = row.checked_mul(row_stride).ok_or("NV12 Y 行偏移溢出")?;
@@ -317,6 +332,16 @@ mod tests {
         let packed = pack_i420(&src, geo).expect("带填充 I420 应成功");
         assert_eq!(packed.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(packed.uv, vec![70, 80, 71, 81]);
+    }
+
+    #[test]
+    fn tight_nv12_matches_the_contiguous_layout() {
+        // 4x4 紧包 NV12（行步长 == 宽、切片高 == 高）：走整块拷贝快路径，结果仍必须正确。
+        let mut src: Vec<u8> = (0..16).collect();
+        src.extend_from_slice(&[80, 81, 82, 83, 84, 85, 86, 87]);
+        let packed = pack_nv12(&src, PlaneGeometry::new(4, 4, None, None)).expect("应成功");
+        assert_eq!(packed.y, (0..16).collect::<Vec<u8>>());
+        assert_eq!(packed.uv, vec![80, 81, 82, 83, 84, 85, 86, 87]);
     }
 
     #[test]

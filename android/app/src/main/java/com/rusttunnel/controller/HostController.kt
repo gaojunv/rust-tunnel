@@ -4,6 +4,7 @@ import android.content.Context
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.RemoteDisplay
 import com.rusttunnel.controller.model.StateParser
+import com.rusttunnel.controller.stats.StatsRecorder
 import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,8 +32,40 @@ object HostController {
         data class SessionEnded(val reason: String) : Event
     }
 
+    /**
+     * 压测计划（`adb shell am start ... --es rt_debug_target HOME-PC`）。
+     *
+     * 目的：把「连哪个对端、60 fps、高清、记录 N 秒」变成一条命令，避免在平板上逐个点
+     * 工具条按钮（压测要反复跑多组参数，手点既慢又容易点偏）。只走既有 [connect] /
+     * [setFrameRate] / [setQuality] / [selectDisplay] API，与 UI 操作等价。
+     */
+    data class DebugPlan(
+        /** 目标对端（client_name 或显示名）。 */
+        val target: String,
+        /** 帧率上限（0 = 不改）。 */
+        val fps: Int = 0,
+        /** 画质档位（0 流畅 / 1 均衡 / 2 高清；-1 = 不改）。 */
+        val quality: Int = -1,
+        /** 目标显示器 id（-1 = 不改）。 */
+        val display: Int = -1,
+        /** 是否自动开始性能记录（CSV）。 */
+        val record: Boolean = true,
+        /** 自动结束的秒数（0 = 一直跑，直到收到 stop 命令）。 */
+        val seconds: Int = 0,
+        /** `RemoteMode`：0 完全控制 / 1 仅观看 / 2 仅文件。 */
+        val mode: Int = 0,
+    )
+
     private lateinit var appContext: Context
     private val startLock = Any()
+
+    /** 压测计划与阶段（0 = 等待对端，1 = 已发起连接，2 = 会话已建立并应用参数）。 */
+    private val debugLock = Any()
+    private var debugPlan: DebugPlan? = null
+    private var debugStage = 0
+    private var debugStopScheduled = false
+    private var debugRecorder: StatsRecorder? = null
+    private var debugFile: File? = null
 
     private val _handle = MutableStateFlow(0L)
     val handle: StateFlow<Long> = _handle.asStateFlow()
@@ -321,6 +354,123 @@ object HostController {
         _events.tryEmit(Event.Info(message))
     }
 
+    // ── 压测计划（adb 驱动） ────────────────────────────────────────────────
+
+    /**
+     * 下发一份压测计划并立即尝试推进。
+     *
+     * 幂等：重复调用会从「等待对端」重新开始（已在会话中则直接进入「应用参数」阶段）。
+     */
+    fun setDebugPlan(plan: DebugPlan) {
+        synchronized(debugLock) {
+            debugPlan = plan
+            debugStage = 0
+            debugStopScheduled = false
+        }
+        android.util.Log.i(
+            "rt_debug",
+            "plan target=${plan.target} fps=${plan.fps} quality=${plan.quality} " +
+                "display=${plan.display} record=${plan.record} seconds=${plan.seconds} mode=${plan.mode}",
+        )
+        maybeRunDebugPlan(_state.value)
+    }
+
+    /** 结束压测：取消会话、停止记录。记录文件留在原处，用 adb pull 取走。 */
+    fun stopDebugRun() {
+        val active = synchronized(debugLock) {
+            val had = debugPlan != null
+            debugPlan = null
+            debugStage = 0
+            had
+        }
+        if (!active) return
+        cancelSession()
+        stopDebugRecording()
+        android.util.Log.i("rt_debug", "stopped by command")
+    }
+
+    /** 推进压测计划（由 [onState] 在每次状态更新后调用）。 */
+    private fun maybeRunDebugPlan(state: ControllerState) {
+        val plan = synchronized(debugLock) { debugPlan } ?: return
+        if (!state.isActiveSession) {
+            // 已发起连接但会话没起来：保持在阶段 1，等它成功或用户手动结束。
+            if (synchronized(debugLock) { debugStage } != 0) return
+            if (state.connection != "connected") return
+            val peer = state.peers.firstOrNull {
+                it.clientName == plan.target || it.label == plan.target
+            } ?: return
+            synchronized(debugLock) {
+                if (debugStage != 0) return
+                debugStage = 1
+            }
+            android.util.Log.i("rt_debug", "connect -> ${peer.clientName}")
+            connect(peer, plan.mode)
+            return
+        }
+        // 会话已建立：应用参数只做一次。
+        synchronized(debugLock) {
+            if (debugStage >= 2) return
+            debugStage = 2
+        }
+        if (plan.fps in 15..60) setFrameRate(plan.fps)
+        if (plan.quality in 0..2) setQuality(plan.quality)
+        if (plan.display >= 0) selectDisplay(plan.display)
+        if (plan.record) startDebugRecording()
+        if (plan.seconds > 0) scheduleDebugStop(plan.seconds)
+        android.util.Log.i(
+            "rt_debug",
+            "active: fps=${_frameRate.value} quality=${_quality.value} display=${_display.value}",
+        )
+    }
+
+    /** 开始压测 CSV 记录（与 UI 的「性能记录」同一实现）。 */
+    private fun startDebugRecording() {
+        synchronized(debugLock) {
+            if (debugRecorder?.isRecording == true) return
+        }
+        val recorder = StatsRecorder()
+        val file = recorder.start(appContext, { _state.value }, { "debug" })
+        synchronized(debugLock) {
+            debugRecorder = recorder
+            debugFile = file
+        }
+        android.util.Log.i("rt_debug", "recording -> ${file?.absolutePath}")
+        if (file != null) _events.tryEmit(Event.Info("压测记录：${file.name}"))
+    }
+
+    /** 停止压测 CSV 记录（幂等）。 */
+    private fun stopDebugRecording() {
+        val recorder = synchronized(debugLock) {
+            debugRecorder.also { debugRecorder = null }
+        } ?: return
+        recorder.stop()
+        android.util.Log.i("rt_debug", "recording stopped -> ${recorder.currentFile?.absolutePath}")
+    }
+
+    /** 到点自动结束（只调度一次）。 */
+    private fun scheduleDebugStop(seconds: Int) {
+        synchronized(debugLock) {
+            if (debugStopScheduled) return
+            debugStopScheduled = true
+        }
+        Thread({
+            try {
+                Thread.sleep(seconds * 1000L)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            val file = synchronized(debugLock) { debugFile }
+            cancelSession()
+            stopDebugRecording()
+            synchronized(debugLock) {
+                debugPlan = null
+                debugStage = 0
+            }
+            android.util.Log.i("rt_debug", "run finished -> ${file?.absolutePath}")
+            _events.tryEmit(Event.Info("压测结束：${file?.name ?: "无记录文件"}"))
+        }, "rt-debug-stop").apply { isDaemon = true }.start()
+    }
+
     // ── Rust 回调 ───────────────────────────────────────────────────────────
 
     fun onState(json: String) {
@@ -364,6 +514,7 @@ object HostController {
         if (sessionChanged && !parsed.isActiveSession) {
             _frameInfo.value = FrameInfo(0, 0, _display.value)
         }
+        maybeRunDebugPlan(parsed)
     }
 
     fun onFrameInfo(width: Int, height: Int, display: Int) {

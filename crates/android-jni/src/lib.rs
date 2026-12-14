@@ -1,3 +1,6 @@
+// 状态 JSON 的 `json!` 字面量字段较多（含压测监控字段），默认递归上限不够。
+#![recursion_limit = "512"]
+
 // 测试代码豁免 panic 风险 lint（生产代码仍告警）。
 #![cfg_attr(
     test,
