@@ -28,11 +28,12 @@ use std::sync::Arc;
 use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication,
+    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
@@ -52,6 +53,14 @@ struct DxgiSource {
     reader: BgraReader,
     /// 当前复制会话是否是「跳过 `DuplicateOutput1`」的 legacy 模式（重建时保持）。
     legacy: bool,
+    /// 目标显示器的 GDI 设备名（`\\.\DISPLAY1`）。HDR 转换器用它查 SDR 白点：
+    /// scRGB 只在 `reopen`/重建时才会重查，而 SDR 白点（「SDR 内容亮度」滑块）
+    /// 在会话中可以随时变化。
+    device_name: String,
+    /// 目标显示器当前是否 HDR 输出（决定 `DuplicateOutput1` 请求 FP16 还是 BGRA8）。
+    hdr_output: bool,
+    /// 是否已提示过「HDR 输出却拿到 BGRA8」（只提示一次，避免每帧刷日志）。
+    warned_hdr_bgra8: bool,
     /// 最近一次成功采集的帧。
     last: Option<CapturedFrame>,
     /// 持久 BGRA 纹理池（GPU 路径）；尺寸/格式变化时重建。
@@ -231,6 +240,12 @@ impl DxgiSource {
             self.reader
                 .read(&self.d3d.device, &self.d3d.context, &target)
         } else {
+            if self.hdr_output && !self.warned_hdr_bgra8 {
+                self.warned_hdr_bgra8 = true;
+                tracing::warn!(
+                    "HDR 输出却拿到 BGRA8 复制面，远端画面可能偏亮（DWM 未按 SDR 白点归一化）"
+                );
+            }
             self.reader
                 .read(&self.d3d.device, &self.d3d.context, &texture)
         };
@@ -276,7 +291,7 @@ impl DxgiSource {
     /// 调用方，由上层回退 GDI `BitBlt`——与修复前一致，不会把采集链路弄断。
     fn hdr_converter(&mut self) -> Result<&mut HdrToSdr, WinVideoError> {
         if self.hdr.is_none() {
-            self.hdr = Some(HdrToSdr::new(&self.d3d)?);
+            self.hdr = Some(HdrToSdr::new(&self.d3d, Some(&self.device_name))?);
         }
         self.hdr
             .as_mut()
@@ -329,6 +344,13 @@ impl DxgiSource {
             .map_err(|err| WinVideoError::Capture(format!("桌面资源转 D3D11 纹理失败: {err}")))?;
         let ((width, height), format) = texture_dimensions(&source, SourceFormats::AllowHdr)?;
         let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        // HDR 输出上拿到 BGRA8 意味着驱动没按请求给 FP16：这种 8 位面是「scRGB 线性
+        // 直接 sRGB 编码、在 SDR 白点之前的 1.0 截断」，浅灰被抬亮、亮部压平。日志
+        // 一次即可（每帧刷会淹没现场），排障时据此确认是否要绕过驱动。
+        if !hdr && self.hdr_output && !self.warned_hdr_bgra8 {
+            self.warned_hdr_bgra8 = true;
+            tracing::warn!("HDR 输出却拿到 BGRA8 复制面，远端画面可能偏亮（DWM 未按 SDR 白点归一化）");
+        }
 
         // HDR 源：池纹理按 BGRA8 建（色调映射的输出格式）；SDR 源沿用原格式
         // （可能是 `_SRGB`，`CopyResource` 要求源/目标格式一致）。
@@ -406,6 +428,7 @@ impl DxgiSource {
         let dxgi_device: IDXGIDevice = self.d3d.device.cast().map_err(|err| {
             WinVideoError::Capture(format!("D3D11 设备转 IDXGIDevice 失败: {err}"))
         })?;
+        self.hdr_output = output_is_hdr(&matched.output);
         self.duplication = create_duplication(&matched.output, &dxgi_device, self.legacy)
             .map_err(|err| WinVideoError::Capture(format!("重建失败: {err}")))?;
         Ok(())
@@ -414,17 +437,16 @@ impl DxgiSource {
 
 /// 创建桌面复制会话。
 ///
-/// 优先 `IDXGIOutput5::DuplicateOutput1` 并显式请求 `B8G8R8A8_UNORM`：SDR 桌面以及
-/// 愿意做格式转换的驱动会直接给出 8-bit BGRA。但 **HDR 桌面不保证**：真机日志显示
-/// 无人值守实例（SYSTEM）回退到 `DuplicateOutput` 后拿到的是
-/// `R16G16B16A16_FLOAT`（即使 `DuplicateOutput1` 请求了 BGRA8，DWM 也可能不做
-/// 色调映射）。这种桌面由 HDR→SDR 转换器在 GPU 上转成 BGRA8（见 `copy_resource`），
-/// 不再回退 GDI `BitBlt`（WGC 主路径不受影响，DWM 会为 WGC 输出 BGRA）。
-/// 老系统/驱动没有 `IDXGIOutput5` 时退回 `DuplicateOutput`。
+/// 优先 `IDXGIOutput5::DuplicateOutput1` 并**按显示器是否 HDR 显式请求格式**：
+/// SDR 输出要 `B8G8R8A8_UNORM`；HDR 输出要 `R16G16B16A16_FLOAT`（scRGB）。HDR
+/// 桌面上即使请求 BGRA8，DWM 也可能给一张「线性值直接 sRGB 编码、在 1.0 截断」
+/// 的 8 位面——真机实测 SDR 128 灰变成 225、亮部压平，远端画面泛白；FP16 面带
+/// 完整范围，交给 [`HdrToSdr`] 按 SDR 白点还原成 SDR。
 ///
-/// `legacy` 为 true 时直接走 `DuplicateOutput`：**无人值守实例（SYSTEM）在 HDR
-/// 桌面上 `DuplicateOutput1` 会失败**（真机日志回退到了 `DuplicateOutput`，随后
-/// 拿到 FP16），探针用这个开关复现那条路径，验证色调映射。
+/// 拿不到 `IDXGIOutput5`/`DuplicateOutput1` 失败时退回 `DuplicateOutput`：**无人
+/// 值守实例（SYSTEM）在 HDR 桌面上 `DuplicateOutput1` 会失败**（真机日志回退到了
+/// `DuplicateOutput`，随后拿到 FP16），探针用 `legacy` 开关复现那条路径。
+/// `legacy` 为 true 时直接走 `DuplicateOutput`。
 fn create_duplication(
     output: &IDXGIOutput,
     device: &IDXGIDevice,
@@ -433,11 +455,21 @@ fn create_duplication(
     if !legacy {
         match output.cast::<IDXGIOutput5>() {
             Ok(output5) => {
-                let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                // HDR 输出**必须显式要 FP16**：DWM 对 HDR 桌面也可能给 BGRA8，
+                // 但那种 8 位面是「scRGB 线性值直接做 sRGB 编码、按 SDR 白点前的
+                // 1.0 截断」——浅灰被抬到近白、亮部全部压平（真机实测 SDR 128 灰
+                // 会变成 225），从它反推 SDR 已经丢信息。FP16 面带完整 scRGB 范围，
+                // 由 HDR→SDR 转换器按 SDR 白点还原。
+                let hdr = output_is_hdr(output);
+                let formats: &[DXGI_FORMAT] = if hdr {
+                    &[DXGI_FORMAT_R16G16B16A16_FLOAT]
+                } else {
+                    &[DXGI_FORMAT_B8G8R8A8_UNORM]
+                };
                 // SAFETY: `output5`/`device` 有效且同属一块适配器；flags 必须为 0。
-                match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+                match unsafe { output5.DuplicateOutput1(device, 0, formats) } {
                     Ok(duplication) => {
-                        tracing::debug!("DXGI 复制会话已按 B8G8R8A8_UNORM 建立");
+                        tracing::debug!(hdr, "DXGI 复制会话已建立");
                         return Ok(duplication);
                     }
                     Err(err) => {
@@ -456,6 +488,28 @@ fn create_duplication(
     // SAFETY: `output1`/`device` 有效且同属一块适配器。
     unsafe { output1.DuplicateOutput(device) }
         .map_err(|err| WinVideoError::Capture(format!("DuplicateOutput 失败: {err}")))
+}
+
+/// 显示器当前是否处于 HDR（高级颜色）输出。
+///
+/// 用 DXGI 的色彩空间判断：`RGB_FULL_G10`（scRGB）与 `G2084`（HDR10/PQ）都是
+/// HDR 输出；拿不到 `IDXGIOutput6` 时按 SDR 处理（只影响请求的复制格式）。
+fn output_is_hdr(output: &IDXGIOutput) -> bool {
+    let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+        return false;
+    };
+    // SAFETY: `output6` 有效；`GetDesc1` 只写返回结构。
+    let Ok(desc) = (unsafe { output6.GetDesc1() }) else {
+        return false;
+    };
+    is_hdr_color_space(desc.ColorSpace)
+}
+
+/// DXGI 色彩空间是否代表 HDR 桌面输出。
+fn is_hdr_color_space(space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    space == windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        || space.0 == 12
+        || space.0 == 14
 }
 
 /// 打开指定显示器的 DXGI Desktop Duplication 采集源。
@@ -489,8 +543,11 @@ pub(super) fn open_with(
         d3d,
         duplication,
         hmonitor: monitor.hmonitor,
-        reader: BgraReader::default(),
         legacy,
+        device_name: monitor.device_name.clone(),
+        hdr_output: output_is_hdr(&matched.output),
+        warned_hdr_bgra8: false,
+        reader: BgraReader::default(),
         last: None,
         textures: None,
         change: super::change::TextureChangeTracker::new(),
@@ -500,4 +557,27 @@ pub(super) fn open_with(
         hdr: None,
         hdr_bgra: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    /// HDR 色彩空间（scRGB `G10`、HDR10 `G2084`）与 SDR 的判定必须稳定：
+    /// 它决定 `DuplicateOutput1` 请求 FP16 还是 BGRA8，也决定 HDR 转换器是否启用。
+    #[test]
+    fn hdr_color_spaces_are_detected() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        };
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+        // 12 = RGB_FULL_G2084_NONE_P2020、14 = RGB_STUDIO_G2084_NONE_P2020。
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_TYPE(14)));
+        assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+        assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_TYPE(0)));
+    }
 }

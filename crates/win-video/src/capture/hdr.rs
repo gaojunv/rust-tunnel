@@ -26,16 +26,27 @@
 //! 着色器，4K 一次 Draw 实测 < 1 ms，同样全程留在 GPU 上（下游 NVENC/MFT 拿到的
 //! 仍是既有 BGRA8 池纹理，零拷贝语义不变）。
 //!
-//! # 颜色学
+//! # 颜色学（**SDR 白点必须按显示器实测值缩放**）
 //!
-//! - 输入是 scRGB：Rec.709 原色、**线性**传输函数，1.0 = SDR 白（约 80 nits）；
+//! - 输入是 scRGB：Rec.709 原色、**线性**传输函数，1.0 = **80 nits**；
 //! - 输出是 sRGB：Rec.709 原色、sRGB 分段传输函数。
 //!
-//! 原色一致，只需传输函数（linear → sRGB，含 0.0031308 处的分段折点）。>1.0 的
-//! 高光被 `saturate` **硬裁剪**到白、<0 裁到黑——不是 Reinhard/ACES 一类保留高光
-//! 细节的色调映射，也没有读取显示器的 HDR 元数据/纸白亮度。对远程桌面（文字/窗口/
-//! UI）这是正确的取舍：远端画面与 SDR 桌面一致，不会整体发灰或过曝；代价是 HDR
-//! 视频/游戏里的高光细节在远端丢失。
+//! 关键误区（真机踩过）：scRGB 的 1.0 是 80 nits，**不是**「SDR 白」。Windows 在
+//! HDR 桌面上把 SDR 内容按「SDR 内容亮度」滑块（常见 160–300 nits）抬到
+//! `SDRWhiteLevel/80` 的线性值（常见 2–4），只有超出部分才是 HDR 高光。若直接把
+//! 1.0 当 SDR 白，普通窗口的浅灰背景会变成纯白、中间调整体抬亮、颜色向白压缩——
+//! 远端就是用户报的「过度曝光、泛白、颜色奇怪」。
+//!
+//! 因此着色器先把线性值乘以 `scale = 80 / SDR白点(nits)`，再做 linear → sRGB
+//! （含 0.0031308 处的分段折点）。SDR 白点由 `DISPLAYCONFIG_SDR_WHITE_LEVEL`
+//! 查询（按 GDI 设备名匹配显示器，见 [`sdr_white_level`]），每
+//! [`SDR_WHITE_REFRESH`] 复查一次：用户拖动滑块或切 HDR 开关后最多 5 秒生效。
+//! 缩放后 >1.0 的高光被 `saturate` **硬裁剪**到白、<0 裁到黑——不是 Reinhard/ACES
+//! 一类保留高光细节的色调映射。对远程桌面（文字/窗口/UI）这是正确的取舍：远端
+//! 画面与 SDR 桌面一致；代价是 HDR 视频/游戏里的高光细节在远端丢失。
+//!
+//! 查询失败时退化为 `scale = 1.0`（等价于只做传输函数，画面偏亮），并记一次
+//! debug 日志；不引入任何猜测性的常量（猜错方向会让另一种显示配置下更糟）。
 //!
 //! # 着色器编译
 //!
@@ -55,13 +66,21 @@
 use crate::d3d11::D3d11;
 use crate::WinVideoError;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 use windows::core::Interface as _;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-    D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_VIEWPORT,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -72,6 +91,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
 /// 避免无限增长（与 [`super::change`] 的策略一致）。
 const MAX_CACHED_VIEWS: usize = 8;
 
+/// SDR 白点的复查间隔。
+///
+/// 用户可能在会话中拖「SDR 内容亮度」滑块或切 HDR 开关；每次 `convert` 都查一次
+/// `QueryDisplayConfig` 没必要（它要枚举全部活动路径），5 秒足够跟上用户操作。
+const SDR_WHITE_REFRESH: Duration = Duration::from_secs(5);
+
+/// 查询失败时的缩放比：只做传输函数（旧行为，画面偏亮）。
+const FALLBACK_SDR_WHITE_SCALE: f32 = 1.0;
+
 /// 是否是 HDR 桌面的 DXGI 输出格式（scRGB FP16）。
 ///
 /// 只有这一种格式需要色调映射；`R10G10B10A2_UNORM` 等其它 HDR 输出格式在 Desktop
@@ -81,15 +109,23 @@ pub(super) const fn is_hdr_format(format: DXGI_FORMAT) -> bool {
     format.0 == DXGI_FORMAT_R16G16B16A16_FLOAT.0
 }
 
-/// 全屏三角形 + linear scRGB → sRGB 编码的着色器源码。
+/// 全屏三角形 + scRGB→sRGB 的着色器源码。
 ///
 /// 顶点着色器用 `SV_VertexID` 生成覆盖整个视口的大三角形（无顶点缓冲、无输入布局）；
-/// 像素着色器对整帧采样一次并做 sRGB 传输函数（分段：≤0.0031308 线性段、以上幂函数），
-/// alpha 恒为 1。采样用线性过滤：源/目标是同尺寸，滤波方式不影响结果，只让边缘在
-/// 尺寸不完全一致时也不出锯齿。
+/// 像素着色器先按 `SdrWhiteScale` 把 scRGB（1.0 = 80 nits）缩放到「SDR 白 = 1.0」，
+/// 再做 sRGB 传输函数（分段：≤0.0031308 线性段、以上幂函数），alpha 恒为 1。
+/// 采样用线性过滤：源/目标是同尺寸，滤波方式不影响结果，只让边缘在尺寸不完全
+/// 一致时也不出锯齿。
 const HLSL: &str = r"
 Texture2D<float4> Src : register(t0);
 SamplerState Samp : register(s0);
+
+// SdrWhiteScale = 80 / SDR 白点(nits)：scRGB 1.0 是 80 nits，而 Windows 把 SDR
+// 内容按「SDR 内容亮度」抬到更高线性值（常见 2–4）。不乘它，浅灰背景会变成纯白。
+cbuffer Params : register(b0) {
+    float SdrWhiteScale;
+    float3 Padding;
+};
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -113,7 +149,7 @@ float3 linear_to_srgb(float3 c) {
 }
 
 float4 ps_main(VsOut i) : SV_Target {
-    float3 lin = Src.Sample(Samp, i.uv).rgb;
+    float3 lin = Src.Sample(Samp, i.uv).rgb * SdrWhiteScale;
     return float4(linear_to_srgb(lin), 1.0);
 }
 ";
@@ -148,6 +184,18 @@ pub(super) struct HdrToSdr {
     pixel_shader: ID3D11PixelShader,
     /// 线性过滤 + clamp 采样器。
     sampler: ID3D11SamplerState,
+    /// 着色器参数（`SdrWhiteScale`）；缩放比变化时 `UpdateSubresource` 一次。
+    params: ID3D11Buffer,
+    /// 当前缩放比（`80 / SDR白点(nits)`）；1.0 表示只做传输函数。
+    scale: f32,
+    /// 参数缓冲是否需要上传。
+    scale_dirty: bool,
+    /// 目标显示器的 GDI 设备名（`\\.\DISPLAY1`），用于查询 SDR 白点；`None` = 不缩放。
+    device_name: Option<String>,
+    /// 缩放比被 `RUST_TUNNEL_HDR_SDR_SCALE` 锁定：不再复查（排障 A/B 用）。
+    scale_locked: bool,
+    /// 下一次复查 SDR 白点的时刻。
+    next_refresh: Instant,
     /// 按源纹理裸指针缓存的 SRV（同时持有纹理引用，指针不会悬空）。
     src_views: Vec<(usize, ID3D11Texture2D, ID3D11ShaderResourceView)>,
     /// 按目标池纹理裸指针缓存的 RTV（同样持有纹理引用）。
@@ -167,12 +215,15 @@ impl std::fmt::Debug for HdrToSdr {
 }
 
 impl HdrToSdr {
-    /// 在给定设备上创建转换器（编译着色器、建采样器）。
+    /// 在给定设备上创建转换器（编译着色器、建采样器/参数缓冲）。
+    ///
+    /// `device_name` 是目标显示器的 GDI 设备名（`\\.\DISPLAY1`），用于查询 SDR 白点；
+    /// 传 `None`（自检/测试）时缩放比固定 1.0，只做传输函数。
     ///
     /// # Errors
-    /// `d3dcompiler_47.dll` 缺失、HLSL 编译失败、着色器/采样器创建失败时返回
+    /// `d3dcompiler_47.dll` 缺失、HLSL 编译失败、着色器/采样器/缓冲创建失败时返回
     /// [`WinVideoError`]。调用方据此回退 GDI `BitBlt`（与修复前一致）。
-    pub(super) fn new(device: &D3d11) -> Result<Self, WinVideoError> {
+    pub(super) fn new(device: &D3d11, device_name: Option<&str>) -> Result<Self, WinVideoError> {
         let (vs_bytes, ps_bytes) = compile_shaders()?;
         let mut vertex_shader: Option<ID3D11VertexShader> = None;
         // SAFETY: 字节码来自 D3DCompile 的 Blob，生命周期覆盖本调用；输出指针有效。
@@ -203,6 +254,32 @@ impl HdrToSdr {
         let sampler =
             sampler.ok_or_else(|| WinVideoError::Config("采样器返回空接口".to_owned()))?;
 
+        // 初始缩放比：能查到 SDR 白点就用真实值（这是画面「泛白」的根因，
+        // 见模块文档）；查不到则保持 1.0 并在首次刷新时重试。
+        //
+        // 排障开关 `RUST_TUNNEL_HDR_SDR_SCALE`（例如 `1.0` 回到「只做传输函数」
+        // 的旧行为）用来现场 A/B 验证这条缩放是否生效，不设置时完全走查询值。
+        let override_scale = std::env::var("RUST_TUNNEL_HDR_SDR_SCALE")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f32>().ok());
+        let scale = if let Some(override_scale) = override_scale {
+            tracing::warn!(
+                scale = override_scale,
+                "RUST_TUNNEL_HDR_SDR_SCALE 覆盖 SDR 白点缩放（排障用）"
+            );
+            normalize_scale(override_scale)
+        } else {
+            device_name
+                .and_then(sdr_white_level)
+                .map_or(FALLBACK_SDR_WHITE_SCALE, |(raw, scale)| {
+                    tracing::info!(sdr_white_level = raw, scale, "HDR 桌面 SDR 白点");
+                    scale
+                })
+        };
+        // 禁用复查：覆盖值不会被 5 秒后的查询悄悄改回去。
+        let scale_locked = override_scale.is_some();
+        let params = create_params_buffer(&device.device, scale)?;
+
         tracing::debug!("HDR→SDR 着色器转换器已就绪");
         Ok(Self {
             device: device.device.clone(),
@@ -210,6 +287,12 @@ impl HdrToSdr {
             vertex_shader,
             pixel_shader,
             sampler,
+            params,
+            scale,
+            scale_dirty: true,
+            device_name: device_name.map(str::to_owned),
+            scale_locked,
+            next_refresh: Instant::now() + SDR_WHITE_REFRESH,
             src_views: Vec::new(),
             rt_views: Vec::new(),
             copy_source: false,
@@ -262,6 +345,7 @@ impl HdrToSdr {
                 "HDR 色调映射的源尺寸不能为 0".to_owned(),
             ));
         }
+        self.refresh_sdr_white();
 
         // 桌面纹理没有 SHADER_RESOURCE 绑定位时（个别驱动），先拷进自建 FP16 纹理。
         let srv = if self.copy_source {
@@ -287,7 +371,7 @@ impl HdrToSdr {
 
     /// 提交一次全屏 Draw，然后解绑 SRV/RTV（避免与后续 `CopyResource` 目标冲突）。
     fn draw(
-        &self,
+        &mut self,
         width: u32,
         height: u32,
         srv: &ID3D11ShaderResourceView,
@@ -301,6 +385,23 @@ impl HdrToSdr {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
+        // 缩放比变化（首次/用户拖 SDR 内容亮度滑块）时上传一次参数。
+        if self.scale_dirty {
+            let scale = self.scale;
+            // SAFETY: 常量缓冲是 16 字节，`scale` 指向 4 字节有效数据；立即上下文
+            // 同步拷贝，调用返回后 `scale` 可失效。
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.params,
+                    0,
+                    None,
+                    (&raw const scale).cast::<c_void>(),
+                    0,
+                    0,
+                );
+            }
+            self.scale_dirty = false;
+        }
         // SAFETY: 全部对象都由本转换器在**同一设备**上创建；立即上下文串行执行，
         // Draw 完成后立刻解绑，不把视图留给别的管线阶段。
         unsafe {
@@ -315,11 +416,51 @@ impl HdrToSdr {
                 .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             // 全屏三角形：3 个顶点覆盖整个视口，不读顶点缓冲。
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.PSSetConstantBuffers(0, Some(&[None]));
             self.context.OMSetRenderTargets(None, None);
         }
+    }
+
+    /// 按 [`SDR_WHITE_REFRESH`] 复查目标显示器的 SDR 白点。
+    ///
+    /// 查不到时保留上一次的值（首次即 `FALLBACK_SDR_WHITE_SCALE`），不猜常量。
+    fn refresh_sdr_white(&mut self) {
+        if self.scale_locked {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.next_refresh {
+            return;
+        }
+        self.next_refresh = now + SDR_WHITE_REFRESH;
+        let Some(name) = self.device_name.as_deref() else {
+            return;
+        };
+        let Some((raw, scale)) = sdr_white_level(name) else {
+            tracing::debug!(monitor = name, "查询 SDR 白点失败，沿用当前缩放比");
+            return;
+        };
+        if (scale - self.scale).abs() > f32::EPSILON {
+            tracing::info!(
+                monitor = name,
+                sdr_white_level = raw,
+                scale,
+                old_scale = self.scale,
+                "HDR 桌面 SDR 白点变化"
+            );
+            self.set_scale(scale);
+        }
+    }
+
+    /// 设置缩放比（下一次 Draw 上传）。
+    fn set_scale(&mut self, scale: f32) {
+        self.scale = normalize_scale(scale);
+        self.scale_dirty = true;
     }
 
     /// 把桌面纹理拷进自建 FP16 纹理（`copy_source` 路径）。
@@ -414,6 +555,145 @@ impl HdrToSdr {
         self.rt_views.push((raw, target.clone(), view.clone()));
         Ok(view)
     }
+}
+
+/// 创建着色器参数常量缓冲（16 字节，初值为缩放比）。
+fn create_params_buffer(device: &ID3D11Device, scale: f32) -> Result<ID3D11Buffer, WinVideoError> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: 16,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0.cast_unsigned(),
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: (&raw const scale).cast(),
+        SysMemPitch: 0,
+        SysMemSlicePitch: 0,
+    };
+    let mut buffer: Option<ID3D11Buffer> = None;
+    // SAFETY: `desc`/`init` 指向本栈帧，`scale` 在调用期间存活；输出指针有效。
+    unsafe { device.CreateBuffer(&raw const desc, Some(&raw const init), Some(&raw mut buffer)) }
+        .map_err(|err| WinVideoError::Config(format!("创建 HDR 参数缓冲失败: {err}")))?;
+    buffer.ok_or_else(|| WinVideoError::Config("HDR 参数缓冲返回空接口".to_owned()))
+}
+
+/// 把缩放比收敛到物理上可能、且不会把画面反向压暗的区间。
+///
+/// `SDRWhiteLevel < 1000`（SDR 白不到 80 nits，极罕见）时算出的比值 >1 会整体提亮
+/// 画面，反而与用户预期相反；上限固定 1.0。下限 0.05 对应 1600 nits 的 SDR 白
+/// （不存在），只用来挡住 API 返回的畸形值。
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.05, 1.0)
+    } else {
+        FALLBACK_SDR_WHITE_SCALE
+    }
+}
+
+/// 查询显示器当前的 SDR 白点，返回 `(原始 SDRWhiteLevel, 缩放比)`。
+///
+/// `device_name` 是 GDI 设备名（`\\.\DISPLAY1`），来自 `GetMonitorInfoW`；
+/// 与 `DISPLAYCONFIG_SOURCE_DEVICE_NAME.viewGdiDeviceName` 逐字符匹配（忽略大小写）。
+/// 名字没匹配上（虚拟显示器/别名）时退回**第一个能查到白点的活动路径**：Windows 的
+/// 「SDR 内容亮度」通常是全局一致的，用它总比不做缩放更接近正确。
+///
+/// 原始值的单位是 **1/1000 个 80 nits 分量**（1000 = 80 nits = scRGB 1.0），所以
+/// SDR 白在 scRGB 中的线性值 = `raw / 1000`，缩放比 = `1000 / raw`
+/// （常见 2000–4000 → 0.5–0.25）。
+///
+/// 不参与生产路径以外的任何计算；采集探针用它报告现场读数。
+#[must_use]
+pub fn sdr_white_level(device_name: &str) -> Option<(u32, f32)> {
+    let mut path_count = 0_u32;
+    let mut mode_count = 0_u32;
+    // SAFETY: 两个输出指针都指向本栈帧。
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut path_count, &raw mut mode_count)
+    }
+    .0
+        != 0
+    {
+        return None;
+    }
+    let mut paths =
+        vec![DISPLAYCONFIG_PATH_INFO::default(); usize::try_from(path_count).ok()?];
+    let mut modes =
+        vec![DISPLAYCONFIG_MODE_INFO::default(); usize::try_from(mode_count).ok()?];
+    // SAFETY: 缓冲按刚才查询的尺寸分配；`path_count`/`mode_count` 可被回填更小的值。
+    let result = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &raw mut path_count,
+            paths.as_mut_ptr(),
+            &raw mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if result.0 != 0 {
+        return None;
+    }
+    paths.truncate(usize::try_from(path_count).ok()?);
+
+    let mut fallback = None;
+    for path in &paths {
+        let Some(matched_name) = source_device_name(path) else {
+            continue;
+        };
+        let Some(level) = target_sdr_white_level(path) else {
+            continue;
+        };
+        if matched_name.eq_ignore_ascii_case(device_name) {
+            return Some(level);
+        }
+        if fallback.is_none() {
+            fallback = Some(level);
+        }
+    }
+    fallback
+}
+
+/// 取一条显示路径的 GDI 源设备名。
+fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    source.header.size = u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>())
+        .ok()?;
+    source.header.adapterId = path.sourceInfo.adapterId;
+    source.header.id = path.sourceInfo.id;
+    // SAFETY: header 已按 `DISPLAYCONFIG_SOURCE_DEVICE_NAME` 初始化；调用只写本栈帧。
+    if unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) } != 0 {
+        return None;
+    }
+    let len = source
+        .viewGdiDeviceName
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(source.viewGdiDeviceName.len());
+    Some(String::from_utf16_lossy(
+        &source.viewGdiDeviceName[..len],
+    ))
+}
+
+/// 取一条显示路径目标的 SDR 白点（原始值 + 缩放比）。
+fn target_sdr_white_level(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(u32, f32)> {
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    white.header.size =
+        u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()).ok()?;
+    white.header.adapterId = path.targetInfo.adapterId;
+    white.header.id = path.targetInfo.id;
+    // SAFETY: header 已按 `DISPLAYCONFIG_SDR_WHITE_LEVEL` 初始化；调用只写本栈帧。
+    if unsafe { DisplayConfigGetDeviceInfo(&raw mut white.header) } != 0 {
+        return None;
+    }
+    let raw = white.SDRWhiteLevel;
+    if raw == 0 {
+        return None;
+    }
+    Some((raw, normalize_scale(1000.0 / u32_to_f32(raw))))
 }
 
 /// 运行期用 `d3dcompiler_47.dll` 编译 HLSL，返回 (顶点着色器字节码, 像素着色器字节码)。
@@ -529,7 +809,8 @@ pub fn hdr_self_test() -> Result<HdrSelfTest, WinVideoError> {
     const RUNS: usize = 5;
 
     let device = crate::d3d11::create(None)?;
-    let mut converter = HdrToSdr::new(&device)?;
+    // 自检只验证传输函数本身（synthetic 1.0 = 白），不做 SDR 白点缩放。
+    let mut converter = HdrToSdr::new(&device, None)?;
     let white_source = create_self_test_source(&device.device, 0x3C00)?;
     let black_source = create_self_test_source(&device.device, 0x0000)?;
     let target =
@@ -773,7 +1054,7 @@ mod tests {
             eprintln!("跳过 HDR 色调映射测试：创建 FP16 测试纹理失败");
             return;
         };
-        let Ok(mut converter) = HdrToSdr::new(&device) else {
+        let Ok(mut converter) = HdrToSdr::new(&device, None) else {
             eprintln!("跳过 HDR 色调映射测试：d3dcompiler 不可用");
             return;
         };
@@ -813,5 +1094,70 @@ mod tests {
             "scRGB 1.0 必须接近 sRGB 白（实际 {white_g}）"
         );
         assert!(black_g <= 16, "scRGB 0.0 必须接近黑（实际 {black_g}）");
+    }
+
+    /// SDR 白点缩放必须真的进入着色器：线性 0.5 在 scale=1.0 时约 sRGB 188，
+    /// 在 scale=0.5 时降到约 166；scale=2.0 会被 `normalize_scale` 收敛回 1.0
+    /// （不允许反向提亮）。这条锁住「参数缓冲没绑上 / 忘了用缩放」这类回归——
+    /// 画面泛白的现场就是浅灰背景直接变成纯白。
+    #[test]
+    fn sdr_white_scale_is_applied_to_the_shader() {
+        let Some(device) = hardware_device() else {
+            return;
+        };
+        // 0.5 的 f16 位模式是 0x3800。
+        let mid_pixels = fp16_pixels(0x3800);
+        let Some(source) = create_fp16_texture(&device.device, &mid_pixels) else {
+            eprintln!("跳过 HDR 缩放测试：创建 FP16 测试纹理失败");
+            return;
+        };
+        let Ok(mut converter) = HdrToSdr::new(&device, None) else {
+            eprintln!("跳过 HDR 缩放测试：d3dcompiler 不可用");
+            return;
+        };
+        let Ok(target) = super::super::create_pool_texture(
+            &device.device,
+            WIDTH,
+            HEIGHT,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ) else {
+            eprintln!("跳过 HDR 缩放测试：创建 BGRA8 目标纹理失败");
+            return;
+        };
+        let mut reader = crate::capture::BgraReader::default();
+        let center =
+            usize::try_from((HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1).expect("偏移应能放进 usize");
+        converter.convert(&source, &target).expect("线性 0.5 转换");
+        let unscaled = reader
+            .read(&device.device, &device.context, &target)
+            .expect("读回未缩放帧")
+            .2[center];
+        // IEEE 61966-2-1：0.5 → 0.7354 → 187/188。
+        assert!(
+            (180..=193).contains(&unscaled),
+            "线性 0.5 在 scale=1.0 时应约 188（实际 {unscaled}）"
+        );
+        converter.set_scale(0.5);
+        converter.convert(&source, &target).expect("线性 0.5 缩放转换");
+        let scaled = reader
+            .read(&device.device, &device.context, &target)
+            .expect("读回缩放帧")
+            .2[center];
+        // 0.5 * 0.5 = 0.25 → sRGB ≈ 0.537 → 137。
+        assert!(
+            (130..=145).contains(&scaled),
+            "scale=0.5 时线性 0.5 应约 137（实际 {scaled}）——参数缓冲可能没绑定"
+        );
+    }
+
+    /// 缩放比只允许落在 (0, 1]，畸形值退回 1.0（只做传输函数）。
+    #[test]
+    fn scale_is_normalized_into_a_sane_range() {
+        assert!((normalize_scale(0.4) - 0.4).abs() < f32::EPSILON);
+        assert!((normalize_scale(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_scale(2.5) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_scale(0.0) - 0.05).abs() < f32::EPSILON);
+        assert!((normalize_scale(f32::NAN) - FALLBACK_SDR_WHITE_SCALE).abs() < f32::EPSILON);
+        assert!((normalize_scale(f32::INFINITY) - FALLBACK_SDR_WHITE_SCALE).abs() < f32::EPSILON);
     }
 }

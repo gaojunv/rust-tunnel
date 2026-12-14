@@ -57,7 +57,7 @@ mod patches;
 mod wgc;
 
 pub use change::{ChangeReport, DirtyGrid};
-pub use hdr::{hdr_self_test, HdrSelfTest};
+pub use hdr::{hdr_self_test, sdr_white_level, HdrSelfTest};
 pub use patches::{extract_patches, extract_rects, PatchParams, PatchRect, Rect};
 
 use crate::d3d11;

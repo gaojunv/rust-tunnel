@@ -403,6 +403,17 @@ fn print_monitors(report: &mut Report, monitors: &[MonitorInfo]) {
             monitor.is_primary,
             monitor.device_name
         );
+        // SDR 白点是 HDR 远端画面亮度的基准：scRGB 1.0 = 80 nits，而 Windows
+        // 把 SDR 内容抬到 SDRWhiteLevel/1000（常见 2–4 倍）。转换器按它缩放，
+        // 这里是现场读数；HDR 关闭时可能查不到或为 1.0。
+        match capture::sdr_white_level(&monitor.device_name) {
+            Some((raw, scale)) => report!(
+                report,
+                "      SDR 白点: 原始 {raw}（{:.0} nits）→ 缩放 ×{scale:.3}（1.0 才做缩放）",
+                f64::from(raw) * 0.08,
+            ),
+            None => report!(report, "      SDR 白点: 查询失败（HDR 转换将只做 sRGB 传输函数）"),
+        }
     }
 }
 
@@ -461,7 +472,23 @@ fn collect_frames(
     let mut previous_hash: Option<u64> = None;
     for index in 0..FRAME_COUNT {
         let started = Instant::now();
-        match source.capture() {
+        // 第一帧可能刚好落在「上一次 GPU 纹理探测刚取走一帧」之后，10 ms 轮询
+        // 窗口里未必有合成器新帧；重试几次再判失败（否则探针会被误报成不可用）。
+        let mut attempt = 0;
+        let captured = loop {
+            match source.capture() {
+                Ok(frame) => break Ok(frame),
+                Err(err) if attempt < 20 && first_frame.is_none() => {
+                    attempt += 1;
+                    if attempt == 20 {
+                        break Err(err);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        match captured {
             Ok(frame) => {
                 let elapsed = started.elapsed();
                 durations.push(elapsed);
