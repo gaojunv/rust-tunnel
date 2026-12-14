@@ -11,6 +11,7 @@
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::openai_handler::LlmHandlerState;
 use super::router::{resolve_with_failover, CandidateChain};
@@ -54,6 +55,64 @@ pub struct PreparedRequest {
 /// `x-opencode-session` 值的最大长度（防异常客户端注入超长值）。
 const OPENCODE_SESSION_MAX_LEN: usize = 128;
 
+/// 取消息的文本内容：`content` 为字符串，或 Responses/Anthropic 风格的
+/// 内容块数组（拼接各块 `text`）。空白内容视为无。
+fn content_text(msg: &serde_json::Value) -> Option<String> {
+    match msg.get("content")? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(parts) => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 会话首个 user 消息的文本（Chat Completions 的 `messages` 优先，
+/// 其次 Responses 的 `input`）。
+fn first_user_text(body: &Value) -> Option<String> {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        if let Some(t) = msgs
+            .iter()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(content_text)
+        {
+            return Some(t);
+        }
+    }
+    match body.get("input")? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(items) => items
+            .iter()
+            .find(|m| {
+                m.get("role")
+                    .and_then(Value::as_str)
+                    .map_or(true, |r| r == "user")
+            })
+            .and_then(content_text),
+        _ => None,
+    }
+}
+
+/// 用首条 user 消息派生稳定的 opencode 会话 id（`rt-` + 24 位十六进制）。
+///
+/// 少数客户端（如 workbuddy）既不发 `x-opencode-session`，body 也没有
+/// `metadata.user_id`/`user`/`prompt_cache_key`。opencode Go 缺失该头直接
+/// 400，故用首条 user 消息的 SHA-256 派生会话粒度标识：同一会话后续回合
+/// 首条消息不变 → ID 不变，满足 opencode 的会话粘性/缓存路由。
+fn synthetic_session_from_body(body: &Value) -> Option<String> {
+    let text = first_user_text(body)?;
+    let digest = Sha256::digest(text.as_bytes());
+    Some(format!("rt-{}", hex::encode(&digest[..12])))
+}
+
 /// 从入站请求提取 opencode 会话标识，按以下优先级依次尝试：
 ///
 /// 1. **`x-opencode-session` 请求头** — 客户端可经 Claude Code 的
@@ -65,6 +124,9 @@ const OPENCODE_SESSION_MAX_LEN: usize = 128;
 ///    头且 body 无 `metadata.user_id`，此字段是唯一的会话粒度标识，避免上游
 ///    opencode Go 因缺失 `x-opencode-session` 而返回 400 MissingSessionID。
 /// 4. **`body.user`** — OpenAI/Responses 客户端（用户粒度，优先级低于会话粒度）。
+/// 5. **首条 user 消息派生** — 以上均缺失时，用会话首条 user 消息的 SHA-256
+///    派生稳定 id（`rt-` + 24 位十六进制）：同一会话后续回合首条消息不变 →
+///    id 不变，不同会话可区分；无 `messages`/`input` 的请求仍返回 `None`。
 ///
 /// 所有来源均经 `normalize`（trim + 空值丢弃 + 128 字符截断）。
 pub fn extract_opencode_session(headers: &HeaderMap, body: &serde_json::Value) -> Option<String> {
@@ -91,11 +153,8 @@ pub fn extract_opencode_session(headers: &HeaderMap, body: &serde_json::Value) -
                 .and_then(Value::as_str)
                 .and_then(normalize)
         })
-        .or_else(|| {
-            body.get("user")
-                .and_then(Value::as_str)
-                .and_then(normalize)
-        })
+        .or_else(|| body.get("user").and_then(Value::as_str).and_then(normalize))
+        .or_else(|| synthetic_session_from_body(body))
 }
 
 /// 认证网关 API key；失败时记录用量日志并返回 401 响应。
@@ -571,7 +630,10 @@ mod tests {
 
     #[test]
     fn opencode_session_missing_returns_none() {
-        assert_eq!(extract_opencode_session(&HeaderMap::new(), &json!({})), None);
+        assert_eq!(
+            extract_opencode_session(&HeaderMap::new(), &json!({})),
+            None
+        );
         assert_eq!(
             extract_opencode_session(&HeaderMap::new(), &json!({"model": "m"})),
             None
@@ -600,6 +662,61 @@ mod tests {
         let headers = header_with(&[("x-opencode-session", &long)]);
         let got = extract_opencode_session(&headers, &body).unwrap();
         assert_eq!(got.len(), 128);
+    }
+
+    #[test]
+    fn opencode_session_derived_from_first_user_message_when_no_hints() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": "be nice"},
+                {"role": "user", "content": "Reply with OK."}
+            ]
+        });
+        let got = extract_opencode_session(&HeaderMap::new(), &body).unwrap();
+        assert!(got.starts_with("rt-"), "{got}");
+        assert_eq!(got.len(), 3 + 24);
+    }
+
+    #[test]
+    fn opencode_session_derivation_is_stable_across_turns() {
+        let first = json!({"messages": [{"role": "user", "content": "hello"}]});
+        let second = json!({"messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "again"}
+        ]});
+        let a = extract_opencode_session(&HeaderMap::new(), &first);
+        assert!(a.is_some());
+        assert_eq!(a, extract_opencode_session(&HeaderMap::new(), &second));
+    }
+
+    #[test]
+    fn opencode_session_derivation_differs_for_different_conversations() {
+        let a = extract_opencode_session(
+            &HeaderMap::new(),
+            &json!({"messages": [{"role": "user", "content": "conv-a"}]}),
+        );
+        let b = extract_opencode_session(
+            &HeaderMap::new(),
+            &json!({"messages": [{"role": "user", "content": "conv-b"}]}),
+        );
+        assert!(a.is_some() && b.is_some());
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn opencode_session_derivation_handles_content_parts_and_responses_input() {
+        let parts = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "part-one"}, {"type": "text", "text": "-two"}
+        ]}]});
+        let same = json!({"messages": [{"role": "user", "content": "part-one-two"}]});
+        let input = json!({"input": "plain string input"});
+        assert_eq!(
+            extract_opencode_session(&HeaderMap::new(), &parts),
+            extract_opencode_session(&HeaderMap::new(), &same)
+        );
+        assert!(extract_opencode_session(&HeaderMap::new(), &input).is_some());
     }
 
     fn make_request(
