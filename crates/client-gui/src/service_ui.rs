@@ -842,8 +842,17 @@ mod tests {
             ..Default::default()
         };
 
-        let seed =
-            HostSeed::from_config(&config, ApprovalPolicy::Auto, true, true, true, true, true, true, false);
+        let seed = HostSeed::from_config(
+            &config,
+            ApprovalPolicy::Auto,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        );
         assert_eq!(seed.approval(), ApprovalPolicy::Auto);
         let text = seed.to_toml().unwrap();
         let parsed: toml::Value = toml::from_str(&text).unwrap();

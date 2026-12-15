@@ -70,7 +70,11 @@ pub fn clock_offset_us(t1: u64, t2: u64, t3: u64, t4: u64) -> i64 {
     // 两者只在和为负奇数时差 1 µs，但公式是规格的一部分，保持可逐字核对。
     let sum = forward + backward;
     let half = sum / 2;
-    i64::try_from(half).unwrap_or(if half.is_negative() { i64::MIN } else { i64::MAX })
+    i64::try_from(half).unwrap_or(if half.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
 }
 
 /// 把「本端时刻 + 时钟偏差」换成对端时间轴后，算一个时间戳距今多少毫秒。

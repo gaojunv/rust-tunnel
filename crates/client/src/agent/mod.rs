@@ -1731,15 +1731,18 @@ mod tests {
             LIST_DIR_MAX_ENTRIES + 1
         )));
         assert_eq!(content.lines().count(), LIST_DIR_MAX_ENTRIES + 1);
-        let listed: Vec<&str> = content
-            .lines()
-            .take(LIST_DIR_MAX_ENTRIES)
-            .collect();
+        let listed: Vec<&str> = content.lines().take(LIST_DIR_MAX_ENTRIES).collect();
         let mut sorted = listed.clone();
         sorted.sort_unstable();
-        assert_eq!(listed, sorted, "listed entries should be deterministically sorted");
+        assert_eq!(
+            listed, sorted,
+            "listed entries should be deterministically sorted"
+        );
         assert!(listed.contains(&"f00000"));
-        assert!(!content.contains("f05000"), "lexicographically last entry should be truncated");
+        assert!(
+            !content.contains("f05000"),
+            "lexicographically last entry should be truncated"
+        );
     }
 
     #[tokio::test]

@@ -31,11 +31,11 @@ pub mod error;
 /// 统一知识容器路由（双索引容器 + 文档 + 页面 + 检索 + SSE，仅 rag feature）。
 #[cfg(feature = "rag")]
 pub mod knowledge;
+/// LLM 网关与模型组路由。
+pub mod llm;
 /// JWT 保护的 LLM 中继路由（wiki 桌面端复用管理面登录态，仅 rag feature）。
 #[cfg(feature = "rag")]
 pub mod llm_relay;
-/// LLM 网关与模型组路由。
-pub mod llm;
 /// 登录与健康检查路由。
 pub mod login;
 /// 日志查询与 SSE 路由。

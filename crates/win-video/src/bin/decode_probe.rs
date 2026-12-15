@@ -338,10 +338,7 @@ fn run_comparison(
     height: u32,
 ) -> Result<(), WinVideoError> {
     let bitrate_kbps = if width >= 1920 { 8000 } else { 4000 };
-    println!(
-        "\n== 对照（{}）：{width}x{height} ==",
-        codec.label()
-    );
+    println!("\n== 对照（{}）：{width}x{height} ==", codec.label());
 
     let config = EncoderConfig::new(width, height, FPS, bitrate_kbps)?.with_codec(codec);
     let mut encoder = NvencEncoder::new(api, Arc::clone(encode_d3d), config)?;

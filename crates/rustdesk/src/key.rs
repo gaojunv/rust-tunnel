@@ -331,6 +331,9 @@ mod tests {
     #[test]
     fn bad_length_is_reported() {
         let b64 = base64_std(&[0u8; 16]);
-        assert!(matches!(ServerKey::parse(&b64), Err(KeyError::BadLength(16))));
+        assert!(matches!(
+            ServerKey::parse(&b64),
+            Err(KeyError::BadLength(16))
+        ));
     }
 }

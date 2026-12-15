@@ -1223,7 +1223,10 @@ mod tests {
         let _accepted = rx_ctrl.recv().await.unwrap();
 
         // 一次普通 TTL 回收之后条目仍在。
-        assert_eq!(state.remote_sessions.reap_expired(REMOTE_SESSION_TTL).await, 0);
+        assert_eq!(
+            state.remote_sessions.reap_expired(REMOTE_SESSION_TTL).await,
+            0
+        );
         assert!(state.remote_sessions.get(&sid).await.is_some());
 
         // End 仍能转发给控制器。

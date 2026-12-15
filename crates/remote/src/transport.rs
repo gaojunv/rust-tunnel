@@ -186,7 +186,11 @@ pub trait TransportEstablisher: Send + Sync + 'static {
     ///
     /// # Errors
     /// 信令失败、连接超时、参数缺失时返回 [`crate::error::RemoteError`]。
-    async fn establish(&self, request: EstablishRequest, role: Role) -> RemoteResult<EstablishedStream>;
+    async fn establish(
+        &self,
+        request: EstablishRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream>;
 
     /// 本端是否支持**会话内路径迁移**（v12）。
     ///
@@ -209,8 +213,14 @@ pub trait TransportEstablisher: Send + Sync + 'static {
     /// # Errors
     ///
     /// 信令失败、打洞握手超时、本端不支持时返回 [`crate::error::RemoteError`]。
-    async fn migrate(&self, request: MigrateRequest, role: Role) -> RemoteResult<EstablishedStream> {
+    async fn migrate(
+        &self,
+        request: MigrateRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         let _ = (request, role);
-        Err(RemoteError::Unavailable("本端建立器不支持会话内路径迁移".to_owned()))
+        Err(RemoteError::Unavailable(
+            "本端建立器不支持会话内路径迁移".to_owned(),
+        ))
     }
 }

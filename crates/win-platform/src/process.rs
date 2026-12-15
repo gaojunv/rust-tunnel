@@ -608,15 +608,11 @@ pub fn exit_code(process: &crate::handle::OwnedHandle) -> crate::WinResult<u32> 
 /// 进程已退出、或句柄缺 `PROCESS_TERMINATE` 时返回 [`crate::WinError`]。
 /// **进程已退出不算异常**：调用方通常忽略这个错误（它要的结果已经达成了）。
 #[cfg(windows)]
-pub fn terminate_process(
-    process: &crate::handle::OwnedHandle,
-    code: u32,
-) -> crate::WinResult<()> {
+pub fn terminate_process(process: &crate::handle::OwnedHandle, code: u32) -> crate::WinResult<()> {
     // SAFETY: process 是有效的进程句柄（`CreateProcessAsUserW` 给的句柄默认带
     // PROCESS_TERMINATE）；TerminateProcess 只读这个句柄与退出码。
-    let ok = unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), code)
-    };
+    let ok =
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), code) };
     crate::error::check_bool("TerminateProcess", ok)
 }
 
@@ -629,7 +625,10 @@ mod tests {
         // 稳定名要进日志：写错一个，排障时分不清走的是 B 路还是 A 路。
         assert!(TokenSource::Winlogon.as_str().contains("winlogon"));
         assert!(TokenSource::OwnToken.as_str().contains("TokenSessionId"));
-        assert_ne!(TokenSource::Winlogon.as_str(), TokenSource::OwnToken.as_str());
+        assert_ne!(
+            TokenSource::Winlogon.as_str(),
+            TokenSource::OwnToken.as_str()
+        );
     }
 
     #[test]
@@ -646,7 +645,10 @@ mod tests {
         // 这处回归的核心：`enable_privilege` 的 `Ok(false)` 是「持有但没被赋予」
         // （`AdjustTokenPrivileges` 返回 TRUE、last-error 是 1300），必须归到
         // NotAssigned，绝不能被当成 Enabled——否则真机上紧随其后的 1314 会被掩盖。
-        assert_eq!(classify_privilege_enable(Ok(true)), PrivilegeEnable::Enabled);
+        assert_eq!(
+            classify_privilege_enable(Ok(true)),
+            PrivilegeEnable::Enabled
+        );
         assert_eq!(
             classify_privilege_enable(Ok(false)),
             PrivilegeEnable::NotAssigned

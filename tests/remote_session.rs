@@ -27,9 +27,9 @@ use rust_tunnel_common::protocol::{ControlMessage, RemoteMode, RemoteParams};
 use rust_tunnel_common::remote_bridge::RemoteBridge;
 use rust_tunnel_remote::signaling::{LazyTransport, RustDeskTransport, SignalingConfig};
 use rust_tunnel_remote::{
-    ApprovalPolicy, DecodedFrame, DisplayInfo, EncodeOptions, EstablishedStream, EstablishRequest, FrameSink,
-    InputEvent, InputSink, KeyEvent, MouseButton, RawFrame, RemoteManager, RemoteManagerConfig, RemoteResult, Role,
-    ScreenSource, TransportEstablisher, TransportPath,
+    ApprovalPolicy, DecodedFrame, DisplayInfo, EncodeOptions, EstablishRequest, EstablishedStream,
+    FrameSink, InputEvent, InputSink, KeyEvent, MouseButton, RawFrame, RemoteManager,
+    RemoteManagerConfig, RemoteResult, Role, ScreenSource, TransportEstablisher, TransportPath,
 };
 use std::collections::HashSet;
 use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
@@ -73,7 +73,9 @@ fn seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
-    nanos ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF0
+    nanos
+        ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x1234_5678_9ABC_DEF0
 }
 
 /// 分配「会合端口 P + NAT 端口 P-1 + 中继端口 Q」三元组：同时探测**五个**套接字确认全空闲。
@@ -122,7 +124,11 @@ fn alloc_rustdesk_ports() -> RustdeskPorts {
 ///
 /// `always_use_relay` 控制是否强制走中继：B 部分传 `true`，否则回环两端同 IP 会被
 /// hbbs 判成「同内网」走直连，绕过要验证的中继路径。
-async fn enable(api: &ApiClient, ports: &RustdeskPorts, always_use_relay: bool) -> serde_json::Value {
+async fn enable(
+    api: &ApiClient,
+    ports: &RustdeskPorts,
+    always_use_relay: bool,
+) -> serde_json::Value {
     let body = serde_json::json!({
         "enabled": true,
         "rendezvous_port": ports.rendezvous,
@@ -131,7 +137,10 @@ async fn enable(api: &ApiClient, ports: &RustdeskPorts, always_use_relay: bool) 
         "generate_key": true,
     });
     let (status, resp) = api.post_json(RUSTDESK_PATH, body).await;
-    assert!(status.is_success(), "开启 RustDesk 应成功，实得 {status}: {resp}");
+    assert!(
+        status.is_success(),
+        "开启 RustDesk 应成功，实得 {status}: {resp}"
+    );
     resp
 }
 
@@ -230,9 +239,16 @@ async fn recv_match_bounded<T>(
 /// 控制器现在必须等到 `accepted:true` 才建立数据面（接入确认门控），而这两个 e2e 用例没有
 /// 真实控制通道、控制消息全靠手工注入，所以「服务端转发应答」这一步也得手工补上；否则控制器
 /// 会一直停在 `Negotiating`，画面永远不会到——表现为等画面超时。
-async fn relay_acceptance(ctld_upstream: &mut mpsc::Receiver<ControlMessage>, ctrl: &Arc<RemoteManager>) {
+async fn relay_acceptance(
+    ctld_upstream: &mut mpsc::Receiver<ControlMessage>,
+    ctrl: &Arc<RemoteManager>,
+) {
     let msg = recv_match_bounded(ctld_upstream, "被控端接受应答", |m| {
-        matches!(m, ControlMessage::RemoteSessionResponse { accepted: true, .. }).then_some(m)
+        matches!(
+            m,
+            ControlMessage::RemoteSessionResponse { accepted: true, .. }
+        )
+        .then_some(m)
     })
     .await;
     assert!(ctrl.handle_control_message(msg), "控制器应消费被控端应答");
@@ -241,7 +257,10 @@ async fn relay_acceptance(ctld_upstream: &mut mpsc::Receiver<ControlMessage>, ct
 /// 断言 `rd_id` 是 9 位数字（服务端分配的稳定 RustDesk ID）。
 fn assert_nine_digit_rd_id(rd_id: &str) {
     assert_eq!(rd_id.len(), 9, "rd_id 应为 9 位，实得 {rd_id:?}");
-    assert!(rd_id.chars().all(|c| c.is_ascii_digit()), "rd_id 应全为数字：{rd_id:?}");
+    assert!(
+        rd_id.chars().all(|c| c.is_ascii_digit()),
+        "rd_id 应全为数字：{rd_id:?}"
+    );
 }
 
 /// A 部分：控制面完整流程（真实服务端 + 两个真实客户端）。
@@ -267,24 +286,32 @@ async fn control_plane_full_flow_over_real_clients() {
     let _target = harness.spawn_remote_client(Some("target"), target_bridge.bridge());
 
     // 1) RemoteCapability：注册后首包，两端各收到一次（含会合/中继参数 + 分配的 rd_id）。
-    let (ctrl_params, ctrl_rd_id) = recv_match(&mut ctrl_rx, "控制器 RemoteCapability", |m| match m {
-        ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
-        _ => None,
-    })
-    .await;
-    let (target_params, target_rd_id) = recv_match(&mut target_rx, "被控端 RemoteCapability", |m| match m {
-        ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
-        _ => None,
-    })
-    .await;
+    let (ctrl_params, ctrl_rd_id) =
+        recv_match(&mut ctrl_rx, "控制器 RemoteCapability", |m| match m {
+            ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
+            _ => None,
+        })
+        .await;
+    let (target_params, target_rd_id) =
+        recv_match(&mut target_rx, "被控端 RemoteCapability", |m| match m {
+            ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
+            _ => None,
+        })
+        .await;
     for (who, params) in [("ctrl", &ctrl_params), ("target", &target_params)] {
         let p = params
             .as_ref()
             .unwrap_or_else(|| panic!("{who} 应收到 Some(params)（RustDesk 已启用）"));
-        assert_eq!(p.public_key, public_key, "{who} 的 licence_key 应为服务端公钥");
+        assert_eq!(
+            p.public_key, public_key,
+            "{who} 的 licence_key 应为服务端公钥"
+        );
         assert_eq!(p.rendezvous_port, ports.rendezvous, "{who} 会合端口");
         assert_eq!(p.relay_port, ports.relay, "{who} 中继端口");
-        assert_eq!(p.rendezvous_host, "", "{who} rendezvous_host 应留空由客户端补齐");
+        assert_eq!(
+            p.rendezvous_host, "",
+            "{who} rendezvous_host 应留空由客户端补齐"
+        );
     }
     assert_nine_digit_rd_id(&ctrl_rd_id);
     assert_nine_digit_rd_id(&target_rd_id);
@@ -301,9 +328,16 @@ async fn control_plane_full_flow_over_real_clients() {
         _ => None,
     })
     .await;
-    assert_eq!(peers.len(), 1, "控制器应只看到被控端一个可远程对端：{peers:?}");
+    assert_eq!(
+        peers.len(),
+        1,
+        "控制器应只看到被控端一个可远程对端：{peers:?}"
+    );
     assert_eq!(peers[0].client_name, "target");
-    assert_eq!(peers[0].rd_id, target_rd_id, "列表里的 rd_id 应与被控端通告一致");
+    assert_eq!(
+        peers[0].rd_id, target_rd_id,
+        "列表里的 rd_id 应与被控端通告一致"
+    );
     assert_eq!(peers[0].platform, "linux");
     assert_eq!(peers[0].displays, 2);
 
@@ -312,8 +346,10 @@ async fn control_plane_full_flow_over_real_clients() {
         target_client: "target".to_owned(),
         mode: RemoteMode::Control,
     });
-    let (incoming_sid, incoming_token, from_name, mode) =
-        recv_match(&mut target_rx, "被控端 RemoteSessionIncoming", |m| match m {
+    let (incoming_sid, incoming_token, from_name, mode) = recv_match(
+        &mut target_rx,
+        "被控端 RemoteSessionIncoming",
+        |m| match m {
             ControlMessage::RemoteSessionIncoming {
                 session_id,
                 token,
@@ -321,8 +357,9 @@ async fn control_plane_full_flow_over_real_clients() {
                 mode,
             } => Some((session_id, token, from_name, mode)),
             _ => None,
-        })
-        .await;
+        },
+    )
+    .await;
     let (grant_sid, grant_token, grant_target_rd_id, grant_platform, grant_params) =
         recv_match(&mut ctrl_rx, "控制器 RemoteConnectGrant", |m| match m {
             ControlMessage::RemoteConnectGrant {
@@ -336,7 +373,10 @@ async fn control_plane_full_flow_over_real_clients() {
         })
         .await;
     assert_eq!(grant_sid, incoming_sid, "两端的 session_id 必须一致");
-    assert_eq!(grant_token, incoming_token, "两端的 token 必须一致（数据面握手鉴权用）");
+    assert_eq!(
+        grant_token, incoming_token,
+        "两端的 token 必须一致（数据面握手鉴权用）"
+    );
     assert_eq!(from_name, "ctrl", "被控端看到的发起方应是控制器名");
     assert_eq!(mode, RemoteMode::Control);
     assert_eq!(grant_target_rd_id, target_rd_id);
@@ -364,7 +404,8 @@ async fn control_plane_full_flow_over_real_clients() {
         session_id: incoming_sid.clone(),
         reason: "用户中断".to_owned(),
     });
-    let (end_sid, end_reason) = recv_match(&mut target_rx, "被控端 RemoteSessionEnd", |m| match m {
+    let (end_sid, end_reason) = recv_match(&mut target_rx, "被控端 RemoteSessionEnd", |m| match m
+    {
         ControlMessage::RemoteSessionEnd { session_id, reason } => Some((session_id, reason)),
         _ => None,
     })
@@ -378,7 +419,10 @@ async fn control_plane_full_flow_over_real_clients() {
         reason: "重复结束".to_owned(),
     });
     let extra = tokio::time::timeout(Duration::from_millis(300), target_rx.recv()).await;
-    assert!(extra.is_err(), "已消费的会话重复结束不应再通知对端，实得 {extra:?}");
+    assert!(
+        extra.is_err(),
+        "已消费的会话重复结束不应再通知对端，实得 {extra:?}"
+    );
 }
 
 // ── B 部分：数据面测试替身（平台实现）────────────────────────────────
@@ -655,8 +699,9 @@ impl CuttableEstablisher {
 ///
 /// 根元包的 `tests/` 不能新增 dev-dep（`async-trait` 未列入），所以这里**手写**展开后的
 /// `Pin<Box<dyn Future + Send>>` 形态来直接实现 trait，而不是加 `#[async_trait]` 标注。
-type BoxedEstablish<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = RemoteResult<EstablishedStream>> + Send + 'a>>;
+type BoxedEstablish<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = RemoteResult<EstablishedStream>> + Send + 'a>,
+>;
 
 impl TransportEstablisher for CuttableEstablisher {
     fn establish<'life0, 'async_trait>(
@@ -791,11 +836,8 @@ async fn data_plane_relay_session_between_two_managers() {
     // 阶段 1 只断言「收到帧」；阶段 2 的数据面是 VP9，故必须断言解码结果的几何与 RGBA 长度：
     // 帧能到达 sink 本身就证明它被 libvpx 成功解码（解码失败会在引擎里被丢弃并请求关键帧），
     // 尺寸与 FakeScreen 的显示器一致则证明「编码尺寸 → 解码尺寸」这条链没错位。
-    let (display, width, height, rgba_len) = ctrl_sink
-        .last_frame
-        .lock()
-        .unwrap()
-        .expect("应有已解码帧");
+    let (display, width, height, rgba_len) =
+        ctrl_sink.last_frame.lock().unwrap().expect("应有已解码帧");
     assert_eq!(display, 0, "帧应来自主显示器");
     assert_eq!((width, height), (32, 24), "解码尺寸应与被控端显示器一致");
     assert_eq!(
@@ -811,12 +853,16 @@ async fn data_plane_relay_session_between_two_managers() {
     // `RemoteUiState::transport` 这条透传链路的真实网络版对照（内存版见 `crates/remote` 的
     // `controller_records_transport_path`）。两侧都断言：控制器与被控端各自独立回报路径。
     assert!(
-        wait_within(Duration::from_secs(3), || ctrl.snapshot().transport == Some(TransportPath::Relay)).await,
+        wait_within(Duration::from_secs(3), || ctrl.snapshot().transport
+            == Some(TransportPath::Relay))
+        .await,
         "控制器应如实上报中继路径，实得 {:?}",
         ctrl.snapshot().transport
     );
     assert!(
-        wait_within(Duration::from_secs(3), || ctld.snapshot().transport == Some(TransportPath::Relay)).await,
+        wait_within(Duration::from_secs(3), || ctld.snapshot().transport
+            == Some(TransportPath::Relay))
+        .await,
         "被控端应如实上报中继路径，实得 {:?}",
         ctld.snapshot().transport
     );
@@ -830,14 +876,22 @@ async fn data_plane_relay_session_between_two_managers() {
     // 回环 + hbbr 中继的 RTT 只可能是亚毫秒到毫秒级，800ms 是宽松上限。
     // 两侧各跑一次心跳循环，故两侧都应有读数。
     assert!(
-        wait_within(Duration::from_millis(800), || ctrl.snapshot().latency_ms.is_some()).await,
+        wait_within(Duration::from_millis(800), || ctrl
+            .snapshot()
+            .latency_ms
+            .is_some())
+        .await,
         "控制器应在会话建立后 800ms 内就有延迟读数（首个心跳 tick 立即到期），实得 {:?}",
         ctrl.snapshot().latency_ms
     );
     let latency = ctrl.snapshot().latency_ms.expect("刚断言过有读数");
     assert!(latency < 2000, "中继回环延迟应是合理小值，实得 {latency}ms");
     assert!(
-        wait_within(Duration::from_millis(800), || ctld.snapshot().latency_ms.is_some()).await,
+        wait_within(Duration::from_millis(800), || ctld
+            .snapshot()
+            .latency_ms
+            .is_some())
+        .await,
         "被控端应在会话建立后 800ms 内就有延迟读数，实得 {:?}",
         ctld.snapshot().latency_ms
     );
@@ -895,7 +949,10 @@ async fn data_plane_relay_session_between_two_managers() {
         .session_end
         .expect("被控端应记录到一次会话结束");
     assert_eq!(end_sid, "sess-1", "session_end 应指向本次会话");
-    assert!(end.deliberate, "用户主动中断应记为 deliberate=true，实得 {end:?}");
+    assert!(
+        end.deliberate,
+        "用户主动中断应记为 deliberate=true，实得 {end:?}"
+    );
     assert!(!end.reason.is_empty(), "结束原因不应为空，实得 {end:?}");
 
     // 传输现在靠 `Drop` 取消后台登记/直连任务（见 `signaling.rs` 的 `impl Drop`）；本用例断言
@@ -943,7 +1000,8 @@ fn second_rendezvous_ipv4() -> std::net::Ipv4Addr {
     }
     let sock = StdUdpSocket::bind("0.0.0.0:0").expect("绑定源地址探测套接字");
     // TEST-NET-1：只用于让内核选源地址，不真的发包。
-    sock.connect(("192.0.2.1", 9)).expect("connect 到 TEST-NET-1 选源地址");
+    sock.connect(("192.0.2.1", 9))
+        .expect("connect 到 TEST-NET-1 选源地址");
     match sock.local_addr().expect("取探测套接字本地地址").ip() {
         std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => v4,
         other => panic!(
@@ -1064,12 +1122,16 @@ async fn data_plane_punch_session_between_two_managers() {
     // 控制器最坏耗时 = DIRECT_SIGNAL_TIMEOUT(3s) + PUNCH_BUDGET(3s) = 6s，10s 是裕量。两侧各断言
     // 一次：控制器与被控端**各自独立**上报路径（`EstablishedStream::path` → `RemoteUiState::transport`）。
     assert!(
-        wait_within(Duration::from_secs(10), || ctrl.snapshot().transport == Some(TransportPath::Punch)).await,
+        wait_within(Duration::from_secs(10), || ctrl.snapshot().transport
+            == Some(TransportPath::Punch))
+        .await,
         "控制器应如实上报打洞路径（中继是死的 ⇒ 只可能是打洞），实得 {:?}",
         ctrl.snapshot().transport
     );
     assert!(
-        wait_within(Duration::from_secs(10), || ctld.snapshot().transport == Some(TransportPath::Punch)).await,
+        wait_within(Duration::from_secs(10), || ctld.snapshot().transport
+            == Some(TransportPath::Punch))
+        .await,
         "被控端应如实上报打洞路径，实得 {:?}",
         ctld.snapshot().transport
     );
@@ -1191,7 +1253,11 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
         "死中继下控制器不应上报任何数据面路径，实得 {:?}",
         ctrl.snapshot().transport
     );
-    assert_eq!(ctrl_sink.frames.load(Ordering::Relaxed), 0, "不应有任何画面帧");
+    assert_eq!(
+        ctrl_sink.frames.load(Ordering::Relaxed),
+        0,
+        "不应有任何画面帧"
+    );
 
     drop((ctrl_transport, ctld_transport));
 }
@@ -1243,8 +1309,22 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
     // 控制器侧套一层可掐断的桥接；被控端用真实传输——它的正常收尾 `Bye` 会被已断的桥接吞掉，
     // 于是控制器只看到裸 EOF，正是「断线」而非「对端主动结束」。
     let cuttable = Arc::new(CuttableEstablisher::new(ctrl_transport.clone()));
-    let ctrl = manager(&server_host, "home-nas", false, "111111111", &params, cuttable.clone());
-    let ctld = manager(&server_host, "office-pc", true, "222222222", &params, ctld_transport.clone());
+    let ctrl = manager(
+        &server_host,
+        "home-nas",
+        false,
+        "111111111",
+        &params,
+        cuttable.clone(),
+    );
+    let ctld = manager(
+        &server_host,
+        "office-pc",
+        true,
+        "222222222",
+        &params,
+        ctld_transport.clone(),
+    );
 
     let (ctrl_sink, mut frame_rx) = RecordingSink::with_notify();
     let (ctld_input, _input_rx) = RecordingInput::with_notify();
@@ -1280,7 +1360,9 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
         .expect("等画面超时")
         .expect("画面通道关闭");
     assert!(
-        wait_within(Duration::from_secs(3), || ctrl.snapshot().transport == Some(TransportPath::Relay)).await,
+        wait_within(Duration::from_secs(3), || ctrl.snapshot().transport
+            == Some(TransportPath::Relay))
+        .await,
         "会话应经中继建立，实得 {:?}",
         ctrl.snapshot().transport
     );
@@ -1435,7 +1517,11 @@ fn control_channel_manager(server_host: &str, name: &str, enabled: bool) -> Arc<
         share_dir: None,
         download_dir: std::env::temp_dir(),
         // 被控端用默认的 `Confirm`（本用例要测拒绝路径）；控制器侧策略无关紧要。
-        approval_policy: if enabled { ApprovalPolicy::Confirm } else { ApprovalPolicy::Auto },
+        approval_policy: if enabled {
+            ApprovalPolicy::Confirm
+        } else {
+            ApprovalPolicy::Auto
+        },
         h264_encoder_factory: None,
         h264_decoder_factory: None,
         h265_encoder_factory: None,
@@ -1477,12 +1563,23 @@ async fn control_channel_reject_leaves_controller_without_session() {
     let _target_client = harness.spawn_remote_client(Some("target"), target.bridge());
 
     // 服务端下发 RemoteCapability 后 manager 才有 capability / rd_id。
-    assert!(wait_for(|| ctrl.snapshot().capability).await, "控制器应收到能力通告");
-    assert!(wait_for(|| target.snapshot().capability).await, "被控端应收到能力通告");
+    assert!(
+        wait_for(|| ctrl.snapshot().capability).await,
+        "控制器应收到能力通告"
+    );
+    assert!(
+        wait_for(|| target.snapshot().capability).await,
+        "被控端应收到能力通告"
+    );
 
     // 被控端 enabled=true 会随能力自动上报 → 控制器的可远程列表应出现 target。
     assert!(
-        wait_for(|| ctrl.snapshot().peers.iter().any(|p| p.client_name == "target")).await,
+        wait_for(|| ctrl
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.client_name == "target"))
+        .await,
         "控制器应看到目标对端，实得 {:?}",
         ctrl.snapshot().peers
     );
@@ -1507,6 +1604,10 @@ async fn control_channel_reject_leaves_controller_without_session() {
     let err = ctrl.snapshot().last_error.expect("应有错误信息");
     assert!(err.contains("拒绝"), "错误应来自被控端拒绝，实得 {err:?}");
     // 没有建立数据面会话：控制器从未收到任何画面帧。
-    assert_eq!(ctrl_sink.frames.load(Ordering::Relaxed), 0, "拒绝后不应有任何画面帧");
+    assert_eq!(
+        ctrl_sink.frames.load(Ordering::Relaxed),
+        0,
+        "拒绝后不应有任何画面帧"
+    );
     assert!(target.snapshot().active.is_none(), "被控端不应有活动会话");
 }

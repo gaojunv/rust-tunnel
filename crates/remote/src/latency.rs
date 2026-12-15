@@ -435,7 +435,9 @@ impl LatencyWindow {
                 p50_us: percentile(&sample.values, 50),
                 p90_us: percentile(&sample.values, 90),
                 p99_us: percentile(&sample.values, 99),
-                max_us: sample.max_us.max(u64::from(sample.values.last().copied().unwrap_or(0))),
+                max_us: sample
+                    .max_us
+                    .max(u64::from(sample.values.last().copied().unwrap_or(0))),
             }
         });
         let values = std::array::from_fn(|index| std::mem::take(&mut self.samples[index].values));

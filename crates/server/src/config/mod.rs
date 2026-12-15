@@ -872,7 +872,9 @@ mod tests {
         };
         let result = ServerConfig::from_cli(cli);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid rustdesk_relay_server"));
+        assert!(result
+            .unwrap_err()
+            .contains("Invalid rustdesk_relay_server"));
     }
 
     #[test]

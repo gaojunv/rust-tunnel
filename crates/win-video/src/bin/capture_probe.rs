@@ -62,7 +62,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 #[cfg(windows)]
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 /// 连续采集的帧数。
@@ -245,10 +245,7 @@ fn run(
 }
 
 #[cfg(windows)]
-fn run_and_report(
-    report: &mut Report,
-    backend: ForcedBackend,
-) -> Result<(), WinVideoError> {
+fn run_and_report(report: &mut Report, backend: ForcedBackend) -> Result<(), WinVideoError> {
     // 必须在枚举显示器与打开采集源之前：否则 150% 缩放的 4K 屏会被
     // `GetMonitorInfoW` 报成 2560x1440，而 WGC 实际采到 3840x2160。
     // 实例进程在 `run_app` 入口已经做过同一次声明，探针单独跑时必须自己补。
@@ -412,7 +409,10 @@ fn print_monitors(report: &mut Report, monitors: &[MonitorInfo]) {
                 "      SDR 白点: 原始 {raw}（{:.0} nits）→ 缩放 ×{scale:.3}（1.0 才做缩放）",
                 f64::from(raw) * 0.08,
             ),
-            None => report!(report, "      SDR 白点: 查询失败（HDR 转换将只做 sRGB 传输函数）"),
+            None => report!(
+                report,
+                "      SDR 白点: 查询失败（HDR 转换将只做 sRGB 传输函数）"
+            ),
         }
         // 转换器每 5 s 在采集线程上复查一次，耗时必须足够小（毫秒级）。
         let started = Instant::now();
@@ -451,7 +451,9 @@ fn describe_color_space(space: Option<DXGI_COLOR_SPACE_TYPE>) -> &'static str {
 
 /// 查询 HMONITOR 对应 DXGI 输出的桌面色彩空间（`IDXGIOutput6::GetDesc1`）。
 #[cfg(windows)]
-fn desktop_color_space(hmonitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<DXGI_COLOR_SPACE_TYPE> {
+fn desktop_color_space(
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<DXGI_COLOR_SPACE_TYPE> {
     // SAFETY: 无参数，返回新建的 COM 对象。
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
     for index in 0.. {

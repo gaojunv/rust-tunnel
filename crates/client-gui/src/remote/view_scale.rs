@@ -284,12 +284,13 @@ pub fn display_size(
     clippy::cast_precision_loss,
     reason = "画面像素尺寸有界（远小于 f32 精度上限）"
 )]
-pub fn initial_window_size(remote: (u32, u32), monitor: Option<Vec2>, pixels_per_point: f32) -> Vec2 {
+pub fn initial_window_size(
+    remote: (u32, u32),
+    monitor: Option<Vec2>,
+    pixels_per_point: f32,
+) -> Vec2 {
     let ppp = dpi(pixels_per_point);
-    let want = Vec2::new(
-        remote.0.max(1) as f32 / ppp,
-        remote.1.max(1) as f32 / ppp,
-    );
+    let want = Vec2::new(remote.0.max(1) as f32 / ppp, remote.1.max(1) as f32 / ppp);
     let capped = monitor.map_or(want, |screen| want.min(screen * SCREEN_FRACTION));
     capped.max(MIN_INNER)
 }
@@ -441,9 +442,11 @@ mod tests {
 
     #[test]
     fn every_variant_has_a_distinct_label() {
-        let scales: std::collections::BTreeSet<_> = ViewScale::ALL.iter().map(|s| s.label()).collect();
+        let scales: std::collections::BTreeSet<_> =
+            ViewScale::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(scales.len(), ViewScale::ALL.len());
-        let sizes: std::collections::BTreeSet<_> = WindowSize::ALL.iter().map(|s| s.label()).collect();
+        let sizes: std::collections::BTreeSet<_> =
+            WindowSize::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(sizes.len(), WindowSize::ALL.len());
     }
 

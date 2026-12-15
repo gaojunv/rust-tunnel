@@ -441,10 +441,7 @@ fn downsample_rgba_2x2(rgba: &[u8], width: u32) -> Vec<u8> {
 /// 解码回环拿到的画面与源图 2×2 盒式下采样比较；缩放算法不同（VideoProcessor
 /// 通常用双线性），MAD 会比 1:1 路径略大，但颜色错误仍会明显超出阈值。
 #[cfg(windows)]
-fn run_scaling_pass(
-    device: &Arc<d3d11::D3d11>,
-    codec: CodecKind,
-) -> Result<(), WinVideoError> {
+fn run_scaling_pass(device: &Arc<d3d11::D3d11>, codec: CodecKind) -> Result<(), WinVideoError> {
     println!(
         "\n== {} GPU 纹理缩放：{SCALE_INPUT_WIDTH}x{SCALE_INPUT_HEIGHT} → {WIDTH}x{HEIGHT}，{SCALE_FRAMES} 帧 ==",
         codec.label()

@@ -297,13 +297,8 @@ mod tests {
         let state = AppState::new(dir.path().to_path_buf());
         let raw = b"fake image \x00\x01\x02 bytes";
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-        let dto = save_attachment(
-            &state,
-            "docs/a".to_owned(),
-            "photo.png".to_owned(),
-            b64,
-        )
-        .expect("save");
+        let dto = save_attachment(&state, "docs/a".to_owned(), "photo.png".to_owned(), b64)
+            .expect("save");
         assert!(dto.rel_path.starts_with("assets/docs-a/"));
         let back_b64 = read_attachment(&state, dto.rel_path.clone()).expect("read");
         let back = base64::engine::general_purpose::STANDARD

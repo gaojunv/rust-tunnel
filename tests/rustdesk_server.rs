@@ -71,7 +71,9 @@ fn seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
-    nanos ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF0
+    nanos
+        ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x1234_5678_9ABC_DEF0
 }
 
 /// 分配「会合端口 P + NAT 端口 P-1 + 中继端口 Q」三元组。
@@ -140,7 +142,10 @@ async fn enable(
         body["generate_key"] = serde_json::Value::Bool(true);
     }
     let (status, resp) = api.post_json(RUSTDESK_PATH, body).await;
-    assert!(status.is_success(), "开启 RustDesk 应成功，实得 {status}: {resp}");
+    assert!(
+        status.is_success(),
+        "开启 RustDesk 应成功，实得 {status}: {resp}"
+    );
     resp
 }
 
@@ -156,7 +161,10 @@ async fn disable(api: &ApiClient, ports: &RustdeskPorts) {
             }),
         )
         .await;
-    assert!(status.is_success(), "停用 RustDesk 应成功，实得 {status}: {resp}");
+    assert!(
+        status.is_success(),
+        "停用 RustDesk 应成功，实得 {status}: {resp}"
+    );
 }
 
 /// 原始 `GET /api/rustdesk`：返回状态码与**未解析的响应体文本**。
@@ -196,10 +204,13 @@ async fn post_raw(api: &ApiClient, body: serde_json::Value) -> (StatusCode, Stri
 
 /// 断言 `127.0.0.1:<port>` 可以建立 TCP 连接（监听已就绪）。
 async fn assert_tcp_reachable(port: u16) {
-    tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(("127.0.0.1", port)))
-        .await
-        .unwrap_or_else(|_| panic!("连接 127.0.0.1:{port} 超时"))
-        .unwrap_or_else(|e| panic!("应能连接 127.0.0.1:{port}: {e}"));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("连接 127.0.0.1:{port} 超时"))
+    .unwrap_or_else(|e| panic!("应能连接 127.0.0.1:{port}: {e}"));
 }
 
 /// 探测 `127.0.0.1:<port>` 是否可连（用于「停用后拒连」的轮询断言）。
@@ -313,9 +324,7 @@ fn request_relay_with_leftover(id: &str, uuid: &str, key: &str, leftover: &[u8])
         licence_key: key.to_owned(),
         ..Default::default()
     }));
-    let mut wire = frame::frame(&msg.encode_to_vec())
-        .expect("帧编码")
-        .to_vec();
+    let mut wire = frame::frame(&msg.encode_to_vec()).expect("帧编码").to_vec();
     wire.extend_from_slice(leftover);
     wire
 }
@@ -347,7 +356,10 @@ async fn api_enable_round_trip_reflects_state_and_never_leaks_key() {
     // 密钥串（私钥或公钥）绝不能出现在原始响应体里，且不应有 key 字段。
     assert!(!raw.contains(&secret), "GET 响应体泄漏了私钥: {raw}");
     assert!(!raw.contains(&public), "GET 响应体泄漏了公钥: {raw}");
-    assert!(!raw.contains("\"key\":"), "GET 响应体出现了 key 字段: {raw}");
+    assert!(
+        !raw.contains("\"key\":"),
+        "GET 响应体出现了 key 字段: {raw}"
+    );
 
     // 配置 → 运行时 → 真实套接字：三个端口都应在监听。
     assert_tcp_reachable(ports.rendezvous).await;
@@ -376,7 +388,10 @@ async fn generate_key_returns_public_once_and_persists_a_secret() {
         "生成的密钥应已持久化为可签名的形态"
     );
     assert!(!raw.contains(&returned), "GET 不应回传公钥: {raw}");
-    assert!(!raw.contains("\"key\":"), "GET 响应体出现了 key 字段: {raw}");
+    assert!(
+        !raw.contains("\"key\":"),
+        "GET 响应体出现了 key 字段: {raw}"
+    );
 }
 
 #[tokio::test]
@@ -487,15 +502,13 @@ async fn punch_hole_response_is_signed_end_to_end() {
         Some(rendezvous_message::Union::PunchHole(ph)) => {
             send_message(
                 &mut responder,
-                &RendezvousMessage::with(rendezvous_message::Union::PunchHoleSent(
-                    PunchHoleSent {
-                        socket_addr: ph.socket_addr,
-                        id: PEER.to_owned(),
-                        nat_type: NatType::Asymmetric.into(),
-                        version: "1.2.2".to_owned(),
-                        ..Default::default()
-                    },
-                )),
+                &RendezvousMessage::with(rendezvous_message::Union::PunchHoleSent(PunchHoleSent {
+                    socket_addr: ph.socket_addr,
+                    id: PEER.to_owned(),
+                    nat_type: NatType::Asymmetric.into(),
+                    version: "1.2.2".to_owned(),
+                    ..Default::default()
+                })),
             )
             .await;
         }
@@ -638,7 +651,8 @@ async fn disabling_closes_all_three_ports() {
     // 停用是异步的（abort → 任务退出 → 释放监听），轮询等到三个端口全部拒连。
     let (rendezvous, nat, relay) = (ports.rendezvous, ports.nat(), ports.relay);
     wait_until("停用后三个端口全部拒连", || async move {
-        (!tcp_open(rendezvous).await && !tcp_open(nat).await && !tcp_open(relay).await).then_some(())
+        (!tcp_open(rendezvous).await && !tcp_open(nat).await && !tcp_open(relay).await)
+            .then_some(())
     })
     .await
     .expect("停用后端口应在超时内全部拒连");
@@ -673,8 +687,15 @@ async fn invalid_rustdesk_fields_are_rejected_with_400() {
         serde_json::json!({ "enabled": true, "rendezvous_port": 1, "relay_port": 21001 }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "会合端口 <2 应 400，实得 {body}");
-    assert!(body.contains("rendezvous_port"), "错误文案应点名该字段: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "会合端口 <2 应 400，实得 {body}"
+    );
+    assert!(
+        body.contains("rendezvous_port"),
+        "错误文案应点名该字段: {body}"
+    );
 
     // 会合端口 == 中继端口：两个服务互抢同一端口。
     let (status, body) = post_raw(
@@ -682,8 +703,15 @@ async fn invalid_rustdesk_fields_are_rejected_with_400() {
         serde_json::json!({ "enabled": true, "rendezvous_port": 21000, "relay_port": 21000 }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "两端口相同应 400，实得 {body}");
-    assert!(body.contains("must differ"), "错误文案应说明端口须不同: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "两端口相同应 400，实得 {body}"
+    );
+    assert!(
+        body.contains("must differ"),
+        "错误文案应说明端口须不同: {body}"
+    );
 
     // 中继端口 == 会合端口 - 1：撞上会合服务自建的 NAT 探测端口。
     let (status, body) = post_raw(
@@ -696,7 +724,10 @@ async fn invalid_rustdesk_fields_are_rejected_with_400() {
         StatusCode::BAD_REQUEST,
         "中继端口撞 NAT 探测端口应 400，实得 {body}"
     );
-    assert!(body.contains("NAT-test port"), "错误文案应点名 NAT 探测端口: {body}");
+    assert!(
+        body.contains("NAT-test port"),
+        "错误文案应点名 NAT 探测端口: {body}"
+    );
 
     // mask 非法：不是 IPv4 CIDR。
     let (status, body) = post_raw(
@@ -709,8 +740,15 @@ async fn invalid_rustdesk_fields_are_rejected_with_400() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "非法 mask 应 400，实得 {body}");
-    assert!(body.contains("Invalid rustdesk_mask"), "错误文案应点名 mask: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非法 mask 应 400，实得 {body}"
+    );
+    assert!(
+        body.contains("Invalid rustdesk_mask"),
+        "错误文案应点名 mask: {body}"
+    );
 
     // relay_server 非法：不是 host:port。
     let (status, body) = post_raw(
@@ -723,7 +761,11 @@ async fn invalid_rustdesk_fields_are_rejected_with_400() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "非法 relay_server 应 400，实得 {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非法 relay_server 应 400，实得 {body}"
+    );
     assert!(
         body.contains("Invalid rustdesk_relay_server"),
         "错误文案应点名 relay_server: {body}"
@@ -849,9 +891,7 @@ async fn changing_ports_restarts_listeners_on_the_new_ports() {
     // 旧代释放是有界的（stop_existing 逐个 await 四个任务句柄），轮询等全部拒连。
     let (old_rendezvous, old_nat, old_relay) = (first.rendezvous, first.nat(), first.relay);
     wait_until("改端口后旧 RustDesk 端口全部拒连", || async move {
-        (!tcp_open(old_rendezvous).await
-            && !tcp_open(old_nat).await
-            && !tcp_open(old_relay).await)
+        (!tcp_open(old_rendezvous).await && !tcp_open(old_nat).await && !tcp_open(old_relay).await)
             .then_some(())
     })
     .await

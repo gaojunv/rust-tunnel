@@ -47,10 +47,7 @@ impl WinAudioSource {
 
 impl AudioSource for WinAudioSource {
     fn capability(&self) -> AudioState {
-        let encoder_ok = self
-            .encoder
-            .lock()
-            .is_ok_and(|encoder| encoder.is_some());
+        let encoder_ok = self.encoder.lock().is_ok_and(|encoder| encoder.is_some());
         // **乐观上报**：不在会话开始前探测设备。无人值守实例经常在音频服务就绪之前
         // 启动；一次探测失败就把 `available` 置 false，会让控制端永远不发
         // `SetAudioEnabled`，连重试的机会都没有。真正的设备检查交给 `start()`——它失败
@@ -192,10 +189,7 @@ impl WinAudioSink {
 
 impl AudioSink for WinAudioSink {
     fn on_packet(&self, packet: ReceivedAudio) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.ensure_started(&mut state) {
             return;
         }

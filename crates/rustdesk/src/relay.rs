@@ -263,10 +263,14 @@ impl RelayServer {
             self.pair(first, stream, leftover, addr, &req.uuid).await
         } else {
             debug!(%addr, uuid = %req.uuid, "中继等待对端配对");
-            self.pending
-                .lock()
-                .await
-                .insert(req.uuid.clone(), WaitingPeer { stream, leftover, addr });
+            self.pending.lock().await.insert(
+                req.uuid.clone(),
+                WaitingPeer {
+                    stream,
+                    leftover,
+                    addr,
+                },
+            );
             sleep(self.config.pair_window).await;
             // 到点仍未被认领就丢弃；若已被认领则 remove 为 None，不干扰配对路径。
             if let Some(expired) = self.pending.lock().await.remove(&req.uuid) {
@@ -287,11 +291,7 @@ impl RelayServer {
     ) -> io::Result<()> {
         let mut first_stream = first.stream;
         let mut second_stream = second_stream;
-        let starting = self
-            .stats
-            .active_pairs
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
+        let starting = self.stats.active_pairs.fetch_add(1, Ordering::Relaxed) + 1;
         self.stats.total_pairs.fetch_add(1, Ordering::Relaxed);
         let _guard = ActivePairGuard(&self.stats.active_pairs);
 
@@ -704,11 +704,15 @@ mod tests {
         // 不同 uuid 不应被配到一起：先到者仍在等待。
         let relay = start_relay("k", RelayConfig::default()).await;
         let mut a = connect(relay.addr).await;
-        a.write_all(&request_relay_bytes("uuid-a", "k")).await.unwrap();
+        a.write_all(&request_relay_bytes("uuid-a", "k"))
+            .await
+            .unwrap();
         wait_for_pending(&relay.server, 1).await;
 
         let mut b = connect(relay.addr).await;
-        b.write_all(&request_relay_bytes("uuid-b", "k")).await.unwrap();
+        b.write_all(&request_relay_bytes("uuid-b", "k"))
+            .await
+            .unwrap();
         wait_for_pending(&relay.server, 2).await;
 
         // 两个都在等，谁都没配上。
@@ -892,9 +896,11 @@ mod tests {
         )
         .await;
         let mut stream = connect(relay.addr).await;
-        stream.write_all(b"\xff\xff\xff\xff not a frame").await.unwrap();
+        stream
+            .write_all(b"\xff\xff\xff\xff not a frame")
+            .await
+            .unwrap();
         assert_eq!(read_once(&mut stream).await, 0);
         assert_eq!(relay.server.pending_count().await, 0);
     }
 }
-

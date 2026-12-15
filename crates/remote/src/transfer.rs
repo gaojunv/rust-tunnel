@@ -281,14 +281,20 @@ impl TransferHub {
     ///
     /// # Errors
     /// 上传时本地文件不存在或过大返回错误。
-    pub async fn on_command(&mut self, cmd: TransferCommand) -> RemoteResult<Option<SessionMessage>> {
+    pub async fn on_command(
+        &mut self,
+        cmd: TransferCommand,
+    ) -> RemoteResult<Option<SessionMessage>> {
         match cmd {
             TransferCommand::List { path } => {
                 let id = self.alloc_id();
                 Ok(Some(SessionMessage::FileListRequest { id, path }))
             }
             TransferCommand::Download { path } => {
-                if !self.is_idle() || self.pending_download.is_some() || self.pending_upload.is_some() {
+                if !self.is_idle()
+                    || self.pending_download.is_some()
+                    || self.pending_upload.is_some()
+                {
                     self.busy();
                     return Ok(None);
                 }
@@ -307,7 +313,10 @@ impl TransferHub {
                 Ok(Some(SessionMessage::FileDownloadRequest { id, path }))
             }
             TransferCommand::Upload { local, remote } => {
-                if !self.is_idle() || self.pending_download.is_some() || self.pending_upload.is_some() {
+                if !self.is_idle()
+                    || self.pending_download.is_some()
+                    || self.pending_upload.is_some()
+                {
                     self.busy();
                     return Ok(None);
                 }
@@ -322,7 +331,11 @@ impl TransferHub {
                     local,
                     remote: remote.clone(),
                 });
-                Ok(Some(SessionMessage::FileUploadRequest { id, path: remote, size }))
+                Ok(Some(SessionMessage::FileUploadRequest {
+                    id,
+                    path: remote,
+                    size,
+                }))
             }
             TransferCommand::Cancel { id } => {
                 self.abort_transfer(id);
@@ -351,7 +364,9 @@ impl TransferHub {
     pub async fn on_message(&mut self, msg: SessionMessage) -> RemoteResult<Vec<SessionMessage>> {
         let mut out = Vec::new();
         match msg {
-            SessionMessage::FileListRequest { id, path } => self.on_list_request(id, path, &mut out).await,
+            SessionMessage::FileListRequest { id, path } => {
+                self.on_list_request(id, path, &mut out).await;
+            }
             SessionMessage::FileList { path, entries, .. } => {
                 self.emit(TransferEvent::Listed { path, entries });
             }
@@ -428,7 +443,13 @@ impl TransferHub {
     }
 
     /// 上传请求：本端作为被控端时创建落地文件，受理后开始收块。
-    async fn on_upload_request(&mut self, id: u64, path: &str, size: u64, out: &mut Vec<SessionMessage>) {
+    async fn on_upload_request(
+        &mut self,
+        id: u64,
+        path: &str,
+        size: u64,
+        out: &mut Vec<SessionMessage>,
+    ) {
         let Some(service) = self.service.clone() else {
             out.push(reject(id, "被控端未开启文件共享"));
             return;
@@ -540,7 +561,12 @@ impl TransferHub {
     }
 
     /// 数据块：校验归属与长度上限后落盘。
-    async fn on_chunk(&mut self, id: u64, data: Vec<u8>, out: &mut Vec<SessionMessage>) -> RemoteResult<()> {
+    async fn on_chunk(
+        &mut self,
+        id: u64,
+        data: Vec<u8>,
+        out: &mut Vec<SessionMessage>,
+    ) -> RemoteResult<()> {
         let Some(incoming) = self.incoming.as_mut() else {
             out.push(SessionMessage::FileError {
                 id,
@@ -788,7 +814,9 @@ mod tests {
             .iter()
             .find_map(|m| match m {
                 SessionMessage::FileAccept {
-                    accepted: true, size, ..
+                    accepted: true,
+                    size,
+                    ..
                 } => Some(*size),
                 _ => None,
             })
@@ -815,7 +843,9 @@ mod tests {
     /// 起一次下载请求，取出它分配的 id。
     async fn start_download(hub: &mut TransferHub, path: &str) -> u64 {
         let req = hub
-            .on_command(TransferCommand::Download { path: path.to_owned() })
+            .on_command(TransferCommand::Download {
+                path: path.to_owned(),
+            })
             .await
             .unwrap()
             .expect("下载应发出请求");
@@ -932,7 +962,10 @@ mod tests {
             .unwrap();
 
         assert!(ctrl.pending_upload.is_none(), "id 匹配的待决槽位应被清掉");
-        assert!(ctrl.pending_download.is_some(), "另一个待决槽位必须原样保留");
+        assert!(
+            ctrl.pending_download.is_some(),
+            "另一个待决槽位必须原样保留"
+        );
         assert!(drain(&mut rx)
             .iter()
             .any(|e| matches!(e, TransferEvent::Failed { id: 7, .. })));
@@ -944,7 +977,10 @@ mod tests {
         let local = TempRoot::new("chunk-orphan");
         let (mut ctrl, _rx) = hub(None, local.0.clone());
         let out = ctrl
-            .on_message(SessionMessage::FileChunk { id: 1, data: vec![0; 4] })
+            .on_message(SessionMessage::FileChunk {
+                id: 1,
+                data: vec![0; 4],
+            })
             .await
             .unwrap();
         assert!(has_file_error(&out, 1));
@@ -966,7 +1002,10 @@ mod tests {
         });
 
         let out = ctrl
-            .on_message(SessionMessage::FileChunk { id: 6, data: vec![0; 4] })
+            .on_message(SessionMessage::FileChunk {
+                id: 6,
+                data: vec![0; 4],
+            })
             .await
             .unwrap();
         assert!(has_file_error(&out, 6));
@@ -989,7 +1028,10 @@ mod tests {
             local_path: overflow,
         });
         let out = ctrl
-            .on_message(SessionMessage::FileChunk { id: 1, data: vec![0; 4] })
+            .on_message(SessionMessage::FileChunk {
+                id: 1,
+                data: vec![0; 4],
+            })
             .await
             .unwrap();
         assert!(has_file_error(&out, 1), "溢出应回 FileError");
@@ -1005,7 +1047,10 @@ mod tests {
             local_path: capped,
         });
         let out = ctrl
-            .on_message(SessionMessage::FileChunk { id: 2, data: vec![0; 1] })
+            .on_message(SessionMessage::FileChunk {
+                id: 2,
+                data: vec![0; 1],
+            })
             .await
             .unwrap();
         assert!(has_file_error(&out, 2), "超上限应回 FileError");
@@ -1057,7 +1102,9 @@ mod tests {
     async fn abort_all_reports_and_clears() {
         let local = TempRoot::new("abort-all");
         let (mut ctrl, mut rx) = hub(None, local.0.clone());
-        let src = tokio::fs::File::create(local.0.join("out.bin")).await.unwrap();
+        let src = tokio::fs::File::create(local.0.join("out.bin"))
+            .await
+            .unwrap();
         ctrl.outgoing = Some(Outgoing {
             id: 11,
             name: "out.bin".to_owned(),
@@ -1065,7 +1112,9 @@ mod tests {
             done: 0,
             total: 0,
         });
-        let dst = tokio::fs::File::create(local.0.join("in.bin")).await.unwrap();
+        let dst = tokio::fs::File::create(local.0.join("in.bin"))
+            .await
+            .unwrap();
         ctrl.incoming = Some(Incoming {
             id: 12,
             file: dst,
@@ -1078,7 +1127,10 @@ mod tests {
         assert_eq!(msgs.len(), 2, "每个被中断的传输一条 FileError");
         assert!(has_file_error(&msgs, 11));
         assert!(has_file_error(&msgs, 12));
-        assert!(ctrl.outgoing.is_none() && ctrl.incoming.is_none(), "状态应清空");
+        assert!(
+            ctrl.outgoing.is_none() && ctrl.incoming.is_none(),
+            "状态应清空"
+        );
 
         let events = drain(&mut rx);
         assert!(events
@@ -1142,12 +1194,21 @@ mod tests {
     async fn unique_path_avoids_conflicts() {
         let local = TempRoot::new("unique-path");
         std::fs::write(local.0.join("a.txt"), b"x").unwrap();
-        assert_eq!(unique_path(&local.0, "a.txt").await, local.0.join("a (1).txt"));
+        assert_eq!(
+            unique_path(&local.0, "a.txt").await,
+            local.0.join("a (1).txt")
+        );
         std::fs::write(local.0.join("a (1).txt"), b"x").unwrap();
-        assert_eq!(unique_path(&local.0, "a.txt").await, local.0.join("a (2).txt"));
+        assert_eq!(
+            unique_path(&local.0, "a.txt").await,
+            local.0.join("a (2).txt")
+        );
         assert_eq!(unique_path(&local.0, "b.txt").await, local.0.join("b.txt"));
         std::fs::write(local.0.join("noext"), b"x").unwrap();
-        assert_eq!(unique_path(&local.0, "noext").await, local.0.join("noext (1)"));
+        assert_eq!(
+            unique_path(&local.0, "noext").await,
+            local.0.join("noext (1)")
+        );
     }
 
     /// 下载 happy path：请求 → 受理 → 推块 → 完成，两端状态机经消息来回即可跑通。

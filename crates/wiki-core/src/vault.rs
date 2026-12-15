@@ -69,9 +69,10 @@ impl Vault {
         let normalized = key.replace('\\', "/");
         // 复用扫描器的忽略规则：命中忽略段的 key 视为不存在
         let scanner = VaultScanner::new(root);
-        if normalized.split('/').any(|seg| {
-            seg.starts_with('.') || scanner.ignore_patterns.iter().any(|pat| pat == seg)
-        }) {
+        if normalized
+            .split('/')
+            .any(|seg| seg.starts_with('.') || scanner.ignore_patterns.iter().any(|pat| pat == seg))
+        {
             return None;
         }
         for ext in ["md", "markdown"] {
@@ -110,9 +111,9 @@ impl Vault {
             return out;
         }
 
-        let walker = WalkDir::new(&root).into_iter().filter_entry(|e| {
-            filter_entry(&root, &ignore, e)
-        });
+        let walker = WalkDir::new(&root)
+            .into_iter()
+            .filter_entry(|e| filter_entry(&root, &ignore, e));
 
         for entry in walker.filter_map(std::result::Result::ok) {
             if !entry.file_type().is_file() {
@@ -157,9 +158,9 @@ impl Vault {
         let mut notes: Vec<Note> = Self::scan_meta(&root)
             .into_iter()
             .filter_map(|meta| {
-                std::fs::read_to_string(&meta.path).ok().map(|text| {
-                    parse_note_file(&meta.path, &meta.key, &text, Some(meta.modified))
-                })
+                std::fs::read_to_string(&meta.path)
+                    .ok()
+                    .map(|text| parse_note_file(&meta.path, &meta.key, &text, Some(meta.modified)))
             })
             .collect();
         notes.sort_by(|a, b| a.key.cmp(&b.key));
@@ -303,7 +304,6 @@ fn parse_note_file(path: &Path, key: &NoteKey, text: &str, modified: Option<Syst
         modified,
     }
 }
-
 
 /// 递归扫描 vault 根目录、发现 `.md`/`.markdown` 笔记的扫描器。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,7 +523,10 @@ mod tests {
         .expect("write");
         fs::write(dir.path().join("world.md"), "plain").expect("write");
         let all = Vault::load(dir.path());
-        let full = all.iter().find(|n| n.key.as_str() == "hello").expect("full");
+        let full = all
+            .iter()
+            .find(|n| n.key.as_str() == "hello")
+            .expect("full");
         let one = Vault::load_one(dir.path(), "hello").expect("one");
         assert_eq!(one, *full);
     }

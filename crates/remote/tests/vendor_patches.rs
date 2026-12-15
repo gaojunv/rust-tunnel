@@ -183,7 +183,11 @@ fn encode_keyframe(profile: Vp9Profile, color_space: Option<ColorSpace>) -> Vec<
 
     encoder
         .encode(
-            &ImageData::I444 { y: &y, u: &u, v: &v },
+            &ImageData::I444 {
+                y: &y,
+                u: &u,
+                v: &v,
+            },
             &EncodeOptions {
                 force_keyframe: true,
             },
@@ -242,7 +246,11 @@ fn profile0_i444_encode_fails() {
     let v = vec![128u8; WIDTH * HEIGHT];
 
     let result = encoder.encode(
-        &ImageData::I444 { y: &y, u: &u, v: &v },
+        &ImageData::I444 {
+            y: &y,
+            u: &u,
+            v: &v,
+        },
         &EncodeOptions {
             force_keyframe: true,
         },
@@ -332,7 +340,11 @@ fn encode_packet(encoder: &mut Encoder, shade: u8, force_keyframe: bool) -> (Vec
     let (y, u, v) = i444_planes(shade);
     encoder
         .encode(
-            &ImageData::I444 { y: &y, u: &u, v: &v },
+            &ImageData::I444 {
+                y: &y,
+                u: &u,
+                v: &v,
+            },
             &EncodeOptions { force_keyframe },
         )
         .expect("encode() must succeed");
@@ -361,7 +373,9 @@ fn runtime_bitrate_change_does_not_force_keyframe() {
     assert!(parse_vp9_header(&keyframe).is_some(), "首帧应为关键帧");
 
     // 在线改码率（补丁 6）。单位是 kbps。
-    encoder.set_bitrate(700).expect("set_bitrate 必须成功（补丁 6）");
+    encoder
+        .set_bitrate(700)
+        .expect("set_bitrate 必须成功（补丁 6）");
     assert_eq!(encoder.bitrate_kbps(), 700, "set_bitrate 后码率应更新");
 
     // 下一帧：不得是关键帧。
@@ -375,7 +389,9 @@ fn runtime_bitrate_change_does_not_force_keyframe() {
     let mut decoder = Decoder::new(DecoderConfig::new(DecoderCodec::Vp9)).expect("decoder");
     decoder.decode(&keyframe).expect("decode keyframe");
     while decoder.next_frame().expect("frame").is_some() {}
-    decoder.decode(&pframe).expect("decode P frame after set_bitrate");
+    decoder
+        .decode(&pframe)
+        .expect("decode P frame after set_bitrate");
     let frame = decoder.next_frame().expect("frame").expect("decoded frame");
     assert_eq!(frame.width(), WIDTH);
     assert_eq!(frame.height(), HEIGHT);
@@ -452,7 +468,11 @@ fn encode_tiled_stream(frames: usize) -> Vec<Vec<u8>> {
         let (y, u, v) = tiled_planes(u8::try_from(i).unwrap_or(0).wrapping_mul(17));
         encoder
             .encode(
-                &ImageData::I444 { y: &y, u: &u, v: &v },
+                &ImageData::I444 {
+                    y: &y,
+                    u: &u,
+                    v: &v,
+                },
                 &EncodeOptions {
                     force_keyframe: i == 0,
                 },

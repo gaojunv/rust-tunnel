@@ -982,9 +982,7 @@ impl Decoder for SessionCodec {
         body.advance(1);
 
         let plaintext = match self.cipher.as_mut() {
-            Some(cipher) => cipher
-                .open(&body)
-                .map_err(|err| invalid(err.to_string()))?,
+            Some(cipher) => cipher.open(&body).map_err(|err| invalid(err.to_string()))?,
             None => body.to_vec(),
         };
         let message: SessionMessage = bincode::deserialize(&plaintext)
@@ -1000,7 +998,9 @@ impl Encoder<SessionFrame> for SessionCodec {
         let payload = bincode::serialize(&item.message)
             .map_err(|err| invalid(format!("bincode 编码失败: {err}")))?;
         let payload = match self.cipher.as_mut() {
-            Some(cipher) => cipher.seal(&payload).map_err(|err| invalid(err.to_string()))?,
+            Some(cipher) => cipher
+                .seal(&payload)
+                .map_err(|err| invalid(err.to_string()))?,
             None => payload,
         };
         let len = payload
@@ -1008,7 +1008,10 @@ impl Encoder<SessionFrame> for SessionCodec {
             .checked_add(1)
             .ok_or_else(|| invalid("载荷长度溢出"))?;
         if len > self.max_frame {
-            return Err(invalid(format!("会话帧长度 {len} 超过上限 {}", self.max_frame)));
+            return Err(invalid(format!(
+                "会话帧长度 {len} 超过上限 {}",
+                self.max_frame
+            )));
         }
         let len_u32 = u32::try_from(len).map_err(|_| invalid("会话帧长度超出 u32"))?;
         dst.reserve(LENGTH_PREFIX + len);
@@ -1083,53 +1086,36 @@ mod tests {
     /// `Hello` / `HelloAck` 的固定线上字节（机械锁；见 `hello_and_helloack_wire_bytes_are_frozen`）。
     const FROZEN_HELLO_BYTES: &[u8] = &[
         // 判别式 Hello = 0
-        0, 0, 0, 0,
-        // session_id "sess-1"
-        6, 0, 0, 0, 0, 0, 0, 0, b's', b'e', b's', b's', b'-', b'1',
-        // proto_version = 3
-        3, 0,
-        // controller_rd_id "111111111"
+        0, 0, 0, 0, // session_id "sess-1"
+        6, 0, 0, 0, 0, 0, 0, 0, b's', b'e', b's', b's', b'-', b'1', // proto_version = 3
+        3, 0, // controller_rd_id "111111111"
         9, 0, 0, 0, 0, 0, 0, 0, b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1',
         // nonce [1, 2, 3, 4]
-        4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4,
-        // hmac [7; 32]
-        32, 0, 0, 0, 0, 0, 0, 0,
-        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-        // x25519_pub [9; 32]
-        32, 0, 0, 0, 0, 0, 0, 0,
-        9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
-        9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, // hmac [7; 32]
+        32, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, // x25519_pub [9; 32]
+        32, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
     ];
     const FROZEN_HELLO_ACK_BYTES: &[u8] = &[
         // 判别式 HelloAck = 1
-        1, 0, 0, 0,
-        // accepted = true
-        1,
-        // reason = None
+        1, 0, 0, 0, // accepted = true
+        1, // reason = None
         0,
         // displays = [DisplayInfo { id: 0, width: 1920, height: 1080, name: "main", primary: true }]
-        1, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0,
-        128, 7, 0, 0,
-        56, 4, 0, 0,
-        4, 0, 0, 0, 0, 0, 0, 0, b'm', b'a', b'i', b'n',
-        1,
-        // x25519_pub [8; 32]
-        32, 0, 0, 0, 0, 0, 0, 0,
-        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
-        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
-        // hmac_ack [6; 32]
-        32, 0, 0, 0, 0, 0, 0, 0,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 7, 0, 0, 56, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, b'm',
+        b'a', b'i', b'n', 1, // x25519_pub [8; 32]
+        32, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, // hmac_ack [6; 32]
+        32, 0, 0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     ];
-
 
     fn codec_roundtrip(message: SessionMessage, lane: Lane) -> SessionFrame {
         let mut enc = SessionCodec::new();
         let mut wire = BytesMut::new();
-        enc.encode(SessionFrame { lane, message }, &mut wire).unwrap();
+        enc.encode(SessionFrame { lane, message }, &mut wire)
+            .unwrap();
 
         let mut dec = SessionCodec::new();
         dec.decode(&mut wire).unwrap().expect("应解出一帧")
@@ -1226,10 +1212,7 @@ mod tests {
                 }),
                 Lane::Control,
             ),
-            (
-                SessionMessage::Heartbeat { t1_us: 42 },
-                Lane::Control,
-            ),
+            (SessionMessage::Heartbeat { t1_us: 42 }, Lane::Control),
             (
                 SessionMessage::HeartbeatAck {
                     t2_us: 43,
@@ -1439,12 +1422,30 @@ mod tests {
                 Lane::Control,
             ),
             (SessionMessage::SelectDisplay { display: 1 }, Lane::Control),
-            (SessionMessage::SetQuality { preset: QualityPreset::Hd }, Lane::Control),
-            (SessionMessage::Clipboard { text: "剪贴板文本".into() }, Lane::Control),
+            (
+                SessionMessage::SetQuality {
+                    preset: QualityPreset::Hd,
+                },
+                Lane::Control,
+            ),
+            (
+                SessionMessage::Clipboard {
+                    text: "剪贴板文本".into(),
+                },
+                Lane::Control,
+            ),
             // 边界：空剪贴板文本。
-            (SessionMessage::Clipboard { text: String::new() }, Lane::Control),
+            (
+                SessionMessage::Clipboard {
+                    text: String::new(),
+                },
+                Lane::Control,
+            ),
             (SessionMessage::ClipboardRequest, Lane::Control),
-            (SessionMessage::DisplayList(vec![display(0), display(1)]), Lane::Control),
+            (
+                SessionMessage::DisplayList(vec![display(0), display(1)]),
+                Lane::Control,
+            ),
             // 边界：显示器列表为空（无显示器）。
             (SessionMessage::DisplayList(vec![]), Lane::Control),
             (SessionMessage::Heartbeat { t1_us: 0 }, Lane::Control),
@@ -1456,9 +1457,20 @@ mod tests {
                 Lane::Control,
             ),
             // 边界：空结束原因。
-            (SessionMessage::Bye { reason: String::new() }, Lane::Control),
+            (
+                SessionMessage::Bye {
+                    reason: String::new(),
+                },
+                Lane::Control,
+            ),
             // 边界：根路径（`""` = 共享根）。
-            (SessionMessage::FileListRequest { id: 1, path: String::new() }, Lane::File),
+            (
+                SessionMessage::FileListRequest {
+                    id: 1,
+                    path: String::new(),
+                },
+                Lane::File,
+            ),
             (
                 SessionMessage::FileList {
                     id: 1,
@@ -1468,8 +1480,21 @@ mod tests {
                 Lane::File,
             ),
             // 边界：空目录。
-            (SessionMessage::FileList { id: 2, path: "/empty".into(), entries: vec![] }, Lane::File),
-            (SessionMessage::FileDownloadRequest { id: 3, path: "/a.bin".into() }, Lane::File),
+            (
+                SessionMessage::FileList {
+                    id: 2,
+                    path: "/empty".into(),
+                    entries: vec![],
+                },
+                Lane::File,
+            ),
+            (
+                SessionMessage::FileDownloadRequest {
+                    id: 3,
+                    path: "/a.bin".into(),
+                },
+                Lane::File,
+            ),
             // 边界：声明字节数为 u64 上限。
             (
                 SessionMessage::FileUploadRequest {
@@ -1497,11 +1522,29 @@ mod tests {
                 },
                 Lane::File,
             ),
-            (SessionMessage::FileChunk { id: 7, data: vec![0xCD; 4096] }, Lane::File),
+            (
+                SessionMessage::FileChunk {
+                    id: 7,
+                    data: vec![0xCD; 4096],
+                },
+                Lane::File,
+            ),
             // 边界：空数据块。
-            (SessionMessage::FileChunk { id: 8, data: vec![] }, Lane::File),
+            (
+                SessionMessage::FileChunk {
+                    id: 8,
+                    data: vec![],
+                },
+                Lane::File,
+            ),
             (SessionMessage::FileDone { id: 9 }, Lane::File),
-            (SessionMessage::FileError { id: 10, reason: "用户取消".into() }, Lane::File),
+            (
+                SessionMessage::FileError {
+                    id: 10,
+                    reason: "用户取消".into(),
+                },
+                Lane::File,
+            ),
             // 编解码协商：三种能力组合都覆盖（全支持 / H.264+VP9 / 只有 VP9）。
             (
                 SessionMessage::CodecOffer {
@@ -1527,10 +1570,25 @@ mod tests {
                 },
                 Lane::Control,
             ),
-            (SessionMessage::CodecSelect { codec: CodecId::Vp9 }, Lane::Control),
-            (SessionMessage::CodecSelect { codec: CodecId::H264 }, Lane::Control),
+            (
+                SessionMessage::CodecSelect {
+                    codec: CodecId::Vp9,
+                },
+                Lane::Control,
+            ),
+            (
+                SessionMessage::CodecSelect {
+                    codec: CodecId::H264,
+                },
+                Lane::Control,
+            ),
             // 中途重协商走 Screen 车道（见 `CodecSelect` 文档）。
-            (SessionMessage::CodecSelect { codec: CodecId::H265 }, Lane::Screen),
+            (
+                SessionMessage::CodecSelect {
+                    codec: CodecId::H265,
+                },
+                Lane::Screen,
+            ),
             (SessionMessage::SetFrameRate { fps: 30 }, Lane::Control),
             (SessionMessage::SetFrameRate { fps: 60 }, Lane::Control),
             // 边界：被控端会把它钳到 [min_fps, 120]。
@@ -1624,12 +1682,16 @@ mod tests {
             ),
             // 远端光标形状（v9）。
             (
-                SessionMessage::CursorShape { shape: CursorShape::IBeam },
+                SessionMessage::CursorShape {
+                    shape: CursorShape::IBeam,
+                },
                 Lane::Control,
             ),
             // 边界：远端隐藏光标（控制端保持默认箭头）。
             (
-                SessionMessage::CursorShape { shape: CursorShape::Hidden },
+                SessionMessage::CursorShape {
+                    shape: CursorShape::Hidden,
+                },
                 Lane::Control,
             ),
             // 会话内路径迁移（v12）。
@@ -1735,49 +1797,99 @@ mod tests {
                 }),
                 2,
             ),
-            ("SelectDisplay", SessionMessage::SelectDisplay { display: 0 }, 3),
-            ("SetQuality", SessionMessage::SetQuality { preset: QualityPreset::Hd }, 4),
-            ("Clipboard", SessionMessage::Clipboard { text: "x".into() }, 5),
+            (
+                "SelectDisplay",
+                SessionMessage::SelectDisplay { display: 0 },
+                3,
+            ),
+            (
+                "SetQuality",
+                SessionMessage::SetQuality {
+                    preset: QualityPreset::Hd,
+                },
+                4,
+            ),
+            (
+                "Clipboard",
+                SessionMessage::Clipboard { text: "x".into() },
+                5,
+            ),
             ("ClipboardRequest", SessionMessage::ClipboardRequest, 6),
             ("DisplayList", SessionMessage::DisplayList(vec![]), 7),
             ("Heartbeat", SessionMessage::Heartbeat { t1_us: 0 }, 8),
             (
                 "HeartbeatAck",
-                SessionMessage::HeartbeatAck {
-                    t2_us: 0,
-                    t3_us: 0,
-                },
+                SessionMessage::HeartbeatAck { t2_us: 0, t3_us: 0 },
                 9,
             ),
-            ("Bye", SessionMessage::Bye { reason: String::new() }, 10),
+            (
+                "Bye",
+                SessionMessage::Bye {
+                    reason: String::new(),
+                },
+                10,
+            ),
             (
                 "FileListRequest",
-                SessionMessage::FileListRequest { id: 1, path: String::new() },
+                SessionMessage::FileListRequest {
+                    id: 1,
+                    path: String::new(),
+                },
                 11,
             ),
             (
                 "FileList",
-                SessionMessage::FileList { id: 1, path: "/".into(), entries: vec![] },
+                SessionMessage::FileList {
+                    id: 1,
+                    path: "/".into(),
+                    entries: vec![],
+                },
                 12,
             ),
             (
                 "FileDownloadRequest",
-                SessionMessage::FileDownloadRequest { id: 1, path: "/a".into() },
+                SessionMessage::FileDownloadRequest {
+                    id: 1,
+                    path: "/a".into(),
+                },
                 13,
             ),
             (
                 "FileUploadRequest",
-                SessionMessage::FileUploadRequest { id: 1, path: "/a".into(), size: 0 },
+                SessionMessage::FileUploadRequest {
+                    id: 1,
+                    path: "/a".into(),
+                    size: 0,
+                },
                 14,
             ),
             (
                 "FileAccept",
-                SessionMessage::FileAccept { id: 1, accepted: true, reason: None, size: 0 },
+                SessionMessage::FileAccept {
+                    id: 1,
+                    accepted: true,
+                    reason: None,
+                    size: 0,
+                },
                 15,
             ),
-            ("FileChunk", SessionMessage::FileChunk { id: 1, data: vec![] }, 16),
+            (
+                "FileChunk",
+                SessionMessage::FileChunk {
+                    id: 1,
+                    data: vec![],
+                },
+                16,
+            ),
             ("FileDone", SessionMessage::FileDone { id: 1 }, 17),
-            ("FileError", SessionMessage::FileError { id: 1, reason: String::new() }, 18),
+            (
+                "FileError",
+                SessionMessage::FileError {
+                    id: 1,
+                    reason: String::new(),
+                },
+                18,
+            ),
             (
                 "VideoPacket",
                 SessionMessage::VideoPacket {
@@ -1792,7 +1904,11 @@ mod tests {
                 },
                 19,
             ),
-            ("RequestKeyframe", SessionMessage::RequestKeyframe { display: 0 }, 20),
+            (
+                "RequestKeyframe",
+                SessionMessage::RequestKeyframe { display: 0 },
+                20,
+            ),
             (
                 "ScreenConfig",
                 SessionMessage::ScreenConfig {
@@ -1824,14 +1940,12 @@ mod tests {
             ),
             (
                 "CodecSelect",
-                SessionMessage::CodecSelect { codec: CodecId::H264 },
+                SessionMessage::CodecSelect {
+                    codec: CodecId::H264,
+                },
                 24,
             ),
-            (
-                "SetFrameRate",
-                SessionMessage::SetFrameRate { fps: 60 },
-                25,
-            ),
+            ("SetFrameRate", SessionMessage::SetFrameRate { fps: 60 }, 25),
             (
                 "RegionUpdate",
                 SessionMessage::RegionUpdate {
@@ -1851,7 +1965,9 @@ mod tests {
             ),
             (
                 "CursorShape",
-                SessionMessage::CursorShape { shape: CursorShape::IBeam },
+                SessionMessage::CursorShape {
+                    shape: CursorShape::IBeam,
+                },
                 29,
             ),
             (
@@ -1891,21 +2007,9 @@ mod tests {
                 SessionMessage::PathMigrateReady { attempt: 1 },
                 34,
             ),
-            (
-                "PathFreeze",
-                SessionMessage::PathFreeze { attempt: 1 },
-                35,
-            ),
-            (
-                "PathFrozen",
-                SessionMessage::PathFrozen { attempt: 1 },
-                36,
-            ),
-            (
-                "PathCommit",
-                SessionMessage::PathCommit { attempt: 1 },
-                37,
-            ),
+            ("PathFreeze", SessionMessage::PathFreeze { attempt: 1 }, 35),
+            ("PathFrozen", SessionMessage::PathFrozen { attempt: 1 }, 36),
+            ("PathCommit", SessionMessage::PathCommit { attempt: 1 }, 37),
             (
                 "PathAbort",
                 SessionMessage::PathAbort {
@@ -1995,11 +2099,7 @@ mod tests {
     /// 画面直接花屏且没有任何版本错误可查——故单独锁一条。
     #[test]
     fn codec_id_discriminants_are_stable() {
-        for (codec, want) in [
-            (CodecId::Vp9, 0u32),
-            (CodecId::H264, 1),
-            (CodecId::H265, 2),
-        ] {
+        for (codec, want) in [(CodecId::Vp9, 0u32), (CodecId::H264, 1), (CodecId::H265, 2)] {
             let bytes = bincode::serialize(&codec).unwrap();
             let got = u32::from_le_bytes(bytes[..4].try_into().unwrap());
             assert_eq!(got, want, "CodecId::{codec:?} 的判别式错位");

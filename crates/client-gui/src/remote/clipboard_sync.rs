@@ -107,16 +107,25 @@ mod tests {
     #[test]
     fn first_local_change_is_sent_once() {
         let mut sync = ClipboardSync::default();
-        assert_eq!(sync.on_local("hello"), ClipboardAction::Send("hello".to_owned()));
+        assert_eq!(
+            sync.on_local("hello"),
+            ClipboardAction::Send("hello".to_owned())
+        );
         // 同一份文本不该重复发送（轮询会一遍遍读到它）。
         assert_eq!(sync.on_local("hello"), ClipboardAction::None);
-        assert_eq!(sync.on_local("world"), ClipboardAction::Send("world".to_owned()));
+        assert_eq!(
+            sync.on_local("world"),
+            ClipboardAction::Send("world".to_owned())
+        );
     }
 
     #[test]
     fn remote_text_is_applied_once_and_does_not_echo_back() {
         let mut sync = ClipboardSync::default();
-        assert_eq!(sync.on_remote("from-peer"), ClipboardAction::Apply("from-peer".to_owned()));
+        assert_eq!(
+            sync.on_remote("from-peer"),
+            ClipboardAction::Apply("from-peer".to_owned())
+        );
         // 写进本机剪贴板后，下一次轮询会读到同一份文本——绝不能回推给对端。
         assert_eq!(sync.on_local("from-peer"), ClipboardAction::None);
         // 对端重复推送同一份也不重复写本机。
@@ -126,7 +135,10 @@ mod tests {
     #[test]
     fn local_text_equal_to_what_we_sent_is_not_applied_back() {
         let mut sync = ClipboardSync::default();
-        assert_eq!(sync.on_local("mine"), ClipboardAction::Send("mine".to_owned()));
+        assert_eq!(
+            sync.on_local("mine"),
+            ClipboardAction::Send("mine".to_owned())
+        );
         // 对端把我们发出去的原样回推（对端也开着自动同步时的第一跳）。
         assert_eq!(sync.on_remote("mine"), ClipboardAction::None);
     }
@@ -173,7 +185,10 @@ mod tests {
         let almost = POLL_INTERVAL.saturating_sub(Duration::from_millis(1));
         assert!(!sync.should_poll(t0 + almost));
         assert!(sync.should_poll(t0 + POLL_INTERVAL));
-        assert!(sync.should_poll(t0 + POLL_INTERVAL * 3), "隔了很久也应放行，而不是累积补跑");
+        assert!(
+            sync.should_poll(t0 + POLL_INTERVAL * 3),
+            "隔了很久也应放行，而不是累积补跑"
+        );
     }
 
     #[test]

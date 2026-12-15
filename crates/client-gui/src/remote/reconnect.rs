@@ -188,7 +188,9 @@ impl ReconnectState {
 
 /// 第 `attempts` 次尝试之后应等待的时长（下标越界时取末项）。
 fn backoff(attempts: u32) -> Duration {
-    let idx = usize::try_from(attempts).unwrap_or(usize::MAX).min(BACKOFF_SECS.len() - 1);
+    let idx = usize::try_from(attempts)
+        .unwrap_or(usize::MAX)
+        .min(BACKOFF_SECS.len() - 1);
     Duration::from_secs(BACKOFF_SECS[idx])
 }
 
@@ -208,7 +210,10 @@ mod tests {
         let mut state = ReconnectState::default();
         let t0 = Instant::now();
         assert!(!state.on_session_end(false, t0));
-        assert_eq!(state.poll(t0 + Duration::from_secs(60)), ReconnectStep::Idle);
+        assert_eq!(
+            state.poll(t0 + Duration::from_secs(60)),
+            ReconnectStep::Idle
+        );
     }
 
     #[test]
@@ -218,7 +223,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(!state.on_session_end(true, t0), "用户主动中断不该触发重连");
         assert!(!state.is_active());
-        assert_eq!(state.poll(t0 + Duration::from_secs(60)), ReconnectStep::Idle);
+        assert_eq!(
+            state.poll(t0 + Duration::from_secs(60)),
+            ReconnectStep::Idle
+        );
     }
 
     #[test]
@@ -244,7 +252,11 @@ mod tests {
         for expected in 1..=5 {
             now += Duration::from_secs(40); // 足够跨过任何一次退避
             match state.poll(now) {
-                ReconnectStep::Retry { attempt, total, target: t } => {
+                ReconnectStep::Retry {
+                    attempt,
+                    total,
+                    target: t,
+                } => {
                     assert_eq!(attempt, expected);
                     assert_eq!(total, 5);
                     assert_eq!(t, target());
@@ -269,7 +281,10 @@ mod tests {
         state.on_session_end(false, t0);
         // 恰好在第一次退避边界上：应当立刻重试。
         let t1 = t0 + Duration::from_secs(2);
-        assert!(matches!(state.poll(t1), ReconnectStep::Retry { attempt: 1, .. }));
+        assert!(matches!(
+            state.poll(t1),
+            ReconnectStep::Retry { attempt: 1, .. }
+        ));
         // 紧接着的一帧不该再重试（第二次要等 4s）。
         assert!(matches!(
             state.poll(t1),
@@ -292,7 +307,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(state.on_session_end(false, t0));
         let _ = state.poll(t0 + Duration::from_secs(2)); // 第 1 次
-        assert!(!state.on_session_end(false, t0 + Duration::from_secs(3)), "不叠加");
+        assert!(
+            !state.on_session_end(false, t0 + Duration::from_secs(3)),
+            "不叠加"
+        );
         assert!(matches!(
             state.poll(t0 + Duration::from_secs(6)),
             ReconnectStep::Retry { attempt: 2, .. }
@@ -322,7 +340,10 @@ mod tests {
             assert!(state.retry_now(t0).is_some());
         }
         assert_eq!(state.retry_now(t0), None);
-        assert_eq!(state.poll(t0 + Duration::from_secs(60)), ReconnectStep::Exhausted { total: 5 });
+        assert_eq!(
+            state.poll(t0 + Duration::from_secs(60)),
+            ReconnectStep::Exhausted { total: 5 }
+        );
     }
 
     #[test]
@@ -333,7 +354,10 @@ mod tests {
         state.on_session_end(false, t0);
         state.cancel();
         assert!(!state.is_active());
-        assert_eq!(state.poll(t0 + Duration::from_secs(60)), ReconnectStep::Idle);
+        assert_eq!(
+            state.poll(t0 + Duration::from_secs(60)),
+            ReconnectStep::Idle
+        );
         // 下一次断线仍会自动重连（目标还在）。
         assert!(state.on_session_end(false, t0 + Duration::from_secs(61)));
     }
@@ -347,7 +371,10 @@ mod tests {
         for _ in 0..max_attempts() {
             state.retry_now(t0);
         }
-        assert_eq!(state.poll(t0 + Duration::from_secs(60)), ReconnectStep::Exhausted { total: 5 });
+        assert_eq!(
+            state.poll(t0 + Duration::from_secs(60)),
+            ReconnectStep::Exhausted { total: 5 }
+        );
         // 用户手动再连一次 → 计数重置，下一次断线从头开始重试。
         state.note_connect(target());
         assert!(state.on_session_end(false, t0 + Duration::from_secs(120)));

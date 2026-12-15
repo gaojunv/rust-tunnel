@@ -106,7 +106,12 @@ mod imp {
             let mut error = 0_i32;
             // SAFETY: 参数都是值类型，返回的指针由本结构独占并在 Drop 中销毁。
             let raw = unsafe {
-                opus_encoder_create(fs, ch, OPUS_APPLICATION_AUDIO, std::ptr::addr_of_mut!(error))
+                opus_encoder_create(
+                    fs,
+                    ch,
+                    OPUS_APPLICATION_AUDIO,
+                    std::ptr::addr_of_mut!(error),
+                )
             };
             if raw.is_null() || error != 0 {
                 return Err(opus_error(error));
@@ -210,9 +215,8 @@ mod imp {
                 (packet.as_ptr(), len)
             };
             // SAFETY: `data/len` 与 `out` 的尺寸已校验，指针在本调用期间有效。
-            let frames = unsafe {
-                opus_decode_float(self.raw, data, len, out.as_mut_ptr(), frame_size, 0)
-            };
+            let frames =
+                unsafe { opus_decode_float(self.raw, data, len, out.as_mut_ptr(), frame_size, 0) };
             if frames < 0 {
                 return Err(opus_error(frames));
             }

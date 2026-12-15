@@ -70,10 +70,7 @@ fn list_devices() -> rust_tunnel_win_audio::AudioResult<()> {
     clippy::cast_precision_loss,
     reason = "探针只打印近似读数：采样数与采样值都远在 f32 精度上限内"
 )]
-fn capture(
-    seconds: u64,
-    out: Option<&String>,
-) -> rust_tunnel_win_audio::AudioResult<()> {
+fn capture(seconds: u64, out: Option<&String>) -> rust_tunnel_win_audio::AudioResult<()> {
     use rust_tunnel_win_audio::format::{CHANNELS, FRAME_MS, SAMPLE_RATE};
     use rust_tunnel_win_audio::wav;
     use rust_tunnel_win_audio::{metrics, Capture};
@@ -118,10 +115,7 @@ fn capture(
     clippy::cast_precision_loss,
     reason = "探针只打印近似读数：字节数与采样值都远在 f32 精度上限内"
 )]
-fn roundtrip(
-    seconds: u64,
-    out: Option<&String>,
-) -> rust_tunnel_win_audio::AudioResult<()> {
+fn roundtrip(seconds: u64, out: Option<&String>) -> rust_tunnel_win_audio::AudioResult<()> {
     use rust_tunnel_win_audio::format::{
         CHANNELS, FRAME_FLOATS, FRAME_MS, OPUS_BITRATE_BPS, SAMPLE_RATE,
     };
@@ -268,10 +262,7 @@ fn bridge(seconds: u64) -> rust_tunnel_win_audio::AudioResult<()> {
 }
 
 #[cfg(windows)]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "合成正弦只需要 f32 精度"
-)]
+#[expect(clippy::cast_precision_loss, reason = "合成正弦只需要 f32 精度")]
 fn sine_block(index: usize, total: usize) -> Vec<f32> {
     use rust_tunnel_win_audio::format::{CHANNELS, FRAME_FRAMES, SAMPLE_RATE};
 
@@ -283,8 +274,7 @@ fn sine_block(index: usize, total: usize) -> Vec<f32> {
         // 头 20 帧淡入，末 2 帧淡出，避免爆音。
         let fade_in = (index.min(20) as f32 + 1.0) / 21.0;
         let fade_out = if index + 2 >= total { 0.5 } else { 1.0 };
-        let value =
-            (t * 440.0 * std::f32::consts::TAU).sin() * 0.2 * fade_in * fade_out;
+        let value = (t * 440.0 * std::f32::consts::TAU).sin() * 0.2 * fade_in * fade_out;
         sample.fill(value);
     }
     pcm

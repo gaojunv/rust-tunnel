@@ -367,6 +367,9 @@ mod tests {
         // 前缀字节是 00 00 01 05，裸看确实像 3 字节起始码。
         assert!(is_annex_b(&framed));
         assert_eq!(length_prefixed_payload(&framed), Some(payload.as_slice()));
-        assert_eq!(length_prefixed_payload(&framed).map(<[u8]>::len), Some(payload_len));
+        assert_eq!(
+            length_prefixed_payload(&framed).map(<[u8]>::len),
+            Some(payload_len)
+        );
     }
 }

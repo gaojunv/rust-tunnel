@@ -152,8 +152,14 @@ mod tests {
     #[test]
     fn cone_and_unknown_default_to_punching() {
         let cache = NatCache::new();
-        assert!(cache.should_punch("peer-1", NatClass::Cone), "没失败过就该打");
-        assert!(cache.should_punch("peer-1", NatClass::Unknown), "未知也 fail-open 照打");
+        assert!(
+            cache.should_punch("peer-1", NatClass::Cone),
+            "没失败过就该打"
+        );
+        assert!(
+            cache.should_punch("peer-1", NatClass::Unknown),
+            "未知也 fail-open 照打"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -164,8 +170,14 @@ mod tests {
         assert_eq!(cache.len(), 1);
 
         // TTL 内：不打。
-        assert!(!cache.should_punch("peer-1", NatClass::Cone), "TTL 内应抑制");
-        assert!(!cache.should_punch("peer-1", NatClass::Unknown), "Unknown 也受抑制");
+        assert!(
+            !cache.should_punch("peer-1", NatClass::Cone),
+            "TTL 内应抑制"
+        );
+        assert!(
+            !cache.should_punch("peer-1", NatClass::Unknown),
+            "Unknown 也受抑制"
+        );
         // 另一个对端不受影响（按 rd_id 索引）。
         assert!(cache.should_punch("peer-2", NatClass::Cone));
 
@@ -175,7 +187,10 @@ mod tests {
 
         // 越过 TTL：恢复。
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(cache.should_punch("peer-1", NatClass::Cone), "TTL 过后应恢复");
+        assert!(
+            cache.should_punch("peer-1", NatClass::Cone),
+            "TTL 过后应恢复"
+        );
     }
 
     #[tokio::test(start_paused = true)]

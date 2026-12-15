@@ -87,15 +87,17 @@ impl EphemeralKeyPair {
     /// # Errors
     /// 对端公钥不是 32 字节、或为低阶点时返回 [`RemoteError::Auth`]。
     pub fn diffie_hellman(&self, peer_public: &[u8]) -> RemoteResult<[u8; KEY_LEN]> {
-        let arr: [u8; X25519_PUBLIC_LEN] = peer_public
-            .try_into()
-            .map_err(|_| RemoteError::Auth(format!(
+        let arr: [u8; X25519_PUBLIC_LEN] = peer_public.try_into().map_err(|_| {
+            RemoteError::Auth(format!(
                 "对端 X25519 公钥应为 {X25519_PUBLIC_LEN} 字节，实得 {}",
                 peer_public.len()
-            )))?;
+            ))
+        })?;
         let shared = self.secret.diffie_hellman(&PublicKey::from(arr));
         if !shared.was_contributory() {
-            return Err(RemoteError::Auth("对端 X25519 公钥为低阶点，拒绝".to_owned()));
+            return Err(RemoteError::Auth(
+                "对端 X25519 公钥为低阶点，拒绝".to_owned(),
+            ));
         }
         Ok(shared.to_bytes())
     }
@@ -171,9 +173,15 @@ pub fn derive_session_keys(
         b"responder->initiator",
     );
     if initiator {
-        SessionKeys { send: k_a, recv: k_b }
+        SessionKeys {
+            send: k_a,
+            recv: k_b,
+        }
     } else {
-        SessionKeys { send: k_b, recv: k_a }
+        SessionKeys {
+            send: k_b,
+            recv: k_a,
+        }
     }
 }
 
@@ -270,7 +278,10 @@ mod tests {
     #[test]
     fn bad_peer_key_is_rejected() {
         let a = EphemeralKeyPair::generate();
-        assert!(matches!(a.diffie_hellman(&[0u8; 31]), Err(RemoteError::Auth(_))));
+        assert!(matches!(
+            a.diffie_hellman(&[0u8; 31]),
+            Err(RemoteError::Auth(_))
+        ));
     }
 
     /// 已知的低阶 X25519 公钥（u 坐标）全集。
@@ -298,13 +309,15 @@ mod tests {
             one,
             // 325606250916557431795983626356110631294008115727848805560023387167927233504（阶 8）
             [
-                0xE0, 0xEB, 0x7A, 0x7C, 0x3B, 0x41, 0xB8, 0xAE, 0x16, 0x56, 0xE3, 0xFA, 0xF1, 0x9F, 0xC4, 0x6A,
-                0xDA, 0x09, 0x8D, 0xEB, 0x9C, 0x32, 0xB1, 0xFD, 0x86, 0x62, 0x05, 0x16, 0x5F, 0x49, 0xB8, 0x00,
+                0xE0, 0xEB, 0x7A, 0x7C, 0x3B, 0x41, 0xB8, 0xAE, 0x16, 0x56, 0xE3, 0xFA, 0xF1, 0x9F,
+                0xC4, 0x6A, 0xDA, 0x09, 0x8D, 0xEB, 0x9C, 0x32, 0xB1, 0xFD, 0x86, 0x62, 0x05, 0x16,
+                0x5F, 0x49, 0xB8, 0x00,
             ],
             // 39382357235489614581723060781553021112529911719440698176882885853963445705823（阶 8）
             [
-                0x5F, 0x9C, 0x95, 0xBC, 0xA3, 0x50, 0x8C, 0x24, 0xB1, 0xD0, 0xB1, 0x55, 0x9C, 0x83, 0xEF, 0x5B,
-                0x04, 0x44, 0x5C, 0xC4, 0x58, 0x1C, 0x8E, 0x86, 0xD8, 0x22, 0x4E, 0xDD, 0xD0, 0x9F, 0x11, 0x57,
+                0x5F, 0x9C, 0x95, 0xBC, 0xA3, 0x50, 0x8C, 0x24, 0xB1, 0xD0, 0xB1, 0x55, 0x9C, 0x83,
+                0xEF, 0x5B, 0x04, 0x44, 0x5C, 0xC4, 0x58, 0x1C, 0x8E, 0x86, 0xD8, 0x22, 0x4E, 0xDD,
+                0xD0, 0x9F, 0x11, 0x57,
             ],
             // p-1（阶 2）
             p_minus_1,
@@ -333,7 +346,10 @@ mod tests {
         }
         // 对照组：正常随机公钥应被接受——否则上面的「拒绝」可能只是「一律拒绝」的假象。
         let b = EphemeralKeyPair::generate();
-        assert!(a.diffie_hellman(&b.public_bytes()).is_ok(), "正常随机公钥应被接受");
+        assert!(
+            a.diffie_hellman(&b.public_bytes()).is_ok(),
+            "正常随机公钥应被接受"
+        );
     }
 
     #[test]

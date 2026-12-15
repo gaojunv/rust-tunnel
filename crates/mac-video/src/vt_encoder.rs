@@ -678,10 +678,7 @@ impl VtEncoder {
     /// `submit_bgra` 每帧新建缓冲，正是为此。
     #[must_use]
     pub fn pending_frames(&self) -> usize {
-        self.shared
-            .slot
-            .lock()
-            .map_or(0, |slot| slot.in_flight)
+        self.shared.slot.lock().map_or(0, |slot| slot.in_flight)
     }
 
     /// 把所有在途帧泵出来并**丢弃**。

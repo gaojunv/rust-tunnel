@@ -261,8 +261,10 @@ impl DynamicConfig {
                     ) {
                         // 缺省字段落库为默认空串，与动态配置的空值语义一致
                         let key = server_config.rustdesk_key.clone().unwrap_or_default();
-                        let relay_server =
-                            server_config.rustdesk_relay_server.clone().unwrap_or_default();
+                        let relay_server = server_config
+                            .rustdesk_relay_server
+                            .clone()
+                            .unwrap_or_default();
                         let local_ip = server_config.rustdesk_local_ip.clone().unwrap_or_default();
                         let mask = server_config.rustdesk_mask.clone().unwrap_or_default();
                         let _ = db

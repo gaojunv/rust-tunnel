@@ -347,7 +347,10 @@ mod tests {
     /// 特例，并与另一份实现漂移。
     #[test]
     fn a_bare_trailing_backslash_is_left_verbatim() {
-        assert_eq!(build_parameter_string(&[String::from(r"C:\dir\")]), r"C:\dir\");
+        assert_eq!(
+            build_parameter_string(&[String::from(r"C:\dir\")]),
+            r"C:\dir\"
+        );
         assert_eq!(
             build_parameter_string(&[String::from(r"\\server\share\")]),
             r"\\server\share\"
@@ -366,10 +369,7 @@ mod tests {
         // 用空格迫使它加引号。
         let line = build_parameter_string(&[String::from(r"C:\my dir\")]);
         assert_eq!(line, r#""C:\my dir\\""#);
-        assert_eq!(
-            parse_command_line(&line),
-            vec![String::from(r"C:\my dir\")]
-        );
+        assert_eq!(parse_command_line(&line), vec![String::from(r"C:\my dir\")]);
     }
 
     /// 往返：`build_parameter_string` 的输出经 `CommandLineToArgvW` 规则解析回来，

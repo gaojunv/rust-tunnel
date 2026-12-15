@@ -117,8 +117,16 @@ pub fn verify_handshake_mac(
 /// 输入：`session_id ‖ responder_pub ‖ initiator_pub`。被控端用 token 证明自己就是持有
 /// token 的一方，并把**自己的临时公钥**绑定进去；控制器据此拒绝被篡改的 `HelloAck.x25519_pub`。
 #[must_use]
-pub fn ack_mac(token: &str, session_id: &str, responder_pub: &[u8], initiator_pub: &[u8]) -> Vec<u8> {
-    mac_over(token, &[session_id.as_bytes(), responder_pub, initiator_pub])
+pub fn ack_mac(
+    token: &str,
+    session_id: &str,
+    responder_pub: &[u8],
+    initiator_pub: &[u8],
+) -> Vec<u8> {
+    mac_over(
+        token,
+        &[session_id.as_bytes(), responder_pub, initiator_pub],
+    )
 }
 
 /// 常数时间校验 `HelloAck` 的握手 MAC。
@@ -225,7 +233,10 @@ impl PendingSessions {
 
     /// 取出并移除一条挂起会话（不鉴权）。
     pub fn remove(&self, session_id: &str) -> Option<PendingSession> {
-        self.inner.lock().ok().and_then(|mut guard| guard.remove(session_id))
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(session_id))
     }
 
     /// 当前挂起数量。
@@ -304,10 +315,38 @@ mod tests {
     #[test]
     fn wrong_token_or_fields_fail() {
         let mac = handshake_mac("tok-123", "sess-1", "123456789", b"nonce-bytes", PUB);
-        assert!(!verify_handshake_mac("WRONG", "sess-1", "123456789", b"nonce-bytes", PUB, &mac));
-        assert!(!verify_handshake_mac("tok-123", "sess-2", "123456789", b"nonce-bytes", PUB, &mac));
-        assert!(!verify_handshake_mac("tok-123", "sess-1", "987654321", b"nonce-bytes", PUB, &mac));
-        assert!(!verify_handshake_mac("tok-123", "sess-1", "123456789", b"other-nonce", PUB, &mac));
+        assert!(!verify_handshake_mac(
+            "WRONG",
+            "sess-1",
+            "123456789",
+            b"nonce-bytes",
+            PUB,
+            &mac
+        ));
+        assert!(!verify_handshake_mac(
+            "tok-123",
+            "sess-2",
+            "123456789",
+            b"nonce-bytes",
+            PUB,
+            &mac
+        ));
+        assert!(!verify_handshake_mac(
+            "tok-123",
+            "sess-1",
+            "987654321",
+            b"nonce-bytes",
+            PUB,
+            &mac
+        ));
+        assert!(!verify_handshake_mac(
+            "tok-123",
+            "sess-1",
+            "123456789",
+            b"other-nonce",
+            PUB,
+            &mac
+        ));
     }
 
     #[test]
@@ -327,11 +366,17 @@ mod tests {
     #[test]
     fn ack_mac_binds_responder_pubkey() {
         let mac = ack_mac("tok", "sess-1", &[1u8; 32], &[2u8; 32]);
-        assert!(verify_ack_mac("tok", "sess-1", &[1u8; 32], &[2u8; 32], &mac));
+        assert!(verify_ack_mac(
+            "tok", "sess-1", &[1u8; 32], &[2u8; 32], &mac
+        ));
         // 替换被控端公钥 → 失败。
-        assert!(!verify_ack_mac("tok", "sess-1", &[3u8; 32], &[2u8; 32], &mac));
+        assert!(!verify_ack_mac(
+            "tok", "sess-1", &[3u8; 32], &[2u8; 32], &mac
+        ));
         // 替换 token → 失败。
-        assert!(!verify_ack_mac("WRONG", "sess-1", &[1u8; 32], &[2u8; 32], &mac));
+        assert!(!verify_ack_mac(
+            "WRONG", "sess-1", &[1u8; 32], &[2u8; 32], &mac
+        ));
     }
 
     #[test]
@@ -358,7 +403,9 @@ mod tests {
         let mac = handshake_mac("tok", "sess-1", "111111111", b"n1", PUB);
 
         assert!(
-            store.authorize("sess-1", "111111111", b"n1", PUB, &mac).is_ok(),
+            store
+                .authorize("sess-1", "111111111", b"n1", PUB, &mac)
+                .is_ok(),
             "正确 token 应通过"
         );
 
@@ -374,12 +421,16 @@ mod tests {
         insert(&store, "sess-1", "tok");
         let bad = handshake_mac("WRONG", "sess-1", "111111111", b"n1", PUB);
         assert_eq!(
-            store.authorize("sess-1", "111111111", b"n1", PUB, &bad).unwrap_err(),
+            store
+                .authorize("sess-1", "111111111", b"n1", PUB, &bad)
+                .unwrap_err(),
             AuthError::BadMac
         );
         // MAC 失败不移除，允许用正确 token 重试。
         let good = handshake_mac("tok", "sess-1", "111111111", b"n1", PUB);
-        assert!(store.authorize("sess-1", "111111111", b"n1", PUB, &good).is_ok());
+        assert!(store
+            .authorize("sess-1", "111111111", b"n1", PUB, &good)
+            .is_ok());
     }
 
     #[test]
@@ -399,7 +450,9 @@ mod tests {
 
         let mac = handshake_mac("tok", "sess-1", "111111111", b"n1", PUB);
         assert_eq!(
-            store.authorize("sess-1", "111111111", b"n1", PUB, &mac).unwrap_err(),
+            store
+                .authorize("sess-1", "111111111", b"n1", PUB, &mac)
+                .unwrap_err(),
             AuthError::Expired
         );
         assert!(store.is_empty(), "过期记录应被清理");
@@ -433,7 +486,9 @@ mod tests {
         let store = PendingSessions::new();
         let mac = handshake_mac("tok", "nope", "111111111", b"n1", PUB);
         assert_eq!(
-            store.authorize("nope", "111111111", b"n1", PUB, &mac).unwrap_err(),
+            store
+                .authorize("nope", "111111111", b"n1", PUB, &mac)
+                .unwrap_err(),
             AuthError::UnknownSession
         );
     }

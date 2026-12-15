@@ -56,9 +56,7 @@ impl Database {
     ///
     /// # Errors
     /// 当数据库查询执行失败时返回 `sqlx::Error`。
-    pub async fn load_rustdesk_config(
-        &self,
-    ) -> Result<Option<RustdeskConfigRecord>, sqlx::Error> {
+    pub async fn load_rustdesk_config(&self) -> Result<Option<RustdeskConfigRecord>, sqlx::Error> {
         let record = sqlx::query_as::<_, RustdeskConfigRecord>(
             r#"
             SELECT id, enabled, rendezvous_port, relay_port, "key", relay_server,

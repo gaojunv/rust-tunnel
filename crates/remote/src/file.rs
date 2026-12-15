@@ -107,15 +107,22 @@ impl FileService {
             }
             match probe.file_name() {
                 Some(name) => missing.push(name.to_os_string()),
-                None => return Err(RemoteError::Platform(format!("无法解析路径: {virtual_path}"))),
+                None => {
+                    return Err(RemoteError::Platform(format!(
+                        "无法解析路径: {virtual_path}"
+                    )))
+                }
             }
             if !probe.pop() {
-                return Err(RemoteError::Platform(format!("无法解析路径: {virtual_path}")));
+                return Err(RemoteError::Platform(format!(
+                    "无法解析路径: {virtual_path}"
+                )));
             }
         };
 
-        let canonical_existing = std::fs::canonicalize(&existing)
-            .map_err(|e| RemoteError::Platform(format!("路径不可用 {}: {e}", existing.display())))?;
+        let canonical_existing = std::fs::canonicalize(&existing).map_err(|e| {
+            RemoteError::Platform(format!("路径不可用 {}: {e}", existing.display()))
+        })?;
         if !canonical_existing.starts_with(&canonical_root) {
             return Err(RemoteError::Platform(format!(
                 "路径逃出共享根: {virtual_path}"
@@ -276,13 +283,18 @@ impl FileService {
     /// # Errors
     /// 路径非法、不是普通文件、不可读、或大小超过 [`MAX_TRANSFER_BYTES`] 时返回
     /// [`RemoteError::Platform`]。
-    pub async fn open_read(&self, virtual_path: &str) -> RemoteResult<(TransferMeta, tokio::fs::File)> {
+    pub async fn open_read(
+        &self,
+        virtual_path: &str,
+    ) -> RemoteResult<(TransferMeta, tokio::fs::File)> {
         let abs = self.resolve(virtual_path)?;
         let metadata = tokio::fs::metadata(&abs)
             .await
             .map_err(|e| RemoteError::Platform(format!("读取文件失败 {virtual_path}: {e}")))?;
         if !metadata.is_file() {
-            return Err(RemoteError::Platform(format!("不是普通文件: {virtual_path}")));
+            return Err(RemoteError::Platform(format!(
+                "不是普通文件: {virtual_path}"
+            )));
         }
         if metadata.len() > MAX_TRANSFER_BYTES {
             return Err(RemoteError::Platform(format!(
@@ -428,9 +440,7 @@ fn validate_segment(segment: &str) -> RemoteResult<()> {
         return Err(RemoteError::Platform(format!("路径含非法段: {segment}")));
     }
     if segment.contains('\\') {
-        return Err(RemoteError::Platform(format!(
-            "路径含反斜杠: {segment}"
-        )));
+        return Err(RemoteError::Platform(format!("路径含反斜杠: {segment}")));
     }
     // 尾随 `.`/空格：Windows 系统调用层会剥掉它们（`".. "` → `..`、`"a. "` → `a`），
     // 于是字面量 `..` 检查形同虚设。全点段（`"..."`）同样被归一化，一并拒绝。
@@ -444,9 +454,7 @@ fn validate_segment(segment: &str) -> RemoteResult<()> {
         return Err(RemoteError::Platform(format!("路径段含冒号: {segment}")));
     }
     if segment.chars().any(char::is_control) {
-        return Err(RemoteError::Platform(format!(
-            "路径含控制字符: {segment}"
-        )));
+        return Err(RemoteError::Platform(format!("路径含控制字符: {segment}")));
     }
     // 保留设备名：只看第一个 `.` 之前的部分，故 `CON.txt` 也命中（大小写不敏感）。
     let base = segment.split('.').next().unwrap_or(segment);
@@ -511,7 +519,10 @@ pub fn to_virtual(root: &Path, abs: &Path) -> RemoteResult<String> {
 
 /// 把虚拟路径规范化为「无前导 `/`」的形式（`""` 与 `"/"` 都归一为 `""`）。
 fn normalize_virtual(virtual_path: &str) -> String {
-    virtual_path.strip_prefix('/').unwrap_or(virtual_path).to_owned()
+    virtual_path
+        .strip_prefix('/')
+        .unwrap_or(virtual_path)
+        .to_owned()
 }
 
 /// 校验并拆出虚拟路径的各段（已剥掉前导 `/`，不含空段）。
@@ -625,7 +636,10 @@ mod tests {
         let service = temp.service();
         std::fs::create_dir_all(temp.0.join("a.")).unwrap();
         std::os::unix::fs::symlink(temp.0.join("a."), temp.0.join("link")).unwrap();
-        assert!(service.resolve("link").is_err(), "复检应拦下带尾随点的真实分量");
+        assert!(
+            service.resolve("link").is_err(),
+            "复检应拦下带尾随点的真实分量"
+        );
     }
 
     /// 共享根**自身**的路径分量不走段级规则：根目录恰好叫 `aux`/`backup.`/含 `:` 时，整个共享
@@ -643,12 +657,18 @@ mod tests {
         std::fs::write(root.join("f.txt"), b"hi").unwrap();
         let service = FileService::new(root);
 
-        assert!(service.resolve("").is_ok(), "共享根自身的分量不应被段级规则拒绝");
+        assert!(
+            service.resolve("").is_ok(),
+            "共享根自身的分量不应被段级规则拒绝"
+        );
         let entries = service.list("").await.expect("应能列出共享根");
         assert!(entries.iter().any(|e| e.name == "f.txt"), "根内条目应可见");
 
         // 根**之下**的虚拟路径分量仍受同一套规则约束（纵深防御没有被削弱）。
-        assert!(service.resolve("con.txt").is_err(), "虚拟路径仍应拒绝保留名");
+        assert!(
+            service.resolve("con.txt").is_err(),
+            "虚拟路径仍应拒绝保留名"
+        );
         assert!(service.resolve("c:evil").is_err(), "虚拟路径仍应拒绝冒号");
     }
 
@@ -656,7 +676,15 @@ mod tests {
     fn resolve_rejects_windows_normalization_tricks() {
         let temp = TempRoot::new("resolve-win");
         let service = temp.service();
-        for bad in ["a/.. /.. /evil", "a/./.. ", "...", "a/", "x:y", "con", "CON.txt"] {
+        for bad in [
+            "a/.. /.. /evil",
+            "a/./.. ",
+            "...",
+            "a/",
+            "x:y",
+            "con",
+            "CON.txt",
+        ] {
             assert!(service.resolve(bad).is_err(), "应拒绝 {bad:?}");
         }
     }

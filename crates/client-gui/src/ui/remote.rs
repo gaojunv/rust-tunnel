@@ -205,7 +205,8 @@ fn show_permissions(ui: &mut Ui) {
                 if widgets::button(ui, "请求授权", None, ButtonKind::Secondary).clicked() {
                     remote::request_permission(PermissionKind::ScreenCapture);
                 }
-                if widgets::button(ui, "打开系统设置", None, ButtonKind::Secondary).clicked() {
+                if widgets::button(ui, "打开系统设置", None, ButtonKind::Secondary).clicked()
+                {
                     remote::open_permission_settings(PermissionKind::ScreenCapture);
                 }
             });
@@ -220,7 +221,8 @@ fn show_permissions(ui: &mut Ui) {
                 if widgets::button(ui, "请求授权", None, ButtonKind::Secondary).clicked() {
                     remote::request_permission(PermissionKind::Accessibility);
                 }
-                if widgets::button(ui, "打开系统设置", None, ButtonKind::Secondary).clicked() {
+                if widgets::button(ui, "打开系统设置", None, ButtonKind::Secondary).clicked()
+                {
                     remote::open_permission_settings(PermissionKind::Accessibility);
                 }
             });

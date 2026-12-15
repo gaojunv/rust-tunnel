@@ -879,7 +879,10 @@ fn collect_token_paths(report: &mut ProbeReport) {
             report.field(
                 "A: 启用 CreateProcessAsUser 的三个特权",
                 if failures.is_empty() {
-                    format!("全部成功（{}）", crate::process::INSTANCE_LAUNCH_PRIVILEGES.join("、"))
+                    format!(
+                        "全部成功（{}）",
+                        crate::process::INSTANCE_LAUNCH_PRIVILEGES.join("、")
+                    )
                 } else {
                     failures
                         .iter()
@@ -1298,9 +1301,17 @@ mod tests {
         // 真机上 `ProgramData` 一定存在，故那时还要求它是绝对路径；macOS 上环境变量
         // 缺席、两份默认值都退化成相对路径，只能断言「是同一个落点」。
         assert_eq!(options.out_dir, crate::paths::probe_dir());
-        assert!(options.out_dir.ends_with("probe"), "{}", options.out_dir.display());
+        assert!(
+            options.out_dir.ends_with("probe"),
+            "{}",
+            options.out_dir.display()
+        );
         if std::env::var_os("ProgramData").is_some() {
-            assert!(options.out_dir.is_absolute(), "{}", options.out_dir.display());
+            assert!(
+                options.out_dir.is_absolute(),
+                "{}",
+                options.out_dir.display()
+            );
         }
         // 对照组**不等**桌面：等一等就把「当时到底在哪个桌面」这个对照信息弄丢了。
         assert!(options.wait_secure.is_none());

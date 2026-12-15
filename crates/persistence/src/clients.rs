@@ -379,7 +379,10 @@ mod tests {
         assert_eq!(first, second);
 
         // 落库可见。
-        assert_eq!(db.get_remote_id("home-nas").await.unwrap().as_deref(), Some(&*first));
+        assert_eq!(
+            db.get_remote_id("home-nas").await.unwrap().as_deref(),
+            Some(&*first)
+        );
     }
 
     #[tokio::test]

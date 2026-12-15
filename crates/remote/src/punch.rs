@@ -163,7 +163,11 @@ pub(crate) fn peek_conn_id(datagram: &[u8]) -> Option<u64> {
 /// **不需要**知道 `conn_id`、**不需要**等会话登记。`PunchHole` 早于会话登记到达也没关系：映射
 /// 一旦建立会存活几十秒，而控制器的 `SYN` 每 [`reliable::PROBE_INTERVAL`] 重发、持续
 /// [`PUNCH_BUDGET`]。
-pub(crate) async fn punch_back(link: Arc<dyn reliable::DatagramSender>, target: SocketAddr, budget: Duration) {
+pub(crate) async fn punch_back(
+    link: Arc<dyn reliable::DatagramSender>,
+    target: SocketAddr,
+    budget: Duration,
+) {
     // 全零段头：`conn_id == 0` 是「与会话无关」的哨兵（见上）。
     let probe = reliable::SegmentHeader {
         conn_id: 0,
@@ -244,7 +248,11 @@ impl PunchRegistry {
     )]
     pub(crate) async fn route(&self, conn_id: u64, from: SocketAddr, data: Bytes) -> bool {
         // 锁内只取出 Sender 的克隆，锁外再投递（避免持锁做 channel 操作）。
-        let sender = self.inner.lock().ok().and_then(|guard| guard.get(&conn_id).cloned());
+        let sender = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&conn_id).cloned());
         let Some(tx) = sender else {
             return false;
         };
@@ -302,9 +310,21 @@ mod tests {
     #[test]
     fn migration_conn_id_is_deterministic_and_attempt_scoped() {
         let a1 = conn_id_for_migration("tok-1", 1);
-        assert_eq!(a1, conn_id_for_migration("tok-1", 1), "同 token + attempt 必须同值");
-        assert_ne!(a1, conn_id_for_migration("tok-1", 2), "不同 attempt 必须不同值");
-        assert_ne!(a1, conn_id_for_migration("tok-2", 1), "不同 token 必须不同值");
+        assert_eq!(
+            a1,
+            conn_id_for_migration("tok-1", 1),
+            "同 token + attempt 必须同值"
+        );
+        assert_ne!(
+            a1,
+            conn_id_for_migration("tok-1", 2),
+            "不同 attempt 必须不同值"
+        );
+        assert_ne!(
+            a1,
+            conn_id_for_migration("tok-2", 1),
+            "不同 token 必须不同值"
+        );
         // 与初始会话的 conn_id 域分隔：绝不能让迁移流复用会话流的登记项。
         assert_ne!(a1, conn_id_from_token("tok-1"), "迁移必须与初始打洞不同域");
     }
@@ -312,8 +332,16 @@ mod tests {
     /// 直连迁移前导密钥：确定性、按 token 互异、且与两种 `conn_id` 派生**不同域**。
     #[test]
     fn migration_hello_key_is_deterministic_and_domain_separated() {
-        assert_eq!(migration_hello_key("tok-1"), migration_hello_key("tok-1"), "同 token 必须同值");
-        assert_ne!(migration_hello_key("tok-1"), migration_hello_key("tok-2"), "不同 token 必须不同值");
+        assert_eq!(
+            migration_hello_key("tok-1"),
+            migration_hello_key("tok-1"),
+            "同 token 必须同值"
+        );
+        assert_ne!(
+            migration_hello_key("tok-1"),
+            migration_hello_key("tok-2"),
+            "不同 token 必须不同值"
+        );
 
         // 与迁移 conn_id / 初始 conn_id 都不同域：conn_id 是明文出现在 UDP 段头里的值，
         // 前导密钥若与它有可推导关系，等于把秘密漏到数据面上。
@@ -413,7 +441,11 @@ mod tests {
             assert_eq!(*addr, target, "探测必须发向请求方地址");
             assert_eq!(bytes.len(), SEGMENT_HEADER_LEN, "裸探测段恰好 27 字节");
             assert_eq!(&bytes[..4], &MAGIC, "magic 必须正确");
-            assert_eq!(peek_conn_id(bytes), Some(0), "conn_id 必须是 0 哨兵（与会话无关）");
+            assert_eq!(
+                peek_conn_id(bytes),
+                Some(0),
+                "conn_id 必须是 0 哨兵（与会话无关）"
+            );
         }
         // 预算 3s / 间隔 250ms：t=0,250,…,3000 → 至少 12 发。
         assert!(

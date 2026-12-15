@@ -56,7 +56,10 @@ mod tests {
             })
             .collect();
         let value = rms(&pcm);
-        assert!((value - 0.5 / std::f32::consts::SQRT_2).abs() < 1.0e-3, "{value}");
+        assert!(
+            (value - 0.5 / std::f32::consts::SQRT_2).abs() < 1.0e-3,
+            "{value}"
+        );
         assert!((peak(&pcm) - 0.5).abs() < 1.0e-3);
     }
 

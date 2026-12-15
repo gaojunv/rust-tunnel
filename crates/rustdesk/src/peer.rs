@@ -282,7 +282,12 @@ impl PeerRegistry {
 
     /// 当前在线（[`REG_TIMEOUT`] 内有心跳）的 ID 数。
     pub async fn online_count(&self) -> usize {
-        self.peers.read().await.values().filter(|p| p.is_online()).count()
+        self.peers
+            .read()
+            .await
+            .values()
+            .filter(|p| p.is_online())
+            .count()
     }
 
     /// 按 IP 限流。返回 `false` 表示这次请求应当被拒。
@@ -396,7 +401,9 @@ mod tests {
         let registry = PeerRegistry::new();
         register(&registry, "123456", b"uuid", b"pk", "127.0.0.1:5000").await;
         assert!(
-            !registry.register_peer("123456", addr("127.0.0.1:5001")).await,
+            !registry
+                .register_peer("123456", addr("127.0.0.1:5001"))
+                .await,
             "回环地址的变化不应触发重新登记"
         );
     }
@@ -418,7 +425,13 @@ mod tests {
         let registry = PeerRegistry::new();
         register(&registry, "123456", b"uuid", b"pk-old", "1.2.3.4:5000").await;
         let outcome = registry
-            .register_pk("123456", b"uuid", b"pk-new", addr("9.9.9.9:5000"), "9.9.9.9")
+            .register_pk(
+                "123456",
+                b"uuid",
+                b"pk-new",
+                addr("9.9.9.9:5000"),
+                "9.9.9.9",
+            )
             .await;
         assert_eq!(outcome, PkResult::UuidMismatch, "同时换 IP 与公钥应被拒");
     }
@@ -429,10 +442,19 @@ mod tests {
         let registry = PeerRegistry::new();
         register(&registry, "123456", b"uuid", b"pk-old", "1.2.3.4:5000").await;
         let outcome = registry
-            .register_pk("123456", b"uuid", b"pk-new", addr("1.2.3.4:5000"), "1.2.3.4")
+            .register_pk(
+                "123456",
+                b"uuid",
+                b"pk-new",
+                addr("1.2.3.4:5000"),
+                "1.2.3.4",
+            )
             .await;
         assert_eq!(outcome, PkResult::Ok);
-        assert_eq!(registry.pk_of("123456").await.as_deref(), Some(&b"pk-new"[..]));
+        assert_eq!(
+            registry.pk_of("123456").await.as_deref(),
+            Some(&b"pk-new"[..])
+        );
     }
 
     #[tokio::test]
@@ -539,7 +561,9 @@ mod tests {
     async fn offline_peer_is_not_in_bitmap() {
         let registry = PeerRegistry::new();
         // 只有心跳、没有登记公钥 → 不算在线。
-        registry.register_peer("id-000000", addr("1.2.3.4:5000")).await;
+        registry
+            .register_peer("id-000000", addr("1.2.3.4:5000"))
+            .await;
         let bitmap = registry.online_bitmap(&["id-000000".to_owned()]).await;
         assert_eq!(bitmap, vec![0]);
     }

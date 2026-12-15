@@ -179,7 +179,10 @@ mod macos {
                     "逻辑 {}x{} / 物理 {}x{}",
                     display.width, display.height, width, height
                 ),
-                None => format!("逻辑 {}x{}（物理尺寸不可用）", display.width, display.height),
+                None => format!(
+                    "逻辑 {}x{}（物理尺寸不可用）",
+                    display.width, display.height
+                ),
             };
             println!(
                 "显示器 {} · {} · {}",
@@ -427,7 +430,10 @@ mod macos {
         let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
         while Instant::now() < deadline {
             let started = Instant::now();
-            if let Err(err) = context.transfer.transfer(&context.frame.buffer, &context.target) {
+            if let Err(err) = context
+                .transfer
+                .transfer(&context.frame.buffer, &context.target)
+            {
                 eprintln!("转换失败：{err}");
                 break;
             }
@@ -457,11 +463,15 @@ mod macos {
         let Some(context) = GpuContext::open(width) else {
             return;
         };
-        if let Err(err) = context.transfer.transfer(&context.frame.buffer, &context.target) {
+        if let Err(err) = context
+            .transfer
+            .transfer(&context.frame.buffer, &context.target)
+        {
             eprintln!("预转换失败：{err}");
             return;
         }
-        let Some(mut encoder) = new_encoder(encoder_config(context.frame.width, context.frame.height))
+        let Some(mut encoder) =
+            new_encoder(encoder_config(context.frame.width, context.frame.height))
         else {
             return;
         };
@@ -602,11 +612,15 @@ mod macos {
         let Some(context) = GpuContext::open(width) else {
             return;
         };
-        if let Err(err) = context.transfer.transfer(&context.frame.buffer, &context.target) {
+        if let Err(err) = context
+            .transfer
+            .transfer(&context.frame.buffer, &context.target)
+        {
             eprintln!("预转换失败：{err}");
             return;
         }
-        let Some(mut encoder) = new_encoder(encoder_config(context.frame.width, context.frame.height))
+        let Some(mut encoder) =
+            new_encoder(encoder_config(context.frame.width, context.frame.height))
         else {
             return;
         };
@@ -689,11 +703,15 @@ mod macos {
         let Some(context) = GpuContext::open(width) else {
             return;
         };
-        if let Err(err) = context.transfer.transfer(&context.frame.buffer, &context.target) {
+        if let Err(err) = context
+            .transfer
+            .transfer(&context.frame.buffer, &context.target)
+        {
             eprintln!("预转换失败：{err}");
             return;
         }
-        let Some(mut encoder) = new_encoder(encoder_config(context.frame.width, context.frame.height))
+        let Some(mut encoder) =
+            new_encoder(encoder_config(context.frame.width, context.frame.height))
         else {
             return;
         };

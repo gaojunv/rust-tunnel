@@ -14,9 +14,7 @@
 //! GUI 被控端与 SYSTEM 无头实例上一致的行为。
 
 use crate::error::{AudioError, AudioResult};
-use crate::format::{
-    wave_format, CHANNELS, FRAME_FLOATS, FRAME_FRAMES, FRAME_MS, SAMPLE_BYTES,
-};
+use crate::format::{wave_format, CHANNELS, FRAME_FLOATS, FRAME_FRAMES, FRAME_MS, SAMPLE_BYTES};
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 use windows::core::IUnknown;
@@ -34,9 +32,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::Sleep;
 
 /// 采集流标志：loopback + 由音频引擎转换到我们的固定格式。
-const LOOPBACK_FLAGS: u32 =
-    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+const LOOPBACK_FLAGS: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK
+    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
 /// 播放流标志：同样让音频引擎转换到 48 kHz / 立体声 / f32。
 const RENDER_FLAGS: u32 =
@@ -225,14 +223,13 @@ impl Capture {
                 let mut frames = 0_u32;
                 let mut flags = 0_u32;
                 unsafe {
-                    self.source
-                        .GetBuffer(
-                            std::ptr::addr_of_mut!(data),
-                            std::ptr::addr_of_mut!(frames),
-                            std::ptr::addr_of_mut!(flags),
-                            None,
-                            None,
-                        )?;
+                    self.source.GetBuffer(
+                        std::ptr::addr_of_mut!(data),
+                        std::ptr::addr_of_mut!(frames),
+                        std::ptr::addr_of_mut!(flags),
+                        None,
+                        None,
+                    )?;
                 }
                 let samples = frames as usize * usize::from(CHANNELS);
                 let start = self.pending.len();
@@ -334,8 +331,8 @@ impl Render {
                 pcm.len()
             )));
         }
-        let frames = u32::try_from(FRAME_FRAMES)
-            .map_err(|_| AudioError::Message("帧长溢出".to_owned()))?;
+        let frames =
+            u32::try_from(FRAME_FRAMES).map_err(|_| AudioError::Message("帧长溢出".to_owned()))?;
         loop {
             let padding = unsafe { self.client.GetCurrentPadding()? };
             if padding.saturating_add(frames) <= self.buffer_frames {

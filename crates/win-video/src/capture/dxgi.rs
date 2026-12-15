@@ -16,20 +16,19 @@
 //!   一次重建：重新枚举该 HMONITOR 的输出并 `DuplicateOutput`，然后重试一次；
 //!   重试仍失败才把错误交给调用方。
 
+use super::hdr::HdrToSdr;
 use super::{
     create_pool_texture, find_output, texture_dimensions, BgraReader, CaptureBackend,
     CaptureCounters, CaptureSource, CapturedFrame, CapturedTexture, ChangeReport, DirtyGrid,
     MonitorInfo, SourceFormats, TexturePool, FIRST_FRAME_TIMEOUT, NEXT_FRAME_POLL_TIMEOUT,
 };
-use super::hdr::HdrToSdr;
 use crate::d3d11;
 use crate::WinVideoError;
 use std::sync::Arc;
 use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication,
@@ -271,12 +270,8 @@ impl DxgiSource {
                 *cached_width != width || *cached_height != height
             });
         if stale {
-            let texture = create_pool_texture(
-                &self.d3d.device,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            )?;
+            let texture =
+                create_pool_texture(&self.d3d.device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)?;
             self.hdr_bgra = Some((width, height, texture));
         }
         self.hdr_bgra
@@ -349,7 +344,9 @@ impl DxgiSource {
         // 一次即可（每帧刷会淹没现场），排障时据此确认是否要绕过驱动。
         if !hdr && self.hdr_output && !self.warned_hdr_bgra8 {
             self.warned_hdr_bgra8 = true;
-            tracing::warn!("HDR 输出却拿到 BGRA8 复制面，远端画面可能偏亮（DWM 未按 SDR 白点归一化）");
+            tracing::warn!(
+                "HDR 输出却拿到 BGRA8 复制面，远端画面可能偏亮（DWM 未按 SDR 白点归一化）"
+            );
         }
 
         // HDR 源：池纹理按 BGRA8 建（色调映射的输出格式）；SDR 源沿用原格式
@@ -364,8 +361,12 @@ impl DxgiSource {
             .as_ref()
             .is_none_or(|pool| !pool.matches(width, height, pool_format))
         {
-            self.textures =
-                Some(TexturePool::new(&self.d3d.device, width, height, pool_format)?);
+            self.textures = Some(TexturePool::new(
+                &self.d3d.device,
+                width,
+                height,
+                pool_format,
+            )?);
         }
         let pool = self
             .textures
@@ -570,11 +571,13 @@ mod tests {
     #[test]
     fn hdr_color_spaces_are_detected() {
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
         };
         assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
-        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+        assert!(is_hdr_color_space(
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        ));
         // 12 = RGB_FULL_G2084_NONE_P2020、14 = RGB_STUDIO_G2084_NONE_P2020。
         assert!(is_hdr_color_space(DXGI_COLOR_SPACE_TYPE(14)));
         assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));

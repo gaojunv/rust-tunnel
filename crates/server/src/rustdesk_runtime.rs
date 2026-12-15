@@ -25,9 +25,7 @@ use crate::stats::EntityType;
 use rust_tunnel_rustdesk::key::ServerKey;
 use rust_tunnel_rustdesk::peer::PeerRegistry;
 use rust_tunnel_rustdesk::relay::{RelayConfig, RelayServer, RelayStats};
-use rust_tunnel_rustdesk::rendezvous::{
-    Mask, RendezvousConfig, RendezvousServer, RendezvousStats,
-};
+use rust_tunnel_rustdesk::rendezvous::{Mask, RendezvousConfig, RendezvousServer, RendezvousStats};
 
 /// 单个 RustDesk 任务的有界退出等待上限。
 ///
@@ -166,7 +164,11 @@ pub async fn apply_rustdesk_config(
         always_use_relay: cfg.always_use_relay,
         tcp_idle_timeout: Duration::from_secs(30),
     };
-    let rendezvous = Arc::new(RendezvousServer::new(key.clone(), peers.clone(), rendezvous_cfg));
+    let rendezvous = Arc::new(RendezvousServer::new(
+        key.clone(),
+        peers.clone(),
+        rendezvous_cfg,
+    ));
     let relay = Arc::new(RelayServer::new(key, RelayConfig::default()));
 
     // 6. 统一 abort channel：句柄存 state 供后续 apply/停用，每个任务取一份订阅。
@@ -196,8 +198,13 @@ pub async fn apply_rustdesk_config(
     );
     // 五个句柄登记到 state：下一次 stop_existing 会逐个有界 await，保证旧监听已释放、
     // 旧 poller 收尾已完成，新一代码才能写状态（幻影连接数不会泄漏）。
-    *state.proxy_ports.rustdesk_tasks.write().await =
-        vec![rendezvous_task, nat_test_task, nat_udp_task, relay_task, stats_task];
+    *state.proxy_ports.rustdesk_tasks.write().await = vec![
+        rendezvous_task,
+        nat_test_task,
+        nat_udp_task,
+        relay_task,
+        stats_task,
+    ];
 
     // 7. 写入运行状态（含三项瞬时计数与两项累计计数；之后由统计轮询任务持续刷新）
     let relay_snapshot = relay_stats.snapshot();

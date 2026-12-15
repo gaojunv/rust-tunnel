@@ -867,7 +867,13 @@ pub fn pill_button(ui: &mut Ui, text: &str, fg: Color32, tip: &str) -> Response 
         Pos2::new(rect.right() - pad_x - caret / 2.0, rect.center().y),
         Vec2::splat(caret),
     );
-    icons::paint(ui.painter(), caret_rect, Icon::ChevronDown, p.text_weak, 1.3);
+    icons::paint(
+        ui.painter(),
+        caret_rect,
+        Icon::ChevronDown,
+        p.text_weak,
+        1.3,
+    );
     resp.on_hover_text(tip)
 }
 

@@ -5,7 +5,10 @@
 //! `Authorization: Bearer` 头后**函数调用**网关 handler，返回的
 //! `axum::response::Response` 原样透传（流式 SSE 天然透传，不包壳、不改 body）。
 
-#![allow(clippy::missing_docs_in_private_items, reason = "中继模块内部辅助项无需对外文档")]
+#![allow(
+    clippy::missing_docs_in_private_items,
+    reason = "中继模块内部辅助项无需对外文档"
+)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::sync::Arc;
@@ -81,7 +84,9 @@ async fn ensure_internal_key(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     {
         if let Ok(setting) = serde_json::from_str::<RelaySetting>(&val) {
-            if let Ok(raw) = crate::llm::crypto::decrypt_field(cipher.as_ref(), &setting.enc_raw_key) {
+            if let Ok(raw) =
+                crate::llm::crypto::decrypt_field(cipher.as_ref(), &setting.enc_raw_key)
+            {
                 let hash = sha256_hex(&raw);
                 if let Ok(Some(rec)) = db.llm_find_api_key_by_hash(&hash).await {
                     if rec.enabled != 0 {
@@ -102,7 +107,9 @@ async fn ensure_internal_key(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     {
         if let Ok(setting) = serde_json::from_str::<RelaySetting>(&val) {
-            if let Ok(raw) = crate::llm::crypto::decrypt_field(cipher.as_ref(), &setting.enc_raw_key) {
+            if let Ok(raw) =
+                crate::llm::crypto::decrypt_field(cipher.as_ref(), &setting.enc_raw_key)
+            {
                 let hash = sha256_hex(&raw);
                 if let Ok(Some(rec)) = db.llm_find_api_key_by_hash(&hash).await {
                     if rec.enabled != 0 {
@@ -117,17 +124,27 @@ async fn ensure_internal_key(
     let _ = db.llm_delete_api_key(RELAY_KEY_ID).await;
 
     let (raw_key, key_hash, key_prefix) = crate::llm::auth::generate_api_key();
-    db.llm_save_api_key(RELAY_KEY_ID, &key_hash, &key_prefix, "Wiki Desktop Relay", None)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    db.llm_save_api_key(
+        RELAY_KEY_ID,
+        &key_hash,
+        &key_prefix,
+        "Wiki Desktop Relay",
+        None,
+    )
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     let enc = crate::llm::crypto::encrypt_field(cipher.as_ref(), &raw_key);
     let setting = RelaySetting {
         key_id: RELAY_KEY_ID.to_string(),
         enc_raw_key: enc,
     };
-    let json = serde_json::to_string(&setting)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize error: {e}")))?;
+    let json = serde_json::to_string(&setting).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialize error: {e}"),
+        )
+    })?;
     db.save_server_setting(RELAY_SETTING_KEY, &json)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -367,7 +384,10 @@ mod tests {
             .unwrap();
         let keys_after = db.llm_list_api_keys().await.unwrap().len();
 
-        assert_eq!(before, after, "settings should be unchanged on second request");
+        assert_eq!(
+            before, after,
+            "settings should be unchanged on second request"
+        );
         assert_eq!(keys_before, keys_after, "key count should be unchanged");
     }
 
@@ -438,7 +458,10 @@ mod tests {
         let (status, body) = call(&app, req).await;
         assert_eq!(status, HttpStatus::OK, "body: {body}");
         assert_eq!(body["object"], json!("list"));
-        assert!(body["data"].is_array(), "data should be array, body: {body}");
+        assert!(
+            body["data"].is_array(),
+            "data should be array, body: {body}"
+        );
     }
 
     #[tokio::test]
@@ -462,9 +485,17 @@ mod tests {
         )
         .await
         .unwrap();
-        db.llm_save_model("model-1", "prov-1", "relay-test-model", "", "[]", true, None)
-            .await
-            .unwrap();
+        db.llm_save_model(
+            "model-1",
+            "prov-1",
+            "relay-test-model",
+            "",
+            "[]",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
 
         let req = json_request(
             Method::POST,

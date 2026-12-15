@@ -227,14 +227,22 @@ impl HdrToSdr {
         let (vs_bytes, ps_bytes) = compile_shaders()?;
         let mut vertex_shader: Option<ID3D11VertexShader> = None;
         // SAFETY: 字节码来自 D3DCompile 的 Blob，生命周期覆盖本调用；输出指针有效。
-        unsafe { device.device.CreateVertexShader(&vs_bytes, None, Some(&raw mut vertex_shader)) }
-            .map_err(|err| WinVideoError::Config(format!("创建顶点着色器失败: {err}")))?;
-        let vertex_shader =
-            vertex_shader.ok_or_else(|| WinVideoError::Config("顶点着色器返回空接口".to_owned()))?;
+        unsafe {
+            device
+                .device
+                .CreateVertexShader(&vs_bytes, None, Some(&raw mut vertex_shader))
+        }
+        .map_err(|err| WinVideoError::Config(format!("创建顶点着色器失败: {err}")))?;
+        let vertex_shader = vertex_shader
+            .ok_or_else(|| WinVideoError::Config("顶点着色器返回空接口".to_owned()))?;
         let mut pixel_shader: Option<ID3D11PixelShader> = None;
         // SAFETY: 同上。
-        unsafe { device.device.CreatePixelShader(&ps_bytes, None, Some(&raw mut pixel_shader)) }
-            .map_err(|err| WinVideoError::Config(format!("创建像素着色器失败: {err}")))?;
+        unsafe {
+            device
+                .device
+                .CreatePixelShader(&ps_bytes, None, Some(&raw mut pixel_shader))
+        }
+        .map_err(|err| WinVideoError::Config(format!("创建像素着色器失败: {err}")))?;
         let pixel_shader =
             pixel_shader.ok_or_else(|| WinVideoError::Config("像素着色器返回空接口".to_owned()))?;
 
@@ -249,8 +257,12 @@ impl HdrToSdr {
         };
         let mut sampler: Option<ID3D11SamplerState> = None;
         // SAFETY: `sampler_desc` 指向本栈帧；输出指针有效。
-        unsafe { device.device.CreateSamplerState(&raw const sampler_desc, Some(&raw mut sampler)) }
-            .map_err(|err| WinVideoError::Config(format!("创建采样器失败: {err}")))?;
+        unsafe {
+            device
+                .device
+                .CreateSamplerState(&raw const sampler_desc, Some(&raw mut sampler))
+        }
+        .map_err(|err| WinVideoError::Config(format!("创建采样器失败: {err}")))?;
         let sampler =
             sampler.ok_or_else(|| WinVideoError::Config("采样器返回空接口".to_owned()))?;
 
@@ -269,12 +281,13 @@ impl HdrToSdr {
             );
             normalize_scale(override_scale)
         } else {
-            device_name
-                .and_then(sdr_white_level)
-                .map_or(FALLBACK_SDR_WHITE_SCALE, |(raw, scale)| {
+            device_name.and_then(sdr_white_level).map_or(
+                FALLBACK_SDR_WHITE_SCALE,
+                |(raw, scale)| {
                     tracing::info!(sdr_white_level = raw, scale, "HDR 桌面 SDR 白点");
                     scale
-                })
+                },
+            )
         };
         // 禁用复查：覆盖值不会被 5 秒后的查询悄悄改回去。
         let scale_locked = override_scale.is_some();
@@ -518,8 +531,11 @@ impl HdrToSdr {
         }
         let mut view: Option<ID3D11ShaderResourceView> = None;
         // SAFETY: `texture` 是有效 FP16 2D 纹理；null desc 表示按纹理描述建视图。
-        unsafe { self.device.CreateShaderResourceView(texture, None, Some(&raw mut view)) }
-            .map_err(|err| WinVideoError::Config(format!("HDR 色调映射创建 SRV 失败: {err}")))?;
+        unsafe {
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&raw mut view))
+        }
+        .map_err(|err| WinVideoError::Config(format!("HDR 色调映射创建 SRV 失败: {err}")))?;
         let view = view.ok_or_else(|| WinVideoError::Config("SRV 返回空接口".to_owned()))?;
         if self.src_views.len() >= MAX_CACHED_VIEWS {
             self.src_views.clear();
@@ -537,17 +553,16 @@ impl HdrToSdr {
         target: &ID3D11Texture2D,
     ) -> Result<ID3D11RenderTargetView, WinVideoError> {
         let raw = target.as_raw() as usize;
-        if let Some((_, _, view)) = self
-            .rt_views
-            .iter()
-            .find(|(pointer, _, _)| *pointer == raw)
-        {
+        if let Some((_, _, view)) = self.rt_views.iter().find(|(pointer, _, _)| *pointer == raw) {
             return Ok(view.clone());
         }
         let mut view: Option<ID3D11RenderTargetView> = None;
         // SAFETY: `target` 是有效 BGRA8 2D 纹理（池纹理带 RENDER_TARGET 绑定位）。
-        unsafe { self.device.CreateRenderTargetView(target, None, Some(&raw mut view)) }
-            .map_err(|err| WinVideoError::Config(format!("HDR 色调映射创建 RTV 失败: {err}")))?;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(target, None, Some(&raw mut view))
+        }
+        .map_err(|err| WinVideoError::Config(format!("HDR 色调映射创建 RTV 失败: {err}")))?;
         let view = view.ok_or_else(|| WinVideoError::Config("RTV 返回空接口".to_owned()))?;
         if self.rt_views.len() >= MAX_CACHED_VIEWS {
             self.rt_views.clear();
@@ -574,8 +589,14 @@ fn create_params_buffer(device: &ID3D11Device, scale: f32) -> Result<ID3D11Buffe
     };
     let mut buffer: Option<ID3D11Buffer> = None;
     // SAFETY: `desc`/`init` 指向本栈帧，`scale` 在调用期间存活；输出指针有效。
-    unsafe { device.CreateBuffer(&raw const desc, Some(&raw const init), Some(&raw mut buffer)) }
-        .map_err(|err| WinVideoError::Config(format!("创建 HDR 参数缓冲失败: {err}")))?;
+    unsafe {
+        device.CreateBuffer(
+            &raw const desc,
+            Some(&raw const init),
+            Some(&raw mut buffer),
+        )
+    }
+    .map_err(|err| WinVideoError::Config(format!("创建 HDR 参数缓冲失败: {err}")))?;
     buffer.ok_or_else(|| WinVideoError::Config("HDR 参数缓冲返回空接口".to_owned()))
 }
 
@@ -610,17 +631,18 @@ pub fn sdr_white_level(device_name: &str) -> Option<(u32, f32)> {
     let mut mode_count = 0_u32;
     // SAFETY: 两个输出指针都指向本栈帧。
     if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut path_count, &raw mut mode_count)
+        GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS,
+            &raw mut path_count,
+            &raw mut mode_count,
+        )
     }
-    .0
-        != 0
+    .0 != 0
     {
         return None;
     }
-    let mut paths =
-        vec![DISPLAYCONFIG_PATH_INFO::default(); usize::try_from(path_count).ok()?];
-    let mut modes =
-        vec![DISPLAYCONFIG_MODE_INFO::default(); usize::try_from(mode_count).ok()?];
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); usize::try_from(path_count).ok()?];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); usize::try_from(mode_count).ok()?];
     // SAFETY: 缓冲按刚才查询的尺寸分配；`path_count`/`mode_count` 可被回填更小的值。
     let result = unsafe {
         QueryDisplayConfig(
@@ -659,8 +681,8 @@ pub fn sdr_white_level(device_name: &str) -> Option<(u32, f32)> {
 fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
     source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    source.header.size = u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>())
-        .ok()?;
+    source.header.size =
+        u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()).ok()?;
     source.header.adapterId = path.sourceInfo.adapterId;
     source.header.id = path.sourceInfo.id;
     // SAFETY: header 已按 `DISPLAYCONFIG_SOURCE_DEVICE_NAME` 初始化；调用只写本栈帧。
@@ -672,17 +694,14 @@ fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(source.viewGdiDeviceName.len());
-    Some(String::from_utf16_lossy(
-        &source.viewGdiDeviceName[..len],
-    ))
+    Some(String::from_utf16_lossy(&source.viewGdiDeviceName[..len]))
 }
 
 /// 取一条显示路径目标的 SDR 白点（原始值 + 缩放比）。
 fn target_sdr_white_level(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(u32, f32)> {
     let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
     white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
-    white.header.size =
-        u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()).ok()?;
+    white.header.size = u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()).ok()?;
     white.header.adapterId = path.targetInfo.adapterId;
     white.header.id = path.targetInfo.id;
     // SAFETY: header 已按 `DISPLAYCONFIG_SDR_WHITE_LEVEL` 初始化；调用只写本栈帧。
@@ -715,7 +734,11 @@ fn compile_shaders() -> Result<(Vec<u8>, Vec<u8>), WinVideoError> {
 }
 
 /// 编译单个入口点并取出字节码。
-fn compile_one(compile: &D3DCompileFn, entry: &str, target: &str) -> Result<Vec<u8>, WinVideoError> {
+fn compile_one(
+    compile: &D3DCompileFn,
+    entry: &str,
+    target: &str,
+) -> Result<Vec<u8>, WinVideoError> {
     // `D3DCompile` 要 NUL 结尾的 C 字符串；参数在本函数内构造，覆盖整个调用。
     let entry_c = std::ffi::CString::new(entry)
         .map_err(|_| WinVideoError::Config(format!("入口点名含 NUL：{entry}")))?;
@@ -831,8 +854,7 @@ pub fn hdr_self_test() -> Result<HdrSelfTest, WinVideoError> {
     for _ in 0..RUNS {
         let started = std::time::Instant::now();
         converter.convert(&white_source, &target)?;
-        let mut mapped =
-            windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
+        let mut mapped = windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: 两张纹理同设备同格式（1×1 staging 与 BGRA8 目标）；取左上 1 像素。
         unsafe {
             device.context.CopySubresourceRegion(
@@ -895,7 +917,9 @@ fn create_sync_texture(device: &ID3D11Device) -> Result<ID3D11Texture2D, WinVide
         },
         Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING,
         BindFlags: 0,
-        CPUAccessFlags: windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ.0.cast_unsigned(),
+        CPUAccessFlags: windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ
+            .0
+            .cast_unsigned(),
         MiscFlags: 0,
     };
     let mut texture: Option<ID3D11Texture2D> = None;
@@ -945,7 +969,11 @@ fn create_self_test_source(
     let mut texture: Option<ID3D11Texture2D> = None;
     // SAFETY: `desc`/`init` 指向本栈帧，`pixels` 在调用期间存活；输出指针有效。
     unsafe {
-        device.CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut texture))
+        device.CreateTexture2D(
+            &raw const desc,
+            Some(&raw const init),
+            Some(&raw mut texture),
+        )
     }
     .map_err(|err| WinVideoError::Config(format!("HDR 自检创建 FP16 纹理失败: {err}")))?;
     texture.ok_or_else(|| WinVideoError::Config("HDR 自检 CreateTexture2D 返回空".to_owned()))
@@ -1003,10 +1031,8 @@ mod tests {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: u32::try_from(
-                D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
-            )
-            .unwrap_or(0),
+            BindFlags: u32::try_from(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0)
+                .unwrap_or(0),
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -1018,7 +1044,11 @@ mod tests {
         let mut texture: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc`/`init` 指向本栈帧，`pixels` 在调用期间存活；输出指针有效。
         unsafe {
-            device.CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut texture))
+            device.CreateTexture2D(
+                &raw const desc,
+                Some(&raw const init),
+                Some(&raw mut texture),
+            )
         }
         .ok()?;
         texture
@@ -1138,7 +1168,9 @@ mod tests {
             "线性 0.5 在 scale=1.0 时应约 188（实际 {unscaled}）"
         );
         converter.set_scale(0.5);
-        converter.convert(&source, &target).expect("线性 0.5 缩放转换");
+        converter
+            .convert(&source, &target)
+            .expect("线性 0.5 缩放转换");
         let scaled = reader
             .read(&device.device, &device.context, &target)
             .expect("读回缩放帧")

@@ -561,7 +561,8 @@ fn run_end_to_end(codec: CodecKind, width: u32, height: u32) -> Result<(), WinVi
             return Err(WinVideoError::Encode("码流不是 Annex B".to_owned()));
         }
         let (keyframe_nal, _sps, _pps) = nal_summary(payload, codec);
-        if index == 0 && !(packet.keyframe && keyframe_nal && has_full_parameter_sets(payload, codec))
+        if index == 0
+            && !(packet.keyframe && keyframe_nal && has_full_parameter_sets(payload, codec))
         {
             return Err(WinVideoError::Encode(format!(
                 "首帧不是带完整参数集的 {} 关键帧",

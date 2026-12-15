@@ -1414,10 +1414,7 @@ fn audio_summary(state: &RemoteUiState) -> String {
     }
     format!(
         "Opus 96 kbps · 收包 {} · 缓冲 {} ms · 欠载 {} · 队列丢 {}",
-        state.audio_received,
-        state.audio_buffer_ms,
-        state.audio_underruns,
-        state.audio_dropped
+        state.audio_received, state.audio_buffer_ms, state.audio_underruns, state.audio_dropped
     )
 }
 

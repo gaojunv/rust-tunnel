@@ -1562,7 +1562,7 @@ mod tests {
             "k",
             &req_body,
             "v1/chat/completions",
-        None,
+            None,
         )
         .await
         .unwrap();
@@ -1592,7 +1592,7 @@ mod tests {
             "k",
             &req_body,
             "v1/chat/completions",
-        None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1625,7 +1625,7 @@ mod tests {
             "k",
             &req_body,
             "v1/chat/completions",
-        None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1668,7 +1668,7 @@ mod tests {
             "k",
             &req_body,
             "v1/chat/completions",
-        None,
+            None,
         )
         .await
         .unwrap();
@@ -1810,9 +1810,7 @@ mod tests {
     /// 起一个 mock 上游：读请求头到 `captured` 后回 200（写_http Content-Type 固定
     /// event-stream，但 body 为合法 JSON，body 校验只看是否合法 JSON 与 usage 结构，
     /// 此处 response 内容无关紧要）。
-    async fn start_capture_upstream(
-        captured: std::sync::Arc<std::sync::Mutex<String>>,
-    ) -> String {
+    async fn start_capture_upstream(captured: std::sync::Arc<std::sync::Mutex<String>>) -> String {
         start_behavior_upstream(move |mut s| {
             let cap = captured.clone();
             Box::pin(async move {
@@ -1918,7 +1916,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -1972,7 +1970,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {
@@ -2031,7 +2029,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {
@@ -2088,7 +2086,7 @@ mod tests {
                 &body,
                 false,
                 None,
-            None,
+                None,
             )
             .await;
         }
@@ -2106,7 +2104,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         assert!(matches!(out, FailoverOutcome::Success { .. }));
@@ -2134,7 +2132,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {
@@ -2188,7 +2186,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let ttfb = started.elapsed();
@@ -2245,7 +2243,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {
@@ -2297,7 +2295,7 @@ mod tests {
             "k",
             &req_body,
             "v1/chat/completions",
-        None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2396,7 +2394,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -2421,7 +2419,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         assert!(matches!(out, FailoverOutcome::Success { .. }));
@@ -2465,7 +2463,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted { status, .. } = out else {
@@ -2483,7 +2481,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {
@@ -2513,7 +2511,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         assert!(matches!(out, FailoverOutcome::Exhausted { .. }));
@@ -2552,7 +2550,7 @@ mod tests {
                 &body,
                 false,
                 None,
-            None,
+                None,
             )
             .await;
             let FailoverOutcome::Exhausted { status, .. } = out else {
@@ -2665,7 +2663,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -2764,7 +2762,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success { resp, .. } = out else {
@@ -2885,7 +2883,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3050,7 +3048,7 @@ mod tests {
             &req_body,
             false,
             Some(&anthropic_body),
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3179,7 +3177,7 @@ mod tests {
             &req_body,
             false,
             Some(&anthropic_body),
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3214,7 +3212,7 @@ mod tests {
             &req_body,
             false,
             Some(&anthropic_body),
-        None,
+            None,
         )
         .await;
         assert!(matches!(out, FailoverOutcome::Success { .. }));
@@ -3265,7 +3263,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3324,7 +3322,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3383,7 +3381,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3445,7 +3443,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3506,7 +3504,7 @@ mod tests {
             &body,
             true,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Success {
@@ -3551,7 +3549,7 @@ mod tests {
             &body,
             false,
             None,
-        None,
+            None,
         )
         .await;
         let FailoverOutcome::Exhausted {

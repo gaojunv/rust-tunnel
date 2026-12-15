@@ -463,7 +463,10 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 if let Some(manager) = manager {
                     manager.set_punch_migration(p2p_upgrade);
                 }
-                tracing::info!("中继会话自动升级 P2P：{}", if p2p_upgrade { "开" } else { "关" });
+                tracing::info!(
+                    "中继会话自动升级 P2P：{}",
+                    if p2p_upgrade { "开" } else { "关" }
+                );
                 changed = true;
             }
             ui.label(
@@ -492,7 +495,10 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 if let Some(manager) = manager {
                     manager.set_audio_allowed(audio_allowed);
                 }
-                tracing::info!("允许转发系统声音：{}", if audio_allowed { "开" } else { "关" });
+                tracing::info!(
+                    "允许转发系统声音：{}",
+                    if audio_allowed { "开" } else { "关" }
+                );
                 changed = true;
             }
             ui.label(
@@ -517,12 +523,8 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 &mut latency_on,
             );
             ui.add_enabled_ui(latency_on, |ui| {
-                latency_changed |= widgets::switch_row(
-                    ui,
-                    "详细：每帧一行（量大）",
-                    None,
-                    &mut latency_frames,
-                );
+                latency_changed |=
+                    widgets::switch_row(ui, "详细：每帧一行（量大）", None, &mut latency_frames);
             });
             ui.label(
                 RichText::new(
@@ -592,7 +594,12 @@ fn risk_body() -> &'static str {
     clippy::too_many_lines,
     reason = "服务一节：状态 + 按钮 + 必读风险，拆散会割裂「看懂后果」这条主线"
 )]
-fn service_page(ui: &mut Ui, prefs: &GuiPrefs, app_state: &Arc<AppState>, service: &mut ServiceOps) {
+fn service_page(
+    ui: &mut Ui,
+    prefs: &GuiPrefs,
+    app_state: &Arc<AppState>,
+    service: &mut ServiceOps,
+) {
     let p = palette(ui.style());
     if !SERVICE_SUPPORTED {
         // 非 Windows 上这一整套都不成立：没有 Windows 服务、没有安全桌面、没有 UAC。

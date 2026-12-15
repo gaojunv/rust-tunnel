@@ -64,8 +64,7 @@
 use rust_tunnel_win_video::codec::{CodecKind, CodecSelection};
 #[cfg(windows)]
 use rust_tunnel_win_video::decode::{
-    H264HardwarePreference, H264OutputMode, MapMode, MfVideoDecoder, ReadbackOptions,
-    ReadbackPhase,
+    H264HardwarePreference, H264OutputMode, MapMode, MfVideoDecoder, ReadbackOptions, ReadbackPhase,
 };
 #[cfg(windows)]
 use rust_tunnel_win_video::mft_encoder::MfVideoEncoder;
@@ -180,7 +179,15 @@ fn build_desktop(width: u32, height: u32, seed: u32) -> Vec<u8> {
     let h = usize::try_from(height).unwrap_or(0);
     let mut buffer = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
     // 背景与任务栏。
-    fill_rect(&mut buffer, width, 0, 0, width, height, [232, 235, 238, 255]);
+    fill_rect(
+        &mut buffer,
+        width,
+        0,
+        0,
+        width,
+        height,
+        [232, 235, 238, 255],
+    );
     fill_rect(
         &mut buffer,
         width,
@@ -265,30 +272,14 @@ fn scroll_terminal(frame: &mut [u8], width: u32, tick: u32) {
         rng ^= rng >> 17;
         rng ^= rng << 5;
         let run = 5 + rng % 22;
-        fill_rect(
-            frame,
-            width,
-            x,
-            bottom,
-            run,
-            2,
-            [30, 34, 40, 255],
-        );
+        fill_rect(frame, width, x, bottom, run, 2, [30, 34, 40, 255]);
         x = x.saturating_add(run).saturating_add(5 + rng % 9);
     }
 }
 
 /// 在 RGBA 缓冲里填一个矩形（自动裁剪到边界）。
 #[cfg(windows)]
-fn fill_rect(
-    buffer: &mut [u8],
-    width: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    color: [u8; 4],
-) {
+fn fill_rect(buffer: &mut [u8], width: u32, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
     let stride = usize::try_from(width).unwrap_or(0);
     let height = buffer.len() / stride.max(1) / 4;
     let x0 = usize::try_from(x).unwrap_or(0).min(stride);
@@ -300,8 +291,14 @@ fn fill_rect(
         .saturating_add(usize::try_from(h).unwrap_or(0))
         .min(height);
     for row in y0..y1 {
-        let start = row.saturating_mul(stride).saturating_add(x0).saturating_mul(4);
-        let end = row.saturating_mul(stride).saturating_add(x1).saturating_mul(4);
+        let start = row
+            .saturating_mul(stride)
+            .saturating_add(x0)
+            .saturating_mul(4);
+        let end = row
+            .saturating_mul(stride)
+            .saturating_add(x1)
+            .saturating_mul(4);
         let Some(slice) = buffer.get_mut(start..end) else {
             continue;
         };
@@ -463,11 +460,7 @@ fn offsets_burst(
             .saturating_add(idle)
             .saturating_mul(u32::try_from(burst).unwrap_or(0));
         for index in 0..per_burst {
-            out.push(
-                base.saturating_add(
-                    intra.saturating_mul(u32::try_from(index).unwrap_or(0)),
-                ),
-            );
+            out.push(base.saturating_add(intra.saturating_mul(u32::try_from(index).unwrap_or(0))));
         }
     }
     out
@@ -611,9 +604,7 @@ fn replay_with_keepalive(
             println!(
                 "  #{:>3}（主节奏）rb={}us get={} copy={} map={} dec={}us",
                 stats.len().saturating_sub(1),
-                stats
-                    .last()
-                    .map_or(0, |stat| stat.readback_us),
+                stats.last().map_or(0, |stat| stat.readback_us),
                 stats.last().map_or(0, |stat| stat.get_us),
                 stats.last().map_or(0, |stat| stat.copy_us),
                 stats.last().map_or(0, |stat| stat.map_us),
@@ -808,8 +799,7 @@ impl PlainRig {
         let chosen = adapters
             .iter()
             .find(|adapter| {
-                !adapter.software
-                    && adapter.vendor_id == rust_tunnel_win_video::d3d11::VENDOR_INTEL
+                !adapter.software && adapter.vendor_id == rust_tunnel_win_video::d3d11::VENDOR_INTEL
             })
             .or_else(|| adapters.iter().find(|adapter| !adapter.software))
             .ok_or_else(|| WinVideoError::Config("没有可用的硬件适配器".to_owned()))?;
@@ -831,8 +821,12 @@ impl PlainRig {
         };
         let mut source: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc` 指向本栈帧，`source` 是输出槽。
-        unsafe { device.device.CreateTexture2D(&raw const desc, None, Some(&raw mut source)) }
-            .map_err(|err| WinVideoError::Decode(format!("创建源纹理失败: {err}")))?;
+        unsafe {
+            device
+                .device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut source))
+        }
+        .map_err(|err| WinVideoError::Decode(format!("创建源纹理失败: {err}")))?;
         let source = source.ok_or_else(|| WinVideoError::Decode("源纹理为空".to_owned()))?;
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
@@ -847,7 +841,8 @@ impl PlainRig {
                 .CreateTexture2D(&raw const staging_desc, None, Some(&raw mut staging))
         }
         .map_err(|err| WinVideoError::Decode(format!("创建 staging 纹理失败: {err}")))?;
-        let staging = staging.ok_or_else(|| WinVideoError::Decode("staging 纹理为空".to_owned()))?;
+        let staging =
+            staging.ok_or_else(|| WinVideoError::Decode("staging 纹理为空".to_owned()))?;
         Ok(Self {
             device,
             source,
@@ -857,9 +852,7 @@ impl PlainRig {
 
     /// 一次 `Copy + Map + Unmap`，返回 `(copy_us, map_us)`。
     fn iteration(&self) -> Result<(u64, u64), WinVideoError> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-        };
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
         let began = Instant::now();
         // SAFETY: 两块纹理都在同一设备上、尺寸/格式一致；`None` = 整个子资源。
         unsafe {
@@ -963,16 +956,9 @@ impl Warmer {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 // SAFETY: 同一设备上的两块同格式同尺寸纹理。
                 unsafe {
-                    device.context.CopySubresourceRegion(
-                        &staging,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &source,
-                        0,
-                        None,
-                    );
+                    device
+                        .context
+                        .CopySubresourceRegion(&staging, 0, 0, 0, 0, &source, 0, None);
                     device.context.Flush();
                     if sync {
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -998,8 +984,7 @@ impl Warmer {
 #[cfg(windows)]
 impl Drop for Warmer {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1091,12 +1076,18 @@ fn plain_sweep(
 /// *纹理* 格式与面积。
 #[cfg(windows)]
 fn plain_format_compare(iterations: usize, interval: Duration) -> Result<(), WinVideoError> {
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-    };
-    println!("\n== 格式/尺寸对照（纯 D3D11，间隔 {} ms，每个 {iterations} 次）==", interval.as_millis());
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+    println!(
+        "\n== 格式/尺寸对照（纯 D3D11，间隔 {} ms，每个 {iterations} 次）==",
+        interval.as_millis()
+    );
     let cases = [
-        ("NV12 1920x1088（真机同款）", DXGI_FORMAT_NV12, 1920u32, 1088u32),
+        (
+            "NV12 1920x1088（真机同款）",
+            DXGI_FORMAT_NV12,
+            1920u32,
+            1088u32,
+        ),
         ("BGRA 1920x1080", DXGI_FORMAT_B8G8R8A8_UNORM, 1920, 1080),
         ("NV12 320x240", DXGI_FORMAT_NV12, 320, 240),
         ("BGRA 320x240", DXGI_FORMAT_B8G8R8A8_UNORM, 320, 240),
@@ -1143,9 +1134,7 @@ fn plain_device_variants(iterations: usize, interval: Duration) -> Result<(), Wi
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 
     let adapters = rust_tunnel_win_video::d3d11::adapters()?;
@@ -1173,7 +1162,11 @@ fn plain_device_variants(iterations: usize, interval: Duration) -> Result<(), Wi
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             false,
         ),
-        ("仅 BGRA，无多线程保护", D3D11_CREATE_DEVICE_BGRA_SUPPORT, false),
+        (
+            "仅 BGRA，无多线程保护",
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            false,
+        ),
     ];
     println!(
         "\n== 设备创建差异（纯 D3D11，间隔 {} ms，每个 {iterations} 次）==",
@@ -1204,7 +1197,9 @@ fn plain_device_variants(iterations: usize, interval: Duration) -> Result<(), Wi
         if mt {
             // SAFETY: 本设备上的有效接口；幂等开关。
             if let Ok(multithread) = device.cast::<ID3D10Multithread>() {
-                unsafe { let _ = multithread.SetMultithreadProtected(true); };
+                unsafe {
+                    let _ = multithread.SetMultithreadProtected(true);
+                };
             }
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -1261,9 +1256,7 @@ fn plain_device_variants(iterations: usize, interval: Duration) -> Result<(), Wi
             let copy_end = Instant::now();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // SAFETY: staging 是 STAGING + CPU_ACCESS_READ。
-            let map = unsafe {
-                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
-            };
+            let map = unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) };
             let map_end = Instant::now();
             map.map_err(|err| WinVideoError::Decode(format!("Map 失败: {err}")))?;
             // SAFETY: 与上面的 Map 配对。
@@ -1271,7 +1264,9 @@ fn plain_device_variants(iterations: usize, interval: Duration) -> Result<(), Wi
             readbacks.push(
                 u64::try_from(copy_end.duration_since(began).as_micros())
                     .unwrap_or(0)
-                    .saturating_add(u64::try_from(map_end.duration_since(copy_end).as_micros()).unwrap_or(0)),
+                    .saturating_add(
+                        u64::try_from(map_end.duration_since(copy_end).as_micros()).unwrap_or(0),
+                    ),
             );
         }
         let stalls = readbacks.iter().filter(|value| **value >= STALL_US).count();
@@ -1296,9 +1291,7 @@ fn replay_on_fresh_threads(
     let start = Instant::now();
     let mut stats = Vec::with_capacity(count);
     for index in 0..count {
-        let target = start
-            .checked_add(offsets[index])
-            .unwrap_or(start);
+        let target = start.checked_add(offsets[index]).unwrap_or(start);
         let now = Instant::now();
         if target > now {
             std::thread::sleep(target.duration_since(now));
@@ -1470,11 +1463,12 @@ fn run_codec(codec: CodecKind) -> Result<(), WinVideoError> {
 
     // C: 突发 5 帧 + 300 ms 空闲
     println!("\n== C：突发 5 帧 @30fps + 300 ms 空闲（动态）==");
-    let cycle = frame_interval.saturating_mul(5).saturating_add(Duration::from_millis(300));
-    let bursts = usize::try_from(
-        Duration::from_secs(seconds).as_micros() / cycle.as_micros().max(1),
-    )
-    .unwrap_or(42);
+    let cycle = frame_interval
+        .saturating_mul(5)
+        .saturating_add(Duration::from_millis(300));
+    let bursts =
+        usize::try_from(Duration::from_secs(seconds).as_micros() / cycle.as_micros().max(1))
+            .unwrap_or(42);
     let offsets = offsets_burst(bursts, 5, frame_interval, Duration::from_millis(300));
     runs.push(replay("C 突发+300ms", &mut decoder, &animated, &offsets)?);
 
@@ -1507,9 +1501,7 @@ fn run_codec(codec: CodecKind) -> Result<(), WinVideoError> {
     let ticks = usize::try_from(seconds.saturating_mul(4)).unwrap_or(80);
     let mut offsets = Vec::with_capacity(ticks.saturating_mul(2));
     for tick in 0..ticks {
-        let base = Duration::from_millis(250).saturating_mul(
-            u32::try_from(tick).unwrap_or(0),
-        );
+        let base = Duration::from_millis(250).saturating_mul(u32::try_from(tick).unwrap_or(0));
         offsets.push(base);
         offsets.push(base.saturating_add(Duration::from_millis(1)));
     }
@@ -1557,14 +1549,24 @@ fn run_codec(codec: CodecKind) -> Result<(), WinVideoError> {
         ..ReadbackOptions::unbounded()
     };
     decoder.set_readback_options(poll_options);
-    runs.push(replay("X2 DO_NOT_WAIT+EVENT", &mut decoder, &still, &offsets)?);
+    runs.push(replay(
+        "X2 DO_NOT_WAIT+EVENT",
+        &mut decoder,
+        &still,
+        &offsets,
+    )?);
 
     let recreate_options = ReadbackOptions {
         recreate_staging: true,
         ..ReadbackOptions::unbounded()
     };
     decoder.set_readback_options(recreate_options);
-    runs.push(replay("X3 每帧重建 staging", &mut decoder, &still, &offsets)?);
+    runs.push(replay(
+        "X3 每帧重建 staging",
+        &mut decoder,
+        &still,
+        &offsets,
+    )?);
 
     decoder.set_readback_options(ReadbackOptions::unbounded());
     runs.push(replay_on_fresh_threads(&mut decoder, &still, &offsets)?);
@@ -1645,10 +1647,7 @@ fn run_codec(codec: CodecKind) -> Result<(), WinVideoError> {
     )?);
 
     // X11/X12：回读预算（修复本身）——250 ms 节奏下 100 ms 预算 vs 不限
-    for (label, budget_us) in [
-        ("X11 预算 100ms", 100_000u64),
-        ("X12 预算 200ms", 200_000),
-    ] {
+    for (label, budget_us) in [("X11 预算 100ms", 100_000u64), ("X12 预算 200ms", 200_000)] {
         decoder.set_readback_options(ReadbackOptions {
             readback_budget_us: budget_us,
             ..ReadbackOptions::default()
@@ -1658,7 +1657,8 @@ fn run_codec(codec: CodecKind) -> Result<(), WinVideoError> {
     decoder.set_readback_options(ReadbackOptions::unbounded());
 
     // ---- 汇总 ----
-    println!("\n== 汇总 ==");    for run in &runs {
+    println!("\n== 汇总 ==");
+    for run in &runs {
         summarize(run);
     }
     Ok(())

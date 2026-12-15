@@ -110,7 +110,9 @@ fn rgba_to_nv12_with_workers(
     // 按行对均分；每个 chunk 的 Y 行数是行对数的两倍，UV 行数等于行对数。
     let pairs = pixel_height / 2;
     let pairs_per_chunk = pairs.div_ceil(workers);
-    let luma_chunk_bytes = pairs_per_chunk.saturating_mul(2).saturating_mul(pixel_width);
+    let luma_chunk_bytes = pairs_per_chunk
+        .saturating_mul(2)
+        .saturating_mul(pixel_width);
     let uv_chunk_bytes = pairs_per_chunk.saturating_mul(pixel_width);
     std::thread::scope(|scope| {
         let luma_chunks = luma_plane.chunks_mut(luma_chunk_bytes);
@@ -134,10 +136,9 @@ fn convert_rows(rgba: &[u8], start_row: usize, width: usize, luma: &mut [u8], uv
     for pair in 0..pairs {
         let row = start_row.saturating_add(pair.saturating_mul(2));
         let rgba0 = &rgba[row.saturating_mul(row_bytes)..(row + 1).saturating_mul(row_bytes)];
-        let rgba1 =
-            &rgba[(row + 1).saturating_mul(row_bytes)..(row + 2).saturating_mul(row_bytes)];
-        let (luma0, rest) = luma[pair.saturating_mul(2).saturating_mul(width)..]
-            .split_at_mut(width);
+        let rgba1 = &rgba[(row + 1).saturating_mul(row_bytes)..(row + 2).saturating_mul(row_bytes)];
+        let (luma0, rest) =
+            luma[pair.saturating_mul(2).saturating_mul(width)..].split_at_mut(width);
         let luma1 = &mut rest[..width];
         let uv_pair = &mut uv[pair.saturating_mul(width)..(pair + 1).saturating_mul(width)];
         write_row_pair(rgba0, rgba1, luma0, luma1, uv_pair);
@@ -145,13 +146,7 @@ fn convert_rows(rgba: &[u8], start_row: usize, width: usize, luma: &mut [u8], uv
 }
 
 /// 写一对相邻行的 Y 与对应的一行 UV。
-fn write_row_pair(
-    rgba0: &[u8],
-    rgba1: &[u8],
-    luma0: &mut [u8],
-    luma1: &mut [u8],
-    uv: &mut [u8],
-) {
+fn write_row_pair(rgba0: &[u8], rgba1: &[u8], luma0: &mut [u8], luma1: &mut [u8], uv: &mut [u8]) {
     for (((chunk0, chunk1), luma_pair0), (luma_pair1, uv_pair)) in rgba0
         .as_chunks::<8>()
         .0

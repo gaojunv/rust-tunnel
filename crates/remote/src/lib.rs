@@ -54,12 +54,12 @@
 //! 本 crate 只实现**客户端侧**的会合与中继编排。
 
 pub mod approval;
+pub mod audio;
 pub mod auth;
 pub mod clock;
-pub mod audio;
 pub mod codec;
-pub mod controller;
 pub mod controlled;
+pub mod controller;
 pub mod crypto;
 pub mod error;
 pub mod file;
@@ -87,15 +87,15 @@ pub use audio::{
     AudioPlaybackStats, AudioSink, AudioSource, AudioState, EncodedAudio, ReceivedAudio,
 };
 pub use codec::{
-    vp9_decoder_factory, vp9_encoder_factory, VideoDecoderApi, VideoDecoderFactory, VideoEncoderApi,
-    VideoEncoderFactory, Vp9DecoderFactory, Vp9EncoderFactory,
+    vp9_decoder_factory, vp9_encoder_factory, VideoDecoderApi, VideoDecoderFactory,
+    VideoEncoderApi, VideoEncoderFactory, Vp9DecoderFactory, Vp9EncoderFactory,
 };
+pub use controller::ControllerCommand;
 pub use error::{RemoteError, RemoteResult};
 pub use file::{FileService, TransferMeta};
-pub use controller::ControllerCommand;
 pub use manager::{
-    ActiveSessionInfo, RemoteManager, RemoteManagerConfig, RemoteUiState, SessionRole, SessionState,
-    DEFAULT_FRAME_RATE,
+    ActiveSessionInfo, RemoteManager, RemoteManagerConfig, RemoteUiState, SessionRole,
+    SessionState, DEFAULT_FRAME_RATE,
 };
 pub use qos::{Feedback, QosAction, QosDecision, QosParams, RateController};
 pub use reliable::{ReliableMetrics, ReliableSnapshot};
@@ -105,15 +105,19 @@ pub use screen::{
     KeyEvent, MouseButton, QualityPreset, RawFrame, ScreenSource,
 };
 pub use session::{
-    AudioCodec, CodecId, ControllerHandshake, HEARTBEAT_INTERVAL, HostActivity, HostStats,
-    LIVENESS_TIMEOUT, Lane, MAX_SESSION_FRAME, SESSION_PROTO_VERSION, SessionEnd, SessionFrame,
-    SessionMessage, VIDEO_FLAG_CONFIG, VIDEO_FLAG_KEYFRAME, plan_controller_handshake,
+    plan_controller_handshake, AudioCodec, CodecId, ControllerHandshake, HostActivity, HostStats,
+    Lane, SessionEnd, SessionFrame, SessionMessage, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT,
+    MAX_SESSION_FRAME, SESSION_PROTO_VERSION, VIDEO_FLAG_CONFIG, VIDEO_FLAG_KEYFRAME,
 };
 pub use stats::{KeyframeReason, SessionStats, SessionStatsReporter, TransportStats};
 pub use transfer::{
-    TransferCommand, TransferDirection, TransferEvent, TransferHub, TransferProgress, CHUNK_PAUSE, CHUNK_SIZE,
+    TransferCommand, TransferDirection, TransferEvent, TransferHub, TransferProgress, CHUNK_PAUSE,
+    CHUNK_SIZE,
 };
-pub use transport::{BoxDuplex, EstablishedStream, EstablishRequest, Role, TransportEstablisher, TransportPath};
+pub use transport::{
+    BoxDuplex, EstablishRequest, EstablishedStream, Role, TransportEstablisher, TransportPath,
+};
 pub use video::{
-    DecodedVideoFrame, EncodedVideo, MAX_ENCODE_WIDTH, MAX_FRAME_DIM, VideoDecoder, VideoEncoder, encode_dimensions,
+    encode_dimensions, DecodedVideoFrame, EncodedVideo, VideoDecoder, VideoEncoder,
+    MAX_ENCODE_WIDTH, MAX_FRAME_DIM,
 };

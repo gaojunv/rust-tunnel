@@ -180,9 +180,9 @@ mod tests {
             TunnelError::TrojanAuthFailed(vec![1, 2, 3]),
         ];
         #[cfg(feature = "sqlx")]
-        variants.push(TunnelError::Database(sqlx::Error::Io(std::io::Error::other(
-            "db",
-        ))));
+        variants.push(TunnelError::Database(sqlx::Error::Io(
+            std::io::Error::other("db"),
+        )));
 
         for err in variants {
             let display = format!("{err}");

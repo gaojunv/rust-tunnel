@@ -291,10 +291,12 @@ pub struct RendezvousServer {
 /// 「当前 `serial` 恰好为 0」的巧合，而不是结构不变量——`serial` 一旦被配上非 0 值就会悄悄
 /// 失效。TCP 半边（`serve_nat_test_connection`）照旧下发 `cu`，与上游客户端行为一致。
 fn nat_probe_response(remote: SocketAddr) -> RendezvousMessage {
-    RendezvousMessage::with(rendezvous_message::Union::TestNatResponse(TestNatResponse {
-        port: i32::from(remote.port()),
-        ..Default::default()
-    }))
+    RendezvousMessage::with(rendezvous_message::Union::TestNatResponse(
+        TestNatResponse {
+            port: i32::from(remote.port()),
+            ..Default::default()
+        },
+    ))
 }
 
 impl RendezvousServer {
@@ -427,7 +429,10 @@ impl RendezvousServer {
             debug!(%remote, "NAT 探测 UDP 数据报不是合法 protobuf，丢弃");
             return;
         };
-        if matches!(msg.union, Some(rendezvous_message::Union::TestNatRequest(_))) {
+        if matches!(
+            msg.union,
+            Some(rendezvous_message::Union::TestNatRequest(_))
+        ) {
             self.send_datagram(udp, &nat_probe_response(remote), remote)
                 .await;
         } else {
@@ -637,7 +642,9 @@ impl RendezvousServer {
         let remote = try_into_v4(remote);
         match msg.union {
             Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                self.stats.punch_hole_requests.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .punch_hole_requests
+                    .fetch_add(1, Ordering::Relaxed);
                 // 保持连接：请求方要在这条连接上等 PunchHoleResponse 回来。
                 Outcome {
                     reply: self.handle_punch_hole_request(remote, ph, udp).await,
@@ -717,8 +724,7 @@ impl RendezvousServer {
             ph.nat_type = NatType::Symmetric.into();
         }
         // 同一个内网里打洞会被路由器丢掉（自己连自己），改由双方交换内网地址。
-        let same_intranet =
-            (peer_is_lan && remote_is_lan) || peer_addr.ip() == remote.ip();
+        let same_intranet = (peer_is_lan && remote_is_lan) || peer_addr.ip() == remote.ip();
         let socket_addr = addr::encode(remote);
         let msg = if same_intranet {
             debug!(%remote, id = %ph.id, %peer_addr, "同内网，索取内网地址");
@@ -748,7 +754,12 @@ impl RendezvousServer {
     }
 
     /// `RequestRelay`：把请求方地址填进消息，转发给目标端（UDP）。
-    async fn forward_relay_request(&self, remote: SocketAddr, mut rf: crate::proto::RequestRelay, udp: &UdpSocket) {
+    async fn forward_relay_request(
+        &self,
+        remote: SocketAddr,
+        mut rf: crate::proto::RequestRelay,
+        udp: &UdpSocket,
+    ) {
         let Some(peer) = self.peers.lookup(&rf.id).await else {
             debug!(%remote, id = %rf.id, "中继目标不在登记表中，无法转发");
             return;
@@ -1138,9 +1149,7 @@ mod tests {
     /// 绑定一个指定 IP 上的客户端 UDP 套接字；配合 [`start_split_server`] 让目标端
     /// 与请求方处于**不同** IP，从而走打洞分支而不是「同内网」分支。
     async fn client_udp_on(ip: &str) -> UdpSocket {
-        UdpSocket::bind(format!("{ip}:0"))
-            .await
-            .expect("应能绑定")
+        UdpSocket::bind(format!("{ip}:0")).await.expect("应能绑定")
     }
 
     async fn send_udp(sock: &UdpSocket, msg: &RendezvousMessage, to: SocketAddr) {
@@ -1170,7 +1179,9 @@ mod tests {
 
     impl Signaler {
         async fn connect(server: &TestServer) -> Self {
-            let stream = TcpStream::connect(server.tcp).await.expect("应能连上信令端口");
+            let stream = TcpStream::connect(server.tcp)
+                .await
+                .expect("应能连上信令端口");
             let local = stream.local_addr().expect("应能取本地地址");
             let (reader, writer) = stream.into_split();
             Self {
@@ -1305,10 +1316,15 @@ mod tests {
     async fn register_pk_over_tcp_is_not_supported() {
         let server = start_plain_server().await;
         let mut client = Signaler::connect(&server).await;
-        client.send(&register_pk_msg("123456789", b"uuid", b"pk")).await;
+        client
+            .send(&register_pk_msg("123456789", b"uuid", b"pk"))
+            .await;
         match client.recv().await.and_then(|m| m.union) {
             Some(rendezvous_message::Union::RegisterPkResponse(r)) => {
-                assert_eq!(r.result, i32::from(register_pk_response::Result::NotSupport));
+                assert_eq!(
+                    r.result,
+                    i32::from(register_pk_response::Result::NotSupport)
+                );
             }
             other => panic!("期望 NotSupport 的 RegisterPkResponse，实得 {other:?}"),
         }
@@ -1524,9 +1540,7 @@ mod tests {
 
         let mut requester = Signaler::connect(&server).await;
         let requester_addr = requester.local_addr();
-        requester
-            .send(&punch_hole_request("peer-b-id", ""))
-            .await;
+        requester.send(&punch_hole_request("peer-b-id", "")).await;
 
         // 目标端的 UDP 套接字收到 PunchHole，里面是请求方的地址。
         match recv_udp(&target).await.union {
@@ -1549,9 +1563,7 @@ mod tests {
 
         let mut requester = Signaler::connect(&server).await;
         let requester_addr = requester.local_addr();
-        requester
-            .send(&punch_hole_request("peer-b-id", ""))
-            .await;
+        requester.send(&punch_hole_request("peer-b-id", "")).await;
 
         match recv_udp(&target).await.union {
             Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {
@@ -1714,9 +1726,9 @@ mod tests {
         let local_port = sock.local_addr().expect("应能取本地地址").port();
         send_udp(
             &sock,
-            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(
-                TestNatRequest { serial: 0 },
-            )),
+            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+                serial: 0,
+            })),
             server.udp,
         )
         .await;
@@ -1743,9 +1755,9 @@ mod tests {
         let local_port = sock.local_addr().expect("应能取本地地址").port();
         send_udp(
             &sock,
-            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(
-                TestNatRequest { serial: 7 },
-            )),
+            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+                serial: 7,
+            })),
             server.nat_udp,
         )
         .await;
@@ -1797,9 +1809,9 @@ mod tests {
         let sock = client_udp().await;
         send_udp(
             &sock,
-            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(
-                TestNatRequest { serial: 0 },
-            )),
+            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+                serial: 0,
+            })),
             server.nat_udp,
         )
         .await;
@@ -1920,7 +1932,8 @@ mod tests {
                 }),
             ))
             .await;
-        let Some(rendezvous_message::Union::RequestRelay(rf)) = recv_udp(&target).await.union else {
+        let Some(rendezvous_message::Union::RequestRelay(rf)) = recv_udp(&target).await.union
+        else {
             panic!("目标端应收到 RequestRelay");
         };
 
@@ -1964,9 +1977,9 @@ mod tests {
         let (mut reader, mut writer) = stream.into_split();
         write_message(
             &mut writer,
-            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(
-                TestNatRequest { serial: 0 },
-            )),
+            &RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+                serial: 0,
+            })),
         )
         .await
         .unwrap();
@@ -2163,9 +2176,7 @@ mod tests {
             Arc::clone(&key),
         )
         .await;
-        let picked: Vec<String> = (0..4)
-            .map(|_| multi.server.pick_relay_server())
-            .collect();
+        let picked: Vec<String> = (0..4).map(|_| multi.server.pick_relay_server()).collect();
         assert_eq!(
             picked,
             vec!["r1:21117", "r2:21117", "r1:21117", "r2:21117"],

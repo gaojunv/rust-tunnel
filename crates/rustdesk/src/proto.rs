@@ -679,7 +679,10 @@ pub struct IdPk {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RendezvousMessage {
     /// 消息体。
-    #[prost(oneof = "rendezvous_message::Union", tags = "6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29")]
+    #[prost(
+        oneof = "rendezvous_message::Union",
+        tags = "6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+    )]
     pub union: ::core::option::Option<rendezvous_message::Union>,
 }
 
@@ -816,7 +819,9 @@ mod tests {
     #[test]
     fn punch_hole_response_union_is_exclusive() {
         let nat = PunchHoleResponse {
-            union: Some(punch_hole_response::Union::NatType(NatType::Symmetric as i32)),
+            union: Some(punch_hole_response::Union::NatType(
+                NatType::Symmetric as i32,
+            )),
             ..Default::default()
         };
         let local = PunchHoleResponse {
@@ -880,20 +885,20 @@ mod tests {
 
     #[test]
     fn online_response_states_bitmap_roundtrips() {
-        let msg = RendezvousMessage::with(rendezvous_message::Union::OnlineResponse(
-            OnlineResponse {
+        let msg =
+            RendezvousMessage::with(rendezvous_message::Union::OnlineResponse(OnlineResponse {
                 states: vec![1, 0, 1],
-            },
-        ));
+            }));
         assert_eq!(roundtrip(&msg), msg);
     }
 
     #[test]
     fn frames_carry_rendezvous_messages() {
         // 信封 + 帧前缀的组合是真实线上的最小单元。
-        let msg = RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(
-            TestNatRequest { serial: 3 },
-        ));
+        let msg =
+            RendezvousMessage::with(rendezvous_message::Union::TestNatRequest(TestNatRequest {
+                serial: 3,
+            }));
         let wire = crate::frame::frame(&msg.encode_to_vec()).unwrap();
         let mut buf = bytes::BytesMut::from(&wire[..]);
         let payload = crate::frame::decode_header(&mut buf).unwrap().unwrap();

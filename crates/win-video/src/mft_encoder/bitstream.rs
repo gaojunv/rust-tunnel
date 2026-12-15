@@ -279,12 +279,42 @@ mod tests {
     #[test]
     fn hevc_parameter_sets_require_vps() {
         let data = [
-            0, 0, 0, 1, (33 << 1) | 1, 0x01, 0, 0, 0, 1, (34 << 1) | 1, 0x01,
+            0,
+            0,
+            0,
+            1,
+            (33 << 1) | 1,
+            0x01,
+            0,
+            0,
+            0,
+            1,
+            (34 << 1) | 1,
+            0x01,
         ];
-        assert!(!has_parameter_sets(&data, CodecKind::H265), "缺 VPS 不算完整");
+        assert!(
+            !has_parameter_sets(&data, CodecKind::H265),
+            "缺 VPS 不算完整"
+        );
         let with_vps = [
-            0, 0, 0, 1, (32 << 1) | 1, 0x01, 0, 0, 0, 1, (33 << 1) | 1, 0x01, 0, 0, 0, 1,
-            (34 << 1) | 1, 0x01,
+            0,
+            0,
+            0,
+            1,
+            (32 << 1) | 1,
+            0x01,
+            0,
+            0,
+            0,
+            1,
+            (33 << 1) | 1,
+            0x01,
+            0,
+            0,
+            0,
+            1,
+            (34 << 1) | 1,
+            0x01,
         ];
         assert!(has_parameter_sets(&with_vps, CodecKind::H265));
     }

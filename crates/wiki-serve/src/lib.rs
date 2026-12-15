@@ -22,6 +22,8 @@
 命名说明：`serve` 是沿用初版目录名，实际定位是 IPC 后端而非 HTTP 服务。
 */
 
+/// Codex app-server agent transport 层（除 `bridge` 外不依赖 `tauri`）。
+pub mod agent;
 /// 纯函数 `command` 层（`&AppState` 为首参，不依赖 `tauri::State`）。
 pub mod commands;
 /// IPC 数据传输对象。
@@ -38,8 +40,6 @@ pub mod vault_ops;
 /// Vault 目录外部变更监听：debounce 聚合与过滤纯逻辑（不依赖 `tauri`；
 /// `RecommendedWatcher` 创建与事件广播见 `tauri_app::spawn_vault_watcher`）。
 pub mod watcher;
-/// Codex app-server agent transport 层（除 `bridge` 外不依赖 `tauri`）。
-pub mod agent;
 
 #[cfg(feature = "tauri")]
 pub use tauri_app::run;

@@ -172,11 +172,7 @@ fn merge_frontmatter_ref(raw: &str, ref_id: &str) -> String {
     use rust_tunnel_wiki_core::frontmatter::{extract_frontmatter_delimiter, parse_frontmatter};
 
     let fm = parse_frontmatter(raw);
-    if fm
-        .ref_id
-        .as_ref()
-        .is_some_and(|r| r.as_str() == ref_id)
-    {
+    if fm.ref_id.as_ref().is_some_and(|r| r.as_str() == ref_id) {
         return raw.to_owned();
     }
     let body_without_fm = if let Some((_, end)) = extract_frontmatter_delimiter(raw) {
@@ -186,8 +182,7 @@ fn merge_frontmatter_ref(raw: &str, ref_id: &str) -> String {
     };
 
     let mut yaml = String::from("---\n");
-    let esc_ref =
-        serde_json::to_string(ref_id).unwrap_or_else(|_| format!("\"{ref_id}\""));
+    let esc_ref = serde_json::to_string(ref_id).unwrap_or_else(|_| format!("\"{ref_id}\""));
     let _ = writeln!(yaml, "ref: {esc_ref}");
 
     if let Some(title) = fm.title {
@@ -602,17 +597,10 @@ pub fn search_notes(root: &Path, query: &str, limit: usize) -> IpcResult<Vec<Sea
         .is_none_or(|slot| slot.fingerprint != fingerprint);
     if stale_or_missing {
         let notes = Vault::load(&canon);
-        let mut index =
-            rust_tunnel_wiki_core::search::SearchIndex::open_in_memory()
-                .map_err(IpcError::Search)?;
+        let mut index = rust_tunnel_wiki_core::search::SearchIndex::open_in_memory()
+            .map_err(IpcError::Search)?;
         index.add_notes(&notes).map_err(IpcError::Search)?;
-        guard.insert(
-            canon.clone(),
-            CachedSearchIndex {
-                index,
-                fingerprint,
-            },
-        );
+        guard.insert(canon.clone(), CachedSearchIndex { index, fingerprint });
     }
     let Some(slot) = guard.get(&canon) else {
         return Err(IpcError::Search(
@@ -621,7 +609,10 @@ pub fn search_notes(root: &Path, query: &str, limit: usize) -> IpcResult<Vec<Sea
             )),
         ));
     };
-    let hits = slot.index.search(trimmed, limit).map_err(IpcError::Search)?;
+    let hits = slot
+        .index
+        .search(trimmed, limit)
+        .map_err(IpcError::Search)?;
     Ok(hits.iter().map(SearchHitDto::from).collect())
 }
 
@@ -855,11 +846,7 @@ const ASSETS_DIR: &str = "assets";
 
 /// 将 `file_name` 的扩展名规整为小写字母数字、至多 10 字符，无有效扩展名时返回 `"bin"`。
 fn sanitize_extension(file_name: &str) -> String {
-    let raw_ext = file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let raw_ext = file_name.rsplit('.').next().unwrap_or("").trim();
     // 若 file_name 不含 '.' 则 rsplit 拿到的是整个 file_name，需判断是否真的有 '.'
     let has_dot = file_name.contains('.');
     let candidate = if has_dot { raw_ext } else { "" };
@@ -989,7 +976,9 @@ pub fn read_attachment(root: &Path, rel_path: &str) -> IpcResult<Vec<u8>> {
     // 词法前缀检查
     let assets_root = root.join(ASSETS_DIR);
     if !candidate.starts_with(&assets_root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 assets 之外：{rel_path}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 assets 之外：{rel_path}"
+        )));
     }
     if !candidate.exists() {
         return Err(IpcError::InvalidArgument(format!("附件不存在：{rel_path}")));
@@ -1001,7 +990,9 @@ pub fn read_attachment(root: &Path, rel_path: &str) -> IpcResult<Vec<u8>> {
     let canon_assets = assets_root.canonicalize().map_err(IpcError::Io)?;
     let canon_target = candidate.canonicalize().map_err(IpcError::Io)?;
     if !canon_target.starts_with(&canon_assets) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 assets 之外：{rel_path}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 assets 之外：{rel_path}"
+        )));
     }
     fs::read(&canon_target).map_err(IpcError::Io)
 }
@@ -1092,7 +1083,11 @@ fn rewrite_vault_links(
     for key_str in keys {
         // 刚被 rename 移动的目标文件路径已知，走内存映射判存在，免 stat
         let path_opt = if let Some(p) = known_paths.get(key_str) {
-            if p.exists() { Some(p.clone()) } else { None }
+            if p.exists() {
+                Some(p.clone())
+            } else {
+                None
+            }
         } else {
             find_existing_note_file(root, key_str)
         };
@@ -1164,11 +1159,15 @@ pub fn rename_note(
     // 校验归一后仍在 root 内
     let old_candidate = root.join(&old_norm).with_extension("md");
     if !old_candidate.starts_with(root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 root 之外：{old_key}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 root 之外：{old_key}"
+        )));
     }
     let new_candidate = root.join(&new_norm).with_extension("md");
     if !new_candidate.starts_with(root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 root 之外：{new_key}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 root 之外：{new_key}"
+        )));
     }
     let Some(src_path) = find_existing_note_file(root, &old_norm) else {
         return Err(IpcError::NoteNotFound(old_key.to_owned()));
@@ -1178,9 +1177,7 @@ pub fn rename_note(
         let src_key_lower = old_norm.to_lowercase();
         let new_key_lower = new_norm.to_lowercase();
         if src_key_lower != new_key_lower {
-            return Err(IpcError::InvalidArgument(format!(
-                "目标已存在：{new_key}"
-            )));
+            return Err(IpcError::InvalidArgument(format!("目标已存在：{new_key}")));
         }
     }
     if let Some(parent) = new_candidate.parent() {
@@ -1207,8 +1204,9 @@ pub fn rename_note(
             .iter()
             .map(|k| k.as_str().to_owned())
             .collect();
-        let known_paths: HashMap<String, PathBuf> =
-            [(new_norm.clone(), new_candidate.clone())].into_iter().collect();
+        let known_paths: HashMap<String, PathBuf> = [(new_norm.clone(), new_candidate.clone())]
+            .into_iter()
+            .collect();
         let (_rewritten, _count) = rewrite_vault_links(root, &rename_map, &keys, &known_paths);
         // 索引无需增量更新：rename 改变 key 集合，下次搜索指纹失配自动重建。
     }
@@ -1239,20 +1237,22 @@ pub fn rename_folder(
     if old_norm == new_norm {
         return Err(IpcError::InvalidArgument("前后缀相同，无需移动".to_owned()));
     }
-    if new_norm == old_norm
-        || new_norm.starts_with(&format!("{old_norm}/"))
-    {
+    if new_norm == old_norm || new_norm.starts_with(&format!("{old_norm}/")) {
         return Err(IpcError::InvalidArgument(format!(
             "新前缀不能是旧前缀的子路径：{new_prefix} 在 {old_prefix} 之内"
         )));
     }
     let old_candidate = root.join(&old_norm).with_extension("md");
     if !old_candidate.starts_with(root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 root 之外：{old_prefix}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 root 之外：{old_prefix}"
+        )));
     }
     let new_candidate = root.join(&new_norm).with_extension("md");
     if !new_candidate.starts_with(root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 root 之外：{new_prefix}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 root 之外：{new_prefix}"
+        )));
     }
 
     // 第一次全量 scan：复用于 matched 过滤与 rewrite（避免第二次 walk）
@@ -1339,7 +1339,9 @@ pub fn rename_folder(
         match fs::rename(&src_path, &dst_path) {
             Ok(()) => {
                 // 清理另一种扩展名的残留
-                let old_alt = root.join(from_key.replace('\\', "/")).with_extension("markdown");
+                let old_alt = root
+                    .join(from_key.replace('\\', "/"))
+                    .with_extension("markdown");
                 if old_alt != src_path && old_alt.exists() {
                     let _ = fs::remove_file(&old_alt);
                 }
@@ -1389,8 +1391,7 @@ pub fn rename_folder(
         // 如改名后的文件内容含指向自身的旧链接）。内存推导免第二次 walk；
         // 已移动目标走路径映射免 stat。索引无需增量更新：key 集合已变，
         // 下次搜索指纹失配自动重建。
-        let moved_from: HashSet<&str> =
-            moved.iter().map(|m| m.from_key.as_str()).collect();
+        let moved_from: HashSet<&str> = moved.iter().map(|m| m.from_key.as_str()).collect();
         let mut post_keys: Vec<String> = all_keys
             .iter()
             .filter(|k| !moved_from.contains(k.as_str()))
@@ -1424,7 +1425,9 @@ pub fn delete_folder(root: &Path, prefix: &str) -> IpcResult<DeleteFolderResult>
     let norm = validate_key_or_prefix(prefix)?;
     let candidate = root.join(&norm).with_extension("md");
     if !candidate.starts_with(root) {
-        return Err(IpcError::PathTraversal(format!("逃逸到 root 之外：{prefix}")));
+        return Err(IpcError::PathTraversal(format!(
+            "逃逸到 root 之外：{prefix}"
+        )));
     }
     let scanner = VaultScanner::new(root);
     let all_keys = scanner.scan();
@@ -2008,14 +2011,22 @@ mod tests {
         rename_note(dir.path(), "a", "b", true).expect("rename with rewrite");
         let other = get_note(dir.path(), "other").expect("other after");
         assert!(other.body.contains("[[b]]"), "应重写：{}", other.body);
-        assert!(other.body.contains("[[b|alias]]"), "alias 保留：{}", other.body);
+        assert!(
+            other.body.contains("[[b|alias]]"),
+            "alias 保留：{}",
+            other.body
+        );
         // rewrite=false 时不改
         let dir2 = tempfile::tempdir().expect("tempdir");
         save_note(dir2.path(), "a", "body", None).expect("a2");
         save_note(dir2.path(), "other", "link [[a]]", None).expect("other2");
         rename_note(dir2.path(), "a", "b", false).expect("rename no rewrite");
         let other2 = get_note(dir2.path(), "other").expect("other2 after");
-        assert!(other2.body.contains("[[a]]"), "不重写时保留：{}", other2.body);
+        assert!(
+            other2.body.contains("[[a]]"),
+            "不重写时保留：{}",
+            other2.body
+        );
     }
 
     #[test]
@@ -2045,7 +2056,11 @@ mod tests {
         assert!(dir.path().join("notes/b/c.md").exists());
         assert!(!dir.path().join("docs").exists(), "空目录应清理");
         let other = get_note(dir.path(), "other").expect("other after");
-        assert!(other.body.contains("[[notes/a]]"), "链接应改写：{}", other.body);
+        assert!(
+            other.body.contains("[[notes/a]]"),
+            "链接应改写：{}",
+            other.body
+        );
         assert!(!res.link_rewritten.is_empty());
         assert!(res.rewritten_count >= 1);
     }
@@ -2070,7 +2085,10 @@ mod tests {
         let res = rename_folder(dir.path(), "old", "new", true).expect("rename");
         assert_eq!(res.moved.len(), 1);
         assert!(dir.path().join("new/x.md").exists());
-        assert!(get_note(dir.path(), "other").expect("other").body.contains("[[new/x]]"));
+        assert!(get_note(dir.path(), "other")
+            .expect("other")
+            .body
+            .contains("[[new/x]]"));
         // rewrite=false
         let dir2 = tempfile::tempdir().expect("tempdir");
         write_file(dir2.path(), "old/x.md", "hello");
@@ -2079,12 +2097,10 @@ mod tests {
         assert_eq!(res2.moved.len(), 1);
         assert!(res2.link_rewritten.is_empty());
         assert_eq!(res2.rewritten_count, 0);
-        assert!(
-            get_note(dir2.path(), "other")
-                .expect("other2")
-                .body
-                .contains("[[old/x]]")
-        );
+        assert!(get_note(dir2.path(), "other")
+            .expect("other2")
+            .body
+            .contains("[[old/x]]"));
     }
 
     #[test]
@@ -2106,12 +2122,21 @@ mod tests {
     fn rename_folder_rewrite_outside_folder_links() {
         let dir = tempfile::tempdir().expect("tempdir");
         save_note(dir.path(), "docs/a", "body", None).expect("a");
-        save_note(dir.path(), "outside", "ref [[docs/a]] and [[docs/a|alias]]", None)
-            .expect("outside");
+        save_note(
+            dir.path(),
+            "outside",
+            "ref [[docs/a]] and [[docs/a|alias]]",
+            None,
+        )
+        .expect("outside");
         let res = rename_folder(dir.path(), "docs", "notes", true).expect("rename");
         assert_eq!(res.moved.len(), 1);
         let outside = get_note(dir.path(), "outside").expect("outside after");
-        assert!(outside.body.contains("[[notes/a]]"), "应改写：{}", outside.body);
+        assert!(
+            outside.body.contains("[[notes/a]]"),
+            "应改写：{}",
+            outside.body
+        );
     }
 
     #[test]
@@ -2179,7 +2204,11 @@ mod tests {
         let has_tmp = fs::read_dir(dir.path())
             .expect("read_dir")
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".wiki-sync.json.tmp-"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".wiki-sync.json.tmp-")
+            });
         assert!(!has_tmp, "不应残留 tmp 文件");
     }
 
@@ -2203,7 +2232,11 @@ mod tests {
         let has_tmp = fs::read_dir(dir.path())
             .expect("read_dir")
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".wiki-sync.json.tmp-"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".wiki-sync.json.tmp-")
+            });
         assert!(!has_tmp);
     }
 
@@ -2318,7 +2351,10 @@ mod tests {
         assert!(merged.contains('T'));
         let fm_after = rust_tunnel_wiki_core::frontmatter::parse_frontmatter(&merged);
         assert_eq!(
-            fm_after.ref_id.as_ref().map(rust_tunnel_wiki_core::RefId::as_str),
+            fm_after
+                .ref_id
+                .as_ref()
+                .map(rust_tunnel_wiki_core::RefId::as_str),
             Some("n-abc123def456")
         );
         assert!(fm_after.extra.get("ref").is_none(), "extra 中不应残留 ref");
@@ -2339,7 +2375,8 @@ mod tests {
 
     #[test]
     fn merge_frontmatter_ref_retains_title_aliases_tags() {
-        let raw = "---\ntitle: MyTitle\naliases:\n  - a1\n  - a2\ntags:\n  - t1\ncustom: 123\n---\nbody";
+        let raw =
+            "---\ntitle: MyTitle\naliases:\n  - a1\n  - a2\ntags:\n  - t1\ncustom: 123\n---\nbody";
         let merged = merge_frontmatter_ref(raw, "n-abc123def456");
         assert!(merged.contains("MyTitle"));
         assert!(merged.contains("a1"));
@@ -2402,7 +2439,12 @@ mod tests {
             dto.rel_path
         );
         assert!(!dto.rel_path.starts_with('/'), "不应含前导 /");
-        assert_eq!(ext_of(&dto.rel_path), "png", "扩展名应为 png：{}", dto.rel_path);
+        assert_eq!(
+            ext_of(&dto.rel_path),
+            "png",
+            "扩展名应为 png：{}",
+            dto.rel_path
+        );
         // 格式：assets/docs-a/<ts>-<hash8>.png  (ts = yyyymmdd-hhmmss, hash8 = 8 hex)
         let file = dto.rel_path.rsplit('/').next().expect("file");
         let dot = file.rfind('.').expect("dot");
@@ -2413,9 +2455,17 @@ mod tests {
         assert_eq!(ts.len(), 15, "ts 长度应为 15：{ts}");
         assert_eq!(ts.chars().filter(|c| *c == '-').count(), 1);
         assert_eq!(h8.len(), 8, "hash8 长度应为 8：{h8}");
-        assert!(h8.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "hash8 应为小写 hex：{h8}");
+        assert!(
+            h8.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "hash8 应为小写 hex：{h8}"
+        );
         // 磁盘文件存在且内容一致
-        assert!(dir.path().join(&dto.rel_path).is_file(), "文件应存在：{}", dto.rel_path);
+        assert!(
+            dir.path().join(&dto.rel_path).is_file(),
+            "文件应存在：{}",
+            dto.rel_path
+        );
         let read_back = read_attachment(dir.path(), &dto.rel_path).expect("read");
         assert_eq!(read_back, data);
         // 不残留 tmp 文件
@@ -2452,7 +2502,11 @@ mod tests {
         // 正常保存后，尝试用逃逸 rel_path 读取应拒绝
         let dto = save_attachment(dir.path(), "note1", "a.png", data).expect("save ok");
         for bad in [
-            format!("{}/../note1/{}", dto.rel_path.rsplit('/').next().unwrap_or("x"), dto.rel_path),
+            format!(
+                "{}/../note1/{}",
+                dto.rel_path.rsplit('/').next().unwrap_or("x"),
+                dto.rel_path
+            ),
             "assets/note1/../../etc/passwd".to_owned(),
             "/assets/note1/a.png".to_owned(),
         ] {
@@ -2465,13 +2519,25 @@ mod tests {
     fn attachment_note_key_sanitization_slash_to_dash() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dto = save_attachment(dir.path(), "docs/a", "a.png", b"data").expect("save");
-        assert!(dto.rel_path.starts_with("assets/docs-a/"), "docs/a → docs-a：{}", dto.rel_path);
+        assert!(
+            dto.rel_path.starts_with("assets/docs-a/"),
+            "docs/a → docs-a：{}",
+            dto.rel_path
+        );
         // 单级 key 不含 '/'
         let dto2 = save_attachment(dir.path(), "single", "a.png", b"data2").expect("save2");
-        assert!(dto2.rel_path.starts_with("assets/single/"), "single → single：{}", dto2.rel_path);
+        assert!(
+            dto2.rel_path.starts_with("assets/single/"),
+            "single → single：{}",
+            dto2.rel_path
+        );
         // 多级
         let dto3 = save_attachment(dir.path(), "a/b/c", "a.png", b"data3").expect("save3");
-        assert!(dto3.rel_path.starts_with("assets/a-b-c/"), "a/b/c → a-b-c：{}", dto3.rel_path);
+        assert!(
+            dto3.rel_path.starts_with("assets/a-b-c/"),
+            "a/b/c → a-b-c：{}",
+            dto3.rel_path
+        );
     }
 
     #[test]
@@ -2480,7 +2546,10 @@ mod tests {
         // 超过 10 MiB
         let big = vec![0u8; 10 * 1024 * 1024 + 1];
         let res = save_attachment(dir.path(), "note", "a.png", &big);
-        assert!(matches!(res, Err(IpcError::InvalidArgument(_))), "应超限：{res:?}");
+        assert!(
+            matches!(res, Err(IpcError::InvalidArgument(_))),
+            "应超限：{res:?}"
+        );
         // 未创建文件
         let assets_dir = dir.path().join("assets");
         if assets_dir.exists() {
@@ -2513,7 +2582,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("assets/note1")).expect("mkdir");
         let res = read_attachment(dir.path(), "assets/note1/20260905-120000-abcd1234.png");
-        assert!(matches!(res, Err(IpcError::InvalidArgument(_))), "缺失文件应 InvalidArgument：{res:?}");
+        assert!(
+            matches!(res, Err(IpcError::InvalidArgument(_))),
+            "缺失文件应 InvalidArgument：{res:?}"
+        );
         // 根不存在时也应报错（文件不存在分支）
         let res2 = read_attachment(dir.path(), "assets/missing/20260905-120000-abcd1234.png");
         assert!(res2.is_err(), "缺失应报错：{res2:?}");
@@ -2526,29 +2598,57 @@ mod tests {
         let dto = save_attachment(dir.path(), "n1", "photo.PNG", b"data").expect("PNG");
         assert_eq!(ext_of(&dto.rel_path), "png", "PNG→png：{}", dto.rel_path);
         // 超长扩展名截断至 10 字符（字母数字）
-        let dto2 = save_attachment(dir.path(), "n1", "file.abcdefghijk123", b"data").expect("long ext");
+        let dto2 =
+            save_attachment(dir.path(), "n1", "file.abcdefghijk123", b"data").expect("long ext");
         let ext2 = dto2.rel_path.rsplit('.').next().expect("ext2");
         assert_eq!(ext2.len(), 10, "超长扩展名应截断至 10：{ext2}");
-        assert!(ext2.chars().all(|c| c.is_ascii_alphanumeric()), "扩展名应仅 alnum：{ext2}");
+        assert!(
+            ext2.chars().all(|c| c.is_ascii_alphanumeric()),
+            "扩展名应仅 alnum：{ext2}"
+        );
         // 非 alnum 字符被剔除，空则回退 bin
         let dto3 = save_attachment(dir.path(), "n1", "file.!!!", b"data").expect("!!! ext");
-        assert_eq!(ext_of(&dto3.rel_path), "bin", "!!! → bin：{}", dto3.rel_path);
+        assert_eq!(
+            ext_of(&dto3.rel_path),
+            "bin",
+            "!!! → bin：{}",
+            dto3.rel_path
+        );
         // 无扩展名回退 bin
         let dto4 = save_attachment(dir.path(), "n1", "noext", b"data").expect("noext");
-        assert_eq!(ext_of(&dto4.rel_path), "bin", "noext → bin：{}", dto4.rel_path);
+        assert_eq!(
+            ext_of(&dto4.rel_path),
+            "bin",
+            "noext → bin：{}",
+            dto4.rel_path
+        );
         // 空 file_name 回退 bin
         let dto5 = save_attachment(dir.path(), "n1", "", b"data").expect("empty file_name");
-        assert_eq!(ext_of(&dto5.rel_path), "bin", "empty → bin：{}", dto5.rel_path);
+        assert_eq!(
+            ext_of(&dto5.rel_path),
+            "bin",
+            "empty → bin：{}",
+            dto5.rel_path
+        );
         // 含路径分隔符的 file_name：扩展名仍取最后一段的后缀
-        let dto6 = save_attachment(dir.path(), "n1", "path/to/file.jpeg", b"data").expect("path file_name");
-        assert_eq!(ext_of(&dto6.rel_path), "jpeg", "path/to/file.jpeg → jpeg：{}", dto6.rel_path);
+        let dto6 = save_attachment(dir.path(), "n1", "path/to/file.jpeg", b"data")
+            .expect("path file_name");
+        assert_eq!(
+            ext_of(&dto6.rel_path),
+            "jpeg",
+            "path/to/file.jpeg → jpeg：{}",
+            dto6.rel_path
+        );
     }
 
     #[test]
     fn attachment_missing_root_errors() {
         let missing = Path::new("/non/existent/wiki-attach-root-xyz-999");
         let res = save_attachment(missing, "note", "a.png", b"data");
-        assert!(matches!(res, Err(IpcError::VaultNotFound(_))), "缺失 root 应 VaultNotFound：{res:?}");
+        assert!(
+            matches!(res, Err(IpcError::VaultNotFound(_))),
+            "缺失 root 应 VaultNotFound：{res:?}"
+        );
     }
 
     #[test]
@@ -2647,13 +2747,13 @@ mod tests {
         assert_eq!(list.len(), 2);
         let full = Vault::load(dir.path());
         for sum in &list {
-            let n = full.iter().find(|x| x.key.as_str() == sum.key).expect("match");
+            let n = full
+                .iter()
+                .find(|x| x.key.as_str() == sum.key)
+                .expect("match");
             assert_eq!(sum.title, n.title);
             assert_eq!(sum.tags, n.tags);
-            assert_eq!(
-                sum.ref_id,
-                n.ref_id.as_ref().map(|r| r.as_str().to_owned())
-            );
+            assert_eq!(sum.ref_id, n.ref_id.as_ref().map(|r| r.as_str().to_owned()));
         }
     }
 
@@ -2725,7 +2825,9 @@ mod tests {
     fn search_index_invalidate_hook_rebuilds() {
         let dir = tempfile::tempdir().expect("tempdir");
         save_note(dir.path(), "k1", "hooktest body", None).expect("k1");
-        assert!(!search_notes(dir.path(), "hooktest", 10).expect("s1").is_empty());
+        assert!(!search_notes(dir.path(), "hooktest", 10)
+            .expect("s1")
+            .is_empty());
         // 外部直接写文件（绕过写链路）+ 显式失效 → 下次搜索重建可见
         write_file(dir.path(), "external.md", "external hooktest word");
         invalidate_search_index(dir.path());

@@ -691,8 +691,7 @@ fn build_encode_config(
     // 分配比特。桌面文本的比特分配极不均匀（大片纯色 + 少量高频笔画），单遍 VBR 会把
     // 笔画一起量化掉。四分之一分辨率是延迟/画质的最佳折衷（增益接近全分辨率两遍，
     // 开销小一个量级）。
-    config.rcParams.multiPass =
-        sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    config.rcParams.multiPass = sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
     // **空间自适应量化**：把比特从平坦背景挪到文字/控件边缘。旧实现完全依赖预设，
     // 而 LOW_LATENCY 预设默认不开 AQ——这正是「同码率下字发糊」的编码器侧主因之一。
     // 强度取 8（0..15 的中上档）：再高会在纯色背景上产生可见的块状纹理。
@@ -756,19 +755,14 @@ fn configure_bt709_limited_vui(vui: &mut sys::_NV_ENC_CONFIG_H264_VUI_PARAMETERS
     vui.videoFormat = sys::_NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
     vui.videoFullRangeFlag = 0;
     vui.colourDescriptionPresentFlag = 1;
-    vui.colourPrimaries =
-        sys::_NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui.colourPrimaries = sys::_NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
     vui.transferCharacteristics =
         sys::_NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
     vui.colourMatrix = sys::_NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
 }
 
 /// 覆盖 H.264 分支的固定参数（preset 默认值之上）。
-fn configure_h264_config(
-    config: &mut sys::NV_ENC_CONFIG,
-    fps: u32,
-    intra_refresh_supported: bool,
-) {
+fn configure_h264_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refresh_supported: bool) {
     let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
     if intra_refresh_supported {
         h264.set_enableIntraRefresh(1);
@@ -790,11 +784,7 @@ fn configure_h264_config(
 }
 
 /// 覆盖 HEVC 分支的固定参数（Main profile：8-bit 4:2:0，无限 GOP）。
-fn configure_hevc_config(
-    config: &mut sys::NV_ENC_CONFIG,
-    fps: u32,
-    intra_refresh_supported: bool,
-) {
+fn configure_hevc_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refresh_supported: bool) {
     let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
     if intra_refresh_supported {
         hevc.set_enableIntraRefresh(1);
@@ -956,8 +946,7 @@ impl<'a> NvencEncoder<'a> {
                 status = ?status,
                 "NVENC 拒绝四分之一分辨率两遍编码，改用单遍重试"
             );
-            stored_config.rcParams.multiPass =
-                sys::_NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+            stored_config.rcParams.multiPass = sys::_NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
             // SAFETY: 同上次调用；encodeConfig 仍指向 stored_config。
             status = unsafe { initialize(session.handle(), &raw mut init) };
             if status_ok(status) {
@@ -1492,7 +1481,11 @@ mod tests {
     fn intra_refresh_period_covers_seconds_at_any_fps() {
         assert_eq!(intra_refresh_frames(60), 60 * INTRA_REFRESH_SECONDS);
         assert_eq!(intra_refresh_frames(30), 30 * INTRA_REFRESH_SECONDS);
-        assert_eq!(intra_refresh_frames(0), INTRA_REFRESH_SECONDS, "fps=0 按 1 处理");
+        assert_eq!(
+            intra_refresh_frames(0),
+            INTRA_REFRESH_SECONDS,
+            "fps=0 按 1 处理"
+        );
         // 极大 fps 走饱和乘法，不溢出。
         assert!(intra_refresh_frames(u32::MAX) > 0);
     }

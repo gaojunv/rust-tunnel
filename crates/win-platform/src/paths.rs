@@ -193,7 +193,12 @@ mod tests {
             );
             // `starts_with` 通过只说明它是产品目录的**子项**——`%ProgramData%` 本身
             // 对 `BUILTIN\Users` 开放，故落点绝不能是它自己。
-            assert_ne!(path, program_data_root(), "{} 就是产品目录本身", path.display());
+            assert_ne!(
+                path,
+                program_data_root(),
+                "{} 就是产品目录本身",
+                path.display()
+            );
         }
     }
 

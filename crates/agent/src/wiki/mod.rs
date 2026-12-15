@@ -532,9 +532,18 @@ mod tests {
         )
         .await
         .unwrap();
-        db.wiki_upsert_page("w1", "other/page", "其他", "摘要", "无关", false, None, None)
-            .await
-            .unwrap();
+        db.wiki_upsert_page(
+            "w1",
+            "other/page",
+            "其他",
+            "摘要",
+            "无关",
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert!(wiki_search_from_agent(&wiki, "c1", "w1", r#"{"limit":5}"#)
             .await

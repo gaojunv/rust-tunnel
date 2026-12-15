@@ -78,8 +78,8 @@ pub fn harden_directory(path: &Path) -> WinResult<()> {
 fn set_restricted_dacl(path: &Path) -> WinResult<()> {
     use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAceEx, InitializeAcl, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
-        ACCESS_ALLOWED_ACE, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        AddAccessAllowedAceEx, InitializeAcl, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
         OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
     };
 
@@ -173,8 +173,8 @@ fn verify_restricted_dacl(path: &Path) -> WinResult<()> {
 /// 检查 DACL 的内容（恰好两条 ACCESS_ALLOWED，SID 分别为 SYSTEM 与 Administrators）。
 fn inspect_dacl(dacl: *mut windows_sys::Win32::Security::ACL) -> WinResult<()> {
     use windows_sys::Win32::Security::{
-        EqualSid, GetAce, GetAclInformation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION, AclSizeInformation, ACE_HEADER,
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION,
     };
 
     if dacl.is_null() {

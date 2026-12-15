@@ -1,11 +1,9 @@
 //! 固定音频口径与 WASAPI 格式描述。
 
 #[cfg(windows)]
-use windows::Win32::Media::Audio::{
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
-};
-#[cfg(windows)]
 use windows::core::GUID;
+#[cfg(windows)]
+use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0};
 
 /// 采样率（Hz）。Opus 只支持 8/12/16/24/48 kHz，48 kHz 是桌面音频的标准口径。
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -42,8 +40,7 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`（`{00000003-0000-0010-8000-00AA00389B71}`）。
 #[cfg(windows)]
-const SUBTYPE_IEEE_FLOAT: GUID =
-    GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
 /// 构造 WASAPI 的 `WAVEFORMATEXTENSIBLE`：48 kHz / 立体声 / 32-bit float。
 ///

@@ -26,9 +26,9 @@ use std::ffi::c_void;
 use std::ptr;
 use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Query, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11_ASYNC_GETDATA_DONOTFLUSH,
+    ID3D11Query, ID3D11Texture2D, D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
@@ -439,9 +439,9 @@ impl HardwareContext {
             // 诊断模式：轮询 + 事件等待，本来就不会跳过。
             MapMode::PollEvent => self.map_poll_event(&staging),
             MapMode::Blocking => {
-                let idle_us = self.last_readback_end.map(|ended| {
-                    u64::try_from(ended.elapsed().as_micros()).unwrap_or(u64::MAX)
-                });
+                let idle_us = self
+                    .last_readback_end
+                    .map(|ended| u64::try_from(ended.elapsed().as_micros()).unwrap_or(u64::MAX));
                 match readback_policy(budget_us, force_block, idle_us) {
                     ReadbackPolicy::Blocking => self.map_blocking(&staging),
                     ReadbackPolicy::Bounded => self.map_with_budget(&staging, budget_us),
@@ -558,8 +558,12 @@ impl HardwareContext {
         };
         let mut query: Option<ID3D11Query> = None;
         // SAFETY: `desc` 指向本栈帧；`query` 是输出槽。
-        unsafe { self.device.device.CreateQuery(&raw const desc, Some(&raw mut query)) }
-            .map_err(|err| decode_err("ID3D11Device::CreateQuery(EVENT)", &err))?;
+        unsafe {
+            self.device
+                .device
+                .CreateQuery(&raw const desc, Some(&raw mut query))
+        }
+        .map_err(|err| decode_err("ID3D11Device::CreateQuery(EVENT)", &err))?;
         query.ok_or_else(|| WinVideoError::Decode("CreateQuery(EVENT) 返回空查询".to_owned()))
     }
 
@@ -590,7 +594,9 @@ impl HardwareContext {
             } {
                 Ok(()) => return Ok(Some(mapped)),
                 Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => {}
-                Err(err) => return Err(decode_err("ID3D11DeviceContext::Map（DO_NOT_WAIT）", &err)),
+                Err(err) => {
+                    return Err(decode_err("ID3D11DeviceContext::Map（DO_NOT_WAIT）", &err))
+                }
             }
             // 事件查询：`S_OK` = 之前的 GPU 工作已完成。
             // SAFETY: `query` 有效；`None` 表示不取数据，只问「是否完成」。

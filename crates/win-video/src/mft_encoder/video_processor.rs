@@ -83,31 +83,29 @@ use std::ffi::{c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::OnceLock;
-use windows::core::{HRESULT, Interface as _, BOOL};
+use windows::core::{Interface as _, BOOL, HRESULT};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11ClassLinkage, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
-    D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    ID3D11InputLayout, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_VIDEO_ENCODER, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 
 /// 轮转的 NV12 输出纹理数量（QSV 异步管道通常有 1–2 帧在途）。
@@ -389,8 +387,11 @@ impl Nv12Converter {
         // SAFETY: `processor`/`output_view` 有效且由同一设备创建，`stream` 指向
         // 本栈帧；Blt 在立即上下文上同步完成。颜色空间设置是纯状态写入。
         let result = unsafe {
-            self.video_context
-                .VideoProcessorSetStreamColorSpace(&self.processor, 0, &raw const input_space);
+            self.video_context.VideoProcessorSetStreamColorSpace(
+                &self.processor,
+                0,
+                &raw const input_space,
+            );
             self.video_context
                 .VideoProcessorSetOutputColorSpace(&self.processor, &raw const output_space);
             self.video_context.VideoProcessorBlt(
@@ -780,8 +781,7 @@ impl AyuvConverter {
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.vertex_shader, None);
             self.context.PSSetShader(&self.pixel_shader, None);
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(srv)]));
+            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
             self.context.Draw(3, 0);
             // 解绑 SRV/RTV：这张纹理随后要当 VideoProcessor 的输入，句柄还挂着会
             // 构成读写 hazard（D3D11 会告警，部分驱动读到未定义内容）。
@@ -841,10 +841,13 @@ impl AyuvConverter {
             // （会做 sRGB 解码，色彩略偏，但比整条预转换失效好）。这种纹理在本项目
             // 的采集路径里本来就不常见（WGC/DXGI 给的是 UNORM）。
             // SAFETY: 同上，`texture` 有效且拥有 `SHADER_RESOURCE` 绑定位。
-            unsafe { self.device.CreateShaderResourceView(texture, None, Some(&raw mut srv)) }
-                .map_err(|err| {
-                    WinVideoError::Encode(format!("CreateShaderResourceView 失败: {err}"))
-                })?;
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(texture, None, Some(&raw mut srv))
+            }
+            .map_err(|err| {
+                WinVideoError::Encode(format!("CreateShaderResourceView 失败: {err}"))
+            })?;
         }
         let srv = srv.ok_or_else(|| WinVideoError::Encode("SRV 返回空接口".to_owned()))?;
 
@@ -852,8 +855,7 @@ impl AyuvConverter {
             self.input_srvs.clear();
         }
         // 同时持有纹理引用：缓存键是裸指针，纹理必须活到视图被移除。
-        self.input_srvs
-            .push((raw, texture.clone(), srv.clone()));
+        self.input_srvs.push((raw, texture.clone(), srv.clone()));
         Ok(srv)
     }
 }
@@ -891,8 +893,9 @@ fn create_bgra_render_target(
 
     let mut view: Option<ID3D11RenderTargetView> = None;
     // SAFETY: `texture` 带 `RENDER_TARGET` 绑定位；输出指针指向栈上 Option。
-    unsafe { device.CreateRenderTargetView(&texture, None, Some(&raw mut view)) }
-        .map_err(|err| WinVideoError::Encode(format!("CreateRenderTargetView(BGRA) 失败: {err}")))?;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&raw mut view)) }.map_err(
+        |err| WinVideoError::Encode(format!("CreateRenderTargetView(BGRA) 失败: {err}")),
+    )?;
     let view = view.ok_or_else(|| WinVideoError::Encode("渲染目标返回空接口".to_owned()))?;
     Ok((texture, view))
 }
@@ -1076,10 +1079,11 @@ mod tests {
             .iter()
             .find(|adapter| !adapter.software && adapter.vendor_id == crate::d3d11::VENDOR_INTEL)
             .or_else(|| adapters.iter().find(|adapter| !adapter.software))?;
-        eprintln!("诊断设备：{}（vendor {:#x}）", chosen.name, chosen.vendor_id);
-        crate::d3d11::create(Some(chosen.index))
-            .ok()
-            .map(Arc::new)
+        eprintln!(
+            "诊断设备：{}（vendor {:#x}）",
+            chosen.name, chosen.vendor_id
+        );
+        crate::d3d11::create(Some(chosen.index)).ok().map(Arc::new)
     }
 
     /// 模拟 ClearType 小字：白底 + 每 8 列一根 1px 黑竖笔，左缘偏红、右缘偏蓝。
@@ -1145,8 +1149,14 @@ mod tests {
         };
         let mut texture: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc`/`init` 指向本栈帧，`data` 在调用期间存活。
-        unsafe { device.CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut texture)) }
-            .ok()?;
+        unsafe {
+            device.CreateTexture2D(
+                &raw const desc,
+                Some(&raw const init),
+                Some(&raw mut texture),
+            )
+        }
+        .ok()?;
         texture
     }
 
@@ -1174,22 +1184,28 @@ mod tests {
         };
         let mut staging: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc` 合法，输出指针指向栈上 Option。
-        unsafe { device.device.CreateTexture2D(&raw const desc, None, Some(&raw mut staging)) }
-            .ok()?;
+        unsafe {
+            device
+                .device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut staging))
+        }
+        .ok()?;
         let staging = staging?;
         // SAFETY: 两张纹理尺寸/格式一致。
         unsafe { device.context.CopyResource(&staging, texture) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: staging 带 CPU_ACCESS_READ；`mapped` 指向本栈帧。
-        unsafe { device.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }.ok()?;
+        unsafe {
+            device
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+        }
+        .ok()?;
         let pitch = usize::try_from(mapped.RowPitch).ok()?;
         let (wu, hu) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
         // SAFETY: NV12 是 Y 平面（H 行）+ UV 平面（H/2 行），每行至少 pitch 字节。
         let data = unsafe {
-            std::slice::from_raw_parts(
-                mapped.pData.cast::<u8>(),
-                pitch.checked_mul(hu + hu / 2)?,
-            )
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch.checked_mul(hu + hu / 2)?)
         };
         let mut y = Vec::with_capacity(wu * hu);
         for row in 0..hu {
@@ -1229,7 +1245,10 @@ mod tests {
     ///
     /// `corner`：0 = 左上、1 = 右上、2 = 左下、3 = 右下。
     fn point_sampled_uv(bgra: &[u8], width: u32, height: u32, corner: usize) -> Vec<u8> {
-        let (wu, hu) = (usize::try_from(width).unwrap_or(0), usize::try_from(height).unwrap_or(0));
+        let (wu, hu) = (
+            usize::try_from(width).unwrap_or(0),
+            usize::try_from(height).unwrap_or(0),
+        );
         let (cx, cy) = (corner % 2, corner / 2);
         let mut flat = vec![0u8; wu * hu * 4];
         for y in 0..hu {
@@ -1249,12 +1268,7 @@ mod tests {
     /// 每个 2×2 块四角分别是红/绿/蓝/灰：盒式平均、左列、右列、上行、下行四种
     /// 「错误采样」彼此都不同，用来精确判定驱动到底取了哪几个像素。
     fn pattern_quad(width: u32, height: u32) -> Vec<u8> {
-        let colors = [
-            (255u8, 0u8, 0u8),
-            (0, 255, 0),
-            (0, 0, 255),
-            (128, 128, 128),
-        ];
+        let colors = [(255u8, 0u8, 0u8), (0, 255, 0), (0, 0, 255), (128, 128, 128)];
         let mut out = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
             for x in 0..width {
@@ -1311,7 +1325,10 @@ mod tests {
 
     /// 把色度平面水平平移 `dx` 个色度样本（用于检测共址相位）。
     fn shift_uv(uv: &[u8], width: u32, height: u32, dx: isize) -> Vec<u8> {
-        let (wu, hu) = (usize::try_from(width).unwrap_or(0), usize::try_from(height).unwrap_or(0));
+        let (wu, hu) = (
+            usize::try_from(width).unwrap_or(0),
+            usize::try_from(height).unwrap_or(0),
+        );
         let (uv_w, uv_h) = (wu / 2, hu / 2);
         let mut out = vec![128u8; uv.len()];
         for y in 0..uv_h {
@@ -1366,7 +1383,10 @@ mod tests {
         };
         let formats: [(&str, DXGI_FORMAT); 6] = [
             ("NV12", DXGI_FORMAT_NV12),
-            ("AYUV", windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV),
+            (
+                "AYUV",
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV,
+            ),
             (
                 "R8_UNORM",
                 windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM,
@@ -1413,7 +1433,12 @@ mod tests {
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
-                bgra.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255]);
+                bgra.extend_from_slice(&[
+                    (x % 256) as u8,
+                    (y % 256) as u8,
+                    ((x + y) % 256) as u8,
+                    255,
+                ]);
             }
         }
         let Some(texture) = create_bgra_texture(&device.device, &bgra, w, h) else {
@@ -1437,15 +1462,22 @@ mod tests {
         };
         let mut staging: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc` 合法；输出指针指向栈上 Option。
-        if unsafe { device.device.CreateTexture2D(&raw const desc, None, Some(&raw mut staging)) }
-            .is_err()
+        if unsafe {
+            device
+                .device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut staging))
+        }
+        .is_err()
         {
             eprintln!("跳过测量：建 staging 纹理失败");
             return;
         }
         let Some(staging) = staging else { return };
 
-        let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
+        let (wu, hu) = (
+            usize::try_from(w).unwrap_or(0),
+            usize::try_from(h).unwrap_or(0),
+        );
         let row_bytes = wu * 4;
         let mut best_readback = f64::MAX;
         let mut copy_out = vec![0u8; row_bytes * hu];
@@ -1454,8 +1486,12 @@ mod tests {
             // SAFETY: 两张纹理尺寸/格式一致；Map 与 Unmap 严格配对。
             unsafe { device.context.CopyResource(&staging, &texture) };
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if unsafe { device.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }
-                .is_err()
+            if unsafe {
+                device
+                    .context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+            }
+            .is_err()
             {
                 return;
             }
@@ -1520,9 +1556,15 @@ mod tests {
             return;
         };
         let patterns = [
-            ("ClearType 竖笔（白底/红边/黑笔画/蓝边）", pattern_clear_type(W, H)),
+            (
+                "ClearType 竖笔（白底/红边/黑笔画/蓝边）",
+                pattern_clear_type(W, H),
+            ),
             ("2x2 四色块（红/绿/蓝/白）", pattern_blocks(W, H)),
-            ("2x2 四色块（红/绿/蓝/灰，区分左右列与上下行）", pattern_quad(W, H)),
+            (
+                "2x2 四色块（红/绿/蓝/灰，区分左右列与上下行）",
+                pattern_quad(W, H),
+            ),
         ];
         let usages = [
             ("PLAYBACK_NORMAL", D3D11_VIDEO_USAGE_PLAYBACK_NORMAL),
@@ -1549,8 +1591,7 @@ mod tests {
                     println!("{usage_name}: 建源纹理失败，跳过");
                     continue;
                 };
-                let captured =
-                    CapturedTexture::from_texture(Arc::clone(&device), texture, 0, W, H);
+                let captured = CapturedTexture::from_texture(Arc::clone(&device), texture, 0, W, H);
                 let Ok(mut converter) = Nv12Converter::new_with_usage(
                     &device,
                     W,
@@ -1653,22 +1694,29 @@ mod tests {
         };
         let mut staging: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc` 合法；输出指针指向栈上 Option。
-        unsafe { device.device.CreateTexture2D(&raw const desc, None, Some(&raw mut staging)) }
-            .ok()?;
+        unsafe {
+            device
+                .device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut staging))
+        }
+        .ok()?;
         let staging = staging?;
         // SAFETY: 两张纹理尺寸/格式一致。
         unsafe { device.context.CopyResource(&staging, texture) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: staging 带 CPU_ACCESS_READ；`mapped` 指向本栈帧。
-        unsafe { device.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }.ok()?;
+        unsafe {
+            device
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+        }
+        .ok()?;
         let pitch = usize::try_from(mapped.RowPitch).ok()?;
-        let (wu, hu) = (
-            usize::try_from(width).ok()?,
-            usize::try_from(height).ok()?,
-        );
+        let (wu, hu) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
         // SAFETY: AYUV 每像素 4 字节，staging 有 `hu` 行、每行至少 `pitch` 字节。
-        let data =
-            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch.checked_mul(hu)?) };
+        let data = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch.checked_mul(hu)?)
+        };
         let mut out = Vec::with_capacity(wu * hu * 4);
         for row in 0..hu {
             out.extend_from_slice(&data[row * pitch..row * pitch + wu * 4]);
@@ -1705,8 +1753,12 @@ mod tests {
                 };
                 let mut texture: Option<ID3D11Texture2D> = None;
                 // SAFETY: `desc` 合法；输出指针指向栈上 Option。
-                unsafe { device.device.CreateTexture2D(&raw const desc, None, Some(&raw mut texture)) }
-                    .ok()?;
+                unsafe {
+                    device
+                        .device
+                        .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))
+                }
+                .ok()?;
                 texture
             };
             Some(Self {
@@ -1761,15 +1813,9 @@ mod tests {
             return;
         };
         let captured = CapturedTexture::from_texture(Arc::clone(&device), texture, 0, w, h);
-        let Ok(mut converter) = Nv12Converter::new(
-            &device,
-            w,
-            h,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            w,
-            h,
-            30,
-        ) else {
+        let Ok(mut converter) =
+            Nv12Converter::new(&device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 30)
+        else {
             eprintln!("跳过探针：VideoProcessor 不可用");
             return;
         };
@@ -1829,17 +1875,10 @@ mod tests {
                 eprintln!("{name}: 建源纹理失败，跳过");
                 continue;
             };
-            let captured =
-                CapturedTexture::from_texture(Arc::clone(&device), texture, 0, W, H);
-            let Ok(mut converter) = Nv12Converter::new(
-                &device,
-                W,
-                H,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                W,
-                H,
-                30,
-            ) else {
+            let captured = CapturedTexture::from_texture(Arc::clone(&device), texture, 0, W, H);
+            let Ok(mut converter) =
+                Nv12Converter::new(&device, W, H, DXGI_FORMAT_B8G8R8A8_UNORM, W, H, 30)
+            else {
                 eprintln!("{name}: VideoProcessor 不可用，跳过");
                 continue;
             };
@@ -1863,10 +1902,21 @@ mod tests {
             println!(
                 "{name}\n  新路径（AYUV 4:4:4）：Y 平均差 {luma_mean:.2} 最大 {luma_max}；UV 平均差 {new_mean:.2} 最大 {new_max}\n  旧路径（驱动 BGRA→NV12）：UV 平均差 {old_mean:.2} 最大 {old_max}"
             );
-            results.push((*name, new_mean, new_max, old_mean, luma_mean, luma_max, *mean_limit, *max_limit));
+            results.push((
+                *name,
+                new_mean,
+                new_max,
+                old_mean,
+                luma_mean,
+                luma_max,
+                *mean_limit,
+                *max_limit,
+            ));
         }
 
-        for (name, new_mean, new_max, old_mean, luma_mean, luma_max, mean_limit, max_limit) in results {
+        for (name, new_mean, new_max, old_mean, luma_mean, luma_max, mean_limit, max_limit) in
+            results
+        {
             assert!(
                 new_mean <= mean_limit,
                 "{name}: 新路径色度平均差 {new_mean:.2} 超过 {mean_limit}"
@@ -1919,15 +1969,9 @@ mod tests {
             return;
         };
         let captured = CapturedTexture::from_texture(Arc::clone(&device), texture, 0, w, h);
-        let Ok(mut converter) = Nv12Converter::new(
-            &device,
-            w,
-            h,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            w,
-            h,
-            30,
-        ) else {
+        let Ok(mut converter) =
+            Nv12Converter::new(&device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 30)
+        else {
             eprintln!("跳过测量：VideoProcessor 不可用");
             return;
         };
@@ -1941,12 +1985,7 @@ mod tests {
         fence.wait(&device).expect("预热栅栏");
 
         // Blt 单独计时需要一个输入视图；预转换路径用的就是这个（渲染目标本身）。
-        let blt_view = converter
-            .ayuv
-            .as_ref()
-            .expect("AYUV")
-            .input_view
-            .clone();
+        let blt_view = converter.ayuv.as_ref().expect("AYUV").input_view.clone();
         let mut best_render = f64::MAX;
         let mut best_blt = f64::MAX;
         let mut best_total = f64::MAX;
@@ -1980,4 +2019,3 @@ mod tests {
         );
     }
 }
-

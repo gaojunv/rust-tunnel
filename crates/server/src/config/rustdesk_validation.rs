@@ -144,9 +144,9 @@ fn validate_relay_server(relay_server: &str) -> Result<(), RustdeskConfigError> 
     if relay_server.is_empty() {
         return Ok(());
     }
-    let valid = relay_server.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
-    });
+    let valid = relay_server
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0));
     if valid {
         Ok(())
     } else {

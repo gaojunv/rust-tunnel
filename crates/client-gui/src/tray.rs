@@ -396,7 +396,11 @@ mod tests {
     use rust_tunnel_client::ClientStatus;
 
     fn status(connected: bool, error: Option<&str>) -> ClientStatus {
-        let mut s = ClientStatus::new("srv:3000".to_owned(), "home-nas".to_owned(), "0.11.0".to_owned());
+        let mut s = ClientStatus::new(
+            "srv:3000".to_owned(),
+            "home-nas".to_owned(),
+            "0.11.0".to_owned(),
+        );
         s.connected = connected;
         s.last_error = error.map(str::to_owned);
         s
@@ -405,12 +409,18 @@ mod tests {
     /// 三个既有连接态的行为**不变**。
     #[test]
     fn from_status_keeps_the_three_connection_states() {
-        assert_eq!(TrayState::from_status(&status(true, None)), TrayState::Connected);
+        assert_eq!(
+            TrayState::from_status(&status(true, None)),
+            TrayState::Connected
+        );
         assert_eq!(
             TrayState::from_status(&status(false, Some("boom"))),
             TrayState::Reconnecting
         );
-        assert_eq!(TrayState::from_status(&status(false, None)), TrayState::Offline);
+        assert_eq!(
+            TrayState::from_status(&status(false, None)),
+            TrayState::Offline
+        );
     }
 
     /// 服务在承载身份时，**任何**连接状态都被覆盖成 `ServiceOwned`；归 GUI 时与旧行为一致。

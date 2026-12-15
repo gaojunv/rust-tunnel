@@ -966,9 +966,18 @@ mod tests {
         )
         .await
         .unwrap();
-        db.wiki_upsert_page("w1", "p2", "其他", "摘要", "完全不相关的内容", false, None, None)
-            .await
-            .unwrap();
+        db.wiki_upsert_page(
+            "w1",
+            "p2",
+            "其他",
+            "摘要",
+            "完全不相关的内容",
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
         let hits = db.wiki_search(&["w1".into()], "部署", 10).await.unwrap();
         assert!(
@@ -1059,9 +1068,18 @@ mod tests {
     async fn wiki_fts_rowid_coupling() {
         let db = Database::new(":memory:").await.unwrap();
         db.ks_create(&pages_opts("w1", "wiki")).await.unwrap();
-        db.wiki_upsert_page("w1", "r1", "t", "s", "hello world unique123", false, None, None)
-            .await
-            .unwrap();
+        db.wiki_upsert_page(
+            "w1",
+            "r1",
+            "t",
+            "s",
+            "hello world unique123",
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         // 更新同一 ref 应正确替换 FTS 行（旧 rowid 删除，新 rowid 插入）
         db.wiki_upsert_page(
             "w1",
@@ -1147,9 +1165,18 @@ mod tests {
         assert_eq!(list[0].origin_key.as_deref(), Some("项目/部署手册"));
 
         // 二次 upsert 传 None → origin_key 保留（COALESCE 语义）
-        db.wiki_upsert_page("w1", "n-abc123def012", "部署手册", "s", "c2", false, None, None)
-            .await
-            .unwrap();
+        db.wiki_upsert_page(
+            "w1",
+            "n-abc123def012",
+            "部署手册",
+            "s",
+            "c2",
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let p = db
             .wiki_get_page("w1", "n-abc123def012")
             .await

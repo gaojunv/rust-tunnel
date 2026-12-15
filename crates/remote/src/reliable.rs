@@ -601,7 +601,10 @@ impl Conn {
             &self.metrics.rto_us,
             u64::try_from(self.rto.as_micros()).unwrap_or(u64::MAX),
         );
-        store(&self.metrics.cwnd_bytes, u64::try_from(self.cwnd).unwrap_or(u64::MAX));
+        store(
+            &self.metrics.cwnd_bytes,
+            u64::try_from(self.cwnd).unwrap_or(u64::MAX),
+        );
         store(
             &self.metrics.inflight_bytes,
             u64::try_from(self.inflight_bytes()).unwrap_or(u64::MAX),
@@ -929,7 +932,8 @@ impl Conn {
     /// `srtt` 未知（被动方刚建立、还没有 RTT 样本）时取 `RTO_MIN / 2`（100 ms）——既明显
     /// 早于 RTO，又不会在真正的高延迟链路上刚发出去就重发一次。
     fn tlp_interval(&self) -> Duration {
-        self.srtt.map_or(RTO_MIN / 2, |srtt| srtt.mul_f32(TLP_SRTT_FACTOR))
+        self.srtt
+            .map_or(RTO_MIN / 2, |srtt| srtt.mul_f32(TLP_SRTT_FACTOR))
             .max(TLP_MIN_INTERVAL)
     }
 
@@ -1017,7 +1021,15 @@ impl Conn {
             front.last_sent = now;
             let seq = front.seq;
             let data = front.data.clone();
-            let seg = encode_segment(conn_id, seq, send_base, ack_bits, SegmentHeader::ACK, window, &data);
+            let seg = encode_segment(
+                conn_id,
+                seq,
+                send_base,
+                ack_bits,
+                SegmentHeader::ACK,
+                window,
+                &data,
+            );
             self.outgoing.push(seg);
             self.stats.fast_retransmits += 1;
         }
@@ -1082,7 +1094,15 @@ impl Conn {
             let seq = self.send_next_seq;
             self.send_next_seq = self.send_next_seq.wrapping_add(1);
             let send_base = self.send_base;
-            let seg = encode_segment(conn_id, seq, send_base, ack_bits, SegmentHeader::ACK, window, &data);
+            let seg = encode_segment(
+                conn_id,
+                seq,
+                send_base,
+                ack_bits,
+                SegmentHeader::ACK,
+                window,
+                &data,
+            );
             self.outgoing.push(seg);
             self.unacked.push_back(Unacked {
                 seq,
@@ -1159,7 +1179,15 @@ impl Conn {
         let seq = self.send_next_seq;
         let recv_next = self.recv_next;
         let conn_id = self.conn_id;
-        let seg = encode_segment(conn_id, seq, recv_next, ack_bits, SegmentHeader::ACK, window, &[]);
+        let seg = encode_segment(
+            conn_id,
+            seq,
+            recv_next,
+            ack_bits,
+            SegmentHeader::ACK,
+            window,
+            &[],
+        );
         self.outgoing.push(seg);
         self.ack_pending = false;
         self.ack_deadline = None;
@@ -1516,7 +1544,12 @@ mod tests {
 
         /// 全部数据报字节（MTU 断言用）。
         fn all_datagrams(&self) -> Vec<Vec<u8>> {
-            self.log.lock().unwrap().iter().map(|(_, _, b)| b.clone()).collect()
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, b)| b.clone())
+                .collect()
         }
 
         async fn forward(&self, from: SocketAddr, target: SocketAddr, buf: &[u8]) {
@@ -1555,7 +1588,13 @@ mod tests {
             }
         }
 
-        async fn deliver(&self, from: SocketAddr, target: SocketAddr, buf: &[u8], delay: Option<Duration>) {
+        async fn deliver(
+            &self,
+            from: SocketAddr,
+            target: SocketAddr,
+            buf: &[u8],
+            delay: Option<Duration>,
+        ) {
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
@@ -1647,7 +1686,10 @@ mod tests {
         // 虚拟时钟前进：协议任务有机会把数据发出去、收 ACK 并同步计数。
         tokio::time::sleep(Duration::from_millis(500)).await;
         let snap = metrics.snapshot();
-        assert!(snap.sent_segments > 0, "发送后应有数据段计数，实得 {snap:?}");
+        assert!(
+            snap.sent_segments > 0,
+            "发送后应有数据段计数，实得 {snap:?}"
+        );
         assert!(snap.acked_segments > 0, "对端应确认这些段，实得 {snap:?}");
         assert_eq!(snap.rto_timeouts, 0, "好链路上不应有 RTO");
     }
@@ -1805,7 +1847,11 @@ mod tests {
             }
         }
         // 间隔：200、400、800、1600、2000（上限 2s）→ 累计 200、600、1400、3000、5000。
-        assert_eq!(times, vec![200, 600, 1400, 3000, 5000], "RTO 应指数退避并封顶 2s");
+        assert_eq!(
+            times,
+            vec![200, 600, 1400, 3000, 5000],
+            "RTO 应指数退避并封顶 2s"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1822,7 +1868,10 @@ mod tests {
         for _ in 0..3 {
             conn.on_segment(peer_seg(7, 0, 1, 0), &[], base + Duration::from_millis(10));
         }
-        assert_eq!(conn.stats.fast_retransmits, 1, "3 个重复 ACK 应触发快速重传");
+        assert_eq!(
+            conn.stats.fast_retransmits, 1,
+            "3 个重复 ACK 应触发快速重传"
+        );
         assert_eq!(conn.stats.rto_timeouts, 0, "快速重传必须早于 RTO");
         assert!(conn.outgoing.len() > before, "应重发了一段");
     }
@@ -1859,7 +1908,10 @@ mod tests {
             guard += 1;
         }
         assert!(conn.fatal, "超过重传上限应判链路死亡");
-        assert!(guard <= MAX_RETRANSMITS + 2, "应在有界次数内退出，实为 {guard}");
+        assert!(
+            guard <= MAX_RETRANSMITS + 2,
+            "应在有界次数内退出，实为 {guard}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1884,7 +1936,10 @@ mod tests {
             "乱序缓冲硬上界应为 {MAX_RECV_WINDOW} 段，实为 {}",
             conn.recv_ooo.len()
         );
-        assert!(conn.stats.out_of_window_drops > 1, "超出窗口的段应被计数丢弃");
+        assert!(
+            conn.stats.out_of_window_drops > 1,
+            "超出窗口的段应被计数丢弃"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1967,8 +2022,14 @@ mod tests {
         let a = connect(link_a, conn_id, rx_a, addr_b, PUNCH_BUDGET);
         let b = accept(link_b, conn_id, rx_b, PUNCH_BUDGET);
         let (ra, rb) = tokio::join!(a, b);
-        assert!(ra.is_err(), "只在收到匹配的 SYN|ACK 时才提交；单向可达必须超时");
-        assert!(rb.is_ok(), "被动方收到 SYN 即成功（它只等 SYN，不回等 ACK）");
+        assert!(
+            ra.is_err(),
+            "只在收到匹配的 SYN|ACK 时才提交；单向可达必须超时"
+        );
+        assert!(
+            rb.is_ok(),
+            "被动方收到 SYN 即成功（它只等 SYN，不回等 ACK）"
+        );
     }
 
     /// 被动方那条 `SYN|ACK` 丢一次**不能**让握手失败：它不在 `unacked` 里、`arm_rto` 对空队列
@@ -2016,18 +2077,30 @@ mod tests {
         bare_syn.flags = SegmentHeader::SYN;
         let before = conn.outgoing.len();
         conn.on_segment(bare_syn, &[], now);
-        assert_eq!(conn.outgoing.len(), before + 1, "裸 SYN 应触发一次 SYN|ACK 补发");
+        assert_eq!(
+            conn.outgoing.len(),
+            before + 1,
+            "裸 SYN 应触发一次 SYN|ACK 补发"
+        );
         let resend = SegmentHeader::parse(&conn.outgoing[before]).expect("补发的必须是合法段");
         assert_eq!(resend.conn_id, 0x00AB_CDEF, "补发的 conn_id 必须一致");
         assert!(resend.has(SegmentHeader::SYN) && resend.has(SegmentHeader::ACK));
-        assert_eq!((resend.seq, resend.ack), (0, 1), "补发的仍是握手段（seq 0 / ack 1）");
+        assert_eq!(
+            (resend.seq, resend.ack),
+            (0, 1),
+            "补发的仍是握手段（seq 0 / ack 1）"
+        );
 
         // 对称的 `SYN|ACK`（对端也在握手）**不得**触发补发——否则两端无限回声。
         let before = conn.outgoing.len();
         let mut syn_ack = peer_seg(0x00AB_CDEF, 0, 1, 0);
         syn_ack.flags = SegmentHeader::SYN | SegmentHeader::ACK;
         conn.on_segment(syn_ack, &[], now);
-        assert_eq!(conn.outgoing.len(), before, "收到 SYN|ACK 不得补发（否则会与对端互相触发）");
+        assert_eq!(
+            conn.outgoing.len(),
+            before,
+            "收到 SYN|ACK 不得补发（否则会与对端互相触发）"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2059,7 +2132,11 @@ mod tests {
         net.inject(intruder, addr_b, bad);
 
         // 在短窗口内跑 accept：既没有匹配的 SYN，也**不得**回复任何数据报。
-        let r = tokio::time::timeout(Duration::from_millis(500), accept(link_b, 5, rx_b, PUNCH_BUDGET)).await;
+        let r = tokio::time::timeout(
+            Duration::from_millis(500),
+            accept(link_b, 5, rx_b, PUNCH_BUDGET),
+        )
+        .await;
         assert!(r.is_err(), "无匹配 SYN 应超时");
         assert!(net.sent_by(addr_b).is_empty(), "未匹配的数据报绝不回复");
     }
@@ -2234,7 +2311,11 @@ mod tests {
         assert_eq!(conn.outgoing.len(), 1, "一次探测只发一个段");
         let hdr = SegmentHeader::parse(&conn.outgoing[0]).expect("必须是合法段");
         assert_eq!(hdr.seq, 3, "重传的必须是最后一个段");
-        assert_eq!(hdr.len, u16::try_from(MAX_PAYLOAD).unwrap(), "载荷应原样重发");
+        assert_eq!(
+            hdr.len,
+            u16::try_from(MAX_PAYLOAD).unwrap(),
+            "载荷应原样重发"
+        );
         assert_eq!(hdr.ack, 3, "顺带通告当前确认点");
 
         // 同一个 `send_base` 上**只探一次**：之后交给 RTO，不能每 1.5 RTT 打一个包。
@@ -2259,7 +2340,11 @@ mod tests {
         conn.outgoing.clear();
 
         // 一个 RTT 内（10ms）确认到达：队列清空，探测取消。
-        conn.on_segment(peer_seg(conn_id, 0, 2, 0), &[], t0 + Duration::from_millis(10));
+        conn.on_segment(
+            peer_seg(conn_id, 0, 2, 0),
+            &[],
+            t0 + Duration::from_millis(10),
+        );
         conn.step(t0 + Duration::from_millis(10));
         assert!(conn.unacked.is_empty());
         assert_eq!(conn.tlp_deadline, None, "确认前进必须取消 TLP");
@@ -2294,7 +2379,11 @@ mod tests {
         conn.on_timeout(t0 + Duration::from_millis(200));
         assert_eq!(conn.stats.rto_timeouts, 1);
         assert_eq!(conn.stats.tlp_probes, 0, "RTO 到期时 TLP 必须让路");
-        assert_eq!(conn.outgoing.len(), 1, "同一段只能发一遍（不能 TLP + RTO 各发一次）");
+        assert_eq!(
+            conn.outgoing.len(),
+            1,
+            "同一段只能发一遍（不能 TLP + RTO 各发一次）"
+        );
         assert_eq!(conn.tlp_deadline, None, "RTO 接管后 TLP 必须清掉");
         assert_eq!(conn.consecutive_timeouts, 1, "TLP 不得计入重传上限");
 
@@ -2317,7 +2406,8 @@ mod tests {
     impl DatagramSender for DropPayloadSeqOnce {
         async fn send_datagram(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
             if let Some(hdr) = SegmentHeader::parse(buf) {
-                if hdr.seq == self.seq && hdr.len > 0 && !self.dropped.swap(true, Ordering::SeqCst) {
+                if hdr.seq == self.seq && hdr.len > 0 && !self.dropped.swap(true, Ordering::SeqCst)
+                {
                     // 静默丢弃（UDP 语义），但谎报已发送——发送方必须靠自己的计时器发现。
                     return Ok(buf.len());
                 }
@@ -2371,7 +2461,10 @@ mod tests {
             snap.fast_retransmits, 0,
             "尾部段后面没有段可用乱序反证空洞，不可能走 3-dup-ack 快速重传"
         );
-        assert_eq!(snap.rto_timeouts, 0, "尾部丢包必须由 TLP 恢复，而不是等 RTO");
+        assert_eq!(
+            snap.rto_timeouts, 0,
+            "尾部丢包必须由 TLP 恢复，而不是等 RTO"
+        );
         assert!(
             elapsed < RTO_MIN,
             "应在 RTO（{RTO_MIN:?}）之前恢复，实际 {elapsed:?}"

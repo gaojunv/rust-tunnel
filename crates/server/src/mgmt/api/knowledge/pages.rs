@@ -171,11 +171,7 @@ pub async fn put_page(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if origin_key.is_some_and(|k| k.chars().count() > 512) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "origin_key too long (max 512)",
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, "origin_key too long (max 512)").into_response();
     }
     match rt
         .db

@@ -43,7 +43,7 @@ use crate::nat::{classify, NatCache, NatClass, NAT_PROBE_TIMEOUT};
 use crate::punch::{self, PunchRegistry, PUNCH_BUDGET};
 use crate::reliable::{self, DatagramRx, ReliableStream};
 use crate::transport::{
-    EstablishedStream, EstablishRequest, MigrateRequest, Role, TransportEstablisher, TransportPath,
+    EstablishRequest, EstablishedStream, MigrateRequest, Role, TransportEstablisher, TransportPath,
 };
 use async_trait::async_trait;
 use bytes::BytesMut;
@@ -54,8 +54,8 @@ use rust_tunnel_rustdesk::frame::{frame, FrameCodec};
 use rust_tunnel_rustdesk::proto::punch_hole_response;
 use rust_tunnel_rustdesk::proto::rendezvous_message::Union;
 use rust_tunnel_rustdesk::proto::{
-    FetchLocalAddr, LocalAddr, ProstMessage, PunchHole, PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterPk,
-    RendezvousMessage, RequestRelay, TestNatRequest,
+    FetchLocalAddr, LocalAddr, ProstMessage, PunchHole, PunchHoleRequest, PunchHoleSent,
+    RegisterPeer, RegisterPk, RendezvousMessage, RequestRelay, TestNatRequest,
 };
 use sha2::Sha256;
 use std::net::SocketAddr;
@@ -168,7 +168,8 @@ impl SignalingConfig {
 
 /// 把一条会合消息编码成一帧线上字节。
 fn encode_message(msg: &RendezvousMessage) -> RemoteResult<BytesMut> {
-    frame(&msg.encode_to_vec()).map_err(|err| RemoteError::Signaling(format!("会合帧编码失败: {err}")))
+    frame(&msg.encode_to_vec())
+        .map_err(|err| RemoteError::Signaling(format!("会合帧编码失败: {err}")))
 }
 
 /// 剥掉 `host` 里可能带的端口，只留主机部分。
@@ -293,7 +294,12 @@ fn migration_hello_frame(key: &[u8; 32], role: Role, attempt: u32) -> [u8; MIGRA
 ///
 /// 任何一项不符都返回 `false`：被控端据此丢弃这条 TCP 连接并继续等下一条，而不是把无关连接
 /// 当成迁移流装进会话（那会让会话在提交点之前就因首帧 AEAD 失败而断掉）。
-fn verify_migration_hello(bytes: &[u8], key: &[u8; 32], expect_attempt: u32, expect_peer_role: Role) -> bool {
+fn verify_migration_hello(
+    bytes: &[u8],
+    key: &[u8; 32],
+    expect_attempt: u32,
+    expect_peer_role: Role,
+) -> bool {
     if bytes.len() != MIGRATION_HELLO_LEN || bytes[..4] != MIGRATION_HELLO_MAGIC {
         return false;
     }
@@ -334,7 +340,11 @@ fn verify_migration_hello(bytes: &[u8], key: &[u8; 32], expect_attempt: u32, exp
 /// 装流之前拒掉不匹配的连接。
 ///
 /// 写与读共享 [`MIGRATION_HELLO_TIMEOUT`] 一个窗口；两端都先写，所以全双工下不会互相等。
-async fn exchange_migration_hello(stream: &mut TcpStream, req: &MigrateRequest, role: Role) -> RemoteResult<()> {
+async fn exchange_migration_hello(
+    stream: &mut TcpStream,
+    req: &MigrateRequest,
+    role: Role,
+) -> RemoteResult<()> {
     let frame = migration_hello_frame(&req.hello_key, role, req.attempt);
     let exchange = async {
         stream.write_all(&frame).await?;
@@ -787,13 +797,18 @@ impl RustDeskTransport {
                 })
             }
             Some(PunchSignal::Local(addr)) => {
-                let mut stream = match timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(err)) => {
-                        return Err(RemoteError::Signaling(format!("迁移直连失败（{addr}）：{err}")));
-                    }
-                    Err(_) => return Err(RemoteError::Signaling(format!("迁移直连超时（{addr}）"))),
-                };
+                let mut stream =
+                    match timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
+                            return Err(RemoteError::Signaling(format!(
+                                "迁移直连失败（{addr}）：{err}"
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(RemoteError::Signaling(format!("迁移直连超时（{addr}）")))
+                        }
+                    };
                 let _ = stream.set_nodelay(true);
                 exchange_migration_hello(&mut stream, req, Role::Controller).await?;
                 Ok(EstablishedStream {
@@ -907,7 +922,10 @@ impl RustDeskTransport {
     ///
     /// `always_use_relay` 是**两侧**的 kill switch。补上被控端这一侧（旧实现忽略它，导致规则
     /// 不对称：控制器强制中继、被控端仍去打洞/直连）。
-    async fn establish_controlled(&self, request: &EstablishRequest) -> RemoteResult<EstablishedStream> {
+    async fn establish_controlled(
+        &self,
+        request: &EstablishRequest,
+    ) -> RemoteResult<EstablishedStream> {
         debug!(
             always_use_relay = self.cfg.always_use_relay,
             nat = ?self.nat_class,
@@ -915,7 +933,8 @@ impl RustDeskTransport {
             "被控端开始建立数据面（路径候选）"
         );
         if self.cfg.always_use_relay {
-            self.wait_relay_push(&request.session_id, RELAY_WAIT).await?;
+            self.wait_relay_push(&request.session_id, RELAY_WAIT)
+                .await?;
             let stream = self.connect_relay(&request.session_id, &[]).await?;
             return Ok(EstablishedStream {
                 stream: Box::new(stream),
@@ -1004,7 +1023,11 @@ impl RustDeskTransport {
 
 #[async_trait]
 impl TransportEstablisher for RustDeskTransport {
-    async fn establish(&self, request: EstablishRequest, role: Role) -> RemoteResult<EstablishedStream> {
+    async fn establish(
+        &self,
+        request: EstablishRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         match role {
             Role::Controller => {
                 // 三条路径按优先级尝试：UDP 打洞 → 同内网 TCP 直连 → hbbr 中继兜底。
@@ -1025,8 +1048,9 @@ impl TransportEstablisher for RustDeskTransport {
                             }
                         }
                         Some(PunchSignal::Punch(addr)) => {
-                            if let Some(mut punched) =
-                                self.try_punch(request.punch_cookie, &request.peer_rd_id, addr).await
+                            if let Some(mut punched) = self
+                                .try_punch(request.punch_cookie, &request.peer_rd_id, addr)
+                                .await
                             {
                                 // 打洞路径同样没有中继帧可流水线，补写 Hello（流在 `punched.stream`）。
                                 if !request.early.is_empty() {
@@ -1045,8 +1069,11 @@ impl TransportEstablisher for RustDeskTransport {
                         None => {}
                     }
                 }
-                self.notify_relay(&request.peer_rd_id, &request.session_id).await?;
-                let stream = self.connect_relay(&request.session_id, &request.early).await?;
+                self.notify_relay(&request.peer_rd_id, &request.session_id)
+                    .await?;
+                let stream = self
+                    .connect_relay(&request.session_id, &request.early)
+                    .await?;
                 Ok(EstablishedStream {
                     stream: Box::new(stream),
                     path: TransportPath::Relay,
@@ -1066,7 +1093,11 @@ impl TransportEstablisher for RustDeskTransport {
     }
 
     /// 会话内路径迁移（v12）：只建立打洞/直连流，绝不回退中继、不碰 `NatCache`。
-    async fn migrate(&self, request: MigrateRequest, role: Role) -> RemoteResult<EstablishedStream> {
+    async fn migrate(
+        &self,
+        request: MigrateRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         match role {
             Role::Controller => self.migrate_controller(&request).await,
             Role::Controlled => self.migrate_controlled(&request).await,
@@ -1077,7 +1108,9 @@ impl TransportEstablisher for RustDeskTransport {
 /// 探测到 `remote` 的可达本机 IP（用于直连监听地址的对外呈现）。
 async fn probe_local_ip(remote: SocketAddr) -> std::net::IpAddr {
     match TcpStream::connect(remote).await {
-        Ok(stream) => stream.local_addr().map_or_else(|_| std::net::IpAddr::from([0, 0, 0, 0]), |a| a.ip()),
+        Ok(stream) => stream
+            .local_addr()
+            .map_or_else(|_| std::net::IpAddr::from([0, 0, 0, 0]), |a| a.ip()),
         Err(_) => std::net::IpAddr::from([0, 0, 0, 0]),
     }
 }
@@ -1227,7 +1260,11 @@ async fn reply_punch_hole_sent(hbbs: SocketAddr, rd_id: String, ph: PunchHole) {
 /// # 老服务端 / 探测端口被墙
 ///
 /// 超时 → [`NatClass::Unknown`] → **fail-open**，照打一次洞（见 [`crate::nat`]）。
-async fn probe_nat(udp: &UdpSocket, hbbs: SocketAddr, rendezvous_port: u16) -> (NatClass, Option<u16>) {
+async fn probe_nat(
+    udp: &UdpSocket,
+    hbbs: SocketAddr,
+    rendezvous_port: u16,
+) -> (NatClass, Option<u16>) {
     // `rendezvous_port - 1` 下溢保护：端口 0/1 时无法探测。
     if rendezvous_port < 2 {
         return (NatClass::Unknown, None);
@@ -1236,9 +1273,12 @@ async fn probe_nat(udp: &UdpSocket, hbbs: SocketAddr, rendezvous_port: u16) -> (
     let nat_addr = SocketAddr::new(hbbs.ip(), nat_port);
 
     // 两条探测**并发**发出（同一套接字、两个不同目的端口——这是分类成立的前提，见 `nat`）。
-    let req_main = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 1 })).encode_to_vec();
-    let req_nat = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 2 })).encode_to_vec();
-    if udp.send_to(&req_main, hbbs).await.is_err() || udp.send_to(&req_nat, nat_addr).await.is_err() {
+    let req_main = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 1 }))
+        .encode_to_vec();
+    let req_nat = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 2 }))
+        .encode_to_vec();
+    if udp.send_to(&req_main, hbbs).await.is_err() || udp.send_to(&req_nat, nat_addr).await.is_err()
+    {
         return (NatClass::Unknown, None);
     }
 
@@ -1276,7 +1316,12 @@ async fn probe_nat(udp: &UdpSocket, hbbs: SocketAddr, rendezvous_port: u16) -> (
 }
 
 /// 回应 `FetchLocalAddr`：把本端内网监听地址经 TCP 回报给 hbbs。
-async fn reply_local_addr(hbbs: SocketAddr, rd_id: String, direct_addr: SocketAddr, fla: FetchLocalAddr) {
+async fn reply_local_addr(
+    hbbs: SocketAddr,
+    rd_id: String,
+    direct_addr: SocketAddr,
+    fla: FetchLocalAddr,
+) {
     let Ok(mut stream) = TcpStream::connect(hbbs).await else {
         debug!("回报内网地址时连接失败");
         return;
@@ -1296,7 +1341,11 @@ async fn reply_local_addr(hbbs: SocketAddr, rd_id: String, direct_addr: SocketAd
 }
 
 /// 后台直连接受任务。
-async fn accept_task(listener: TcpListener, tx: mpsc::UnboundedSender<TcpStream>, cancel: CancellationToken) {
+async fn accept_task(
+    listener: TcpListener,
+    tx: mpsc::UnboundedSender<TcpStream>,
+    cancel: CancellationToken,
+) {
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -1365,7 +1414,8 @@ impl LazyTransport {
                 return Ok(std::sync::Arc::clone(transport));
             }
         }
-        let config = SignalingConfig::from_params(params, local_rd_id.to_owned(), &self.server_host);
+        let config =
+            SignalingConfig::from_params(params, local_rd_id.to_owned(), &self.server_host);
         let transport = RustDeskTransport::new(config).await?;
         // 缓存内层的迁移能力（同步 `migration_supported` 不能锁 `inner`，见字段文档）。
         self.migration_ok.store(
@@ -1394,8 +1444,14 @@ impl TransportEstablisher for LazyTransport {
         Ok(())
     }
 
-    async fn establish(&self, request: EstablishRequest, role: Role) -> RemoteResult<EstablishedStream> {
-        let transport = self.transport_for(&request.params, &request.local_rd_id).await?;
+    async fn establish(
+        &self,
+        request: EstablishRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
+        let transport = self
+            .transport_for(&request.params, &request.local_rd_id)
+            .await?;
         transport.establish(request, role).await
     }
 
@@ -1407,8 +1463,14 @@ impl TransportEstablisher for LazyTransport {
         self.migration_ok.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn migrate(&self, request: MigrateRequest, role: Role) -> RemoteResult<EstablishedStream> {
-        let transport = self.transport_for(&request.params, &request.local_rd_id).await?;
+    async fn migrate(
+        &self,
+        request: MigrateRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
+        let transport = self
+            .transport_for(&request.params, &request.local_rd_id)
+            .await?;
         transport.migrate(request, role).await
     }
 }
@@ -1482,7 +1544,8 @@ mod tests {
     }
 
     #[test]
-    fn encode_message_produces_framed_protobuf() {        let msg = RendezvousMessage::with(Union::RegisterPeer(RegisterPeer {
+    fn encode_message_produces_framed_protobuf() {
+        let msg = RendezvousMessage::with(Union::RegisterPeer(RegisterPeer {
             id: "123456789".into(),
             serial: 1,
         }));
@@ -1634,7 +1697,11 @@ mod tests {
         }
 
         /// 配置 `PunchHoleRequest` 的应答（`socket_addr` 会被编码）。
-        fn set_punch_response(&self, socket_addr: SocketAddr, union: Option<punch_hole_response::Union>) {
+        fn set_punch_response(
+            &self,
+            socket_addr: SocketAddr,
+            union: Option<punch_hole_response::Union>,
+        ) {
             let resp = PunchHoleResponse {
                 socket_addr: addr::encode(socket_addr),
                 union,
@@ -1717,9 +1784,14 @@ mod tests {
                         guard.push(msg);
                     }
                     if is_punch {
-                        let resp = state.punch_response.lock().ok().and_then(|guard| guard.clone());
+                        let resp = state
+                            .punch_response
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone());
                         if let Some(resp) = resp {
-                            let wire = RendezvousMessage::with(Union::PunchHoleResponse(resp)).encode_to_vec();
+                            let wire = RendezvousMessage::with(Union::PunchHoleResponse(resp))
+                                .encode_to_vec();
                             if let Ok(framed) = frame(&wire) {
                                 let _ = stream.write_all(&framed).await;
                                 let _ = stream.flush().await;
@@ -1768,7 +1840,8 @@ mod tests {
     ) -> (SocketAddr, JoinHandle<RemoteResult<ReliableStream>>) {
         let (sock, addr, rx) = spawn_udp_endpoint(conn_id).await;
         let link: Arc<dyn DatagramSender> = sock;
-        let handle = tokio::spawn(async move { reliable::accept(link, conn_id, rx, PUNCH_BUDGET).await });
+        let handle =
+            tokio::spawn(async move { reliable::accept(link, conn_id, rx, PUNCH_BUDGET).await });
         (addr, handle)
     }
 
@@ -1779,11 +1852,19 @@ mod tests {
     ) -> (SocketAddr, JoinHandle<RemoteResult<ReliableStream>>) {
         let (sock, addr, rx) = spawn_udp_endpoint(conn_id).await;
         let link: Arc<dyn DatagramSender> = sock;
-        let handle = tokio::spawn(async move { reliable::connect(link, conn_id, rx, peer, PUNCH_BUDGET).await });
+        let handle =
+            tokio::spawn(
+                async move { reliable::connect(link, conn_id, rx, peer, PUNCH_BUDGET).await },
+            );
         (addr, handle)
     }
 
-    fn dummy_request(session_id: &str, peer_rd_id: &str, cookie: [u8; 8], early: Vec<u8>) -> EstablishRequest {
+    fn dummy_request(
+        session_id: &str,
+        peer_rd_id: &str,
+        cookie: [u8; 8],
+        early: Vec<u8>,
+    ) -> EstablishRequest {
         EstablishRequest {
             session_id: session_id.to_owned(),
             local_rd_id: "111111111".to_owned(),
@@ -1816,7 +1897,12 @@ mod tests {
 
         let established = transport
             .establish(
-                dummy_request("sess-1", "222222222", conn_id.to_be_bytes(), b"HELLO".to_vec()),
+                dummy_request(
+                    "sess-1",
+                    "222222222",
+                    conn_id.to_be_bytes(),
+                    b"HELLO".to_vec(),
+                ),
                 Role::Controller,
             )
             .await
@@ -1861,7 +1947,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(established.path, TransportPath::Punch, "被控端应走 UDP 打洞");
+        assert_eq!(
+            established.path,
+            TransportPath::Punch,
+            "被控端应走 UDP 打洞"
+        );
         assert!(established.reliable.is_some(), "被动侧同样必须带指标句柄");
         let mut stream = established.stream;
         let mut peer = peer_handle.await.unwrap().unwrap().stream;
@@ -1888,7 +1978,12 @@ mod tests {
 
         let established = transport
             .establish(
-                dummy_request("s", "222222222", conn_id_from_token("t").to_be_bytes(), Vec::new()),
+                dummy_request(
+                    "s",
+                    "222222222",
+                    conn_id_from_token("t").to_be_bytes(),
+                    Vec::new(),
+                ),
                 Role::Controller,
             )
             .await
@@ -1914,13 +2009,22 @@ mod tests {
         let started = Instant::now();
         let established = transport
             .establish(
-                dummy_request("s", "222222222", conn_id_from_token("t").to_be_bytes(), Vec::new()),
+                dummy_request(
+                    "s",
+                    "222222222",
+                    conn_id_from_token("t").to_be_bytes(),
+                    Vec::new(),
+                ),
                 Role::Controller,
             )
             .await
             .unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(established.path, TransportPath::Relay, "打洞失败必须如实回退中继");
+        assert_eq!(
+            established.path,
+            TransportPath::Relay,
+            "打洞失败必须如实回退中继"
+        );
         assert!(
             elapsed < PUNCH_BUDGET + Duration::from_secs(2),
             "应在打洞预算 + 余量内回退，实测 {elapsed:?}"
@@ -1962,18 +2066,26 @@ mod tests {
         })
         .await
         .expect("收到 PunchHole 后应回 PunchHoleSent");
-        assert_eq!(sent.socket_addr, ph_socket_addr, "socket_addr 必须原样回显请求方地址");
+        assert_eq!(
+            sent.socket_addr, ph_socket_addr,
+            "socket_addr 必须原样回显请求方地址"
+        );
         assert_eq!(sent.id, "111111111", "id 必须是本端 rd_id");
 
         // (b) 假请求方应收到反向探测。
         let mut buf = vec![0u8; 64];
-        let (len, _from) = tokio::time::timeout(Duration::from_secs(2), requester.recv_from(&mut buf))
-            .await
-            .expect("假请求方应在预算内收到反向探测")
-            .unwrap();
+        let (len, _from) =
+            tokio::time::timeout(Duration::from_secs(2), requester.recv_from(&mut buf))
+                .await
+                .expect("假请求方应在预算内收到反向探测")
+                .unwrap();
         assert_eq!(len, SEGMENT_HEADER_LEN, "反向探测应是 27 字节裸段");
         assert_eq!(&buf[..4], b"RTP1", "magic 必须正确");
-        assert_eq!(peek_conn_id(&buf[..len]), Some(0), "反向探测 conn_id 必须是 0 哨兵");
+        assert_eq!(
+            peek_conn_id(&buf[..len]),
+            Some(0),
+            "反向探测 conn_id 必须是 0 哨兵"
+        );
     }
 
     /// `udp_port == 0`（老请求方没报端口）时**不**反向打洞（仍回 `PunchHoleSent`）。
@@ -2063,7 +2175,10 @@ mod tests {
             "应记下服务端观测到的源端口"
         );
 
-        hbbs.set_punch_response("127.0.0.1:1".parse().unwrap(), Some(punch_hole_response::Union::IsLocal(true)));
+        hbbs.set_punch_response(
+            "127.0.0.1:1".parse().unwrap(),
+            Some(punch_hole_response::Union::IsLocal(true)),
+        );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
             hbbs.received().iter().find_map(|m| match &m.union {
@@ -2073,7 +2188,11 @@ mod tests {
         })
         .await
         .expect("应收到 PunchHoleRequest");
-        assert_eq!(req.udp_port, i32::from(observed), "udp_port 必须填公网观测端口");
+        assert_eq!(
+            req.udp_port,
+            i32::from(observed),
+            "udp_port 必须填公网观测端口"
+        );
     }
 
     /// 两个目的端口观测到**不同**源端口 → `Symmetric`（打洞无望）。
@@ -2088,7 +2207,10 @@ mod tests {
             "两个目的端口观测不同应判为对称 NAT"
         );
 
-        hbbs.set_punch_response("127.0.0.1:1".parse().unwrap(), Some(punch_hole_response::Union::IsLocal(true)));
+        hbbs.set_punch_response(
+            "127.0.0.1:1".parse().unwrap(),
+            Some(punch_hole_response::Union::IsLocal(true)),
+        );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
             hbbs.received().iter().find_map(|m| match &m.union {
@@ -2116,7 +2238,10 @@ mod tests {
         );
         assert_eq!(transport.public_udp_port_for_test(), None, "无观测值");
 
-        hbbs.set_punch_response("127.0.0.1:1".parse().unwrap(), Some(punch_hole_response::Union::IsLocal(true)));
+        hbbs.set_punch_response(
+            "127.0.0.1:1".parse().unwrap(),
+            Some(punch_hole_response::Union::IsLocal(true)),
+        );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
             hbbs.received().iter().find_map(|m| match &m.union {
@@ -2127,7 +2252,11 @@ mod tests {
         .await
         .expect("应收到 PunchHoleRequest");
         let local = hbbs.client_udp().unwrap().port();
-        assert_eq!(req.udp_port, i32::from(local), "无观测值时 udp_port 兜底本地端口");
+        assert_eq!(
+            req.udp_port,
+            i32::from(local),
+            "无观测值时 udp_port 兜底本地端口"
+        );
     }
 
     // ───────────────────────────── always_use_relay（两侧） ─────────────────────────────
@@ -2141,12 +2270,21 @@ mod tests {
 
         let established = transport
             .establish(
-                dummy_request("s", "222222222", conn_id_from_token("t").to_be_bytes(), Vec::new()),
+                dummy_request(
+                    "s",
+                    "222222222",
+                    conn_id_from_token("t").to_be_bytes(),
+                    Vec::new(),
+                ),
                 Role::Controller,
             )
             .await
             .unwrap();
-        assert_eq!(established.path, TransportPath::Relay, "always_use_relay 应直接走中继");
+        assert_eq!(
+            established.path,
+            TransportPath::Relay,
+            "always_use_relay 应直接走中继"
+        );
         assert!(
             !hbbs
                 .received()
@@ -2213,15 +2351,27 @@ mod tests {
         let frame = migration_hello_frame(&key, Role::Controller, 3);
         assert_eq!(frame.len(), MIGRATION_HELLO_LEN, "前导帧长度是线上契约");
         assert_eq!(&frame[..4], b"RTMG");
-        assert!(verify_migration_hello(&frame, &key, 3, Role::Controller), "合法帧必须通过");
+        assert!(
+            verify_migration_hello(&frame, &key, 3, Role::Controller),
+            "合法帧必须通过"
+        );
 
         // attempt 不符（陈旧/重放的连接）。
-        assert!(!verify_migration_hello(&frame, &key, 4, Role::Controller), "attempt 不符必须拒绝");
+        assert!(
+            !verify_migration_hello(&frame, &key, 4, Role::Controller),
+            "attempt 不符必须拒绝"
+        );
         // 角色不符（两端都发同方向的前导 = 有人在冒充）。
-        assert!(!verify_migration_hello(&frame, &key, 3, Role::Controlled), "角色不符必须拒绝");
+        assert!(
+            !verify_migration_hello(&frame, &key, 3, Role::Controlled),
+            "角色不符必须拒绝"
+        );
         // 密钥不符（不持有会话 token 的第三方）。
         let other = crate::punch::migration_hello_key("other-token");
-        assert!(!verify_migration_hello(&frame, &other, 3, Role::Controller), "密钥不符必须拒绝");
+        assert!(
+            !verify_migration_hello(&frame, &other, 3, Role::Controller),
+            "密钥不符必须拒绝"
+        );
 
         // 篡改被 MAC 覆盖的字段：即使把期望值一起改成新值也必须拒绝。
         let mut tampered = frame;
@@ -2238,7 +2388,12 @@ mod tests {
         );
 
         // 截断 / 空帧。
-        assert!(!verify_migration_hello(&frame[..MIGRATION_HELLO_LEN - 1], &key, 3, Role::Controller));
+        assert!(!verify_migration_hello(
+            &frame[..MIGRATION_HELLO_LEN - 1],
+            &key,
+            3,
+            Role::Controller
+        ));
         assert!(!verify_migration_hello(&[], &key, 3, Role::Controller));
 
         // 对端角色：被控端发的是 role=1，控制器侧应期望它。
@@ -2258,14 +2413,20 @@ mod tests {
         let started = Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(6),
-            transport.migrate(dummy_migrate_request("222222222", Duration::from_secs(1)), Role::Controller),
+            transport.migrate(
+                dummy_migrate_request("222222222", Duration::from_secs(1)),
+                Role::Controller,
+            ),
         )
         .await
         .expect("迁移不应拖到中继等待窗口");
         let elapsed = started.elapsed();
 
         let err = result.expect_err("无打洞信令时迁移必须失败，而不是回退中继");
-        assert!(matches!(err, RemoteError::Signaling(_)), "应是信令类错误，实际 {err:?}");
+        assert!(
+            matches!(err, RemoteError::Signaling(_)),
+            "应是信令类错误，实际 {err:?}"
+        );
         assert!(
             elapsed < Duration::from_secs(6),
             "必须在有界时间内失败，实测 {elapsed:?}"

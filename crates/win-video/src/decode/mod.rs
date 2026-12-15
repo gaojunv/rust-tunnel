@@ -36,8 +36,8 @@ mod color;
 mod dxva;
 
 pub use dxva::{
-    MapMode, ReadbackBreakdown, ReadbackOptions, ReadbackPhase, WarmUp,
-    DEFAULT_READBACK_BUDGET_US, READBACK_BUDGET_ENV,
+    MapMode, ReadbackBreakdown, ReadbackOptions, ReadbackPhase, WarmUp, DEFAULT_READBACK_BUDGET_US,
+    READBACK_BUDGET_ENV,
 };
 
 use crate::codec::CodecKind;
@@ -48,7 +48,7 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::core::{GUID, IUnknown, Interface as _};
+use windows::core::{IUnknown, Interface as _, GUID};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
@@ -1312,17 +1312,18 @@ fn convert_planes(
         width: display.width,
         height: display.height,
     };
-    let full_frame = display.x == 0
-        && display.y == 0
-        && display.width == width
-        && display.height == height;
+    let full_frame =
+        display.x == 0 && display.y == 0 && display.width == width && display.height == height;
     // 编码帧与可见区域一致时走整帧路径（零额外开销）；否则只要 4:2:0 的
     // 偶数对齐与边界都满足，就把裁剪融进颜色转换，省掉整帧再拷一次。
     let fuse_crop = !full_frame && color::crop_is_supported(crop, width, height);
 
     let mut rgba = Vec::new();
     match chroma {
-        ChromaPlanes::Interleaved { uv, pitch: uv_pitch } => {
+        ChromaPlanes::Interleaved {
+            uv,
+            pitch: uv_pitch,
+        } => {
             if fuse_crop {
                 color::nv12_to_rgba_cropped(
                     y_plane, uv, pitch, uv_pitch, width, height, crop, &mut rgba,
@@ -1418,19 +1419,17 @@ fn create_pipeline(
 
     match preference {
         H264HardwarePreference::Software => create_software_pipeline(codec, width, height, fps),
-        H264HardwarePreference::Auto => {
-            match create_hardware_pipeline(codec, width, height, fps) {
-                Ok(pipeline) => Ok(pipeline),
-                Err(err) => {
-                    tracing::warn!(
-                        codec = codec.label(),
-                        error = %err,
-                        "DXVA 初始化失败，回退系统内存软件解码"
-                    );
-                    create_software_pipeline(codec, width, height, fps)
-                }
+        H264HardwarePreference::Auto => match create_hardware_pipeline(codec, width, height, fps) {
+            Ok(pipeline) => Ok(pipeline),
+            Err(err) => {
+                tracing::warn!(
+                    codec = codec.label(),
+                    error = %err,
+                    "DXVA 初始化失败，回退系统内存软件解码"
+                );
+                create_software_pipeline(codec, width, height, fps)
             }
-        }
+        },
         H264HardwarePreference::RequireHardware => {
             create_hardware_pipeline(codec, width, height, fps)
         }
@@ -2344,9 +2343,18 @@ mod tests {
     fn readback_budget_parsing_is_bounded() {
         use dxva::parse_readback_budget_us;
         assert_eq!(parse_readback_budget_us(None), DEFAULT_READBACK_BUDGET_US);
-        assert_eq!(parse_readback_budget_us(Some("")), DEFAULT_READBACK_BUDGET_US);
-        assert_eq!(parse_readback_budget_us(Some("abc")), DEFAULT_READBACK_BUDGET_US);
-        assert_eq!(parse_readback_budget_us(Some("-1")), DEFAULT_READBACK_BUDGET_US);
+        assert_eq!(
+            parse_readback_budget_us(Some("")),
+            DEFAULT_READBACK_BUDGET_US
+        );
+        assert_eq!(
+            parse_readback_budget_us(Some("abc")),
+            DEFAULT_READBACK_BUDGET_US
+        );
+        assert_eq!(
+            parse_readback_budget_us(Some("-1")),
+            DEFAULT_READBACK_BUDGET_US
+        );
         assert_eq!(parse_readback_budget_us(Some("0")), 0, "0 = 关闭上限");
         assert_eq!(parse_readback_budget_us(Some(" 150 ")), 150_000);
         assert_eq!(
@@ -2354,7 +2362,10 @@ mod tests {
             dxva::MAX_READBACK_BUDGET_US,
             "荒谬值必须夹住，否则 Instant + Duration 会溢出"
         );
-        assert_eq!(ReadbackOptions::default().readback_budget_us, DEFAULT_READBACK_BUDGET_US);
+        assert_eq!(
+            ReadbackOptions::default().readback_budget_us,
+            DEFAULT_READBACK_BUDGET_US
+        );
         assert_eq!(ReadbackOptions::unbounded().readback_budget_us, 0);
     }
 
@@ -2436,7 +2447,10 @@ mod tests {
     fn skip_log_is_rate_limited_to_one_per_second() {
         let base = Instant::now();
         assert!(skip_log_due(None, base), "首帧必须打出来");
-        assert!(!skip_log_due(Some(base), base), "同一时刻的连续跳过不应重复打");
+        assert!(
+            !skip_log_due(Some(base), base),
+            "同一时刻的连续跳过不应重复打"
+        );
         assert!(!skip_log_due(
             Some(base),
             base + std::time::Duration::from_millis(999)
@@ -2474,7 +2488,10 @@ mod tests {
             ReadbackPolicy::Blocking
         );
         // 非 IDR + 空闲未知（会话第一帧）→ 有界。
-        assert_eq!(readback_policy(100_000, false, None), ReadbackPolicy::Bounded);
+        assert_eq!(
+            readback_policy(100_000, false, None),
+            ReadbackPolicy::Bounded
+        );
         // 健康节奏（间隔 ≤ 预算一半）→ 阻塞，零额外开销。
         assert_eq!(
             readback_policy(100_000, false, Some(30_000)),
@@ -2613,10 +2630,7 @@ mod tests {
         let uv: Vec<u8> = (0..w * h / 2)
             .map(|index| u8::try_from((index * 3) % 251).unwrap_or(0))
             .collect();
-        let chroma = ChromaPlanes::Interleaved {
-            uv: &uv,
-            pitch: w,
-        };
+        let chroma = ChromaPlanes::Interleaved { uv: &uv, pitch: w };
 
         // 整帧：逐字节相同。
         let full = pack_nv12(
@@ -2721,12 +2735,7 @@ mod tests {
                 raw.extend_from_slice(&u_plane);
                 raw.extend_from_slice(&v_plane);
             }
-            let frame = convert_frame(
-                &output(layout),
-                H264OutputMode::Nv12,
-                raw.as_ptr(),
-                width,
-            );
+            let frame = convert_frame(&output(layout), H264OutputMode::Nv12, raw.as_ptr(), width);
             assert!(frame.is_ok(), "{layout:?} 应能打包");
             if let Ok(frame) = frame {
                 assert!(frame.nv12.is_some(), "{layout:?} 应输出 NV12");
@@ -2774,7 +2783,11 @@ mod tests {
             .map(|index| u8::try_from(index % 220).unwrap_or(0).saturating_add(16))
             .collect();
         let uv: Vec<u8> = (0..pixels / 2)
-            .map(|index| u8::try_from((index * 7) % 200).unwrap_or(0).saturating_add(16))
+            .map(|index| {
+                u8::try_from((index * 7) % 200)
+                    .unwrap_or(0)
+                    .saturating_add(16)
+            })
             .collect();
 
         let mut expected = Vec::new();

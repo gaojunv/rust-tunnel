@@ -141,12 +141,32 @@ mod tests {
             (Some(Winlogon), Some(Winlogon), FollowAction::NoChange),
             (Some(ScreenSaver), Some(ScreenSaver), FollowAction::NoChange),
             // 桌面真的变了：切过去（锁屏 / 解锁 / 屏保进出，三个方向两两都要）。
-            (Some(Default), Some(Winlogon), FollowAction::Attach(Winlogon)),
+            (
+                Some(Default),
+                Some(Winlogon),
+                FollowAction::Attach(Winlogon),
+            ),
             (Some(Winlogon), Some(Default), FollowAction::Attach(Default)),
-            (Some(Default), Some(ScreenSaver), FollowAction::Attach(ScreenSaver)),
-            (Some(ScreenSaver), Some(Default), FollowAction::Attach(Default)),
-            (Some(Winlogon), Some(ScreenSaver), FollowAction::Attach(ScreenSaver)),
-            (Some(ScreenSaver), Some(Winlogon), FollowAction::Attach(Winlogon)),
+            (
+                Some(Default),
+                Some(ScreenSaver),
+                FollowAction::Attach(ScreenSaver),
+            ),
+            (
+                Some(ScreenSaver),
+                Some(Default),
+                FollowAction::Attach(Default),
+            ),
+            (
+                Some(Winlogon),
+                Some(ScreenSaver),
+                FollowAction::Attach(ScreenSaver),
+            ),
+            (
+                Some(ScreenSaver),
+                Some(Winlogon),
+                FollowAction::Attach(Winlogon),
+            ),
             // 探测失败：绝不因为「探测不到」就把线程从 Winlogon 踢回 Default。
             (Some(Winlogon), None, FollowAction::NoChange),
             (Some(Default), None, FollowAction::NoChange),

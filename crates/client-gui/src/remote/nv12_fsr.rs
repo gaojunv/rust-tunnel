@@ -515,7 +515,8 @@ impl FsrRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             // 视图持有底层纹理（Arc），故无需再单独保存 `tex` 句柄。
@@ -582,7 +583,8 @@ impl FsrRenderer {
 
     /// 把 EASU pass 编码进给定 encoder（清屏 + 全屏三角形）。未就绪返回 `false`。
     pub(crate) fn encode_easu(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
-        let (Some(view), Some(bind_group)) = (self.easu_view.as_ref(), self.easu_bind_group.as_ref())
+        let (Some(view), Some(bind_group)) =
+            (self.easu_view.as_ref(), self.easu_bind_group.as_ref())
         else {
             return false;
         };
@@ -699,7 +701,9 @@ mod tests {
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         );
-        validator.validate(&module).expect("EASU 着色器应通过语义校验");
+        validator
+            .validate(&module)
+            .expect("EASU 着色器应通过语义校验");
     }
 
     /// Present 着色器必须能通过 naga 的解析与语义校验。
@@ -721,15 +725,30 @@ mod tests {
         assert!(fsr_active(true, 0.42, (1920, 1080), (3840, 2160)));
         // 约 1.01× 略微越过阈值即激活。
         assert!(fsr_active(true, 0.42, (1920, 1080), (1940, 1091)));
-        assert!(!fsr_active(true, 0.42, (1920, 1080), (1930, 1080)), "未到 1.01× 不激活");
-        assert!(!fsr_active(true, 0.42, (1920, 1080), (1920, 1080)), "1:1 不激活");
-        assert!(!fsr_active(true, 0.42, (1920, 1080), (960, 540)), "缩小不激活");
+        assert!(
+            !fsr_active(true, 0.42, (1920, 1080), (1930, 1080)),
+            "未到 1.01× 不激活"
+        );
+        assert!(
+            !fsr_active(true, 0.42, (1920, 1080), (1920, 1080)),
+            "1:1 不激活"
+        );
+        assert!(
+            !fsr_active(true, 0.42, (1920, 1080), (960, 540)),
+            "缩小不激活"
+        );
         assert!(
             !fsr_active(true, 0.42, (1000, 1000), (4100, 4100)),
             "超过 4× 回退"
         );
-        assert!(!fsr_active(false, 0.42, (1920, 1080), (3840, 2160)), "关闭不激活");
-        assert!(!fsr_active(true, 0.0, (1920, 1080), (3840, 2160)), "强度 0 不激活");
+        assert!(
+            !fsr_active(false, 0.42, (1920, 1080), (3840, 2160)),
+            "关闭不激活"
+        );
+        assert!(
+            !fsr_active(true, 0.0, (1920, 1080), (3840, 2160)),
+            "强度 0 不激活"
+        );
     }
 
     /// RCAS 标量版本（与 Present 着色器里的 `rcas` 逐行对应），作为规格锁。
@@ -743,7 +762,11 @@ mod tests {
         let mx4 = b.max(d).max(f).max(h);
         let hit_min = mn4.min(e) / (4.0 * mx4).max(1e-8);
         let denom_h = 4.0 * mn4 - 4.0;
-        let inv_h = if denom_h.abs() < 1e-8 { 0.0 } else { 1.0 / denom_h };
+        let inv_h = if denom_h.abs() < 1e-8 {
+            0.0
+        } else {
+            1.0 / denom_h
+        };
         let hit_max = (1.0 - mx4.max(e)) * inv_h;
         let mut lobe = (-hit_min).max(hit_max);
         lobe = (-0.1875_f32).max(lobe.min(0.0)) * con;
@@ -762,7 +785,10 @@ mod tests {
     #[test]
     fn rcas_does_not_overshoot_a_hard_edge() {
         let out = rcas_scalar(0.0, 1.0, 0.5, 0.0, 1.0, 0.42);
-        assert!((out - 0.5).abs() < 1e-6, "硬边处应保持中心值 0.5，实际 {out}");
+        assert!(
+            (out - 0.5).abs() < 1e-6,
+            "硬边处应保持中心值 0.5，实际 {out}"
+        );
     }
 
     /// 软边：中心高于十字均值 → 被推得更高（正方向锐化）。

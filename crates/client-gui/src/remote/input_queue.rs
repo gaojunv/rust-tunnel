@@ -254,7 +254,11 @@ mod tests {
         let drained = q.drain();
         assert_eq!(drained.len(), 4, "队列不得越过容量上限");
         // 保最新的移动：挤掉的都是最旧的。
-        assert_eq!(drained, vec![mv(6), mv(7), mv(8), mv(9)], "应当保留最新四条移动");
+        assert_eq!(
+            drained,
+            vec![mv(6), mv(7), mv(8), mv(9)],
+            "应当保留最新四条移动"
+        );
     }
 
     #[test]
@@ -424,7 +428,10 @@ mod tests {
         held.observe(&key_up(keycode::DIGIT_0));
         let releases = held.release_all();
         assert!(releases.contains(&key_up(letter)), "{releases:?}");
-        assert!(releases.contains(&key_up(keycode::SEMICOLON)), "{releases:?}");
+        assert!(
+            releases.contains(&key_up(keycode::SEMICOLON)),
+            "{releases:?}"
+        );
         assert!(
             !releases.contains(&key_up(keycode::DIGIT_0)),
             "已抬起过的键不该被重复补发：{releases:?}"

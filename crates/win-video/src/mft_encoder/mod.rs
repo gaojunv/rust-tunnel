@@ -66,19 +66,17 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonBufferSize,
-    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoMaxQP,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMaxFrameRate,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoOutputFrameRate, ICodecAPI, IMFActivate,
+    eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonLowLatency,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncMaxFrameRate, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoOutputFrameRate, ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
     METransformNeedInput, MFMediaType_Video, MFNominalRange_16_235, MFT_FRIENDLY_NAME_Attribute,
-    MFT_TRANSFORM_CLSID_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-    MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_TRANSFORM_CLSID_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
     MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
@@ -86,8 +84,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VARIANT, VT_UI4, VT_UI8};
@@ -443,14 +440,7 @@ impl MfVideoEncoder {
             );
         }
 
-        configure_media_types(
-            &transform,
-            codec,
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-        )?;
+        configure_media_types(&transform, codec, width, height, fps, bitrate_kbps)?;
 
         // SAFETY: 媒体类型已设置；启动消息只影响 MFT 内部状态。
         unsafe {
@@ -1392,15 +1382,8 @@ fn configure_media_types(
     // 优化让编码器创建失败**（那会静默回退 VP9，丢掉硬件路径）。
     for infinite_gop in [true, false] {
         for subtype in encoder_output_subtypes(codec) {
-            let output = build_output_type(
-                codec,
-                width,
-                height,
-                fps,
-                target_bps,
-                subtype,
-                infinite_gop,
-            )?;
+            let output =
+                build_output_type(codec, width, height, fps, target_bps, subtype, infinite_gop)?;
             // SAFETY: 两个媒体类型与 transform 都有效。
             let output_first = unsafe {
                 transform
@@ -1480,7 +1463,8 @@ fn build_output_type(
         // `MF_MT_MPEG2_KEYFRAME_RATE`，`MF_MT_MAX_KEYFRAME_SPACING`（单位：帧）是同一语义。
         // 设不进去只记 debug：调用方还有「整轮失败后不带该属性重试」的兜底。
         // SAFETY: `media_type` 有效。
-        if let Err(err) = unsafe { media_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, GOP_SIZE_INFINITE) }
+        if let Err(err) =
+            unsafe { media_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, GOP_SIZE_INFINITE) }
         {
             tracing::debug!(%err, "编码器拒绝 MF_MT_MAX_KEYFRAME_SPACING，按默认 GOP 继续");
         }

@@ -121,8 +121,11 @@ async fn handle_dns_query(registry: &DnsRegistry, data: &[u8]) -> Vec<u8> {
                     name.set_fqdn(false);
                     for ip in &ips {
                         if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
-                            let record =
-                                Record::from_rdata(name.clone(), 300, RData::A(hickory_proto::rr::rdata::A(addr)));
+                            let record = Record::from_rdata(
+                                name.clone(),
+                                300,
+                                RData::A(hickory_proto::rr::rdata::A(addr)),
+                            );
                             response.add_answer(record);
                         }
                     }

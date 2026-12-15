@@ -240,9 +240,7 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
             // 落后超过一拍：重置节拍，避免下一次醒来连续补帧。
             next_tick = Instant::now() + Duration::from_millis(u64::from(FRAME_MS));
         }
-        stats
-            .underruns
-            .store(jitter.underruns(), Ordering::Relaxed);
+        stats.underruns.store(jitter.underruns(), Ordering::Relaxed);
         stats.buffer_ms.store(jitter.target_ms(), Ordering::Relaxed);
     }
 }

@@ -274,12 +274,8 @@ impl ScalerState {
             video_context.VideoProcessorSetOutputColorSpace(&processor, &raw const space);
         }
 
-        let output = create_output_texture(
-            &device.device,
-            output_width,
-            output_height,
-            output_format,
-        )?;
+        let output =
+            create_output_texture(&device.device, output_width, output_height, output_format)?;
         let output_view = create_output_view(video_device, &enumerator, &output)?;
         tracing::debug!(
             input = %format!("{input_width}x{input_height} {input_format:?}"),
@@ -359,7 +355,9 @@ impl ScalerState {
                 Some(&raw mut view),
             )
         }
-        .map_err(|err| WinVideoError::Config(format!("CreateVideoProcessorInputView 失败: {err}")))?;
+        .map_err(|err| {
+            WinVideoError::Config(format!("CreateVideoProcessorInputView 失败: {err}"))
+        })?;
         let view = view.ok_or_else(|| WinVideoError::Config("输入视图返回空接口".to_owned()))?;
         if self.input_views.len() >= MAX_CACHED_INPUT_VIEWS {
             self.input_views.clear();
@@ -459,7 +457,12 @@ fn create_output_view(
     let mut view: Option<ID3D11VideoProcessorOutputView> = None;
     // SAFETY: `texture` 是有效的 BGRA 2D 纹理，`desc` 与输出指针都在本栈帧。
     unsafe {
-        video_device.CreateVideoProcessorOutputView(texture, enumerator, &raw const desc, Some(&raw mut view))
+        video_device.CreateVideoProcessorOutputView(
+            texture,
+            enumerator,
+            &raw const desc,
+            Some(&raw mut view),
+        )
     }
     .map_err(|err| WinVideoError::Config(format!("CreateVideoProcessorOutputView 失败: {err}")))?;
     view.ok_or_else(|| WinVideoError::Config("输出视图返回空接口".to_owned()))
@@ -512,10 +515,8 @@ mod tests {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: u32::try_from(
-                D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
-            )
-            .unwrap_or(0),
+            BindFlags: u32::try_from(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0)
+                .unwrap_or(0),
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -527,7 +528,11 @@ mod tests {
         let mut texture: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc`/`init` 指向本栈帧，`data` 在调用期间存活；输出指针有效。
         unsafe {
-            device.CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut texture))
+            device.CreateTexture2D(
+                &raw const desc,
+                Some(&raw const init),
+                Some(&raw mut texture),
+            )
         }
         .ok()?;
         texture
@@ -632,9 +637,7 @@ mod tests {
             return;
         };
         assert!(
-            scaler
-                .scale(&source, (1920, 1080), (960, 540))
-                .is_err(),
+            scaler.scale(&source, (1920, 1080), (960, 540)).is_err(),
             "源尺寸与纹理实际尺寸不一致时必须报错"
         );
     }

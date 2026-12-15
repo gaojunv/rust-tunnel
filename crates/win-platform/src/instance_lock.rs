@@ -122,9 +122,6 @@ mod tests {
     #[test]
     fn the_mutex_name_is_frozen() {
         // 改名等于让新旧两代实例互相看不见，锁形同虚设——机械锁住字面值。
-        assert_eq!(
-            INSTANCE_MUTEX_NAME,
-            r"Global\rust-tunnel-client-instance"
-        );
+        assert_eq!(INSTANCE_MUTEX_NAME, r"Global\rust-tunnel-client-instance");
     }
 }

@@ -31,21 +31,24 @@ use crate::approval::{ApprovalPolicy, PendingApproval, APPROVAL_TIMEOUT, APPROVA
 use crate::audio::{AudioPlaybackStats, AudioSink, AudioSource};
 use crate::auth::{PendingSession, PendingSessions};
 use crate::codec::{VideoDecoderFactory, VideoEncoderFactory};
-use crate::controller::{run_controller_inner, ControllerCommand, ControllerConfig};
 use crate::controlled::{
     run_controlled_inner, ControlledConfig, CAPTURE_WATCHDOG, UNCHANGED_RESEND_INTERVAL,
 };
-use crate::migrate::{MigrateRuntime, MigrateTiming};
+use crate::controller::{run_controller_inner, ControllerCommand, ControllerConfig};
 use crate::error::{RemoteError, RemoteResult};
 use crate::file::FileService;
 use crate::input_buffer::InputBuffer;
+use crate::migrate::{MigrateRuntime, MigrateTiming};
 use crate::screen::{
-    Clipboard, EncodeOptions, FileEntry, FrameSink, InputEvent, InputSink, NullFrameSink, QualityPreset, ScreenSource,
+    Clipboard, EncodeOptions, FileEntry, FrameSink, InputEvent, InputSink, NullFrameSink,
+    QualityPreset, ScreenSource,
 };
 use crate::session::{plan_controller_handshake, CodecId, HostStats, SessionEnd};
 use crate::stats::{SessionStats, SessionStatsReporter, TransportStats};
 use crate::transfer::{TransferCommand, TransferEvent, TransferHub, TransferProgress};
-use crate::transport::{EstablishedStream, EstablishRequest, Role, TransportEstablisher, TransportPath};
+use crate::transport::{
+    EstablishRequest, EstablishedStream, Role, TransportEstablisher, TransportPath,
+};
 use rust_tunnel_common::protocol::{ControlMessage, RemoteMode, RemoteParams, RemotePeerInfo};
 use rust_tunnel_common::remote_bridge::RemoteBridge;
 use std::collections::VecDeque;
@@ -1077,22 +1080,30 @@ impl RemoteManager {
 
     /// 锁内部状态（容忍中毒）。
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 锁上行发送端（容忍中毒）。
     fn lock_upstream(&self) -> MutexGuard<'_, Option<mpsc::Sender<ControlMessage>>> {
-        self.upstream.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 锁出站积压队列（容忍中毒）。
     fn lock_backlog(&self) -> MutexGuard<'_, VecDeque<ControlMessage>> {
-        self.out_backlog.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.out_backlog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 锁会话命令发送端（容忍中毒）。
     fn lock_cmd(&self) -> MutexGuard<'_, Option<mpsc::Sender<ControllerCommand>>> {
-        self.cmd_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.cmd_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 投递一条会话命令（无会话或队列满时静默丢弃）。
@@ -1143,7 +1154,9 @@ impl RemoteManager {
 
     /// 读平台实现（容忍中毒）。
     fn read_platform(&self) -> RwLockReadGuard<'_, Option<PlatformHandles>> {
-        self.platform.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.platform
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 取画面上报目标（未安装时用空实现）。
@@ -1170,7 +1183,10 @@ impl RemoteManager {
 
     /// 显示器数量（优先用平台实现）。
     fn display_count(&self) -> u32 {
-        let from_platform = self.read_platform().as_ref().map(|p| p.screen.displays().len());
+        let from_platform = self
+            .read_platform()
+            .as_ref()
+            .map(|p| p.screen.displays().len());
         match from_platform {
             Some(n) => u32::try_from(n).unwrap_or(self.cfg.displays),
             None => self.cfg.displays,
@@ -1385,7 +1401,10 @@ impl RemoteManager {
             let mut inner = self.lock_inner();
             // 只清与目标会话绑定的授权/乱序暂存；`None` 表示清掉任意当前会话的授权。
             let grant_matches = match session_id {
-                Some(sid) => inner.pending_grant.as_ref().is_some_and(|g| g.session_id == sid),
+                Some(sid) => inner
+                    .pending_grant
+                    .as_ref()
+                    .is_some_and(|g| g.session_id == sid),
                 None => inner.pending_grant.is_some(),
             };
             if grant_matches {
@@ -1513,7 +1532,10 @@ impl RemoteManager {
         if filled.rendezvous_host.is_empty() {
             filled.rendezvous_host.clone_from(&self.cfg.server_host);
         }
-        let mode = self.lock_inner().last_requested_mode.unwrap_or(RemoteMode::Control);
+        let mode = self
+            .lock_inner()
+            .last_requested_mode
+            .unwrap_or(RemoteMode::Control);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         *self.lock_cmd() = Some(cmd_tx);
         let cancel = CancellationToken::new();
@@ -1597,7 +1619,15 @@ impl RemoteManager {
         let cancel = grant.cancel.clone();
         let task = async move {
             let result = me
-                .controller_task(sid.clone(), grant.token, grant.target_rd_id, grant.params, grant.mode, grant.cmd_rx, cancel)
+                .controller_task(
+                    sid.clone(),
+                    grant.token,
+                    grant.target_rd_id,
+                    grant.params,
+                    grant.mode,
+                    grant.cmd_rx,
+                    cancel,
+                )
                 .await;
             me.finish_session(&sid, result);
         };
@@ -1635,7 +1665,9 @@ impl RemoteManager {
             // 看不到它（见 `crate::punch`）。`token` 就在手边。
             punch_cookie: crate::punch::conn_id_from_token(&token).to_be_bytes(),
         };
-        let established = self.establish_guarded(request, Role::Controller, &cancel).await?;
+        let established = self
+            .establish_guarded(request, Role::Controller, &cancel)
+            .await?;
         // 记录实际路径（打洞 / 直连 / 中继），供 UI 展示。迁移运行时也按它决定是否构造。
         let path = established.path;
         self.mark_active(&session_id, path);
@@ -1773,7 +1805,13 @@ impl RemoteManager {
     /// 确认门控：`Auto` 或已信任对端直接接受；`Confirm` 且未信任则**不回响应、不登记 token、
     /// 不派生任务**，只挂起等用户（见 [`Self::approve_pending`] / [`Self::reject_pending`]），
     /// 并在 [`APPROVAL_TIMEOUT`] 后自动拒绝。
-    fn handle_incoming(&self, session_id: String, token: String, from_name: String, mode: RemoteMode) {
+    fn handle_incoming(
+        &self,
+        session_id: String,
+        token: String,
+        from_name: String,
+        mode: RemoteMode,
+    ) {
         if !self.ui_tx.borrow().enabled {
             self.send(rejection(session_id, "被控端未开启远程控制"));
             return;
@@ -1819,7 +1857,8 @@ impl RemoteManager {
 
         // `Confirm` + 未信任：挂起等用户拍板。
         let timeout = self.lock_inner().approval_timeout;
-        let deadline_ms = now_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
+        let deadline_ms =
+            now_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
         let pending_ui = PendingApproval {
             session_id: session_id.clone(),
             from_name: req.from_name.clone(),
@@ -1919,7 +1958,9 @@ impl RemoteManager {
             // 与被控端 token 同源的打洞会话标识（在 `accept_incoming` 里、token 被 move 前算出）。
             punch_cookie,
         };
-        let established = self.establish_guarded(request, Role::Controlled, &cancel).await?;
+        let established = self
+            .establish_guarded(request, Role::Controlled, &cancel)
+            .await?;
         // 记录实际路径（打洞 / 直连 / 中继），供 UI 展示。
         let path = established.path;
         info!(?path, "被控端数据面已建立");
@@ -2401,9 +2442,8 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
                 // EMA 平滑：`new = (old * 3 + sample) / 4`，无旧值时直接用样本。用 u64 中间量
                 // 避免 `old * 3` 溢出 u32；结果恒 <= 二者最大值，`try_from` 必成功。
                 s.latency_ms = Some(match s.latency_ms {
-                    Some(old) => {
-                        u32::try_from((u64::from(old) * 3 + u64::from(sample)) / 4).unwrap_or(u32::MAX)
-                    }
+                    Some(old) => u32::try_from((u64::from(old) * 3 + u64::from(sample)) / 4)
+                        .unwrap_or(u32::MAX),
                     None => sample,
                 });
             });
@@ -2434,7 +2474,8 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
                 s.encode_changed_permille = Some(changed_permille);
             });
         }
-        SessionStats::KeyframeRequest { reason } => {            // 按原因累计。UI 跨轮询求差得到每秒速率（见 `RemoteView::poll_keyframe_rate`）。
+        SessionStats::KeyframeRequest { reason } => {
+            // 按原因累计。UI 跨轮询求差得到每秒速率（见 `RemoteView::poll_keyframe_rate`）。
             let index = reason.index();
             mgr.update_ui(|s| {
                 if let Some(slot) = s.keyframe_requests.get_mut(index) {
@@ -2480,7 +2521,11 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
         } => {
             mgr.update_ui(|s| {
                 s.decode_backend = Some(backend);
-                s.decode_adapter = if adapter.is_empty() { None } else { Some(adapter) };
+                s.decode_adapter = if adapter.is_empty() {
+                    None
+                } else {
+                    Some(adapter)
+                };
                 s.decode_hardware = Some(hardware);
             });
         }
@@ -2511,7 +2556,10 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
             // **按会话守卫**：统计事件与 `active` 不是原子绑定的，迟到的旧事件会把下一场
             // 会话标成错误的路径。判据与 `mark_active` 完全一致。
             mgr.update_ui(move |s| {
-                if s.active.as_ref().is_some_and(|a| a.session_id == session_id) {
+                if s.active
+                    .as_ref()
+                    .is_some_and(|a| a.session_id == session_id)
+                {
                     s.transport = Some(path);
                 }
             });
@@ -2538,7 +2586,11 @@ mod tests {
 
     #[async_trait]
     impl TransportEstablisher for NeverEstablisher {
-        async fn establish(&self, _request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+        async fn establish(
+            &self,
+            _request: EstablishRequest,
+            _role: Role,
+        ) -> RemoteResult<EstablishedStream> {
             Err(RemoteError::Signaling("测试用建立器".to_owned()))
         }
     }
@@ -2567,7 +2619,11 @@ mod tests {
             Ok(())
         }
 
-        async fn establish(&self, _request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+        async fn establish(
+            &self,
+            _request: EstablishRequest,
+            _role: Role,
+        ) -> RemoteResult<EstablishedStream> {
             Err(RemoteError::Signaling("测试用建立器".to_owned()))
         }
     }
@@ -2593,7 +2649,11 @@ mod tests {
 
     #[async_trait]
     impl TransportEstablisher for CaptureEstablisher {
-        async fn establish(&self, request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+        async fn establish(
+            &self,
+            request: EstablishRequest,
+            _role: Role,
+        ) -> RemoteResult<EstablishedStream> {
             self.requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2603,7 +2663,10 @@ mod tests {
     }
 
     /// 以指定建立器构造管理器（`server_host` 固定为 `tunnel.example:8080`）。
-    fn manager_with(enabled: bool, establisher: Arc<dyn TransportEstablisher>) -> Arc<RemoteManager> {
+    fn manager_with(
+        enabled: bool,
+        establisher: Arc<dyn TransportEstablisher>,
+    ) -> Arc<RemoteManager> {
         RemoteManager::new(RemoteManagerConfig {
             server_host: "tunnel.example:8080".to_owned(),
             self_client_name: "home-nas".to_owned(),
@@ -2842,22 +2905,27 @@ mod tests {
         let snap = mgr.snapshot();
         assert_eq!(snap.rd_id, "123456789");
         assert!(snap.capability);
-        assert_eq!(mgr.current_params().unwrap().rendezvous_host, "tunnel.example:8080");
+        assert_eq!(
+            mgr.current_params().unwrap().rendezvous_host,
+            "tunnel.example:8080"
+        );
     }
 
     #[test]
     fn non_remote_messages_are_not_consumed() {
         let mgr = manager(true);
         // 明确的非远程消息返回 false（交给调用方的兜底分支）。
-        assert!(!mgr.handle_control_message(ControlMessage::ClientMappingSummary {
-            summary: rust_tunnel_common::protocol::MappingSummary {
-                connected_at: None,
-                active_tunnels: 0,
-                rtt_ms: None,
-                rules: Vec::new(),
-                truncated: false,
-            },
-        }));
+        assert!(
+            !mgr.handle_control_message(ControlMessage::ClientMappingSummary {
+                summary: rust_tunnel_common::protocol::MappingSummary {
+                    connected_at: None,
+                    active_tunnels: 0,
+                    rtt_ms: None,
+                    rules: Vec::new(),
+                    truncated: false,
+                },
+            })
+        );
     }
 
     #[tokio::test]
@@ -2903,7 +2971,10 @@ mod tests {
             },
         ];
         for msg in variants {
-            assert!(mgr.handle_control_message(msg.clone()), "变体应被消费: {msg:?}");
+            assert!(
+                mgr.handle_control_message(msg.clone()),
+                "变体应被消费: {msg:?}"
+            );
         }
     }
 
@@ -3082,7 +3153,10 @@ mod tests {
                 ..
             } => {
                 assert!(!accepted);
-                assert!(!reason.contains("只读"), "ViewOnly 不应被只读策略拒绝：{reason}");
+                assert!(
+                    !reason.contains("只读"),
+                    "ViewOnly 不应被只读策略拒绝：{reason}"
+                );
             }
             other => panic!("应为带原因的拒绝，实得 {other:?}"),
         }
@@ -3126,8 +3200,13 @@ mod tests {
 
     #[async_trait]
     impl TransportEstablisher for HangingEstablisher {
-        async fn establish(&self, _request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
-            self.entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        async fn establish(
+            &self,
+            _request: EstablishRequest,
+            _role: Role,
+        ) -> RemoteResult<EstablishedStream> {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             // 永不返回：只有取消或超时才能让这个 future 结束。
             std::future::pending::<RemoteResult<EstablishedStream>>().await
         }
@@ -3179,7 +3258,10 @@ mod tests {
             wait_until(|| mgr.snapshot().active.is_none()).await,
             "取消后应清空 active，UI 回到无会话"
         );
-        assert!(mgr.snapshot().last_error.is_some(), "取消应记为一次会话失败");
+        assert!(
+            mgr.snapshot().last_error.is_some(),
+            "取消应记为一次会话失败"
+        );
     }
 
     /// 建立阶段必须有**超时兜底**：即使无人取消，挂起的 `establish` 也应在超时后收尾。
@@ -3198,7 +3280,10 @@ mod tests {
             wait_until(|| mgr.snapshot().active.is_none()).await,
             "超时后应清空 active，不留悬挂会话"
         );
-        assert!(mgr.snapshot().last_error.is_some(), "超时应记为一次会话失败");
+        assert!(
+            mgr.snapshot().last_error.is_some(),
+            "超时应记为一次会话失败"
+        );
     }
 
     /// 关键生命周期消息**不因控制通道拥塞而丢**：容量 1 的通道先塞满，随后触发的
@@ -3209,7 +3294,9 @@ mod tests {
         let mgr = manager(true);
         let (tx, mut rx) = mpsc::channel(1);
         // 占满容量为 1 的控制通道（模拟隧道/心跳/agent 流量抢占带宽）。
-        tx.send(ControlMessage::RemotePeerListRequest).await.unwrap();
+        tx.send(ControlMessage::RemotePeerListRequest)
+            .await
+            .unwrap();
         mgr.attach(tx);
 
         // 触发一条关键生命周期消息（控制器侧的 accepted 响应）。
@@ -3230,7 +3317,9 @@ mod tests {
             .unwrap();
         match arrived {
             ControlMessage::RemoteSessionResponse {
-                accepted, session_id, ..
+                accepted,
+                session_id,
+                ..
             } => {
                 assert!(accepted, "应收到 accepted:true");
                 assert_eq!(session_id, "s1");
@@ -3330,7 +3419,10 @@ mod tests {
             params: params(),
         });
         assert_eq!(
-            mgr.snapshot().active.as_ref().map(|a| a.session_id.as_str()),
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
             Some("s-b")
         );
 
@@ -3390,7 +3482,10 @@ mod tests {
             });
 
             let snap = mgr.snapshot();
-            assert!(snap.active.is_some(), "{role:?} 已建立的会话不得被空 sid 拒绝掐断");
+            assert!(
+                snap.active.is_some(),
+                "{role:?} 已建立的会话不得被空 sid 拒绝掐断"
+            );
             assert_eq!(
                 snap.active.expect("应保留会话").session_id,
                 "s1",

@@ -309,7 +309,9 @@ impl VideoEncoderApi for VtEncoderAdapter {
         force_keyframe: bool,
     ) -> RemoteResult<EncodedVideo> {
         // 同步入口：先泵干在途帧，保证 `encode_bgra` 等到的是本帧的输出。
-        self.inner.discard_pending().map_err(|err| encode_err(&err))?;
+        self.inner
+            .discard_pending()
+            .map_err(|err| encode_err(&err))?;
         let expected = (src_width as usize)
             .checked_mul(src_height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -350,7 +352,9 @@ impl VideoEncoderApi for VtEncoderAdapter {
         if force_keyframe {
             // 精确路径：丢掉在途 P 帧（IDR 不需要它们，且它们从未交给上层），再同步
             // 编码本帧并取回**本帧**的输出。补丁模式基准帧/关键帧恢复都依赖这一点。
-            self.inner.discard_pending().map_err(|err| encode_err(&err))?;
+            self.inner
+                .discard_pending()
+                .map_err(|err| encode_err(&err))?;
             let packet = self.encode_sync(frame, true)?;
             return Ok(EncodedVideo {
                 data: packet.data,

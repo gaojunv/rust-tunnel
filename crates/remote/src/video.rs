@@ -31,8 +31,8 @@ use crate::error::{RemoteError, RemoteResult};
 use crate::screen::{scaled_dimension, DecodedNv12};
 use shiguredo_libvpx::{
     CodecConfig, ColorRange, ColorSpace, Decoder, DecoderCodec, DecoderConfig,
-    EncodeOptions as VpxEncodeOptions, Encoder, EncoderConfig, EncodingDeadline, ImageData, ImageFormat,
-    RateControlMode, Vp9Config, Vp9Profile,
+    EncodeOptions as VpxEncodeOptions, Encoder, EncoderConfig, EncodingDeadline, ImageData,
+    ImageFormat, RateControlMode, Vp9Config, Vp9Profile,
 };
 use std::num::NonZeroUsize;
 
@@ -380,7 +380,12 @@ impl VideoEncoder {
     ///
     /// # Errors
     /// 尺寸为零或超出 [`MAX_FRAME_DIM`]、libvpx 初始化失败时返回 [`RemoteError::Encode`]。
-    pub fn new(width: u32, height: u32, target_bitrate_kbps: u32, max_fps: u8) -> RemoteResult<Self> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+    ) -> RemoteResult<Self> {
         if width == 0 || height == 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
             return Err(RemoteError::Encode(format!(
                 "编码尺寸非法：{width}x{height}（上限 {MAX_FRAME_DIM}）"
@@ -673,7 +678,13 @@ mod tests {
         rgba
     }
 
-    fn encode_frame(enc: &mut VideoEncoder, rgba: &[u8], w: u32, h: u32, force: bool) -> EncodedVideo {
+    fn encode_frame(
+        enc: &mut VideoEncoder,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        force: bool,
+    ) -> EncodedVideo {
         enc.encode(rgba, w, h, force).expect("编码应成功")
     }
 
@@ -725,14 +736,29 @@ mod tests {
     #[test]
     fn encode_dimensions_boundaries() {
         // 正好 4K → 封顶到 1920x1080。
-        assert_eq!(encode_dimensions(3840, 2160, 1.0, MAX_ENCODE_WIDTH), (1920, 1080));
+        assert_eq!(
+            encode_dimensions(3840, 2160, 1.0, MAX_ENCODE_WIDTH),
+            (1920, 1080)
+        );
         // 超限屏（5120x2880）→ 同样封顶，保持宽高比。
-        assert_eq!(encode_dimensions(5120, 2880, 1.0, MAX_ENCODE_WIDTH), (1920, 1080));
+        assert_eq!(
+            encode_dimensions(5120, 2880, 1.0, MAX_ENCODE_WIDTH),
+            (1920, 1080)
+        );
         // 1080p 原尺寸 → 不动。
-        assert_eq!(encode_dimensions(1920, 1080, 1.0, MAX_ENCODE_WIDTH), (1920, 1080));
+        assert_eq!(
+            encode_dimensions(1920, 1080, 1.0, MAX_ENCODE_WIDTH),
+            (1920, 1080)
+        );
         // 0.5 缩放 → 减半。
-        assert_eq!(encode_dimensions(3840, 2160, 0.5, MAX_ENCODE_WIDTH), (1920, 1080));
-        assert_eq!(encode_dimensions(1280, 800, 0.5, MAX_ENCODE_WIDTH), (640, 400));
+        assert_eq!(
+            encode_dimensions(3840, 2160, 0.5, MAX_ENCODE_WIDTH),
+            (1920, 1080)
+        );
+        assert_eq!(
+            encode_dimensions(1280, 800, 0.5, MAX_ENCODE_WIDTH),
+            (640, 400)
+        );
         // 奇数尺寸 → 向下对齐到偶数。
         assert_eq!(encode_dimensions(101, 77, 1.0, MAX_ENCODE_WIDTH), (100, 76));
         // 极小尺寸 → 下限 2 像素（偶数）。
@@ -766,8 +792,15 @@ mod tests {
         assert!(!out.is_empty());
 
         let mut dec = VideoDecoder::new().expect("解码器");
-        let frame = dec.decode(&out.data).expect("解码应成功").expect("应有输出帧");
-        assert_eq!((frame.width, frame.height), (w, h), "解码尺寸应与编码尺寸一致");
+        let frame = dec
+            .decode(&out.data)
+            .expect("解码应成功")
+            .expect("应有输出帧");
+        assert_eq!(
+            (frame.width, frame.height),
+            (w, h),
+            "解码尺寸应与编码尺寸一致"
+        );
         assert_eq!(frame.rgba.len(), (w * h) as usize * BYTES_PER_PIXEL);
         // 4:4:4：颜色应大体还原（有损但无色度下采样带来的整体偏色）。
         let mid = ((h / 2) * w + (w / 2)) as usize * BYTES_PER_PIXEL;
@@ -837,7 +870,11 @@ mod tests {
         let out = encode_frame(&mut enc, &rgba, sw, sh, true);
         let mut dec = VideoDecoder::new().expect("解码器");
         let frame = dec.decode(&out.data).expect("解码").expect("帧");
-        assert_eq!((frame.width, frame.height), (dw, dh), "解码尺寸应为编码尺寸而非源尺寸");
+        assert_eq!(
+            (frame.width, frame.height),
+            (dw, dh),
+            "解码尺寸应为编码尺寸而非源尺寸"
+        );
     }
 
     #[test]
@@ -853,7 +890,11 @@ mod tests {
         let mut enc_b = VideoEncoder::new(96, 64, 800, 12).expect("编码器 B");
         let b = encode_frame(&mut enc_b, &textured(96, 64), 96, 64, true);
         let fb = dec.decode(&b.data).expect("解码 B").expect("帧 B");
-        assert_eq!((fb.width, fb.height), (96, 64), "同一解码器应跟随分辨率变化");
+        assert_eq!(
+            (fb.width, fb.height),
+            (96, 64),
+            "同一解码器应跟随分辨率变化"
+        );
     }
 
     #[test]
@@ -869,7 +910,10 @@ mod tests {
     #[test]
     fn truncated_length_prefix_is_rejected() {
         let mut dec = VideoDecoder::new().expect("解码器");
-        assert!(matches!(dec.decode(&[0x00, 0x01]), Err(RemoteError::Encode(_))));
+        assert!(matches!(
+            dec.decode(&[0x00, 0x01]),
+            Err(RemoteError::Encode(_))
+        ));
     }
 
     #[test]

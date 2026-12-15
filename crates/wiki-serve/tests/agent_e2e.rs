@@ -93,9 +93,7 @@ struct AppState {
 
 fn sse_responses_fixture() -> String {
     let mut out = String::new();
-    let ev = |name: &str, data: Value| -> String {
-        format!("event: {name}\ndata: {}\n\n", data)
-    };
+    let ev = |name: &str, data: Value| -> String { format!("event: {name}\ndata: {}\n\n", data) };
     out.push_str(&ev(
         "response.created",
         json!({"type":"response.created","response":{"id":"resp_e2e","object":"response","created_at":1_700_000_000u64,"model":"gpt-4o","status":"in_progress","output":[]}}),
@@ -297,7 +295,10 @@ async fn agent_e2e_via_fake_upstream() {
         Err(e) => {
             let _ = shutdown_tx.send(());
             let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-            panic!("AgentManager::start 失败：{e}\n假上游请求：{:#?}", recorder.snapshot());
+            panic!(
+                "AgentManager::start 失败：{e}\n假上游请求：{:#?}",
+                recorder.snapshot()
+            );
         }
     };
 
@@ -422,11 +423,11 @@ async fn agent_e2e_via_fake_upstream() {
     eprintln!("fake upstream recorded {} requests: {rec:#?}", rec.len());
     eprintln!(
         "sink notifications ({}): {:#?}",
+        sink.notifications.lock().map(|g| g.len()).unwrap_or(0),
         sink.notifications
             .lock()
-            .map(|g| g.len())
-            .unwrap_or(0),
-        sink.notifications.lock().map(|g| g.clone()).unwrap_or_default()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     );
 
     assert!(
@@ -439,19 +440,23 @@ async fn agent_e2e_via_fake_upstream() {
     );
 
     if degraded_ok {
-        eprintln!(
-            "DEGRADED PASS: e2e 降级为“握手+请求到达+auth 正确”，未强求完整 delta 流。"
-        );
+        eprintln!("DEGRADED PASS: e2e 降级为“握手+请求到达+auth 正确”，未强求完整 delta 流。");
     } else {
         assert!(
             saw_delta,
             "应收到 item/agentMessage/delta，实际：{:#?}",
-            sink.notifications.lock().map(|g| g.clone()).unwrap_or_default()
+            sink.notifications
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
         );
         assert!(
             saw_turn_completed,
             "应收到 turn/completed，实际：{:#?}",
-            sink.notifications.lock().map(|g| g.clone()).unwrap_or_default()
+            sink.notifications
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
         );
         if !saw_item_completed {
             eprintln!("WARN: 未观测到 agentMessage 的 item/completed，但 turn/completed 已到达。");
@@ -483,7 +488,9 @@ async fn agent_e2e_via_fake_upstream() {
 
     let mut by_path: HashMap<String, usize> = HashMap::new();
     for r in &rec {
-        *by_path.entry(format!("{} {}", r.method, r.path)).or_default() += 1;
+        *by_path
+            .entry(format!("{} {}", r.method, r.path))
+            .or_default() += 1;
     }
     eprintln!("e2e summary: by_path={by_path:?} saw_delta={saw_delta} saw_turn_completed={saw_turn_completed} degraded_ok={degraded_ok}");
 }

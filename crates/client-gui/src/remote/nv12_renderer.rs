@@ -348,7 +348,10 @@ impl CompositeFrame {
 
     /// 在锁内只读访问整帧数据（CPU 回退路径做 NV12→RGBA 用）。
     pub fn with_data<R>(&self, f: impl FnOnce(&DecodedNv12) -> R) -> R {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&inner.data)
     }
 
@@ -358,7 +361,10 @@ impl CompositeFrame {
     /// 前置条件）实现全有或全无，**没有任何整帧拷贝**。
     #[must_use]
     pub fn apply_patches(&self, rects: &[ScreenPatch]) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if rects.is_empty() {
             // 保活批：不改缓冲、不推进版本（渲染侧无需任何动作）。
             return true;
@@ -382,7 +388,10 @@ impl CompositeFrame {
     /// （纹理刚重建 / 首次上传），无论待上传标记是什么都按整帧处理。
     #[must_use]
     pub fn take_upload(&self, force_full: bool) -> Option<UploadChunk> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if force_full {
             inner.pending = PendingUpload::Full;
         }
@@ -685,7 +694,12 @@ impl Nv12Resources {
     ///
     /// 返回值：本次是否**重建了纹理**（尺寸变化/首帧）。FSR 侧的绑定组引用了这些纹理的视图，
     /// 故重建后必须让 FSR 一并重建绑定组。
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &CompositeFrame) -> bool {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &CompositeFrame,
+    ) -> bool {
         let (width, height) = frame.dims();
         // 4:2:0 要求偶数尺寸；零尺寸无法建纹理。
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -693,7 +707,8 @@ impl Nv12Resources {
         }
         // 纹理重建（尺寸变化 / 首次）后必须整帧上传：新纹理里什么都没有。
         let force_full = self.ensure_textures(device, width, height);
-        let (Some(texture_y), Some(texture_uv)) = (self.texture_y.as_ref(), self.texture_uv.as_ref())
+        let (Some(texture_y), Some(texture_uv)) =
+            (self.texture_y.as_ref(), self.texture_uv.as_ref())
         else {
             return force_full;
         };
@@ -716,8 +731,15 @@ impl Nv12Resources {
             return false;
         }
         let (uv_w, uv_h) = (width / 2, height / 2);
-        let texture_y = create_texture(device, "nv12_y", width, height, wgpu::TextureFormat::R8Unorm);
-        let texture_uv = create_texture(device, "nv12_uv", uv_w, uv_h, wgpu::TextureFormat::Rg8Unorm);
+        let texture_y = create_texture(
+            device,
+            "nv12_y",
+            width,
+            height,
+            wgpu::TextureFormat::R8Unorm,
+        );
+        let texture_uv =
+            create_texture(device, "nv12_uv", uv_w, uv_h, wgpu::TextureFormat::Rg8Unorm);
         let view_y = texture_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = texture_uv.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -904,7 +926,11 @@ impl egui_wgpu::CallbackTrait for Nv12Callback {
             let fsr_on = self.fsr_enabled();
             // 单 pass 的锐化强度：FSR 模式但本帧不满足放大区间时强制 0（纯双线性回退，绝不
             // 偷偷退回 CAS）；FSR 模式且启用时单 pass 用不到，写什么都无所谓。
-            let single_pass_sharpen = if self.use_fsr && !fsr_on { 0.0 } else { self.sharpen };
+            let single_pass_sharpen = if self.use_fsr && !fsr_on {
+                0.0
+            } else {
+                self.sharpen
+            };
             // 每帧写锐化强度：`sharpen` 被钳到 [0,1]（手改偏好/调用方传错值也不会让系数跑飞）。
             let mut params = [0u8; 16];
             params[..4].copy_from_slice(&single_pass_sharpen.clamp(0.0, 1.0).to_le_bytes());
@@ -920,11 +946,15 @@ impl egui_wgpu::CallbackTrait for Nv12Callback {
                 let out = self.out_size;
                 // 拆字段借用：`view_*` 与 `fsr` 是同一结构体的不同字段，需解构才能同时可变/不可变借用。
                 let Nv12Resources {
-                    view_y, view_uv, fsr, ..
+                    view_y,
+                    view_uv,
+                    fsr,
+                    ..
                 } = resources;
                 if let (Some(vy), Some(vu)) = (view_y.as_ref(), view_uv.as_ref()) {
-                    let renderer = fsr
-                        .get_or_insert_with(|| crate::remote::nv12_fsr::FsrRenderer::new(device, self.target_format));
+                    let renderer = fsr.get_or_insert_with(|| {
+                        crate::remote::nv12_fsr::FsrRenderer::new(device, self.target_format)
+                    });
                     renderer.configure(device, queue, vy, vu, (iw, ih), out, self.sharpen, rebuilt);
                     let mut encoder =
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -987,8 +1017,8 @@ mod tests {
     /// 的标量重载）不会有编译错误，而是用户一开会话就 panic。这条把它提前到测试里。
     #[test]
     fn nv12_shader_is_valid_wgsl() {
-        let module = naga::front::wgsl::parse_str(NV12_SHADER)
-            .expect("NV12 着色器应能通过 WGSL 解析");
+        let module =
+            naga::front::wgsl::parse_str(NV12_SHADER).expect("NV12 着色器应能通过 WGSL 解析");
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
@@ -1074,24 +1104,19 @@ mod tests {
     /// 硬边：8 邻域跨满 0..1 时 amp=0，输出严格等于中心——强边缘不出 halo（白边/黑边）。
     #[test]
     fn cas_does_not_halo_at_a_hard_edge() {
-        let g = [
-            [0.0, 1.0, 0.0],
-            [1.0, 0.5, 1.0],
-            [0.0, 1.0, 0.0],
-        ];
+        let g = [[0.0, 1.0, 0.0], [1.0, 0.5, 1.0], [0.0, 1.0, 0.0]];
         let out = cas_y_applied(g, cas_sharpen_strength(CAS_SHARPEN_DEFAULT_PERCENT));
-        assert!((out - 0.5).abs() < 1e-6, "硬边处应保持中心值 0.5，实际 {out}");
+        assert!(
+            (out - 0.5).abs() < 1e-6,
+            "硬边处应保持中心值 0.5，实际 {out}"
+        );
     }
 
     /// 软边（0.4–0.6 的缓坡）：中心低于邻域均值处更暗、高于均值处更亮——这才是真正补锐。
     #[test]
     fn cas_sharpens_soft_edges_toward_the_local_extremes() {
         // 中心 0.42，十字邻域全是 0.50，角上是 0.40..0.60 的缓坡：中心低于均值 → 应更暗。
-        let low = [
-            [0.40, 0.50, 0.60],
-            [0.50, 0.42, 0.50],
-            [0.60, 0.50, 0.40],
-        ];
+        let low = [[0.40, 0.50, 0.60], [0.50, 0.42, 0.50], [0.60, 0.50, 0.40]];
         let out_low = cas_y_applied(low, cas_sharpen_strength(CAS_SHARPEN_DEFAULT_PERCENT));
         assert!(
             out_low < 0.42 - 1e-3,
@@ -1099,11 +1124,7 @@ mod tests {
         );
 
         // 对称：中心 0.58，高于均值 → 应更亮。
-        let high = [
-            [0.40, 0.50, 0.60],
-            [0.50, 0.58, 0.50],
-            [0.60, 0.50, 0.40],
-        ];
+        let high = [[0.40, 0.50, 0.60], [0.50, 0.58, 0.50], [0.60, 0.50, 0.40]];
         let out_high = cas_y_applied(high, cas_sharpen_strength(CAS_SHARPEN_DEFAULT_PERCENT));
         assert!(
             out_high > 0.58 + 1e-3,
@@ -1114,14 +1135,13 @@ mod tests {
     /// strength=0 = 关闭：输出必须逐位等于中心（分支闸门生效，而非公式的 -1/8 底噪）。
     #[test]
     fn cas_strength_zero_is_a_no_op() {
-        let g = [
-            [0.0, 1.0, 0.0],
-            [1.0, 0.5, 1.0],
-            [0.0, 1.0, 0.0],
-        ];
+        let g = [[0.0, 1.0, 0.0], [1.0, 0.5, 1.0], [0.0, 1.0, 0.0]];
         // 不直接比较 f32 相等（`clippy::float_cmp`）；闸门是原样返回中心值，差值必为 0。
         let out = cas_y_applied(g, 0.0);
-        assert!((out - 0.5).abs() < f32::EPSILON, "strength=0 必须原样返回中心值，实际 {out}");
+        assert!(
+            (out - 0.5).abs() < f32::EPSILON,
+            "strength=0 必须原样返回中心值，实际 {out}"
+        );
     }
 
     /// 8×8 的紧包 NV12：Y = `0..64`、UV = `100..132`（取值便于手算期望字节）。
@@ -1158,14 +1178,7 @@ mod tests {
             width: 20,
             height: 10,
         };
-        assert_eq!(
-            rect.uv_origin(),
-            wgpu::Origin3d {
-                x: 50,
-                y: 20,
-                z: 0
-            }
-        );
+        assert_eq!(rect.uv_origin(), wgpu::Origin3d { x: 50, y: 20, z: 0 });
         assert_eq!(
             rect.uv_extent(),
             wgpu::Extent3d {
@@ -1200,25 +1213,73 @@ mod tests {
         let data = frame_8x8();
         // 越界（x+w > 8）、越界（y+h > 8）、奇数坐标、奇数尺寸、零尺寸。
         for rect in [
-            DirtyRect { x: 6, y: 0, width: 4, height: 2 },
-            DirtyRect { x: 0, y: 6, width: 2, height: 4 },
-            DirtyRect { x: 1, y: 0, width: 2, height: 2 },
-            DirtyRect { x: 0, y: 1, width: 2, height: 2 },
-            DirtyRect { x: 0, y: 0, width: 3, height: 2 },
-            DirtyRect { x: 0, y: 0, width: 2, height: 3 },
-            DirtyRect { x: 0, y: 0, width: 0, height: 2 },
+            DirtyRect {
+                x: 6,
+                y: 0,
+                width: 4,
+                height: 2,
+            },
+            DirtyRect {
+                x: 0,
+                y: 6,
+                width: 2,
+                height: 4,
+            },
+            DirtyRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            DirtyRect {
+                x: 0,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 2,
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 3,
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 2,
+            },
         ] {
             assert!(stage_rect(&data, 8, rect).is_none(), "{rect:?} 应被拒");
         }
         // 帧宽与缓冲不自洽时也不越界读。
-        assert!(stage_rect(&data, 7, DirtyRect { x: 0, y: 0, width: 2, height: 2 }).is_none());
+        assert!(stage_rect(
+            &data,
+            7,
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2
+            }
+        )
+        .is_none());
     }
 
     /// 全帧构造时 `pending = Full`；应用补丁后只登记脏矩形，**不替换/不拷贝**整帧。
     #[test]
     fn apply_patches_marks_dirty_rects_instead_of_full_frame() {
         let composite = CompositeFrame::new(8, 8, frame_8x8()).expect("8×8 合法");
-        assert!(matches!(composite.take_upload(false), Some(UploadChunk::Full { .. })));
+        assert!(matches!(
+            composite.take_upload(false),
+            Some(UploadChunk::Full { .. })
+        ));
 
         assert!(composite.apply_patches(&[patch(2, 2, 4, 2)]));
         match composite.take_upload(false) {
@@ -1259,7 +1320,10 @@ mod tests {
         assert!(!composite.apply_patches(&[patch(2, 2, 4, 2), patch(6, 0, 4, 2)]));
         assert_eq!(composite.version(), before, "失败批次不应推进版本");
         composite.with_data(|data| assert_eq!(data.y, original_y, "整批失败时不得留半截"));
-        assert!(composite.take_upload(false).is_none(), "失败批次不应登记脏区");
+        assert!(
+            composite.take_upload(false).is_none(),
+            "失败批次不应登记脏区"
+        );
     }
 
     #[test]

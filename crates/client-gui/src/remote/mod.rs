@@ -3171,7 +3171,10 @@ fn nv12_to_color_image(
     pixel_h: usize,
 ) -> Option<egui::ColorImage> {
     match rust_tunnel_mac_video::color::nv12_limited_to_rgba(&nv12.y, &nv12.uv, width, height) {
-        Ok(rgba) => Some(egui::ColorImage::from_rgba_unmultiplied([pixel_w, pixel_h], &rgba)),
+        Ok(rgba) => Some(egui::ColorImage::from_rgba_unmultiplied(
+            [pixel_w, pixel_h],
+            &rgba,
+        )),
         Err(err) => {
             tracing::warn!(error = %err, "NV12→RGBA 转换失败，丢弃该帧");
             None

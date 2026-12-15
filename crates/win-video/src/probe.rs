@@ -91,7 +91,11 @@ fn nal_summary(annex_b: &[u8], kind: CodecKind) -> (bool, bool) {
             }
         }
     }
-    let parameter_sets = if kind.is_hevc() { vps && sps && pps } else { sps && pps };
+    let parameter_sets = if kind.is_hevc() {
+        vps && sps && pps
+    } else {
+        sps && pps
+    };
     (keyframe, parameter_sets)
 }
 
@@ -701,7 +705,10 @@ pub fn run() -> Result<(), WinVideoError> {
         let supported = api.supports_codec(&session, *kind);
         println!("\n== {} 能力（支持={supported}）==", kind.label());
         if !supported {
-            println!("  结论: 本机/驱动没有 {} 编码能力，跳过该标准的回环", kind.label());
+            println!(
+                "  结论: 本机/驱动没有 {} 编码能力，跳过该标准的回环",
+                kind.label()
+            );
             continue;
         }
         let caps = api.caps(&session, *kind)?;

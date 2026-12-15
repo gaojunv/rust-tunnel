@@ -650,9 +650,7 @@ fn lock_sink() -> MutexGuard<'static, Option<fn(ServiceEvent)>> {
 
 /// 取 [`SHUTDOWN_SINK`] 的锁，理由同 [`lock_sink`]。
 fn lock_shutdown() -> MutexGuard<'static, Option<Box<dyn FnOnce() + Send>>> {
-    SHUTDOWN_SINK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    SHUTDOWN_SINK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 取走收尾回调；没有注册过时返回一个空操作。
@@ -660,9 +658,7 @@ fn lock_shutdown() -> MutexGuard<'static, Option<Box<dyn FnOnce() + Send>>> {
 /// 空操作兜底是必需的：`service_main` 不能在「没注册回调」时 panic（它在
 /// `extern "system"` 边界内被调），而「没注册」在 `run` 之外的调用路径上可能发生。
 fn take_shutdown() -> Box<dyn FnOnce() + Send> {
-    lock_shutdown()
-        .take()
-        .unwrap_or_else(|| Box::new(|| {}))
+    lock_shutdown().take().unwrap_or_else(|| Box::new(|| {}))
 }
 
 /// 取 [`CURRENT_STATUS`] 的锁，理由同 [`lock_sink`]。

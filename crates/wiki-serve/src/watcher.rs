@@ -105,8 +105,7 @@ fn is_temp_file_name(file_name: &str) -> bool {
 pub fn note_key_from_rel(vault_root: &Path, rel: &str) -> Option<String> {
     let normalized = rel.replace('\\', "/");
     let abs = vault_root.join(&normalized);
-    rust_tunnel_wiki_core::note::note_key_from_path(vault_root, &abs)
-        .map(|k| k.as_str().to_owned())
+    rust_tunnel_wiki_core::note::note_key_from_path(vault_root, &abs).map(|k| k.as_str().to_owned())
 }
 
 /// 将 `notify` 原始事件路径转为 vault 相对路径字符串（`/` 分隔）。
@@ -297,7 +296,9 @@ mod tests {
         b.push(PathBuf::from("a.md"), t0 + Duration::from_millis(100));
         assert_eq!(b.pending_len(), 2);
         // 窗口未到期：取不出
-        assert!(b.take_due(t0 + Duration::from_millis(200), DEBOUNCE_WINDOW).is_empty());
+        assert!(b
+            .take_due(t0 + Duration::from_millis(200), DEBOUNCE_WINDOW)
+            .is_empty());
         // 窗口到期：一次吐出全部（排序）
         let due = b.take_due(t0 + Duration::from_millis(500), DEBOUNCE_WINDOW);
         assert_eq!(due, vec![PathBuf::from("a.md"), PathBuf::from("b.md")]);

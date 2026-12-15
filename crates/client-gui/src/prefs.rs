@@ -704,14 +704,22 @@ mod tests {
             "全新安装默认 FSR1"
         );
         let prefs: GuiPrefs = toml::from_str("theme = \"system\"\n").unwrap();
-        assert_eq!(prefs.remote_upscale_mode, UpscaleMode::Fsr, "旧配置缺键默认 FSR1");
+        assert_eq!(
+            prefs.remote_upscale_mode,
+            UpscaleMode::Fsr,
+            "旧配置缺键默认 FSR1"
+        );
         let saved = toml::to_string(&GuiPrefs {
             remote_upscale_mode: UpscaleMode::Cas,
             ..GuiPrefs::default()
         })
         .unwrap();
         let reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
-        assert_eq!(reparsed.remote_upscale_mode, UpscaleMode::Cas, "往返保留 CAS");
+        assert_eq!(
+            reparsed.remote_upscale_mode,
+            UpscaleMode::Cas,
+            "往返保留 CAS"
+        );
     }
 
     /// 原生分辨率迁移只跑一次：旧配置（键为 false、无迁移标志）被改成 true 并落标志，

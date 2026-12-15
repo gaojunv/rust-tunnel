@@ -54,7 +54,7 @@ use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass};
 use objc2_app_kit::NSCursor;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
     CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError, CGGetActiveDisplayList, CGMainDisplayID,
 };
 use objc2_core_media::{CMGetAttachment, CMSampleBuffer, CMTime};

@@ -49,15 +49,16 @@ use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -307,22 +308,25 @@ impl ChangeDetector {
                 WinVideoError::Config(format!("CreateVideoProcessorEnumerator 失败: {err}"))
             })?;
         // SAFETY: `enumerator` 有效；只查询能力。
-        let in_flags = unsafe { enumerator.CheckVideoProcessorFormat(input_format) }.map_err(|err| {
-            WinVideoError::Config(format!("CheckVideoProcessorFormat 失败: {err}"))
-        })?;
-        if in_flags & u32::try_from(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0).unwrap_or(0) == 0 {
+        let in_flags =
+            unsafe { enumerator.CheckVideoProcessorFormat(input_format) }.map_err(|err| {
+                WinVideoError::Config(format!("CheckVideoProcessorFormat 失败: {err}"))
+            })?;
+        if in_flags & u32::try_from(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0).unwrap_or(0) == 0
+        {
             return Err(WinVideoError::Config(format!(
                 "变化检测不支持输入格式 {input_format:?}"
             )));
         }
         // SAFETY: 同上。
-        let out_flags = unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }.map_err(
-            |err| WinVideoError::Config(format!("CheckVideoProcessorFormat 失败: {err}")),
-        )?;
-        if out_flags & u32::try_from(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0).unwrap_or(0) == 0 {
-            return Err(WinVideoError::Config(
-                "变化检测不支持 NV12 输出".to_owned(),
-            ));
+        let out_flags =
+            unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }.map_err(|err| {
+                WinVideoError::Config(format!("CheckVideoProcessorFormat 失败: {err}"))
+            })?;
+        if out_flags & u32::try_from(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0).unwrap_or(0)
+            == 0
+        {
+            return Err(WinVideoError::Config("变化检测不支持 NV12 输出".to_owned()));
         }
         // SAFETY: `enumerator` 由本设备创建；rate conversion index 0 是标准模式。
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
@@ -368,7 +372,9 @@ impl ChangeDetector {
                 Some(&raw mut view),
             )
         }
-        .map_err(|err| WinVideoError::Config(format!("CreateVideoProcessorOutputView 失败: {err}")))?;
+        .map_err(|err| {
+            WinVideoError::Config(format!("CreateVideoProcessorOutputView 失败: {err}"))
+        })?;
         let output_view =
             view.ok_or_else(|| WinVideoError::Config("输出视图返回空接口".to_owned()))?;
 
@@ -419,10 +425,7 @@ impl ChangeDetector {
     /// 首帧恒为「有变化、满面积」且没有网格；比较失败（Blt/Map 出错、网格长度不对）时
     /// 也返回 [`ChangeReport::changed_all`] 与 `None`：宁可多编码一帧，也不能丢画面；
     /// 面积给满则不会让引擎误把失败当成「静止」而收紧码率。
-    fn changed_with_grid(
-        &mut self,
-        frame: &CapturedTexture,
-    ) -> (ChangeReport, Option<DirtyGrid>) {
+    fn changed_with_grid(&mut self, frame: &CapturedTexture) -> (ChangeReport, Option<DirtyGrid>) {
         let started = Instant::now();
         // 取出读回缓冲（避免为每帧重新分配），结束后无论如何放回去复用。
         let mut current = std::mem::take(&mut self.current);
@@ -730,8 +733,8 @@ mod tests {
 
     /// 纯色底（BGRA，alpha 恒为 255）。
     fn base_pixels() -> Vec<u8> {
-        let len = usize::try_from(FRAME_WIDTH * FRAME_HEIGHT * 4)
-            .expect("3840×2160×4 应能放进 usize");
+        let len =
+            usize::try_from(FRAME_WIDTH * FRAME_HEIGHT * 4).expect("3840×2160×4 应能放进 usize");
         let mut pixels = vec![0_u8; len];
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[0x20, 0x40, 0x80, 0xFF]);
@@ -744,8 +747,8 @@ mod tests {
         let mut pixels = base_pixels();
         for y in top..top + BLOCK_SIZE {
             for x in left..left + BLOCK_SIZE {
-                let offset = usize::try_from((y * FRAME_WIDTH + x) * 4)
-                    .expect("像素偏移应能放进 usize");
+                let offset =
+                    usize::try_from((y * FRAME_WIDTH + x) * 4).expect("像素偏移应能放进 usize");
                 pixels[offset..offset + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
             }
         }
@@ -768,10 +771,8 @@ mod tests {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: u32::try_from(
-                D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
-            )
-            .unwrap_or(0),
+            BindFlags: u32::try_from(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0)
+                .unwrap_or(0),
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -783,7 +784,11 @@ mod tests {
         let mut texture: Option<ID3D11Texture2D> = None;
         // SAFETY: `desc`/`init` 指向本栈帧，`pixels` 在调用期间存活；输出指针有效。
         unsafe {
-            device.CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut texture))
+            device.CreateTexture2D(
+                &raw const desc,
+                Some(&raw const init),
+                Some(&raw mut texture),
+            )
         }
         .ok()?;
         texture
@@ -888,7 +893,8 @@ mod tests {
         };
         let base = captured(&device, base_texture);
         let center = (FRAME_WIDTH / 2, FRAME_HEIGHT / 2);
-        let Some(texture) = create_texture(&device.device, &block_pixels(center.0, center.1)) else {
+        let Some(texture) = create_texture(&device.device, &block_pixels(center.0, center.1))
+        else {
             eprintln!("跳过变化检测测试：创建 4K 测试纹理失败");
             return;
         };
@@ -927,7 +933,8 @@ mod tests {
         };
         let base = captured(&device, base_texture);
         let center = (FRAME_WIDTH / 2, FRAME_HEIGHT / 2);
-        let Some(texture) = create_texture(&device.device, &block_pixels(center.0, center.1)) else {
+        let Some(texture) = create_texture(&device.device, &block_pixels(center.0, center.1))
+        else {
             eprintln!("跳过变化检测测试：创建 4K 测试纹理失败");
             return;
         };
@@ -947,4 +954,3 @@ mod tests {
         );
     }
 }
-

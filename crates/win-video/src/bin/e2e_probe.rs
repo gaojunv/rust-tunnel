@@ -176,10 +176,7 @@ mod windows_probe {
         clippy::too_many_lines,
         reason = "GPU 缩放直通、回读对照、判据与解码比对是一条不可分割的验证链"
     )]
-    fn zero_copy_ab(
-        source: &mut dyn CaptureSource,
-        codec: CodecKind,
-    ) -> Result<(), WinVideoError> {
+    fn zero_copy_ab(source: &mut dyn CaptureSource, codec: CodecKind) -> Result<(), WinVideoError> {
         let Some(device) = source.device() else {
             println!(
                 "零拷贝对照: 采集后端没有 D3D11 设备，zero-copy used = false 原因=后端不支持 GPU 纹理"
@@ -474,8 +471,10 @@ mod windows_probe {
         );
 
         if let Some((width, height, rgba)) = first_decoded {
-            let path = std::env::temp_dir()
-                .join(format!("rust-tunnel-e2e-probe-{}.bmp", codec.label().replace('.', "_")));
+            let path = std::env::temp_dir().join(format!(
+                "rust-tunnel-e2e-probe-{}.bmp",
+                codec.label().replace('.', "_")
+            ));
             write_bmp(&path, width, height, &rgba)?;
             println!("第一帧解码结果已写入 {}", path.display());
         } else {

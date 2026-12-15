@@ -203,10 +203,7 @@ pub(crate) fn nv12_to_rgba_cropped(
 ) -> Result<(), WinVideoError> {
     let (w, h) = dimensions(width, height)?;
     let crop = crop.to_internal()?;
-    let workers = worker_count(
-        crop.width.saturating_mul(crop.height),
-        crop.height / 2,
-    );
+    let workers = worker_count(crop.width.saturating_mul(crop.height), crop.height / 2);
     nv12_to_rgba_impl(y, uv, y_pitch, uv_pitch, w, h, crop, out, workers)
 }
 
@@ -273,9 +270,7 @@ fn nv12_rows(
             .saturating_add(1)
             .saturating_mul(y_pitch)
             .saturating_add(crop.x);
-        let uv_start = (row / 2)
-            .saturating_mul(uv_pitch)
-            .saturating_add(crop.x);
+        let uv_start = (row / 2).saturating_mul(uv_pitch).saturating_add(crop.x);
         let y0 = &y[y0_start..y0_start + crop.width];
         let y1 = &y[y1_start..y1_start + crop.width];
         let uv_row = &uv[uv_start..uv_start + crop.width];
@@ -367,10 +362,7 @@ pub(crate) fn planar_to_rgba_cropped(
         h,
         crop,
         out,
-        worker_count(
-            crop.width.saturating_mul(crop.height),
-            crop.height / 2,
-        ),
+        worker_count(crop.width.saturating_mul(crop.height), crop.height / 2),
     )
 }
 
@@ -441,7 +433,14 @@ fn planar_to_rgba_impl(
     let row_bytes = crop.width.saturating_mul(4);
     if workers <= 1 {
         planar_rows(
-            luma, u_plane, v_plane, y_pitch, chroma_pitch, crop, 0, out.as_mut_slice(),
+            luma,
+            u_plane,
+            v_plane,
+            y_pitch,
+            chroma_pitch,
+            crop,
+            0,
+            out.as_mut_slice(),
         );
         return Ok(());
     }
@@ -453,7 +452,14 @@ fn planar_to_rgba_impl(
             let start_pair = index.saturating_mul(pairs_per_chunk);
             let _ = scope.spawn(move || {
                 planar_rows(
-                    luma, u_plane, v_plane, y_pitch, chroma_pitch, crop, start_pair, chunk,
+                    luma,
+                    u_plane,
+                    v_plane,
+                    y_pitch,
+                    chroma_pitch,
+                    crop,
+                    start_pair,
+                    chunk,
                 );
             });
         }
@@ -624,11 +630,7 @@ mod tests {
     }
 
     /// 从整帧 RGBA 里手工裁出可见区域（旧路径的 `crop_to_display` 语义）。
-    fn crop_rgba(
-        full: &[u8],
-        coded_width: usize,
-        crop: CropRect,
-    ) -> Vec<u8> {
+    fn crop_rgba(full: &[u8], coded_width: usize, crop: CropRect) -> Vec<u8> {
         let coded_row_bytes = coded_width * 4;
         let crop_row_bytes = usize::try_from(crop.width).unwrap_or(0) * 4;
         let x_offset = usize::try_from(crop.x).unwrap_or(0) * 4;
@@ -728,27 +730,52 @@ mod tests {
     #[test]
     fn odd_or_out_of_bounds_crop_is_rejected() {
         assert!(!crop_is_supported(
-            CropRect { x: 1, y: 0, width: 64, height: 64 },
+            CropRect {
+                x: 1,
+                y: 0,
+                width: 64,
+                height: 64
+            },
             128,
             128
         ));
         assert!(!crop_is_supported(
-            CropRect { x: 0, y: 3, width: 64, height: 64 },
+            CropRect {
+                x: 0,
+                y: 3,
+                width: 64,
+                height: 64
+            },
             128,
             128
         ));
         assert!(!crop_is_supported(
-            CropRect { x: 0, y: 0, width: 63, height: 64 },
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 63,
+                height: 64
+            },
             128,
             128
         ));
         assert!(!crop_is_supported(
-            CropRect { x: 0, y: 0, width: 128, height: 130 },
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 130
+            },
             128,
             128
         ));
         assert!(crop_is_supported(
-            CropRect { x: 0, y: 0, width: 128, height: 128 },
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128
+            },
             128,
             128
         ));
@@ -768,11 +795,9 @@ mod tests {
             height: h,
         };
         let mut single = Vec::new();
-        nv12_to_rgba_impl(y.as_slice(), &uv, w, w, w, h, crop, &mut single, 1)
-            .unwrap_or_default();
+        nv12_to_rgba_impl(y.as_slice(), &uv, w, w, w, h, crop, &mut single, 1).unwrap_or_default();
         let mut multi = Vec::new();
-        nv12_to_rgba_impl(y.as_slice(), &uv, w, w, w, h, crop, &mut multi, 4)
-            .unwrap_or_default();
+        nv12_to_rgba_impl(y.as_slice(), &uv, w, w, w, h, crop, &mut multi, 4).unwrap_or_default();
         assert_eq!(single, multi);
     }
 

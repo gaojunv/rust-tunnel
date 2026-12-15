@@ -63,10 +63,7 @@ fn sidecar_candidates(triple: &str) -> Vec<String> {
 /// PATH 候选基名（不含 triple 后缀）.
 fn path_candidates() -> Vec<String> {
     let exe = if cfg!(windows) { ".exe" } else { "" };
-    vec![
-        format!("codex-app-server{exe}"),
-        format!("codex{exe}"),
-    ]
+    vec![format!("codex-app-server{exe}"), format!("codex{exe}")]
 }
 
 /// 在目录中查找候选文件是否存在，返回首个命中.
@@ -248,8 +245,13 @@ pub fn resolve_binary(
 
 /// 便捷：以真实 `current_exe` 与环境 `PATH` 解析（生产路径）.
 #[must_use]
-pub fn resolve_binary_live(override_path: Option<&Path>, probe: Option<&ProbeFn>) -> Option<ResolvedBinary> {
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+pub fn resolve_binary_live(
+    override_path: Option<&Path>,
+    probe: Option<&ProbeFn>,
+) -> Option<ResolvedBinary> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
     resolve_binary(exe_dir.as_deref(), override_path, None, probe)
 }
 
@@ -269,7 +271,10 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[allow(clippy::unnecessary_wraps, reason = "测试桩需匹配 ProbeFn 的 Option<String> 返回类型")]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "测试桩需匹配 ProbeFn 的 Option<String> 返回类型"
+    )]
     fn probe_stub(_: &Path) -> Option<String> {
         Some("0.1.0".to_owned())
     }
@@ -301,8 +306,13 @@ mod tests {
         let path_dir = dir.path().join("path-bin");
         let path_bin = path_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
         touch(&path_bin);
-        let res = resolve_binary_with_path_dirs(Some(&exe_dir), None, std::slice::from_ref(&path_dir), None)
-            .expect("should resolve sidecar");
+        let res = resolve_binary_with_path_dirs(
+            Some(&exe_dir),
+            None,
+            std::slice::from_ref(&path_dir),
+            None,
+        )
+        .expect("should resolve sidecar");
         assert_eq!(res.source, ResolveSource::Sidecar);
         assert_eq!(res.path, sidecar);
         // sidecar 为 codex-app-server 前缀，不需 app-server argv
@@ -312,22 +322,41 @@ mod tests {
     #[test]
     fn override_priority_over_path() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let override_bin = dir.path().join(if cfg!(windows) { "my-codex.exe" } else { "my-codex" });
+        let override_bin = dir.path().join(if cfg!(windows) {
+            "my-codex.exe"
+        } else {
+            "my-codex"
+        });
         // override 形态用 codex 命名，需 app-server 前缀
-        let override_codex = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        let override_codex = dir
+            .path()
+            .join(if cfg!(windows) { "codex.exe" } else { "codex" });
         touch(&override_codex);
         let path_dir = dir.path().join("path-bin2");
-        let path_bin = path_dir.join(if cfg!(windows) { "codex-app-server.exe" } else { "codex-app-server" });
+        let path_bin = path_dir.join(if cfg!(windows) {
+            "codex-app-server.exe"
+        } else {
+            "codex-app-server"
+        });
         touch(&path_bin);
-        let res =
-            resolve_binary_with_path_dirs(None, Some(&override_codex), std::slice::from_ref(&path_dir), None)
-                .expect("override");
+        let res = resolve_binary_with_path_dirs(
+            None,
+            Some(&override_codex),
+            std::slice::from_ref(&path_dir),
+            None,
+        )
+        .expect("override");
         assert_eq!(res.source, ResolveSource::Override);
         assert_eq!(res.path, override_codex);
         assert_eq!(res.argv_prefix, vec!["app-server"]);
         // override 文件不存在时 fallback 到 PATH
         let missing = dir.path().join("missing-codex");
-        let res2 = resolve_binary_with_path_dirs(None, Some(&missing), std::slice::from_ref(&path_dir), None);
+        let res2 = resolve_binary_with_path_dirs(
+            None,
+            Some(&missing),
+            std::slice::from_ref(&path_dir),
+            None,
+        );
         assert!(res2.is_some(), "override 缺失时应 fallback 到 PATH");
         assert_eq!(res2.expect("fallback").source, ResolveSource::Path);
         drop(override_bin);
@@ -346,7 +375,11 @@ mod tests {
         assert_eq!(res.argv_prefix, vec!["app-server"]);
         // 换成 codex-app-server（不需前缀）
         fs::remove_file(&codex).expect("rm codex");
-        let app_server = path_dir.join(if cfg!(windows) { "codex-app-server.exe" } else { "codex-app-server" });
+        let app_server = path_dir.join(if cfg!(windows) {
+            "codex-app-server.exe"
+        } else {
+            "codex-app-server"
+        });
         touch(&app_server);
         let res2 = resolve_binary_with_path_dirs(None, None, std::slice::from_ref(&path_dir), None)
             .expect("path app-server");
@@ -360,14 +393,22 @@ mod tests {
         let path_dir = dir.path().join("probe-test");
         let bin = path_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
         touch(&bin);
-        let res =
-            resolve_binary_with_path_dirs(None, None, std::slice::from_ref(&path_dir), Some(&probe_stub))
-                .expect("probe");
+        let res = resolve_binary_with_path_dirs(
+            None,
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&probe_stub),
+        )
+        .expect("probe");
         assert_eq!(res.version.as_deref(), Some("0.1.0"));
         // probe 返回 None 时 version 为 None
-        let res2 =
-            resolve_binary_with_path_dirs(None, None, std::slice::from_ref(&path_dir), Some(&|_: &Path| None))
-                .expect("probe none");
+        let res2 = resolve_binary_with_path_dirs(
+            None,
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&|_: &Path| None),
+        )
+        .expect("probe none");
         assert!(res2.version.is_none());
     }
 
@@ -386,9 +427,13 @@ mod tests {
     #[test]
     fn needs_prefix_logic() {
         assert!(needs_app_server_prefix(Path::new("codex")));
-        assert!(needs_app_server_prefix(Path::new("codex-x86_64-unknown-linux-gnu")));
+        assert!(needs_app_server_prefix(Path::new(
+            "codex-x86_64-unknown-linux-gnu"
+        )));
         assert!(!needs_app_server_prefix(Path::new("codex-app-server")));
-        assert!(!needs_app_server_prefix(Path::new("codex-app-server-aarch64-apple-darwin")));
+        assert!(!needs_app_server_prefix(Path::new(
+            "codex-app-server-aarch64-apple-darwin"
+        )));
         #[cfg(windows)]
         {
             assert!(needs_app_server_prefix(Path::new("codex.exe")));

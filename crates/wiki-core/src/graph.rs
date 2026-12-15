@@ -46,8 +46,7 @@ impl LinkGraph {
             index_map.insert(key.clone(), idx);
         }
 
-        let mut incoming: HashMap<NoteKey, Vec<NoteKey>> =
-            HashMap::with_capacity(by_key.len());
+        let mut incoming: HashMap<NoteKey, Vec<NoteKey>> = HashMap::with_capacity(by_key.len());
         for note in by_key.values() {
             let Some(src_idx) = index_map.get(&note.key).copied() else {
                 continue;
@@ -186,7 +185,9 @@ mod tests {
         bl.sort_unstable();
         assert_eq!(bl, vec!["a", "c"]);
         assert!(graph.backlinks(&NoteKey::new("a".to_owned())).is_empty());
-        assert!(graph.backlinks(&NoteKey::new("missing".to_owned())).is_empty());
+        assert!(graph
+            .backlinks(&NoteKey::new("missing".to_owned()))
+            .is_empty());
     }
 
     #[test]
@@ -194,7 +195,9 @@ mod tests {
         let graph = LinkGraph::new(vec![test_note("a", &[]), test_note("b", &[])]);
         assert!(graph.node_index(&NoteKey::new("a".to_owned())).is_some());
         assert!(graph.node_index(&NoteKey::new("b".to_owned())).is_some());
-        assert!(graph.node_index(&NoteKey::new("missing".to_owned())).is_none());
+        assert!(graph
+            .node_index(&NoteKey::new("missing".to_owned()))
+            .is_none());
     }
 
     #[test]
@@ -205,11 +208,7 @@ mod tests {
             test_note("lone", &[]),
             test_note("c", &["missing", "b"]),
         ]);
-        let mut orphans: Vec<&str> = graph
-            .orphans()
-            .iter()
-            .map(|k| k.as_str())
-            .collect();
+        let mut orphans: Vec<&str> = graph.orphans().iter().map(|k| k.as_str()).collect();
         orphans.sort_unstable();
         assert_eq!(orphans, vec!["lone"]);
         let broken: Vec<(&str, &str)> = graph

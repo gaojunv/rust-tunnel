@@ -34,12 +34,10 @@ use std::sync::Arc;
 
 use egui_wgpu::wgpu;
 use font8x8::UnicodeFonts;
-use image::{RgbaImage, imageops};
+use image::{imageops, RgbaImage};
 
-use super::nv12_fsr::{FsrRenderer, fsr_active};
-use super::nv12_renderer::{
-    CAS_SHARPEN_DEFAULT_PERCENT, NV12_SHADER, cas_sharpen_strength,
-};
+use super::nv12_fsr::{fsr_active, FsrRenderer};
+use super::nv12_renderer::{cas_sharpen_strength, CAS_SHARPEN_DEFAULT_PERCENT, NV12_SHADER};
 
 /// 合成源的尺寸（1080p 远端）。
 const SRC_W: u32 = 1920;
@@ -151,9 +149,21 @@ fn synth_desktop() -> Nv12 {
     let mut f = Nv12::new(SRC_W, SRC_H);
 
     // 三行 1× 文本（落在对照裁剪区 (160,80) 480×270 内）。
-    f.draw_text(160, 80, "The quick brown fox jumps over the lazy dog 0123456789");
-    f.draw_text(160, 108, "CAS/FSR sharpening turns bilinear-soft text crisp again.");
-    f.draw_text(160, 136, "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz");
+    f.draw_text(
+        160,
+        80,
+        "The quick brown fox jumps over the lazy dog 0123456789",
+    );
+    f.draw_text(
+        160,
+        108,
+        "CAS/FSR sharpening turns bilinear-soft text crisp again.",
+    );
+    f.draw_text(
+        160,
+        136,
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz",
+    );
 
     // 1px 横线 / 竖线（检验放大后的边缘锐度与 halo）。
     for x in 100..900 {
@@ -310,7 +320,11 @@ fn bind_source(
 ) -> Source {
     let tex_y = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("cas_ab_tex_y"),
-        size: wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -319,16 +333,33 @@ fn bind_source(
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex_y, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex_y,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &frame.y,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width), rows_per_image: Some(frame.height) },
-        wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(frame.width),
+            rows_per_image: Some(frame.height),
+        },
+        wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
     );
 
     let (uv_w, uv_h) = (frame.width / 2, frame.height / 2);
     let tex_uv = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("cas_ab_tex_uv"),
-        size: wgpu::Extent3d { width: uv_w, height: uv_h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: uv_w,
+            height: uv_h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -337,10 +368,23 @@ fn bind_source(
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex_uv, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex_uv,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &frame.uv,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width), rows_per_image: Some(uv_h) },
-        wgpu::Extent3d { width: uv_w, height: uv_h, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(frame.width),
+            rows_per_image: Some(uv_h),
+        },
+        wgpu::Extent3d {
+            width: uv_w,
+            height: uv_h,
+            depth_or_array_layers: 1,
+        },
     );
 
     let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
@@ -360,20 +404,40 @@ fn bind_source(
         label: Some("cas_ab_bind_group"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view_y) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view_uv) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view_y),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view_uv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: uniform.as_entire_binding(),
+            },
         ],
     });
-    Source { view_y, view_uv, bind_group }
+    Source {
+        view_y,
+        view_uv,
+        bind_group,
+    }
 }
 
 /// 建一张 `Rgba8Unorm` 离屏目标纹理。
 fn create_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("cas_ab_target"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -399,14 +463,29 @@ fn readback_rgba(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cas_ab_enc") });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cas_ab_enc"),
+    });
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
 
@@ -439,14 +518,19 @@ fn render_single_pass(
 ) -> Vec<u8> {
     let target = create_target(device, width, height);
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cas_ab_enc") });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cas_ab_enc"),
+    });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cas_ab_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -475,11 +559,25 @@ fn render_fsr(
     sharpen: f32,
 ) -> Vec<u8> {
     let (w, h) = out_size;
-    fsr.configure(device, queue, &source.view_y, &source.view_uv, in_size, out_size, sharpen, true);
+    fsr.configure(
+        device,
+        queue,
+        &source.view_y,
+        &source.view_uv,
+        in_size,
+        out_size,
+        sharpen,
+        true,
+    );
     let target = create_target(device, w, h);
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fsr_enc") });
-    assert!(fsr.encode_easu(&mut encoder), "FSR 未就绪（EASU 绑定组缺失）");
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("fsr_enc"),
+    });
+    assert!(
+        fsr.encode_easu(&mut encoder),
+        "FSR 未就绪（EASU 绑定组缺失）"
+    );
     {
         let bind_group = fsr.present_bind_group().expect("present 绑定组应已配置");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -487,7 +585,10 @@ fn render_fsr(
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -573,7 +674,10 @@ fn cas_ab_sharpens_only_when_upscaling() {
         return;
     };
     let info = adapter.get_info();
-    println!("[cas-ab] adapter: {} / {:?} / {:?}", info.name, info.backend, info.device_type);
+    println!(
+        "[cas-ab] adapter: {} / {:?} / {:?}",
+        info.name, info.backend, info.device_type
+    );
 
     let (device, queue) = match block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
@@ -615,18 +719,35 @@ fn cas_ab_sharpens_only_when_upscaling() {
 
         let upscaling = fsr_active(true, sharpen, (SRC_W, SRC_H), (w, h));
         let fsr_img = if upscaling {
-            render_fsr(&device, &queue, &mut fsr, &source, (SRC_W, SRC_H), (w, h), sharpen)
+            render_fsr(
+                &device,
+                &queue,
+                &mut fsr,
+                &source,
+                (SRC_W, SRC_H),
+                (w, h),
+                sharpen,
+            )
         } else {
             // FSR 模式在非放大帧走单 pass（此时 CAS 因子为 0）→ 与双线性逐字节相同。
             cas.clone()
         };
 
-        to_image(&bilinear, w, h).save(dir.join(format!("{label}_off.png"))).unwrap();
-        to_image(&cas, w, h).save(dir.join(format!("{label}_on.png"))).unwrap();
+        to_image(&bilinear, w, h)
+            .save(dir.join(format!("{label}_off.png")))
+            .unwrap();
+        to_image(&cas, w, h)
+            .save(dir.join(format!("{label}_on.png")))
+            .unwrap();
         if label == "2x" {
-            to_image(&fsr_img, w, h).save(dir.join("2x_fsr.png")).unwrap();
+            to_image(&fsr_img, w, h)
+                .save(dir.join("2x_fsr.png"))
+                .unwrap();
         }
-        println!("[cas-ab] {label}: {w}x{h} 已写出 {label}_off.png / {label}_on.png{}", if label == "2x" { " / 2x_fsr.png" } else { "" });
+        println!(
+            "[cas-ab] {label}: {w}x{h} 已写出 {label}_off.png / {label}_on.png{}",
+            if label == "2x" { " / 2x_fsr.png" } else { "" }
+        );
 
         if upscaling {
             assert!(fsr_img != bilinear, "[{label}] FSR 与双线性应不同");
@@ -640,17 +761,34 @@ fn cas_ab_sharpens_only_when_upscaling() {
             );
             assert!(ge_f > ge_b, "[{label}] FSR 梯度能量应高于双线性");
         } else {
-            assert!(cas == bilinear, "[{label}] 非放大时 CAS 应与双线性逐字节相同");
+            assert!(
+                cas == bilinear,
+                "[{label}] 非放大时 CAS 应与双线性逐字节相同"
+            );
             assert!(fsr_img == bilinear, "[{label}] 非放大时 FSR 应回退到双线性");
             println!("[cas-ab] {label}: 双线性/CAS/FSR 三者逐字节相同（增强未生效，符合预期）");
         }
-        rendered.push(Rendered { label, w, h, bilinear, cas, fsr: fsr_img });
+        rendered.push(Rendered {
+            label,
+            w,
+            h,
+            bilinear,
+            cas,
+            fsr: fsr_img,
+        });
     }
 
     write_cas_zoom(&rendered, &dir);
     write_triple_zoom(&rendered, &dir);
     write_previews(&rendered, &dir);
-    write_strength_sweep(&device, &queue, &pipeline, &source.bind_group, &uniform, &dir);
+    write_strength_sweep(
+        &device,
+        &queue,
+        &pipeline,
+        &source.bind_group,
+        &uniform,
+        &dir,
+    );
     println!("[cas-ab] 完成。");
 }
 
@@ -663,7 +801,9 @@ fn zoom_text(rgba: &[u8], w: u32) -> RgbaImage {
 
 /// 2× 文本区左右对照（左双线性 / 右 CAS），沿用旧的 `2x_ab_text_zoom.png`。
 fn write_cas_zoom(rendered: &[Rendered], dir: &std::path::Path) {
-    let Some(r) = rendered.iter().find(|r| r.label == "2x") else { return };
+    let Some(r) = rendered.iter().find(|r| r.label == "2x") else {
+        return;
+    };
     let a = zoom_text(&r.bilinear, r.w);
     let b = zoom_text(&r.cas, r.w);
     let mut combo = RgbaImage::new(a.width() * 2, a.height());
@@ -675,7 +815,9 @@ fn write_cas_zoom(rendered: &[Rendered], dir: &std::path::Path) {
 
 /// 2× 文本区三方纵向对照（上→下：双线性 / CAS / FSR）。
 fn write_triple_zoom(rendered: &[Rendered], dir: &std::path::Path) {
-    let Some(r) = rendered.iter().find(|r| r.label == "2x") else { return };
+    let Some(r) = rendered.iter().find(|r| r.label == "2x") else {
+        return;
+    };
     let rows = [
         zoom_text(&r.bilinear, r.w),
         zoom_text(&r.cas, r.w),
@@ -687,17 +829,23 @@ fn write_triple_zoom(rendered: &[Rendered], dir: &std::path::Path) {
     for (i, img) in rows.iter().enumerate() {
         imageops::replace(&mut combo, img, 0, i64::from(row_h * i as u32));
     }
-    combo.save(dir.join("2x_ab_bilinear_cas_fsr_zoom.png")).unwrap();
+    combo
+        .save(dir.join("2x_ab_bilinear_cas_fsr_zoom.png"))
+        .unwrap();
     println!("[cas-ab] 对照图: 2x_ab_bilinear_cas_fsr_zoom.png（上→下 双线性 / CAS / FSR）");
 }
 
 /// 2× 整帧缩略图（双线性 / CAS / FSR）。
 fn write_previews(rendered: &[Rendered], dir: &std::path::Path) {
-    let Some(r) = rendered.iter().find(|r| r.label == "2x") else { return };
+    let Some(r) = rendered.iter().find(|r| r.label == "2x") else {
+        return;
+    };
     for (tag, buf) in [("off", &r.bilinear), ("on", &r.cas), ("fsr", &r.fsr)] {
         let full = to_image(buf, r.w, r.h);
         let thumb = imageops::resize(&full, 1280, 720, imageops::FilterType::Nearest);
-        thumb.save(dir.join(format!("2x_{tag}_preview.png"))).unwrap();
+        thumb
+            .save(dir.join(format!("2x_{tag}_preview.png")))
+            .unwrap();
     }
     println!("[cas-ab] 缩略图: 2x_off_preview.png / 2x_on_preview.png / 2x_fsr_preview.png");
 }

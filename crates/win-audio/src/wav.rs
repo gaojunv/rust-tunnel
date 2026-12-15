@@ -19,11 +19,13 @@ pub fn write_i16(
     channels: u16,
 ) -> io::Result<()> {
     let data_len = u32::try_from(pcm.len().saturating_mul(2)).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "PCM 数据超过 WAV 的 32 位长度上限")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PCM 数据超过 WAV 的 32 位长度上限",
+        )
     })?;
     let block_align = channels.saturating_mul(2);
-    let byte_rate = sample_rate
-        .saturating_mul(u32::from(block_align));
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
 
     let mut file = File::create(path)?;
     let mut header = Vec::with_capacity(44);

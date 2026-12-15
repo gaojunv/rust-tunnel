@@ -14,7 +14,9 @@ const DEFAULT_RENDEZVOUS_PORT: u16 = 21116;
 const DEFAULT_RELAY_PORT: u16 = 21117;
 
 /// `GET /api/rustdesk`：读取 RustDesk 配置 + 运行状态。
-pub async fn get_rustdesk_config(State(state): State<ApiState>) -> Json<super::dto::RustdeskConfig> {
+pub async fn get_rustdesk_config(
+    State(state): State<ApiState>,
+) -> Json<super::dto::RustdeskConfig> {
     let cfg = {
         let dc = state.server_state.dynamic_config.read().await;
         dc.rustdesk.clone()
@@ -22,29 +24,37 @@ pub async fn get_rustdesk_config(State(state): State<ApiState>) -> Json<super::d
     let rt = state.server_state.proxy_ports.rustdesk_runtime.read().await;
     // 未配置（表里无行）时给一份 enabled=false 的缺省视图，字段仍按契约填满，
     // 与 trojan GET 的「无配置不报错」语义一致。
-    let (enabled, rendezvous_port, relay_port, relay_server, always_use_relay, local_ip, mask, key_set) =
-        match cfg {
-            Some(c) => (
-                c.enabled,
-                c.rendezvous_port,
-                c.relay_port,
-                c.relay_server,
-                c.always_use_relay,
-                c.local_ip,
-                c.mask,
-                !c.key.is_empty(),
-            ),
-            None => (
-                false,
-                DEFAULT_RENDEZVOUS_PORT,
-                DEFAULT_RELAY_PORT,
-                String::new(),
-                false,
-                String::new(),
-                String::new(),
-                false,
-            ),
-        };
+    let (
+        enabled,
+        rendezvous_port,
+        relay_port,
+        relay_server,
+        always_use_relay,
+        local_ip,
+        mask,
+        key_set,
+    ) = match cfg {
+        Some(c) => (
+            c.enabled,
+            c.rendezvous_port,
+            c.relay_port,
+            c.relay_server,
+            c.always_use_relay,
+            c.local_ip,
+            c.mask,
+            !c.key.is_empty(),
+        ),
+        None => (
+            false,
+            DEFAULT_RENDEZVOUS_PORT,
+            DEFAULT_RELAY_PORT,
+            String::new(),
+            false,
+            String::new(),
+            String::new(),
+            false,
+        ),
+    };
     Json(super::dto::RustdeskConfig {
         enabled,
         rendezvous_port,
