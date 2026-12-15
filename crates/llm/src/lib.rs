@@ -28,6 +28,8 @@ pub mod openai_handler;
 pub mod pipeline;
 /// 提供商与模型管理。
 pub mod provider;
+/// 请求侧 `reasoning_content` 规范化（把客户端非标准 `reasoning` 归一化）。
+pub mod reasoning;
 // RAG 已拆分为独立 crate；`llm::rag` 路径经 re-export 保持兼容
 /// RAG 能力重导出（`rust-tunnel-rag`），保持 `llm::rag` 兼容路径。
 #[cfg(feature = "rag")]

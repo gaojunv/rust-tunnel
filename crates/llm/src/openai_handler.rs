@@ -75,7 +75,7 @@ pub async fn handle_list_models(
 pub async fn handle_chat_completions(
     State(state): State<LlmHandlerState>,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Response {
     // Validate API key
     let (api_key_id, api_key_name) =
@@ -116,6 +116,10 @@ pub async fn handle_chat_completions(
     let provider = first_candidate.provider.clone();
     let actual_model = first_candidate.model_name.clone();
     let model_id = first_candidate.model_id.clone();
+
+    // 规范化历史 assistant 的思考字段（客户端可能发非标准 `reasoning`）。
+    // 必须在结构化反序列化与 raw_body 快照之前完成，raw 透传与 compat/RAG 路径都生效。
+    super::reasoning::backfill_reasoning_content(&mut body, &actual_model);
 
     // Build unified request
     let stream = body
@@ -1804,5 +1808,126 @@ mod tests {
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["content"][0]["type"], "text");
         assert_eq!(msgs[0]["content"][1]["type"], "image_url");
+    }
+
+    /// 启动回显请求体的 mock 上游，返回 (base_url, 捕获的请求体)。
+    async fn spawn_echo_upstream() -> (
+        String,
+        std::sync::Arc<tokio::sync::Mutex<serde_json::Value>>,
+    ) {
+        use axum::routing::post;
+        use axum::Router;
+
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(serde_json::Value::Null));
+        let captured2 = captured.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let captured = captured2.clone();
+                async move {
+                    *captured.lock().await = body;
+                    axum::Json(serde_json::json!({
+                        "id": "chatcmpl-reasoning",
+                        "object": "chat.completion",
+                        "model": "deepseek-chat",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    /// 发送 WorkBuddy 形状的请求（历史 assistant 用非标准 `reasoning` 字段），
+    /// 返回 mock 上游收到的请求体。
+    async fn run_workbuddy_request(extra_config: Option<&str>) -> serde_json::Value {
+        let (upstream_url, captured) = spawn_echo_upstream().await;
+        let (state, key, _tmp) = state_with_db().await;
+        let db = state.db.clone().unwrap();
+        let providers = db.llm_list_providers().await.unwrap();
+        db.llm_save_provider(
+            &providers[0].id,
+            "DS",
+            "deepseek",
+            &upstream_url,
+            "sk-upstream",
+            extra_config,
+            None::<&str>,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let resp = handle_chat_completions(
+            State(LlmHandlerState {
+                llm: std::sync::Arc::new(state),
+                protocol: None,
+            }),
+            authed_headers(&key),
+            Json(serde_json::json!({
+                "model": "fast-model",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": "calling tool",
+                        "reasoning": "let me think",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": "{}"}
+                        }]
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "tool result"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let out = captured.lock().await.clone();
+        drop(captured);
+        out
+    }
+
+    /// 回归：WorkBuddy 用 `reasoning` 字段时，raw 透传路径也要给上游
+    /// 补上 `reasoning_content`（否则 DeepSeek 思考模式 400）。
+    #[tokio::test]
+    async fn reasoning_backfilled_for_raw_passthrough() {
+        let body = run_workbuddy_request(None).await;
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message");
+        assert_eq!(assistant["reasoning_content"], "let me think", "{body}");
+        assert_eq!(assistant["reasoning"], "let me think", "{body}");
+    }
+
+    /// 回归：compat 模式先结构化解析再改写工具历史，规范化必须在解析之前
+    /// 完成，改写后的上游 assistant 消息仍携带 `reasoning_content`。
+    #[tokio::test]
+    async fn reasoning_backfilled_before_compat_rewrite() {
+        let body = run_workbuddy_request(Some(r#"{"compat_tool_history":true}"#)).await;
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message");
+        assert_eq!(assistant["reasoning_content"], "let me think", "{body}");
+        assert!(
+            assistant.get("tool_calls").is_none(),
+            "compat 应已改写 tool_calls: {body}"
+        );
     }
 }
