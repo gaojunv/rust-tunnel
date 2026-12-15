@@ -137,7 +137,11 @@ impl MigratableDuplex {
 }
 
 impl AsyncRead for MigratableDuplex {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         // 持锁跨越一次 inner poll：inner 的 poll 是**非阻塞**的（Pending 立即返回），
         // 外层 BiLock 又保证读写不会同时进来，所以这里不会长期占用锁。
         let mut core = Core::lock(&self.core);
@@ -146,7 +150,11 @@ impl AsyncRead for MigratableDuplex {
 }
 
 impl AsyncWrite for MigratableDuplex {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         let mut core = Core::lock(&self.core);
         Pin::new(&mut *core.wr).poll_write(cx, buf)
     }
@@ -186,7 +194,9 @@ pub(crate) struct MigrateHandle {
 
 impl std::fmt::Debug for MigrateHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MigrateHandle").field("role", &self.role).finish_non_exhaustive()
+        f.debug_struct("MigrateHandle")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
     }
 }
 
@@ -542,14 +552,20 @@ impl MigrateMachine {
     }
 
     /// 处理一条迁移消息；非迁移消息返回 `None`。
-    pub(crate) fn on_message(&mut self, msg: &SessionMessage, now: Instant) -> Option<Vec<MigrateAction>> {
+    pub(crate) fn on_message(
+        &mut self,
+        msg: &SessionMessage,
+        now: Instant,
+    ) -> Option<Vec<MigrateAction>> {
         match msg {
             SessionMessage::PathMigratePrepare { attempt } => Some(self.on_prepare(*attempt, now)),
             SessionMessage::PathMigrateReady { attempt } => Some(self.on_ready(*attempt, now)),
             SessionMessage::PathFreeze { attempt } => Some(self.on_freeze(*attempt, now)),
             SessionMessage::PathFrozen { attempt } => Some(self.on_frozen(*attempt, now)),
             SessionMessage::PathCommit { attempt } => Some(self.on_commit(*attempt, now)),
-            SessionMessage::PathAbort { attempt, reason } => Some(self.on_abort(*attempt, reason, now)),
+            SessionMessage::PathAbort { attempt, reason } => {
+                Some(self.on_abort(*attempt, reason, now))
+            }
             _ => None,
         }
     }
@@ -558,7 +574,9 @@ impl MigrateMachine {
     pub(crate) fn on_event(&mut self, event: MigrateEvent, now: Instant) -> Vec<MigrateAction> {
         match event {
             MigrateEvent::Established { attempt, path } => self.on_established(attempt, path, now),
-            MigrateEvent::EstablishFailed { attempt, reason } => self.on_establish_failed(attempt, &reason, now),
+            MigrateEvent::EstablishFailed { attempt, reason } => {
+                self.on_establish_failed(attempt, &reason, now)
+            }
             MigrateEvent::WriteActivated { attempt } => self.on_write_activated(attempt, now),
         }
     }
@@ -600,7 +618,12 @@ impl MigrateMachine {
         vec![MigrateAction::Send(SessionMessage::PathFreeze { attempt })]
     }
 
-    fn on_established(&mut self, attempt: u32, _path: TransportPath, now: Instant) -> Vec<MigrateAction> {
+    fn on_established(
+        &mut self,
+        attempt: u32,
+        _path: TransportPath,
+        now: Instant,
+    ) -> Vec<MigrateAction> {
         match self.role {
             Role::Controller if self.state == State::Establishing(attempt) => {
                 self.self_established = true;
@@ -614,13 +637,20 @@ impl MigrateMachine {
             Role::Controlled if self.state == State::Establishing(attempt) => {
                 // 新流已 install，才通知对端可以冻结。
                 self.enter(State::Ready(attempt), now);
-                vec![MigrateAction::Send(SessionMessage::PathMigrateReady { attempt })]
+                vec![MigrateAction::Send(SessionMessage::PathMigrateReady {
+                    attempt,
+                })]
             }
             _ => Vec::new(),
         }
     }
 
-    fn on_establish_failed(&mut self, attempt: u32, reason: &str, now: Instant) -> Vec<MigrateAction> {
+    fn on_establish_failed(
+        &mut self,
+        attempt: u32,
+        reason: &str,
+        now: Instant,
+    ) -> Vec<MigrateAction> {
         if !self.abortable || self.state == State::Idle {
             return Vec::new();
         }
@@ -786,7 +816,9 @@ pub(crate) async fn run_establish(
         return;
     }
     let path = established.path;
-    if let Err(err) = handle.install_pending(attempt, established.stream, path, established.reliable) {
+    if let Err(err) =
+        handle.install_pending(attempt, established.stream, path, established.reliable)
+    {
         let _ = tx.send(MigrateEvent::EstablishFailed {
             attempt,
             reason: err.to_string(),
@@ -826,7 +858,9 @@ pub(crate) fn execute_actions(
             MigrateAction::Send(msg) => enqueue(msg),
             MigrateAction::SpawnEstablish(attempt) => {
                 let Ok(handle) = some_handle() else {
-                    return Some(RemoteError::Unavailable("迁移运行时缺少包装句柄".to_owned()));
+                    return Some(RemoteError::Unavailable(
+                        "迁移运行时缺少包装句柄".to_owned(),
+                    ));
                 };
                 // **必须在 spawn 之前登记**：建立任务跑了第一步就会 `install_pending`，
                 // 晚一步就会被判 `NotWanted`。所有调用点因此不必各自记得调 `want`。
@@ -840,7 +874,9 @@ pub(crate) fn execute_actions(
             }
             MigrateAction::ActivateRead(attempt) => {
                 let Ok(handle) = some_handle() else {
-                    return Some(RemoteError::Unavailable("迁移运行时缺少包装句柄".to_owned()));
+                    return Some(RemoteError::Unavailable(
+                        "迁移运行时缺少包装句柄".to_owned(),
+                    ));
                 };
                 if !handle.activate_read(attempt) {
                     return Some(RemoteError::Unavailable(format!(
@@ -973,11 +1009,20 @@ mod tests {
         let a = m.on_tick(now);
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 1 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 1 })
+                )
+            },
             "Prepare",
         );
         // 建立必须与 Prepare **同时**发起，否则真机上两端互等（见 `start_attempt` 的注释）。
-        assert_actions(&a, |x| matches!(x, MigrateAction::SpawnEstablish(1)), "SpawnEstablish");
+        assert_actions(
+            &a,
+            |x| matches!(x, MigrateAction::SpawnEstablish(1)),
+            "SpawnEstablish",
+        );
 
         // 本端建立完成、但对端还没 Ready：**不得**发 Freeze（对端可能还没装好新流）。
         let a = m.on_event(
@@ -995,17 +1040,31 @@ mod tests {
             .unwrap_or_default();
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathFreeze { attempt: 1 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathFreeze { attempt: 1 })
+                )
+            },
             "Freeze",
         );
 
         let a = m
             .on_message(&SessionMessage::PathFrozen { attempt: 1 }, now)
             .unwrap_or_default();
-        assert_actions(&a, |x| matches!(x, MigrateAction::ActivateRead(1)), "ActivateRead");
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathCommit { attempt: 1 })),
+            |x| matches!(x, MigrateAction::ActivateRead(1)),
+            "ActivateRead",
+        );
+        assert_actions(
+            &a,
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathCommit { attempt: 1 })
+                )
+            },
             "Commit",
         );
 
@@ -1026,7 +1085,11 @@ mod tests {
         let a = m
             .on_message(&SessionMessage::PathMigratePrepare { attempt: 1 }, now)
             .unwrap_or_default();
-        assert_actions(&a, |x| matches!(x, MigrateAction::SpawnEstablish(1)), "SpawnEstablish");
+        assert_actions(
+            &a,
+            |x| matches!(x, MigrateAction::SpawnEstablish(1)),
+            "SpawnEstablish",
+        );
 
         let a = m.on_event(
             MigrateEvent::Established {
@@ -1037,7 +1100,12 @@ mod tests {
         );
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigrateReady { attempt: 1 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigrateReady { attempt: 1 })
+                )
+            },
             "Ready",
         );
 
@@ -1046,7 +1114,12 @@ mod tests {
             .unwrap_or_default();
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathFrozen { attempt: 1 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathFrozen { attempt: 1 })
+                )
+            },
             "Frozen",
         );
 
@@ -1057,7 +1130,11 @@ mod tests {
         let a = m
             .on_message(&SessionMessage::PathCommit { attempt: 1 }, now)
             .unwrap_or_default();
-        assert_actions(&a, |x| matches!(x, MigrateAction::ActivateRead(1)), "ActivateRead");
+        assert_actions(
+            &a,
+            |x| matches!(x, MigrateAction::ActivateRead(1)),
+            "ActivateRead",
+        );
         assert_actions(
             &a,
             |x| matches!(x, MigrateAction::ReportPath(TransportPath::Punch)),
@@ -1080,14 +1157,19 @@ mod tests {
             },
             now,
         );
-        assert_actions(&a, |x| matches!(x, MigrateAction::ClearPending(1)), "ClearPending");
+        assert_actions(
+            &a,
+            |x| matches!(x, MigrateAction::ClearPending(1)),
+            "ClearPending",
+        );
         assert_actions(
             &a,
             |x| matches!(x, MigrateAction::Send(SessionMessage::PathAbort { .. })),
             "Abort",
         );
         assert!(
-            !a.iter().any(|x| matches!(x, MigrateAction::ActivateRead(_))),
+            !a.iter()
+                .any(|x| matches!(x, MigrateAction::ActivateRead(_))),
             "失败绝不能激活读方向"
         );
         assert!(m.is_idle());
@@ -1112,7 +1194,8 @@ mod tests {
         let a = m.on_tick(later);
         assert_actions(&a, |x| matches!(x, MigrateAction::Fatal(_)), "Fatal");
         assert!(
-            !a.iter().any(|x| matches!(x, MigrateAction::ClearPending(_))),
+            !a.iter()
+                .any(|x| matches!(x, MigrateAction::ClearPending(_))),
             "提交点之后不能回滚"
         );
     }
@@ -1131,19 +1214,24 @@ mod tests {
             },
             now,
         );
-        let a = m.on_message(
-            &SessionMessage::PathAbort {
-                attempt: 1,
-                reason: "对端放弃".to_owned(),
-            },
-            now,
-        )
-        .unwrap_or_default();
+        let a = m
+            .on_message(
+                &SessionMessage::PathAbort {
+                    attempt: 1,
+                    reason: "对端放弃".to_owned(),
+                },
+                now,
+            )
+            .unwrap_or_default();
         assert!(a.is_empty(), "提交点之后的 Abort 必须被忽略");
     }
 
     /// 退避序列必须逐级取表、用尽后按 `max_attempts` 停下；手动触发**不消耗**自动次数。
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "一条连续的时间线：逐次失败推进时钟、校验退避档位，再验证手动触发不消耗自动次数，断开后状态无法复用"
+    )]
     fn retry_backoff_sequence_and_attempt_cap() {
         let mut m = MigrateMachine::new(
             Role::Controller,
@@ -1161,7 +1249,12 @@ mod tests {
         let a = m.on_tick(t0);
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 1 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 1 })
+                )
+            },
             "第 1 次 Prepare",
         );
         let t1 = t0 + Duration::from_millis(5);
@@ -1172,14 +1265,23 @@ mod tests {
             },
             t1,
         );
-        assert_eq!(m.next_attempt_at(), Some(t1 + Duration::from_secs(10)), "第 1 次退避 10s");
+        assert_eq!(
+            m.next_attempt_at(),
+            Some(t1 + Duration::from_secs(10)),
+            "第 1 次退避 10s"
+        );
 
         // 第 2 次 → 失败 → 退避第 2 项 20s。
         let t2 = t1 + Duration::from_secs(10);
         let a = m.on_tick(t2);
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 2 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 2 })
+                )
+            },
             "第 2 次 Prepare",
         );
         let t3 = t2 + Duration::from_millis(5);
@@ -1190,14 +1292,23 @@ mod tests {
             },
             t3,
         );
-        assert_eq!(m.next_attempt_at(), Some(t3 + Duration::from_secs(20)), "第 2 次退避 20s");
+        assert_eq!(
+            m.next_attempt_at(),
+            Some(t3 + Duration::from_secs(20)),
+            "第 2 次退避 20s"
+        );
 
         // 第 3 次（用掉最后一个自动名额）→ 失败 → 没有任何后续尝试。
         let t4 = t3 + Duration::from_secs(20);
         let a = m.on_tick(t4);
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 3 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 3 })
+                )
+            },
             "第 3 次 Prepare",
         );
         let t5 = t4 + Duration::from_millis(5);
@@ -1208,7 +1319,11 @@ mod tests {
             },
             t5,
         );
-        assert_eq!(m.next_attempt_at(), None, "达到 max_attempts 后不应再排自动尝试");
+        assert_eq!(
+            m.next_attempt_at(),
+            None,
+            "达到 max_attempts 后不应再排自动尝试"
+        );
         assert!(m.is_idle());
         // 再 tick 多远都不会再发 Prepare。
         assert!(m.on_tick(t5 + Duration::from_secs(3600)).is_empty());
@@ -1217,7 +1332,12 @@ mod tests {
         let a = m.force_start(t5 + Duration::from_secs(1));
         assert_actions(
             &a,
-            |x| matches!(x, MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 4 })),
+            |x| {
+                matches!(
+                    x,
+                    MigrateAction::Send(SessionMessage::PathMigratePrepare { attempt: 4 })
+                )
+            },
             "手动 Prepare（attempt 4）",
         );
         // 手动这次失败后同样不得排自动尝试（它没有消耗名额，但名额本来就已经用尽）。
@@ -1267,7 +1387,11 @@ mod tests {
             |x| matches!(x, MigrateAction::Send(SessionMessage::PathAbort { .. })),
             "建立超时后 Abort",
         );
-        assert_actions(&a, |x| matches!(x, MigrateAction::ClearPending(1)), "ClearPending");
+        assert_actions(
+            &a,
+            |x| matches!(x, MigrateAction::ClearPending(1)),
+            "ClearPending",
+        );
         assert!(m.is_idle());
     }
 

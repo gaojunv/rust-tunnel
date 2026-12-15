@@ -224,7 +224,10 @@ impl DecodedNv12 {
     /// [`Self::validate_patch`]（与 `apply_patch` 同一套前置条件、不写字节）全验，再原地写。
     #[must_use]
     pub fn apply_patches(&mut self, frame_width: u32, rects: &[ScreenPatch]) -> bool {
-        if !rects.iter().all(|rect| self.validate_patch(frame_width, rect)) {
+        if !rects
+            .iter()
+            .all(|rect| self.validate_patch(frame_width, rect))
+        {
             return false;
         }
         for rect in rects {
@@ -327,6 +330,18 @@ pub struct DecodedFrame {
     /// 控制器 UI 绘制时用 `rust_tunnel_remote::clock::elapsed_ms(now_us(), offset, 它)` 算
     /// 「采集 → 上屏」的端到端延迟（A9/D2）。引擎自己不解码这一刻的时钟。
     pub capture_ts_us: u64,
+}
+
+impl DecodedFrame {
+    /// 该帧是否为**零拷贝占位帧**：像素已由硬件解码器直接写入 `Surface`（安卓 Surface 输出模式），
+    /// 这里只携带几何与序号。
+    ///
+    /// 目前只可能来自安卓 MediaCodec 的 Surface 输出通路；消费方判别硬解帧请用本方法，
+    /// 不要再用 `nv12.is_some()`（该判据对占位帧为假）。
+    #[must_use]
+    pub fn is_surface_frame(&self) -> bool {
+        self.nv12.is_none() && self.rgba.is_empty()
+    }
 }
 
 /// 鼠标按键。
@@ -917,7 +932,9 @@ impl EncodeRates {
     #[must_use]
     pub fn capture_interval(&self) -> std::time::Duration {
         let fps = self.fps.max(1);
-        std::time::Duration::from_millis(1000 / u64::from(fps))
+        // 微秒精度：`1000 / 60` 取整会得到 16 ms（62.5 Hz），比目标 60 fps 快 4%，
+        // 120 档则是 8 ms（125 Hz）。按微秒算才是真正的 1/fps。
+        std::time::Duration::from_micros(1_000_000 / u64::from(fps))
     }
 }
 
@@ -932,7 +949,7 @@ impl EncodeOptions {
     #[must_use]
     pub fn capture_interval(&self) -> std::time::Duration {
         let fps = self.max_fps.max(1);
-        std::time::Duration::from_millis(1000 / u64::from(fps))
+        std::time::Duration::from_micros(1_000_000 / u64::from(fps))
     }
 }
 
@@ -1143,10 +1160,7 @@ mod tests {
             changed_permille: 1000,
         };
         assert!(gpu.validate().is_ok(), "GPU 帧不应要求 CPU 像素数据");
-        let zero = RawFrame {
-            width: 0,
-            ..gpu
-        };
+        let zero = RawFrame { width: 0, ..gpu };
         assert!(zero.validate().is_err(), "GPU 帧仍要求宽高非零");
 
         let cpu = RawFrame {
@@ -1168,10 +1182,10 @@ mod tests {
             max_fps: 0,
             ..EncodeOptions::default()
         };
-        assert_eq!(opts.capture_interval(), std::time::Duration::from_millis(1000));
+        assert_eq!(opts.capture_interval(), std::time::Duration::from_secs(1));
         assert_eq!(
             QualityPreset::Hd.options().capture_interval(),
-            std::time::Duration::from_millis(1000 / 60)
+            std::time::Duration::from_micros(16_666)
         );
     }
 
@@ -1226,21 +1240,42 @@ mod tests {
         };
         let cases = [
             // 奇数宽度。
-            ScreenPatch { width: 3, ..valid.clone() },
+            ScreenPatch {
+                width: 3,
+                ..valid.clone()
+            },
             // 奇数坐标。
-            ScreenPatch { x: 3, ..valid.clone() },
+            ScreenPatch {
+                x: 3,
+                ..valid.clone()
+            },
             // 越界（x + w > 8）。
-            ScreenPatch { x: 6, ..valid.clone() },
+            ScreenPatch {
+                x: 6,
+                ..valid.clone()
+            },
             // 越界（y + h > 6）。
-            ScreenPatch { y: 6, ..valid.clone() },
+            ScreenPatch {
+                y: 6,
+                ..valid.clone()
+            },
             // NV12 长度不符。
-            ScreenPatch { nv12: vec![0; 11], ..valid.clone() },
+            ScreenPatch {
+                nv12: vec![0; 11],
+                ..valid.clone()
+            },
             // 尺寸为零。
-            ScreenPatch { width: 0, ..valid.clone() },
+            ScreenPatch {
+                width: 0,
+                ..valid.clone()
+            },
         ];
         for (index, patch) in cases.into_iter().enumerate() {
             let mut frame = original.clone();
-            assert!(!frame.apply_patch(8, &patch), "第 {index} 个非法补丁应被拒绝");
+            assert!(
+                !frame.apply_patch(8, &patch),
+                "第 {index} 个非法补丁应被拒绝"
+            );
             assert_eq!(frame, original, "第 {index} 个非法补丁不应修改帧");
         }
         // 宽度为奇数/零的整帧同样拒绝。
@@ -1318,22 +1353,58 @@ mod tests {
         assert!(frame.validate_patch(8, &valid));
 
         let cases = [
-            ScreenPatch { width: 3, ..valid.clone() },
-            ScreenPatch { height: 3, ..valid.clone() },
-            ScreenPatch { x: 3, ..valid.clone() },
-            ScreenPatch { y: 3, ..valid.clone() },
-            ScreenPatch { x: 6, ..valid.clone() },
-            ScreenPatch { y: 6, ..valid.clone() },
-            ScreenPatch { nv12: vec![0; 11], ..valid.clone() },
-            ScreenPatch { nv12: vec![0; 13], ..valid.clone() },
-            ScreenPatch { width: 0, ..valid.clone() },
-            ScreenPatch { height: 0, ..valid.clone() },
+            ScreenPatch {
+                width: 3,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                height: 3,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                x: 3,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                y: 3,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                x: 6,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                y: 6,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                nv12: vec![0; 11],
+                ..valid.clone()
+            },
+            ScreenPatch {
+                nv12: vec![0; 13],
+                ..valid.clone()
+            },
+            ScreenPatch {
+                width: 0,
+                ..valid.clone()
+            },
+            ScreenPatch {
+                height: 0,
+                ..valid.clone()
+            },
         ];
         for (index, patch) in cases.into_iter().enumerate() {
-            assert!(!frame.validate_patch(8, &patch), "第 {index} 个非法补丁应被拒");
+            assert!(
+                !frame.validate_patch(8, &patch),
+                "第 {index} 个非法补丁应被拒"
+            );
             // 与真正应用的结果一致（且 `apply_patch` 不改动缓冲）。
             let mut copy = frame.clone();
-            assert!(!copy.apply_patch(8, &patch), "第 {index} 个非法补丁应被 apply 拒绝");
+            assert!(
+                !copy.apply_patch(8, &patch),
+                "第 {index} 个非法补丁应被 apply 拒绝"
+            );
             assert_eq!(copy, frame);
         }
         // 整帧宽度非法（0 / 奇数）同样拒绝。
@@ -1347,4 +1418,3 @@ mod tests {
         assert!(!ragged.validate_patch(8, &valid));
     }
 }
-

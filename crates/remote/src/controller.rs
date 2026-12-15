@@ -14,8 +14,8 @@ use crate::error::{RemoteError, RemoteResult};
 use crate::input_buffer::InputBuffer;
 use crate::latency::{self, LatencyWindow, Side, Stage};
 use crate::migrate::{
-    execute_actions, ActionContext, MigrateAction, MigrateEvent, MigrateHandle, MigrateMachine,
-    MigrateRuntime, MigratableDuplex,
+    execute_actions, ActionContext, MigratableDuplex, MigrateAction, MigrateEvent, MigrateHandle,
+    MigrateMachine, MigrateRuntime,
 };
 use crate::reliable::{ReliableMetrics, ReliableSnapshot};
 use crate::screen::{
@@ -51,16 +51,18 @@ const BYE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 待解码载荷队列深度。
 ///
-/// 解码在独立任务里串行进行（1080p 单帧约十几毫秒）。队列的职责只是**吸收一次抖动**
-/// （一次心跳迟到、一次调度抖动）：4 帧在 30 fps 下约 133 ms，刚好覆盖这类毛刺；更深的
-/// 队列不会让解码变快，只会把「解码跟不上」变成「卡顿结束后先回放一段旧画面」——16 帧
-/// @30fps 就是 533 ms 的陈旧画面缓冲，正是延迟审查要消掉的东西。解码在常用码率下本来
-/// 就跟得上，队列深度的正确量级是「吸收抖动」而不是「存下整个卡顿」。
+/// 解码在独立任务里串行进行（1080p 单帧约十几毫秒，4K 硬件解码实测 9 ms/帧 ≈ 110 fps）。
+/// 队列的职责只是**吸收一次抖动**（一次心跳迟到、一次调度抖动、一次传输突发）：4 帧在
+/// 60 fps 下只有 66 ms，真机 4K60 压测里 `recv_q` 的突发（单秒 p99 可达 30–40 ms）叠加
+/// 解码调度延迟就把它塞满——而**满一次就是断链**：按参考链截断后必须重请 IDR，恢复要
+/// 0.4–1 s，期间 30–50 帧被 `awaiting` 丢掉（2026-12-15 真机：每 3–8 秒一次、一次 5+30 帧）。
+/// 8 帧（60 fps 下 133 ms，最坏延迟上限仍然 < 0.15 s）刚好覆盖这类毛刺，又不会把「解码
+/// 跟不上」变成「回放旧画面」——16 帧 @30fps（533 ms）才是延迟审查要消掉的东西。
 ///
-/// 队列满时的策略见 [`DecodeQueue`]：**淘汰最旧的一条、让最新的包一定进队**（旧实现用
-/// `mpsc::try_send`，满了丢的是刚到的包，队列里继续解 4 张更旧的帧）。「按年龄丢旧帧」
-/// 因此不需要独立的时钟判据——队列本身就是按到达顺序老化的。
-const DECODE_QUEUE: usize = 4;
+/// 队列满时的策略见 [`DecodeQueue`]：**按参考链截断**（保留最新关键帧之后那段），让新的包
+/// 一定有机会进队（旧实现用 `mpsc::try_send`，满了丢的是刚到的包，队列里继续解更旧的帧）。
+/// 「按年龄丢旧帧」因此不需要独立的时钟判据——队列本身就是按到达顺序老化的。
+const DECODE_QUEUE: usize = 8;
 
 /// 关键帧请求的最小间隔（同时也是「等 IDR 期间的**重试周期**」）。
 ///
@@ -248,7 +250,9 @@ fn flush_keep(kinds: &[JobKind]) -> Vec<bool> {
     kinds
         .iter()
         .enumerate()
-        .map(|(index, kind)| *kind == JobKind::Codec || anchor.is_some_and(|anchor| index >= anchor))
+        .map(|(index, kind)| {
+            *kind == JobKind::Codec || anchor.is_some_and(|anchor| index >= anchor)
+        })
         .collect()
 }
 
@@ -422,7 +426,9 @@ impl DecodeQueue {
     /// 解码任务用它抑制「多余的 IDR 请求」：参考链断了但关键帧已经在队列里排着，再请求一张
     /// 只会多花 200–400 KB 带宽。
     fn has_keyframe(&self) -> bool {
-        self.lock().iter().any(|job| job.kind() == JobKind::Keyframe)
+        self.lock()
+            .iter()
+            .any(|job| job.kind() == JobKind::Keyframe)
     }
 
     /// 关闭队列：等待中的 `pop` 立即醒来并返回 `None`。
@@ -625,7 +631,9 @@ fn apply_path_report(
     let Some(reported) = reported else { return };
     // 以包装层**实际装好**的路径为准：`ReportPath` 只是状态机的事件，两者不一致说明有 bug。
     // 这里选择相信包装层，避免 UI/后续决策拿到一条从未真正切换的路径。
-    *current_path = handle.and_then(MigrateHandle::pending_path).unwrap_or(reported);
+    *current_path = handle
+        .and_then(MigrateHandle::pending_path)
+        .unwrap_or(reported);
     *last_transport = None;
     if let Some(metrics) = handle.and_then(MigrateHandle::pending_metrics) {
         *reliable_metrics = Some(metrics);
@@ -689,15 +697,7 @@ pub(crate) async fn run_controller_with_input(
     // 兼容入口：不启用会话内路径迁移。生产路径（`manager`）在会话确实跑在中继上时直接调
     // [`run_controller_inner`] 并传入迁移运行时。
     run_controller_inner(
-        duplex,
-        config,
-        handshake,
-        cmd_rx,
-        input,
-        transfer,
-        sink,
-        cancel,
-        None,
+        duplex, config, handshake, cmd_rx, input, transfer, sink, cancel, None,
     )
     .await
 }
@@ -2685,10 +2685,15 @@ async fn decode_loop(
         match blocking_result {
             Ok((dec, Ok(Some(frame)), elapsed)) => {
                 // 子阶段读数要在把解码器放回 `decoder` 之前读（`decoder` 另行持有它）。
-                // 纯观测：只进日志，不参与任何决策。
                 let phase = dec.last_decode_timings();
                 decoder = Some(dec);
-                let decode_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+                // 喂给 QoS 的 `decode_ms` **剔除渲染背压等待**（安卓 Surface 输出专用；
+                // 其余平台 `credit_wait_us == 0`）：等渲染线程取走上一帧是上屏节奏问题，
+                // 不是解码算力，混进来会让 QoS 把"渲染慢"误判成"解码器饱和"而乘性降帧。
+                // 日志里的 `dec_us` / `submit_us..color_us` 仍报完整墙钟耗时，便于对账。
+                let credit_us = phase.credit_wait_us;
+                let pure = elapsed.saturating_sub(Duration::from_micros(credit_us));
+                let decode_ms = u32::try_from(pure.as_millis()).unwrap_or(u32::MAX);
                 decode_shared.decode_ms.store(decode_ms, Ordering::Relaxed);
                 awaiting_keyframe = false;
                 // IDR 已**解出**：本次等待事件结束，主循环清空重试状态（下一次断链会立刻重发）。
@@ -2799,6 +2804,13 @@ fn report_decoder_info(
     if last.as_ref() == Some(&info) {
         return;
     }
+    info!(
+        backend = %info.backend,
+        name = %info.name,
+        adapter = %info.adapter,
+        hardware = info.hardware,
+        "控制器解码器已就绪"
+    );
     stats.report(SessionStats::DecoderInfo {
         backend: info.backend.clone(),
         adapter: info.adapter.clone(),
@@ -2919,11 +2931,7 @@ fn should_auto_request_audio(
     request_sent: bool,
     mode: RemoteMode,
 ) -> bool {
-    available
-        && desired
-        && !enabled
-        && !request_sent
-        && mode != RemoteMode::FileTransfer
+    available && desired && !enabled && !request_sent && mode != RemoteMode::FileTransfer
 }
 
 #[cfg(test)]
@@ -4000,29 +4008,28 @@ mod tests {
         let zstd_nv12 = vec![0x11_u8; 4 * 4 * 3 / 2];
         let zstd_data = zstd::bulk::compress(&zstd_nv12, 1).expect("压缩应成功");
         let raw_nv12 = vec![0x22_u8; 2 * 2 * 3 / 2];
-        harness
-            .region(
-                8,
-                8,
-                vec![
-                    RegionRect {
-                        x: 0,
-                        y: 0,
-                        width: 4,
-                        height: 4,
-                        flags: REGION_FLAG_ZSTD,
-                        data: zstd_data,
-                    },
-                    RegionRect {
-                        x: 4,
-                        y: 4,
-                        width: 2,
-                        height: 2,
-                        flags: 0,
-                        data: raw_nv12.clone(),
-                    },
-                ],
-            );
+        harness.region(
+            8,
+            8,
+            vec![
+                RegionRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                    flags: REGION_FLAG_ZSTD,
+                    data: zstd_data,
+                },
+                RegionRect {
+                    x: 4,
+                    y: 4,
+                    width: 2,
+                    height: 2,
+                    flags: 0,
+                    data: raw_nv12.clone(),
+                },
+            ],
+        );
 
         let patch = harness.next_patch().await;
         assert_eq!(patch.display, 0);
@@ -4056,19 +4063,18 @@ mod tests {
         let mut harness = DecodeHarness::spawn();
         // 只选 codec、不投视频包：`configured_dims` 仍为空。
         harness.queue.push(DecodeJob::SelectCodec(CodecId::H264));
-        harness
-            .region(
-                8,
-                8,
-                vec![RegionRect {
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                    flags: 0,
-                    data: vec![0_u8; 6],
-                }],
-            );
+        harness.region(
+            8,
+            8,
+            vec![RegionRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                flags: 0,
+                data: vec![0_u8; 6],
+            }],
+        );
 
         assert_eq!(
             harness.expect_keyframe().await,
@@ -4159,19 +4165,18 @@ mod tests {
     async fn patch_is_delivered_after_the_full_frame_it_builds_on() {
         let harness = DecodeHarness::spawn();
         harness.prime(8, 8).await;
-        harness
-            .region(
-                8,
-                8,
-                vec![RegionRect {
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                    flags: 0,
-                    data: vec![7_u8; 6],
-                }],
-            );
+        harness.region(
+            8,
+            8,
+            vec![RegionRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                flags: 0,
+                data: vec![7_u8; 6],
+            }],
+        );
         // 等补丁上屏，但**不要取走**事件——下面要检查完整顺序。
         tokio::time::timeout(WAIT, async {
             loop {
@@ -4260,24 +4265,31 @@ mod tests {
             [false, false, true, true]
         );
         // 控制项在任何位置都不丢。
-        assert_eq!(flush_keep(&[Codec, Frame, Frame, Frame]), [true, false, false, false]);
+        assert_eq!(
+            flush_keep(&[Codec, Frame, Frame, Frame]),
+            [true, false, false, false]
+        );
         assert_eq!(flush_keep(&[]), Vec::<bool>::new());
     }
 
-    /// `[P,P,P,P] + P5` → **整队清空且 P5 不入队**（它引用的链全被丢了，留下只会花屏）。
+    /// `[P×N] + P` → **整队清空且本包不入队**（它引用的链全被丢了，留下只会花屏）。
     #[test]
     fn queue_flush_discards_everything_when_no_keyframe_is_queued() {
-        assert_eq!(DECODE_QUEUE, 4, "16 帧 @30fps 等于 533 ms 陈旧画面缓冲");
+        assert_eq!(DECODE_QUEUE, 8, "8 帧 @60fps 约 133 ms 抖动缓冲");
+        let depth = u64::try_from(DECODE_QUEUE).unwrap();
         let queue = DecodeQueue::new();
-        for seq in 1..=u64::try_from(DECODE_QUEUE).unwrap() {
-            assert!(matches!(queue.push(packet(seq, false)), PushOutcome::Queued));
+        for seq in 1..=depth {
+            assert!(matches!(
+                queue.push(packet(seq, false)),
+                PushOutcome::Queued
+            ));
         }
-        match queue.push(packet(5, false)) {
+        match queue.push(packet(depth + 1, false)) {
             PushOutcome::Flushed(report) => {
                 assert_eq!(
                     report,
                     FlushReport {
-                        dropped_frames: 4,
+                        dropped_frames: DECODE_QUEUE,
                         dropped_patches: 0,
                         admitted: false,
                         anchored: false,
@@ -4290,15 +4302,16 @@ mod tests {
         assert_eq!(queue.backlog(), 0, "队列必须清空");
     }
 
-    /// `[P,P,IDR,P] + P5` → 保留 `[IDR,P]` 并收下 P5（关键帧之后参考链完好，不花屏、不请 IDR）。
+    /// `[P,P,IDR,P…] + P` → 保留 `[IDR…]` 并收下本包（关键帧之后参考链完好，不花屏、不请 IDR）。
     #[test]
     fn queue_flush_keeps_frames_after_the_newest_keyframe() {
+        let depth = u64::try_from(DECODE_QUEUE).unwrap();
         let queue = DecodeQueue::new();
-        queue.push(packet(1, false));
-        queue.push(packet(2, false));
-        queue.push(packet(3, true));
-        queue.push(packet(4, false));
-        match queue.push(packet(5, false)) {
+        // 队列：P1, P2, IDR3, P4…P_N（满）。
+        for seq in 1..=depth {
+            queue.push(packet(seq, seq == 3));
+        }
+        match queue.push(packet(depth + 1, false)) {
             PushOutcome::Flushed(report) => {
                 assert_eq!(
                     report,
@@ -4313,22 +4326,24 @@ mod tests {
             other => panic!("满队列应走截断路径，实得 {other:?}"),
         }
         let seqs = queue.lock().iter().map(DecodeJob::seq).collect::<Vec<_>>();
-        assert_eq!(seqs, vec![Some(3), Some(4), Some(5)], "保留 [IDR,P] + 本包");
+        let expected: Vec<Option<u64>> = (3..=depth + 1).map(Some).collect();
+        assert_eq!(seqs, expected, "保留 IDR3 起的链 + 本包");
     }
 
-    /// `[P,P,P,P] + IDR` → 只留 IDR（它就是新基准，旧链整体作废）。
+    /// `[P×N] + IDR` → 只留 IDR（它就是新基准，旧链整体作废）。
     #[test]
     fn queue_flush_on_keyframe_keeps_only_the_keyframe() {
+        let depth = u64::try_from(DECODE_QUEUE).unwrap();
         let queue = DecodeQueue::new();
-        for seq in 1..=u64::try_from(DECODE_QUEUE).unwrap() {
+        for seq in 1..=depth {
             queue.push(packet(seq, false));
         }
-        match queue.push(packet(9, true)) {
+        match queue.push(packet(depth + 1, true)) {
             PushOutcome::Flushed(report) => {
                 assert_eq!(
                     report,
                     FlushReport {
-                        dropped_frames: 4,
+                        dropped_frames: DECODE_QUEUE,
                         dropped_patches: 0,
                         admitted: true,
                         anchored: true,
@@ -4338,7 +4353,11 @@ mod tests {
             other => panic!("满队列 + 关键帧应走截断路径，实得 {other:?}"),
         }
         let seqs = queue.lock().iter().map(DecodeJob::seq).collect::<Vec<_>>();
-        assert_eq!(seqs, vec![Some(9)], "关键帧永远进得去，且旧链整体作废");
+        assert_eq!(
+            seqs,
+            vec![Some(depth + 1)],
+            "关键帧永远进得去，且旧链整体作废"
+        );
     }
 
     /// 控制项**永不丢弃**：满队列里 `SelectCodec` 必须活过截断。
@@ -4497,7 +4516,9 @@ mod tests {
         let mut gate = KeyframeGate::default();
         let at = |millis: u64| t0 + Duration::from_millis(millis);
 
-        assert!(gate.on_break(0, KeyframeReason::QueueOverflow, t0).is_some());
+        assert!(gate
+            .on_break(0, KeyframeReason::QueueOverflow, t0)
+            .is_some());
         assert_eq!(gate.interval, base, "首发的间隔仍是基础值");
         // +400：第一次重试（之后间隔 800）。
         assert!(gate.on_tick(at(400)).is_some(), "+400 应重试");
@@ -4526,9 +4547,7 @@ mod tests {
         let base = KEYFRAME_REQUEST_INTERVAL;
         let t0 = Instant::now();
         let mut gate = KeyframeGate::default();
-        assert!(gate
-            .on_break(0, KeyframeReason::SeqGap, t0)
-            .is_some());
+        assert!(gate.on_break(0, KeyframeReason::SeqGap, t0).is_some());
         assert!(gate.on_tick(t0 + base).is_some(), "第一次重试");
         assert_eq!(gate.interval, base * 2);
         // 仍在等待：重复断链事件不重置退避。

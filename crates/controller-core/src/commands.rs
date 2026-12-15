@@ -14,8 +14,8 @@ use crate::error::{ControllerError, ControllerResult};
 
 /// 画质档位对应的最低帧率（与引擎 QoS 地板一致）。
 pub const MIN_FRAME_RATE: u8 = 15;
-/// 画质档位对应的最高帧率。
-pub const MAX_FRAME_RATE: u8 = 60;
+/// 画质档位对应的最高帧率（压力测试放宽到 120）。
+pub const MAX_FRAME_RATE: u8 = 120;
 
 /// 控制器命令句柄（廉价克隆，可与 UI 线程共享）。
 #[derive(Clone)]
@@ -193,9 +193,10 @@ mod tests {
     fn frame_rate_range_is_enforced() {
         let c = commands();
         assert!(c.set_frame_rate(14).is_err());
-        assert!(c.set_frame_rate(61).is_err());
+        assert!(c.set_frame_rate(121).is_err());
         assert!(c.set_frame_rate(15).is_ok());
         assert!(c.set_frame_rate(60).is_ok());
+        assert!(c.set_frame_rate(120).is_ok());
     }
 
     #[test]

@@ -5,21 +5,23 @@
 
 use crate::approval::ApprovalPolicy;
 use crate::auth::PendingSessions;
-use crate::controller::{run_controller, run_controller_inner, ControllerConfig};
 use crate::controlled::{
-    run_controlled, run_controlled_inner, ControlledConfig, CAPTURE_WATCHDOG, UNCHANGED_RESEND_INTERVAL,
+    run_controlled, run_controlled_inner, ControlledConfig, CAPTURE_WATCHDOG,
+    UNCHANGED_RESEND_INTERVAL,
 };
-use crate::transfer::{TransferEvent, TransferHub};
+use crate::controller::{run_controller, run_controller_inner, ControllerConfig};
 use crate::error::{RemoteError, RemoteResult};
 use crate::manager::{RemoteManager, RemoteManagerConfig, SessionState};
 use crate::screen::{
-    Clipboard, DecodedFrame, DisplayInfo, EncodeOptions, FrameSink, InputEvent, InputSink, KeyEvent, MouseButton,
-    RawFrame, ScreenSource,
+    Clipboard, DecodedFrame, DisplayInfo, EncodeOptions, FrameSink, InputEvent, InputSink,
+    KeyEvent, MouseButton, RawFrame, ScreenSource,
 };
 use crate::session::{plan_controller_handshake, SessionCodec, SessionEnd, SessionMessage};
 use crate::stats::SessionStatsReporter;
+use crate::transfer::{TransferEvent, TransferHub};
 use crate::transport::{
-    BoxDuplex, EstablishedStream, EstablishRequest, MigrateRequest, Role, TransportEstablisher, TransportPath,
+    BoxDuplex, EstablishRequest, EstablishedStream, MigrateRequest, Role, TransportEstablisher,
+    TransportPath,
 };
 use async_trait::async_trait;
 use rust_tunnel_common::protocol::{ControlMessage, RemoteMode, RemoteParams};
@@ -240,7 +242,11 @@ impl OneShotEstablisher {
 
 #[async_trait]
 impl TransportEstablisher for OneShotEstablisher {
-    async fn establish(&self, request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+    async fn establish(
+        &self,
+        request: EstablishRequest,
+        _role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let mut duplex = self
             .slot
@@ -265,7 +271,11 @@ struct FailingEstablisher;
 
 #[async_trait]
 impl TransportEstablisher for FailingEstablisher {
-    async fn establish(&self, _request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+    async fn establish(
+        &self,
+        _request: EstablishRequest,
+        _role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         Err(RemoteError::Signaling("测试失败".to_owned()))
     }
 }
@@ -281,7 +291,11 @@ fn params() -> RemoteParams {
     }
 }
 
-fn manager(establisher: Arc<dyn TransportEstablisher>, enabled: bool, name: &str) -> Arc<RemoteManager> {
+fn manager(
+    establisher: Arc<dyn TransportEstablisher>,
+    enabled: bool,
+    name: &str,
+) -> Arc<RemoteManager> {
     manager_with_dirs(establisher, enabled, name, None, std::env::temp_dir())
 }
 
@@ -350,7 +364,10 @@ impl ScreenSource for MutableScreen {
     }
 
     fn capture(&self, display: u32) -> RemoteResult<RawFrame> {
-        let guard = self.frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut frame = guard.clone();
         frame.display = display;
         Ok(frame)
@@ -405,7 +422,10 @@ impl FakeClipboard {
     }
 
     fn current(&self) -> String {
-        self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -415,7 +435,10 @@ impl Clipboard for FakeClipboard {
     }
 
     fn set(&self, text: &str) -> RemoteResult<()> {
-        *self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = text.to_owned();
+        *self
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = text.to_owned();
         Ok(())
     }
 }
@@ -713,8 +736,14 @@ async fn wrong_token_is_rejected_by_controlled() {
         .expect("被控端超时")
         .expect("被控端 panic");
 
-    assert!(matches!(ctrl_result, Err(RemoteError::Handshake(_))), "控制器应被拒");
-    assert!(matches!(ctld_result, Err(RemoteError::Auth(_))), "被控端鉴权应失败");
+    assert!(
+        matches!(ctrl_result, Err(RemoteError::Handshake(_))),
+        "控制器应被拒"
+    );
+    assert!(
+        matches!(ctld_result, Err(RemoteError::Auth(_))),
+        "被控端鉴权应失败"
+    );
 }
 
 #[tokio::test]
@@ -794,8 +823,14 @@ async fn correct_token_completes_handshake_and_streams() {
 
     // 取消 → 两端正常收尾。
     cancel.cancel();
-    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task).await.unwrap().unwrap();
-    let _ = tokio::time::timeout(WAIT, ctld_task).await.unwrap().unwrap();
+    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(WAIT, ctld_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ctrl_result.is_ok(), "取消后控制器应正常结束");
     assert!(sink.closed.lock().unwrap().is_some(), "应触发 on_closed");
 }
@@ -909,7 +944,10 @@ async fn tampered_hello_ack_pubkey_is_rejected() {
     let _ = tokio::time::timeout(WAIT, attacker).await;
     match result {
         Err(RemoteError::Handshake(msg)) => {
-            assert!(msg.contains("HelloAck"), "错误应点名 HelloAck 认证失败，实得 {msg}");
+            assert!(
+                msg.contains("HelloAck"),
+                "错误应点名 HelloAck 认证失败，实得 {msg}"
+            );
         }
         other => panic!("被替换公钥的 HelloAck 必须被拒，实得 {other:?}"),
     }
@@ -919,8 +957,16 @@ async fn tampered_hello_ack_pubkey_is_rejected() {
 #[tokio::test]
 async fn static_screen_emits_no_frames_and_change_emits_frames() {
     let (a, b) = tokio::io::duplex(256 * 1024);
-    let ctrl = manager(Arc::new(OneShotEstablisher::new(Box::new(a), true)), false, "home-nas");
-    let ctld = manager(Arc::new(OneShotEstablisher::new(Box::new(b), false)), true, "office-pc");
+    let ctrl = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(a), true)),
+        false,
+        "home-nas",
+    );
+    let ctld = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(b), false)),
+        true,
+        "office-pc",
+    );
 
     let (ctrl_sink, _frame_rx) = RecordingSink::with_notify();
     ctrl.install_frame_sink(ctrl_sink.clone());
@@ -944,20 +990,34 @@ async fn static_screen_emits_no_frames_and_change_emits_frames() {
     // - 另加一条绝对上界：必须明显少于采集拍数（30 fps 下 900 ms ≈ 27 拍）。
     let after_first = ctrl_sink.frames.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(900)).await;
-    let added = ctrl_sink.frames.load(Ordering::Relaxed).saturating_sub(after_first);
-    let keepalive_ms = u64::try_from(UNCHANGED_RESEND_INTERVAL.as_millis()).unwrap_or(1).max(1);
+    let added = ctrl_sink
+        .frames
+        .load(Ordering::Relaxed)
+        .saturating_sub(after_first);
+    let keepalive_ms = u64::try_from(UNCHANGED_RESEND_INTERVAL.as_millis())
+        .unwrap_or(1)
+        .max(1);
     let upper = 900 / keepalive_ms + 2;
     let added_u64 = u64::try_from(added).unwrap_or(u64::MAX);
     assert!(
         added_u64 <= upper,
         "静止画面不应每拍编码（900 ms 内最多 {upper} 帧保活补编），本窗口新增 {added} 帧"
     );
-    assert!(added >= 1, "静止保活补编应在 UNCHANGED_RESEND_INTERVAL 内补至少一帧");
-    assert!(added < 20, "保活不得退化成每拍编码（30 fps 下 900 ms 有 ~27 拍），实得 {added}");
+    assert!(
+        added >= 1,
+        "静止保活补编应在 UNCHANGED_RESEND_INTERVAL 内补至少一帧"
+    );
+    assert!(
+        added < 20,
+        "保活不得退化成每拍编码（30 fps 下 900 ms 有 ~27 拍），实得 {added}"
+    );
 
     // 改一块区域 → 应产生新的编码帧。
     {
-        let mut frame = screen.frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frame = screen
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         fill_rect(&mut frame, 10, 10, 20, 20, [250, 10, 10, 255]);
     }
     assert!(
@@ -970,8 +1030,16 @@ async fn static_screen_emits_no_frames_and_change_emits_frames() {
 #[tokio::test]
 async fn select_display_switches_controlled_capture_target() {
     let (a, b) = tokio::io::duplex(256 * 1024);
-    let ctrl = manager(Arc::new(OneShotEstablisher::new(Box::new(a), true)), false, "home-nas");
-    let ctld = manager(Arc::new(OneShotEstablisher::new(Box::new(b), false)), true, "office-pc");
+    let ctrl = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(a), true)),
+        false,
+        "home-nas",
+    );
+    let ctld = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(b), false)),
+        true,
+        "office-pc",
+    );
 
     let (ctrl_sink, _rx) = RecordingSink::with_notify();
     ctrl.install_frame_sink(ctrl_sink.clone());
@@ -1096,8 +1164,16 @@ async fn file_transfer_download_and_upload() {
 #[tokio::test]
 async fn clipboard_request_and_send_roundtrip() {
     let (a, b) = tokio::io::duplex(128 * 1024);
-    let ctrl = manager(Arc::new(OneShotEstablisher::new(Box::new(a), true)), false, "home-nas");
-    let ctld = manager(Arc::new(OneShotEstablisher::new(Box::new(b), false)), true, "office-pc");
+    let ctrl = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(a), true)),
+        false,
+        "home-nas",
+    );
+    let ctld = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(b), false)),
+        true,
+        "office-pc",
+    );
 
     let (ctrl_sink, _rx) = RecordingSink::with_notify();
     ctrl.install_frame_sink(ctrl_sink.clone());
@@ -1193,7 +1269,10 @@ async fn confirm_policy_defers_until_approved() {
     let (accepted, session_id, _) = expect_response(rx.try_recv().expect("批准后应回响应"));
     assert!(accepted, "应接受");
     assert_eq!(session_id, "sess-1");
-    assert!(ctld.snapshot().pending_approval.is_none(), "批准后应清空待确认");
+    assert!(
+        ctld.snapshot().pending_approval.is_none(),
+        "批准后应清空待确认"
+    );
 }
 
 /// 2. `reject_pending` 回 `accepted:false` 并带上理由（缺省为「用户拒绝」）。
@@ -1232,7 +1311,10 @@ async fn approval_timeout_rejects() {
     assert!(!accepted, "超时应拒绝");
     assert_eq!(session_id, "sess-1");
     assert_eq!(reason.as_deref(), Some("等待确认超时"));
-    assert!(ctld.snapshot().pending_approval.is_none(), "超时后应清空待确认");
+    assert!(
+        ctld.snapshot().pending_approval.is_none(),
+        "超时后应清空待确认"
+    );
 }
 
 /// 4. 已信任对端再次请求时直接接受，不再弹窗。
@@ -1247,7 +1329,10 @@ async fn trusted_peer_auto_accepts_without_prompt() {
     ctld.approve_pending(true);
     let (accepted, _, _) = expect_response(next_response(&mut rx).await);
     assert!(accepted, "首次应接受");
-    assert!(poll_until(|| ctld.snapshot().active.is_none()).await, "首会话应结束");
+    assert!(
+        poll_until(|| ctld.snapshot().active.is_none()).await,
+        "首会话应结束"
+    );
     assert_eq!(ctld.snapshot().trusted_peers, vec!["home-nas".to_owned()]);
 
     // 第二次：已信任 → 无弹窗直接接受。
@@ -1277,7 +1362,10 @@ async fn second_incoming_while_pending_is_rejected() {
     assert_eq!(reason.as_deref(), Some("被控端有待确认的接入请求"));
     // 第一条仍在挂起。
     assert_eq!(
-        ctld.snapshot().pending_approval.expect("首条应仍在").session_id,
+        ctld.snapshot()
+            .pending_approval
+            .expect("首条应仍在")
+            .session_id,
         "sess-1"
     );
 }
@@ -1366,7 +1454,10 @@ async fn controller_waits_for_acceptance_before_establishing() {
         .await
         .expect("等画面超时")
         .expect("画面通道关闭");
-    assert!(ctrl_est.calls.load(Ordering::Relaxed) >= 1, "确认后应建立数据面");
+    assert!(
+        ctrl_est.calls.load(Ordering::Relaxed) >= 1,
+        "确认后应建立数据面"
+    );
     assert_eq!(
         ctrl.snapshot().active.expect("会话应进行中").state,
         SessionState::Active,
@@ -1398,7 +1489,11 @@ impl CountingEstablisher {
 
 #[async_trait]
 impl TransportEstablisher for CountingEstablisher {
-    async fn establish(&self, _request: EstablishRequest, _role: Role) -> RemoteResult<EstablishedStream> {
+    async fn establish(
+        &self,
+        _request: EstablishRequest,
+        _role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         // 被控端只**接受**会话才会走到这里；拒绝/超时路径调用它即为回归。
         Err(RemoteError::Signaling("本用例不应建立数据面".to_owned()))
@@ -1491,7 +1586,10 @@ async fn reject_pending_makes_data_plane_handshake_fail() {
     assert!(!accepted, "应拒绝");
     assert_eq!(sid, "sess-rej");
     assert_eq!(reason.as_deref(), Some("用户拒绝"));
-    assert!(ctld.snapshot().pending_approval.is_none(), "拒绝后应清空待确认");
+    assert!(
+        ctld.snapshot().pending_approval.is_none(),
+        "拒绝后应清空待确认"
+    );
     assert!(ctld.snapshot().active.is_none(), "拒绝后不应有活动会话");
 
     // (a) 拒绝路径根本不建立数据面（让出调度后再断言，排除竞态）。
@@ -1512,7 +1610,9 @@ async fn reject_pending_makes_data_plane_handshake_fail() {
         "被控端必须因 token 未登记而鉴权失败，实得 {result:?}"
     );
     match ack {
-        SessionMessage::HelloAck { accepted, .. } => assert!(!accepted, "被控端必须回 accepted:false"),
+        SessionMessage::HelloAck { accepted, .. } => {
+            assert!(!accepted, "被控端必须回 accepted:false");
+        }
         other => panic!("应回 HelloAck，实得 {other:?}"),
     }
 }
@@ -1554,7 +1654,13 @@ async fn approval_timeout_makes_data_plane_handshake_fail() {
         "硬闯必须鉴权失败，实得 {result:?}"
     );
     assert!(
-        matches!(ack, SessionMessage::HelloAck { accepted: false, .. }),
+        matches!(
+            ack,
+            SessionMessage::HelloAck {
+                accepted: false,
+                ..
+            }
+        ),
         "被控端必须回 accepted:false，实得 {ack:?}"
     );
 }
@@ -1619,7 +1725,10 @@ async fn view_only_mode_rejects_file_service() {
         "下载应得到结果提示"
     );
     let note = ctrl.snapshot().transfer_note.expect("应有传输提示");
-    assert!(note.starts_with("失败："), "ViewOnly 下下载必须被拒，实得 {note}");
+    assert!(
+        note.starts_with("失败："),
+        "ViewOnly 下下载必须被拒，实得 {note}"
+    );
     // 列表：被控端不提供文件服务 → 空表（而不是把 secret.bin 列出来）。
     // 与下载共用同一条有序 TCP 流，下载的拒绝到了即证明列表应答也到了。
     assert!(
@@ -1628,7 +1737,10 @@ async fn view_only_mode_rejects_file_service() {
         ctrl.snapshot().remote_entries
     );
     // 没有任何文件落到下载目录。
-    assert!(!dl.join("secret.bin").exists(), "ViewOnly 下不应有任何文件落地");
+    assert!(
+        !dl.join("secret.bin").exists(),
+        "ViewOnly 下不应有任何文件落地"
+    );
 
     let _ = std::fs::remove_dir_all(&share);
     let _ = std::fs::remove_dir_all(&dl);
@@ -1665,12 +1777,23 @@ async fn file_transfer_mode_sends_no_video_but_allows_files() {
     ctrl.install_frame_sink(ctrl_sink.clone());
     ctld.install_platform(Arc::new(FakeScreen), Arc::new(RecordingInput::default()));
 
-    establish_session_with_mode(&ctrl, &ctld, RemoteMode::FileTransfer, RemoteMode::FileTransfer).await;
+    establish_session_with_mode(
+        &ctrl,
+        &ctld,
+        RemoteMode::FileTransfer,
+        RemoteMode::FileTransfer,
+    )
+    .await;
 
     // 文件服务仍可用：列出并能下载（`service` 只在 `ViewOnly` 下被过滤掉）。
     ctrl.list_remote_dir("/");
     assert!(
-        poll_until(|| ctrl.snapshot().remote_entries.iter().any(|e| e.name == "source.bin")).await,
+        poll_until(|| ctrl
+            .snapshot()
+            .remote_entries
+            .iter()
+            .any(|e| e.name == "source.bin"))
+        .await,
         "FileTransfer 下应能列目录"
     );
     ctrl.download_remote_file("/source.bin");
@@ -1681,12 +1804,15 @@ async fn file_transfer_mode_sends_no_video_but_allows_files() {
     );
 
     // 全程零画面帧：被控端根本不采集。
-    assert_eq!(ctrl_sink.frames.load(Ordering::Relaxed), 0, "FileTransfer 不应有任何画面帧");
+    assert_eq!(
+        ctrl_sink.frames.load(Ordering::Relaxed),
+        0,
+        "FileTransfer 不应有任何画面帧"
+    );
 
     let _ = std::fs::remove_dir_all(&share);
     let _ = std::fs::remove_dir_all(&dl);
 }
-
 
 /// 端到端（内存 transport）：控制器收到 `AudioStatus{available}` 后自动请求开启，
 /// 被控端的假采集源产出的音频包按序到达 `AudioSink`。
@@ -1916,7 +2042,11 @@ impl PairedMigrationEstablisher {
 
 #[async_trait]
 impl TransportEstablisher for PairedMigrationEstablisher {
-    async fn establish(&self, request: EstablishRequest, role: Role) -> RemoteResult<EstablishedStream> {
+    async fn establish(
+        &self,
+        request: EstablishRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         let slot = match role {
             Role::Controller => &self.initial_ctrl,
             Role::Controlled => &self.initial_ctld,
@@ -1937,7 +2067,11 @@ impl TransportEstablisher for PairedMigrationEstablisher {
         true
     }
 
-    async fn migrate(&self, _request: MigrateRequest, role: Role) -> RemoteResult<EstablishedStream> {
+    async fn migrate(
+        &self,
+        _request: MigrateRequest,
+        role: Role,
+    ) -> RemoteResult<EstablishedStream> {
         if self.migrate_fails {
             return Err(RemoteError::Signaling("测试：打洞失败".to_owned()));
         }
@@ -1993,6 +2127,10 @@ fn migration_runtime(
 
 /// 起一对内存会话，返回（控制器任务, 被控端任务, 取消令牌, 录制 sink, 命令行, 两侧统计）。
 #[allow(clippy::type_complexity)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "装配迁移测试的一对内存会话：配置、录制 sink、命令行与两侧统计必须一次性配齐，拆开会让 20 多个参数在测试间传递"
+)]
 async fn spawn_migration_pair(
     migrate_fails: bool,
 ) -> (
@@ -2040,10 +2178,12 @@ async fn spawn_migration_pair(
 
     // 会话循环直接拿初始流（本用例不经过 `establish`）：控制器侧要先流水线写出 Hello，
     // 被控端侧直接交给 `run_controlled_inner`。`migrate_*` 槽位留给后面的 `migrate` 调用。
-    let mut ctrl_stream: BoxDuplex = PairedMigrationEstablisher::take(&establisher.initial_ctrl).unwrap();
+    let mut ctrl_stream: BoxDuplex =
+        PairedMigrationEstablisher::take(&establisher.initial_ctrl).unwrap();
     ctrl_stream.write_all(&plan.hello_frame).await.unwrap();
     ctrl_stream.flush().await.unwrap();
-    let ctld_stream: BoxDuplex = PairedMigrationEstablisher::take(&establisher.initial_ctld).unwrap();
+    let ctld_stream: BoxDuplex =
+        PairedMigrationEstablisher::take(&establisher.initial_ctld).unwrap();
 
     let cancel = CancellationToken::new();
     let (sink, _frame_rx) = RecordingSink::with_notify();
@@ -2100,7 +2240,15 @@ async fn spawn_migration_pair(
         Some(ctrl_rt),
     ));
 
-    (ctrl_task, ctld_task, cancel, sink, cmd_tx, ctrl_stats_rx, ctld_stats_rx)
+    (
+        ctrl_task,
+        ctld_task,
+        cancel,
+        sink,
+        cmd_tx,
+        ctrl_stats_rx,
+        ctld_stats_rx,
+    )
 }
 
 /// 会话内迁移的正向用例：中继会话收到 `MigrateNow` 后**无缝**切到打洞路径，
@@ -2128,7 +2276,10 @@ async fn in_session_migration_switches_to_punch_without_interrupting_frames() {
     let mut ctld_punch = false;
     let deadline = tokio::time::Instant::now() + WAIT;
     while !(ctrl_punch && ctld_punch) {
-        assert!(tokio::time::Instant::now() <= deadline, "等两侧迁移上报超时");
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "等两侧迁移上报超时"
+        );
         tokio::select! {
             ev = ctrl_stats.recv(), if !ctrl_punch => {
                 if matches!(ev, Some(crate::stats::SessionStats::TransportPath { path: TransportPath::Punch, .. })) {
@@ -2154,8 +2305,14 @@ async fn in_session_migration_switches_to_punch_without_interrupting_frames() {
     .expect("迁移后画面应继续");
 
     cancel.cancel();
-    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task).await.unwrap().unwrap();
-    let _ = tokio::time::timeout(WAIT, ctld_task).await.unwrap().unwrap();
+    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(WAIT, ctld_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ctrl_result.is_ok(), "迁移不应结束会话：{ctrl_result:?}");
 }
 
@@ -2204,7 +2361,13 @@ async fn migration_failure_keeps_the_relay_session_alive() {
     .expect("失败后中继会话应继续出帧");
 
     cancel.cancel();
-    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task).await.unwrap().unwrap();
-    let _ = tokio::time::timeout(WAIT, ctld_task).await.unwrap().unwrap();
+    let ctrl_result = tokio::time::timeout(WAIT, ctrl_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(WAIT, ctld_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ctrl_result.is_ok(), "迁移失败不应结束会话：{ctrl_result:?}");
 }

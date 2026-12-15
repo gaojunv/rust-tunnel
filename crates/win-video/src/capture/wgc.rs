@@ -189,7 +189,7 @@ impl CaptureSource for WgcSource {
 }
 
 impl WgcSource {
-    /// 首帧等 2 秒，之后每次最多等 10 毫秒（两种路径共用同一策略）。
+    /// 首帧等 2 秒，之后每次最多等 [`NEXT_FRAME_POLL_TIMEOUT`]（两种路径共用同一策略）。
     fn capture_timeout(&self) -> std::time::Duration {
         if self.last.is_some() || self.last_texture.is_some() {
             NEXT_FRAME_POLL_TIMEOUT

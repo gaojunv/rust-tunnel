@@ -2135,6 +2135,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
             output_us: timings.output_us,
             readback_us: timings.readback_us,
             color_us: timings.color_us,
+            ..DecodeTimings::default()
         }
     }
 }
@@ -2440,8 +2441,8 @@ mod tests {
         use rust_tunnel_win_video::codec::CodecKind;
         use std::sync::{Arc, Mutex};
 
-        use crate::remote::encoder_reuse::EncoderPool;
         use super::MftEncoderFactory;
+        use crate::remote::encoder_reuse::EncoderPool;
 
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)

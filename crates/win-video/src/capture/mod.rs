@@ -27,7 +27,7 @@
 //! 当错误**：
 //!
 //! - 首帧最多等 [`FIRST_FRAME_TIMEOUT`]（2 秒），拿不到才报错；
-//! - 之后每次最多等 [`NEXT_FRAME_POLL_TIMEOUT`]（10 毫秒），超时就返回**上一帧**
+//! - 之后每次最多等 [`NEXT_FRAME_POLL_TIMEOUT`]（4 毫秒），超时就返回**上一帧**
 //!   （桌面静止时上一帧就是当前画面），因此 `capture()` 在成功打开后始终能拿到
 //!   与当前屏幕一致的 BGRA；
 //! - 代价是静止画面会被上层重复送进编码器，是否跳过重复帧由调用方按自身节奏
@@ -90,11 +90,20 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// **不能取得太大**：引擎按目标帧率调用 `capture()`（20 fps = 50 ms 一拍），
 /// 若这里也等 50 ms，静止桌面会把每一拍都占满、动态内容的首帧延迟也被放大。
-/// 10 ms 足够覆盖 WGC 的事件投递抖动；静止画面本就会被上层的 memcmp 去重。
-const NEXT_FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(10);
+///
+/// 取 4 ms 而不是 25 ms：采集节拍已由引擎侧精确控制在 16.7 ms（60 档）/ 8.3 ms
+/// （120 档）网格上，WGC 帧池会把到达的新帧留着等下一次 `TryGetNextFrame`，所以
+/// 「没等到就复用上一帧」不会丢帧，只会让下一拍取到（多 ≤1 拍延迟）。反过来，25 ms
+/// 的等待会把「等下一张 60 Hz 新帧（~17 ms）」串进采集周期，4K 每次采集 18 ms，
+/// 吞吐被硬顶在 ~50 fps、120 档也上不去。4 ms 只用来兜住恰好在拍点前几毫秒到达
+/// 的帧（60 档避免相位错拍空转），实测 4K120 目标:
+///   * 25 ms：capture ~17.6 ms，被控 ~50 fps
+///   * 4 ms ：capture ~2.9 ms，被控 ~50-55 fps（达到动画源本身的新帧上限）
+/// 同时未命中时 4 ms 的阻塞很短，输入/心跳不受影响。
+const NEXT_FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(4);
 
 /// 轮询间隔。WGC 没有同步等待原语（只有事件回调），所以用短睡眠轮询。
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// 一块显示器的静态信息。
 ///

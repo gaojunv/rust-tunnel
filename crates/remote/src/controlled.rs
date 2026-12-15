@@ -9,7 +9,7 @@
 //! `select!` 循环只保留 cancel / heartbeat / 输入 / 文件 / 控制消息。画面走一条三阶段流水线：
 //!
 //! ```text
-//! 采集(spawn_blocking) --有界(1)--> 编码任务(spawn_blocking) --有界(SCREEN_QUEUE)--> 发送(独占 writer)
+//! 采集(spawn_blocking) --有界(2)--> 编码任务(spawn_blocking) --有界(SCREEN_QUEUE)--> 发送(独占 writer)
 //! ```
 //!
 //! # 出站五档队列（阶段 10 起）
@@ -130,8 +130,8 @@ use crate::crypto::{derive_session_keys, Cipher, EphemeralKeyPair};
 use crate::error::{RemoteError, RemoteResult};
 use crate::latency::{self, LatencyWindow, Side, Stage};
 use crate::migrate::{
-    execute_actions, ActionContext, MigrateAction, MigrateEvent, MigrateHandle, MigrateMachine,
-    MigrateRuntime, MigratableDuplex,
+    execute_actions, ActionContext, MigratableDuplex, MigrateAction, MigrateEvent, MigrateHandle,
+    MigrateMachine, MigrateRuntime,
 };
 use crate::qos::{Feedback, QosAction, RateController};
 use crate::screen::{
@@ -151,13 +151,12 @@ use crate::video::{encode_dimensions, EncodedVideo, MAX_ENCODE_WIDTH, NATIVE_MAX
 use futures_util::{SinkExt as _, StreamExt as _};
 use rust_tunnel_common::protocol::RemoteMode;
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior, Sleep};
+use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -1400,13 +1399,106 @@ fn input_capture_pull(
 /// 让两者不一致——例如 QoS 把帧率降到 15 后 `Sleep` 被推到 66 ms，而 `next_capture_at`
 /// 仍停在旧的 16 ms，下一次输入提前采集就会被 `target < next_capture_at` 静默丢弃，
 /// 第一帧仍要等满新周期。**所有**重排都必须走这里。
-fn schedule_capture(
-    capture_tick: &mut Pin<Box<Sleep>>,
-    next_capture_at: &mut Instant,
-    at: Instant,
-) {
+fn schedule_capture(capture_tick: &mut CapturePacer, next_capture_at: &mut Instant, at: Instant) {
     *next_capture_at = at;
-    capture_tick.as_mut().reset(at);
+    capture_tick.set(at);
+}
+
+/// 采集节拍唤醒器：独立线程精确等待到点，再经 mpsc 叫醒主循环。
+///
+/// **为什么不用 `tokio::time::Sleep`**：本机实测 `Sleep` 的唤醒被系统定时器粒度拖后
+/// 约 15 ms——结果分支把下一拍排到 15.4 ms 之后，`tick_body` 实际 30 ms 才跑到
+/// （`overdue_us≈14500`）。采集快于节拍时（4K60 档：采集 1.8 ms < 16.7 ms 周期）
+/// 主循环完全靠它定拍，于是 4K60 被压成 ~31 fps；采集慢于节拍时（4K120 档）反而
+/// 走了「到期即派发」的旁路看不出问题。
+///
+/// **为什么也不用 `Condvar::wait_timeout`**：同样实测被量化到 15.6 ms 网格
+/// （`pacer_fire late_us` 在 0–15 ms 之间扫动、平均间隔 15.5 ms），4K60 仍只有 31 fps。
+/// 这里改成 `thread::sleep` 分片轮询（本进程内实测 sleep 8000us 实际 8.5 ms 精度）
+/// + 最后 200 µs 自旋，节拍迟到稳定在 1 ms 以内。
+struct CapturePacer {
+    slot: Arc<Mutex<PacerSlot>>,
+}
+
+/// [`CapturePacer`] 的共享槽：最新目标时刻 + 关闭标记。
+struct PacerSlot {
+    target: Option<Instant>,
+    closed: bool,
+}
+
+impl CapturePacer {
+    /// 起后台节拍线程：每拍 `set` 新目标，到点向 `tx` 投一个唤醒信号。
+    fn spawn(tx: mpsc::Sender<()>) -> Self {
+        let slot: Arc<Mutex<PacerSlot>> = Arc::new(Mutex::new(PacerSlot {
+            target: None,
+            closed: false,
+        }));
+        let thread_slot = Arc::clone(&slot);
+        // 线程只做短睡眠，不持锁进入睡眠；命名便于抓栈定位。
+        let _ = std::thread::Builder::new()
+            .name("capture-pacer".into())
+            .spawn(move || pacer_loop(&thread_slot, &tx));
+        Self { slot }
+    }
+
+    /// 排下一拍（与 [`schedule_capture`] 同步调用，替换旧目标）。
+    fn set(&self, at: Instant) {
+        if let Ok(mut g) = self.slot.lock() {
+            g.target = Some(at);
+        }
+    }
+}
+
+impl Drop for CapturePacer {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            g.closed = true;
+        }
+    }
+}
+
+/// 节拍线程主体：轮询「最新目标时刻」，到点发一次唤醒信号，再等下一个目标。
+///
+/// 轮询周期上限 1 ms（`thread::sleep` 精度实测 ~0.2 ms），距目标不足 200 µs 时自旋，
+/// 保证 8.3/16.7 ms 两档节拍的迟到都远小于 1 ms。
+fn pacer_loop(lock: &Mutex<PacerSlot>, tx: &mpsc::Sender<()>) {
+    const SLICE: Duration = Duration::from_millis(1);
+    const SPIN_TAIL: Duration = Duration::from_micros(200);
+    let mut pending: Option<Instant> = None;
+    loop {
+        if let Ok(mut g) = lock.lock() {
+            if g.closed {
+                return;
+            }
+            if let Some(t) = g.target.take() {
+                pending = Some(t);
+            }
+        } else {
+            return;
+        }
+        match pending {
+            // 没有排程：1 ms 后再看（`set` 最迟 1 ms 内被采纳）。
+            None => std::thread::sleep(SLICE),
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    pending = None;
+                    // 接收端已关 → 会话结束，线程退出；队列满（已有未消费的唤醒）不算失败。
+                    if tx.try_send(()).is_err() && tx.is_closed() {
+                        return;
+                    }
+                } else {
+                    let remain = deadline.saturating_duration_since(now);
+                    if let Some(slice) = remain.checked_sub(SPIN_TAIL) {
+                        // 留出 SPIN_TAIL 余量：分片睡眠到目标前再自旋。
+                        std::thread::sleep(slice.min(SLICE));
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 显示列表的**比较签名**：按 `id` 排序后的 `(id, width, height)`。
@@ -1521,7 +1613,7 @@ fn refresh_activity(
     rate: &mut RateController,
     encode: &mut EncodeRates,
     queues: &OutboundQueues,
-    capture_tick: &mut Pin<Box<Sleep>>,
+    capture_tick: &mut CapturePacer,
     next_capture_at: &mut Instant,
     mode: ScreenMode,
     changed_permille: u16,
@@ -1559,7 +1651,7 @@ fn exit_patch_mode(
     staging: &mut PatchStaging,
     force_encode: &mut bool,
     last_changed_permille: &mut u16,
-    capture_tick: &mut Pin<Box<Sleep>>,
+    capture_tick: &mut CapturePacer,
     next_capture_at: &mut Instant,
     reason: PatchExitReason,
 ) {
@@ -1600,7 +1692,7 @@ fn rebase_patch_base(
     force_keyframe: &mut bool,
     force_encode: &mut bool,
     base_frame_sent: &AtomicBool,
-    capture_tick: &mut Pin<Box<Sleep>>,
+    capture_tick: &mut CapturePacer,
     next_capture_at: &mut Instant,
 ) -> bool {
     if !mode.begin_rebase(std::time::Instant::now()) {
@@ -2034,12 +2126,15 @@ fn window_kbps(prev_bytes: u64, now_bytes: u64, elapsed: Duration) -> u32 {
 struct ScreenSendMeter {
     /// 累计交给画面队列的载荷字节数（编码任务与会话主循环都累加）。
     bytes: AtomicU64,
+    /// 累计交给画面队列的视频帧数（QoS 解码占用率的「实测吞吐」，见 [`Feedback::fps`]）。
+    frames: AtomicU64,
 }
 
 impl ScreenSendMeter {
     fn new() -> Self {
         Self {
             bytes: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
         }
     }
 
@@ -2048,9 +2143,19 @@ impl ScreenSendMeter {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// 记一帧真正交付给画面队列的视频帧。
+    fn add_frame(&self) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 累计字节数（主循环据此算窗口差值）。
     fn total_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// 累计视频帧数（主循环据此算窗口实测吞吐）。
+    fn total_frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
     }
 }
 
@@ -2427,7 +2532,10 @@ pub async fn run_controlled(
 ) -> RemoteResult<SessionEnd> {
     // 兼容入口：不启用会话内路径迁移。生产路径（`manager`）在会话确实跑在中继上时直接调
     // [`run_controlled_inner`] 并传入迁移运行时。
-    run_controlled_inner(duplex, config, screen, input, clipboard, transfer, cancel, None).await
+    run_controlled_inner(
+        duplex, config, screen, input, clipboard, transfer, cancel, None,
+    )
+    .await
 }
 
 /// 被控端会话循环本体（带可选的会话内路径迁移运行时）。
@@ -2733,7 +2841,10 @@ pub(crate) async fn run_controlled_inner(
     // 编码任务里，而 `SessionStats::Encode` 那条通道不带这些字段。
     let encode_snapshot: Arc<std::sync::Mutex<Option<EncodeSnapshot>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let (encode_tx, encode_rx) = mpsc::channel::<EncodeJob>(1);
+    // 深度 2：编码单帧约 9–10 ms，120 档的采集节拍只有 ~8 ms，深度 1 时「上一帧还在编、
+    // 这一帧刚到」就会把新帧直接丢掉（`try_send` Full，且不落任何 skip 计数）。多一个槽位
+    // 让编码任务排上下一帧，仍是有界的「编码前丢帧」语义（满了丢的是最新帧，不破坏参考链）。
+    let (encode_tx, encode_rx) = mpsc::channel::<EncodeJob>(2);
     // 运行时回退：编码任务在**创建编码器失败**时按 `H265 → H264 → Vp9` 逐级切换，并把新
     // codec 写进 `codec_state`，主循环下一拍据此切换采集/补丁/宽度（见 [`EncodeFallback`]）。
     let codec_state = Arc::new(AtomicU8::new(codec_to_u8(codec)));
@@ -2799,7 +2910,10 @@ pub(crate) async fn run_controlled_inner(
         .or_else(|| displays.first());
     let mut rate = RateController::new(session_encode_options(
         config.encode,
-        native_bitrate_permille(display_encode_pixels(&*screen, initial_display), native_active),
+        native_bitrate_permille(
+            display_encode_pixels(&*screen, initial_display),
+            native_active,
+        ),
     ));
     // 内容面积上限按**编码器类型**开关：VP9 是 CBR（静止画面也会把目标码率灌满，需要这层
     // 省带宽）；H.264/H.265 是峰值受限 VBR（没有残差时只发几 KB），上限只会压低 VBV 单帧
@@ -2826,15 +2940,20 @@ pub(crate) async fn run_controlled_inner(
     );
     display_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    // 采集节拍用「可重置的 sleep」而不是固定 interval：画质档位会改 `max_fps`，档位一变
-    // 节拍要立刻跟着变（`interval_at` 的周期改不了，只能重建）。
-    let mut capture_tick = Box::pin(sleep(encode.capture_interval()));
+    // 采集节拍唤醒器（独立线程精确等待，见 [`CapturePacer`]）：画质档位会改
+    // `max_fps`，档位一变节拍要立刻跟着变（`interval_at` 的周期改不了，只能重建）。
+    let (tick_tx, mut tick_rx) = mpsc::channel::<()>(1);
+    let mut capture_tick = CapturePacer::spawn(tick_tx);
     // 采集的**固定相位**截止时刻：tick 触发时从上一拍的计划时刻推进周期，而不是从
     // `Instant::now()` 重新计时。否则循环里每拍的处理时间（输入注入、采集结果处理等）会被
     // 叠加进周期，33 ms 的节拍会漂成 ~45 ms（真机实测只有 22 fps）。
     let mut next_capture_at = Instant::now() + encode.capture_interval();
+    capture_tick.set(next_capture_at);
     // 采集节拍诊断（每秒遥测）：实际间隔、慢拍数、因上一拍未返回而跳过的次数、采集等待。
     let mut last_capture_tick: Option<Instant> = None;
+    // 上一次**派发**采集的时刻（与 `last_capture_tick` 的区别：后者是节拍触发时刻）。
+    // 只在采集结果回来时用：采集耗时超过一个节拍时立刻补派下一拍，不空等下一个网格点。
+    let mut last_capture_dispatch: Option<Instant> = None;
     // 输入触发采集（见 [`input_capture_target`]）：采集在途时收到的输入只记一个标志，
     // 等结果回来再立刻补拍——同一时刻绝不并发第二次采集（会把阻塞线程池堆满）。
     let mut input_capture_pending = false;
@@ -2914,6 +3033,8 @@ pub(crate) async fn run_controlled_inner(
     // 推进发生在两个 `QosFeedback` 分支之前，因此补丁模式下被忽略的反馈也会推进窗口——
     // 否则退出补丁模式后的第一窗口会把整个补丁期间的字节都算进一秒。
     let mut meter_bytes = 0_u64;
+    // 同窗口的实测帧数：QoS 解码占用率按它算（见 [`Feedback::fps`]），不用设定档上限。
+    let mut meter_frames = 0_u64;
     let mut meter_at = Instant::now();
     let mut meter_primed = false;
     let mut reason = String::from("会话结束");
@@ -2955,6 +3076,166 @@ pub(crate) async fn run_controlled_inner(
                 queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
             }
         }
+        // 采集节拍**到期就同步处理**：不依赖 tokio 定时器把已过期的 sleep 叫醒。
+        // 实测：结果分支 `schedule_capture(..)` 之后 `tokio::time::Sleep` 的唤醒被
+        // 系统定时器粒度拖到 ~15 ms，结算下来每帧白等 ~7 ms、4K60 档被压成 ~31 fps。
+        // 这里改成每次循环醒来先查到没到期，到期就直接派发。
+        if capture && Instant::now() >= next_capture_at {
+            // 进入判据 / 模式内重设基准：基准帧**真正写出**之后才切到补丁采集（顺序
+            // 不变量，见模块文档）。
+            match screen_mode.poll_base(
+                base_frame_sent.load(Ordering::Relaxed),
+                std::time::Instant::now(),
+            ) {
+                Some(BaseOutcome::Entered) => info!("进入脏矩形补丁模式"),
+                Some(BaseOutcome::Rebased) => {
+                    info!("补丁模式基准帧已重设（IDR 已进画面队列），继续补丁模式");
+                }
+                Some(BaseOutcome::EntryAbandoned) => {
+                    debug!("等待基准帧超时，放弃进入补丁模式");
+                }
+                Some(BaseOutcome::RebaseAbandoned) => {
+                    // 重设的 IDR 一秒都没能写进画面队列：写侧真的堵住了（不是补丁自己
+                    // 的问题）。回全帧，让编码器继续出 P 帧。**不必**在这里补判「半批」：
+                    // 重设时暂存区已清空，而那张没发出去的 IDR 仍挂在 `force_keyframe` /
+                    // 编码任务的 `pending_keyframe` 上——背压一缓解它会照常发出，届时把
+                    // 控制器那块缓冲整体覆盖。
+                    warn!(
+                        seconds = PATCH_BASE_TIMEOUT.as_secs_f32(),
+                        "补丁模式重设基准帧超时，回到全帧"
+                    );
+                    exit_patch_mode(
+                        &mut screen_mode,
+                        &mut patch_staging,
+                        &mut force_encode,
+                        &mut last_changed_permille,
+                        &mut capture_tick,
+                        &mut next_capture_at,
+                        PatchExitReason::RebaseTimeout,
+                    );
+                }
+                None => {}
+            }
+            // 补丁暂存区：每拍先按 FIFO 补投（非阻塞），再判滞留是否已超龄。
+            //
+            // 补投必须放在采集**派发之前**：排在前面的基准 IDR 一写完，补丁就在这一拍
+            // 立刻上路，而不是等下一拍（最多白等一个采集周期）。超龄是唯一会触发退出的
+            // 时间条件——它量的是「头部这条补丁等了多久」，而不是「队列满没满」：队列满
+            // 本身是瞬态（一帧大 IDR 写完就腾空），退出并强制 IDR 只会把瞬态放大成自激。
+            if screen_mode.is_patches() {
+                let drained = match drain_patch_staging(
+                    &mut patch_staging,
+                    &queues,
+                    &mut screen_mode,
+                    &screen_send_meter,
+                ) {
+                    Ok(drained) => drained,
+                    Err(err) => break Err(err),
+                };
+                if drained > 0 {
+                    debug!(drained, "补丁暂存区补投");
+                }
+                if patch_staging.over_age(std::time::Instant::now()) {
+                    warn!(
+                        seconds = PATCH_STAGING_MAX_AGE.as_secs_f32(),
+                        staged_bytes = patch_staging.bytes(),
+                        "补丁滞留超过上限（写侧持续跟不上），退出补丁模式"
+                    );
+                    let partial = patch_staging.partial();
+                    exit_patch_mode(
+                        &mut screen_mode,
+                        &mut patch_staging,
+                        &mut force_encode,
+                        &mut last_changed_permille,
+                        &mut capture_tick,
+                        &mut next_capture_at,
+                        PatchExitReason::StagingAge,
+                    );
+                    // 半批横条已发出 → 控制端合成缓冲缺块，只能靠完整 IDR 修复；走与
+                    // `RequestKeyframe` 相同的去重闸门（别为同一幅画面连打 IDR）。
+                    if partial
+                        && !keyframe_request_is_redundant(
+                            force_keyframe,
+                            idr_tracker.in_flight(),
+                            idr_tracker.last_written_us(),
+                            crate::clock::now_us(),
+                        )
+                    {
+                        force_keyframe = true;
+                    }
+                }
+            }
+            let period = capture_tick_period(screen_mode.mode, &encode);
+            let tick_now = Instant::now();
+            if let Some(last) = last_capture_tick.replace(tick_now) {
+                let dt_ms =
+                    u64::try_from(tick_now.duration_since(last).as_millis()).unwrap_or(u64::MAX);
+                tick_dt_sum_ms = tick_dt_sum_ms.saturating_add(dt_ms);
+                tick_dt_count = tick_dt_count.saturating_add(1);
+                if dt_ms > 40 {
+                    tick_slow = tick_slow.saturating_add(1);
+                }
+            }
+            // 固定相位：从上一拍的计划时刻推进。落后超过一整拍（循环被长任务占住）
+            // 才重同步，避免追帧式突发。
+            next_capture_at += period;
+            if next_capture_at <= tick_now {
+                next_capture_at = tick_now + period;
+            }
+            let scheduled = next_capture_at;
+            schedule_capture(&mut capture_tick, &mut next_capture_at, scheduled);
+            // 串行采集：上一次还没回来就跳过本轮，避免把阻塞线程池堆满。
+            if capture_deadline.is_none() {
+                // 会话中途「GPU 采集自动升级」（Windows 无人值守实例的登录解锁）：
+                // 会话建立时可能还在安全桌面（Winlogon），只有 GDI `BitBlt`；用户登录
+                // 回到 Default 后采集侧才具备 WGC/DXGI 能力，这里让同一场会话切过去，
+                // 不必重连。
+                //
+                // **只做 false → true 的升级**：`gpu_capture_ready()` 的默认实现恒 false，
+                // 若无条件赋值（而不是只在 false 时查一次）会把别处刚打开的 GPU 采集打掉。
+                // 首张 GPU 帧会由编码任务按新采集设备重建编码器并以 IDR 编码
+                // （见 `encode_loop` 的 `encoder_reset` 一次性重建）。
+                if !gpu_capture
+                    && matches!(codec, CodecId::H264 | CodecId::H265)
+                    && screen.gpu_capture_ready()
+                {
+                    gpu_capture = true;
+                    // GPU 采集可用后补丁模式的前提（GPU 纹理 + 变化网格）才成立。
+                    if !patch_capable {
+                        patch_capable = screen.supports_patches();
+                    }
+                    // 升级前建的编码器可能绑着 `None`/旧会话的采集设备（NVENC 恒报
+                    // `gpu_input == true`，无法据此判断）：让编码任务在首张 GPU 帧上
+                    // 按新设备重建一次（`encoder_reset` 一次性信号）。
+                    encoder_reset.store(true, Ordering::Relaxed);
+                    info!("采集源已具备 GPU 能力，本会话切换为 GPU 纹理采集");
+                }
+                capture_request_us = Some(crate::clock::now_us());
+                last_capture_dispatch = Some(tick_now);
+                capture_generation = capture_generation.wrapping_add(1);
+                capture_deadline = Some(Instant::now() + config.capture_watchdog);
+                let screen = Arc::clone(&screen);
+                let display_now = display_id;
+                let generation_now = capture_generation;
+                let request = if screen_mode.captures_patches() {
+                    CaptureRequest::Patches {
+                        scale: encode.scale,
+                        max_width: max_encode_width,
+                    }
+                } else {
+                    CaptureRequest::Frame { gpu: gpu_capture }
+                };
+                let tx = capture_tx.clone();
+                // 采集是阻塞调用（xcap 的 portal 路径可能数秒），整体挪出 async worker。
+                tokio::task::spawn_blocking(move || {
+                    run_capture(&*screen, display_now, generation_now, request, &tx);
+                });
+            } else {
+                tick_spawn_skip = tick_spawn_skip.saturating_add(1);
+            }
+            continue;
+        }
+
         tokio::select! {
             () = cancel.cancelled() => {
                 "用户中断".clone_into(&mut reason);
@@ -3133,19 +3414,28 @@ pub(crate) async fn run_controlled_inner(
                     }) => {
                         capture_deadline = None;
                         capture_timeouts = 0;
-                        // 采集在途期间有输入到达：结果一回来就立刻安排下一拍，不再等满一个
-                        // 周期（见 [`input_capture_target`]）。这里用当前模式/生效帧率重算，
-                        // 因为采集期间可能刚换过档位或进出过补丁模式。
+                        // 采集结果一回来就把下一拍**锚定在「上次派发 + 一个周期」**：
+                        //   * 采集耗时 > 周期（120 档 8.3 ms、4K WGC 采集 p90 已到 13 ms）→
+                        //     立刻补派，不再空等下一个网格点；
+                        //   * 采集耗时 < 周期 → 精确排在派发+周期，不依赖旧网格相位。
+                        // 旧实现把节拍钉在整毫秒网格上：网格点在采集在途时被 tick 分支跳过
+                        // （`tick_spawn_skip`），结果回来还要再等下一个网格点——每帧白等半拍，
+                        // 120 档被硬压成 ~55 fps。
+                        let period = capture_tick_period(screen_mode.mode, &encode);
+                        let next_dispatch = last_capture_dispatch
+                            .map_or_else(Instant::now, |at| at + period);
+                        let target = next_dispatch.max(Instant::now());
+                        schedule_capture(&mut capture_tick, &mut next_capture_at, target);
+                        // 采集在途期间有输入到达：不再等满周期，结果一回来立刻补拍（交互
+                        // 优先）。这里用当前模式/生效帧率重算，因为采集期间可能刚换过档位
+                        // 或进出过补丁模式。
                         if input_capture_pending {
                             input_capture_pending = false;
-                            if let Some(target) = input_capture_pull(
+                            schedule_capture(
+                                &mut capture_tick,
+                                &mut next_capture_at,
                                 Instant::now(),
-                                last_capture_tick,
-                                capture_tick_period(screen_mode.mode, &encode),
-                                next_capture_at,
-                            ) {
-                                schedule_capture(&mut capture_tick, &mut next_capture_at, target);
-                            }
+                            );
                         }
                         // 远端光标形状：**只在变化时**发一条控制帧。`None` 表示平台不支持/读不到，
                         // 此时不发消息、也**不清** `last_cursor`（一次读取失败不该让控制端的光标
@@ -3274,7 +3564,7 @@ pub(crate) async fn run_controlled_inner(
                                         input_to_change_us,
                                         frame,
                                     };
-                                    // 有界(1) 队列满 = 编码/发送侧还没消化完上一帧 → **编码之前**跳过这一
+                                    // 有界(2) 队列满 = 编码/发送侧还没消化完积压 → **编码之前**跳过这一
                                     // 帧（等价降帧率）。关键帧/强制编码请求保留到真正投递成功的那一次。
                                     match encode_tx.try_send(job) {
                                         Ok(()) => {
@@ -3564,159 +3854,9 @@ pub(crate) async fn run_controlled_inner(
                 }
                 warn!(count = capture_timeouts, "在途采集超过看门狗时限，判定已丢失");
             }
-            () = &mut capture_tick, if capture => {
-                // 进入判据 / 模式内重设基准：基准帧**真正写出**之后才切到补丁采集（顺序
-                // 不变量，见模块文档）。
-                match screen_mode.poll_base(
-                    base_frame_sent.load(Ordering::Relaxed),
-                    std::time::Instant::now(),
-                ) {
-                    Some(BaseOutcome::Entered) => info!("进入脏矩形补丁模式"),
-                    Some(BaseOutcome::Rebased) => info!(
-                        "补丁模式基准帧已重设（IDR 已进画面队列），继续补丁模式"
-                    ),
-                    Some(BaseOutcome::EntryAbandoned) => {
-                        debug!("等待基准帧超时，放弃进入补丁模式");
-                    }
-                    Some(BaseOutcome::RebaseAbandoned) => {
-                        // 重设的 IDR 一秒都没能写进画面队列：写侧真的堵住了（不是补丁自己
-                        // 的问题）。回全帧，让编码器继续出 P 帧。**不必**在这里补判「半批」：
-                        // 重设时暂存区已清空，而那张没发出去的 IDR 仍挂在 `force_keyframe` /
-                        // 编码任务的 `pending_keyframe` 上——背压一缓解它会照常发出，届时把
-                        // 控制器那块缓冲整体覆盖。
-                        warn!(
-                            seconds = PATCH_BASE_TIMEOUT.as_secs_f32(),
-                            "补丁模式重设基准帧超时，回到全帧"
-                        );
-                        exit_patch_mode(
-                            &mut screen_mode,
-                            &mut patch_staging,
-                            &mut force_encode,
-                            &mut last_changed_permille,
-                            &mut capture_tick,
-                            &mut next_capture_at,
-                            PatchExitReason::RebaseTimeout,
-                        );
-                    }
-                    None => {}
-                }
-                // 补丁暂存区：每拍先按 FIFO 补投（非阻塞），再判滞留是否已超龄。
-                //
-                // 补投必须放在采集**派发之前**：排在前面的基准 IDR 一写完，补丁就在这一拍
-                // 立刻上路，而不是等下一拍（最多白等一个采集周期）。超龄是唯一会触发退出的
-                // 时间条件——它量的是「头部这条补丁等了多久」，而不是「队列满没满」：队列满
-                // 本身是瞬态（一帧大 IDR 写完就腾空），退出并强制 IDR 只会把瞬态放大成自激。
-                if screen_mode.is_patches() {
-                    let drained = match drain_patch_staging(
-                        &mut patch_staging,
-                        &queues,
-                        &mut screen_mode,
-                        &screen_send_meter,
-                    ) {
-                        Ok(drained) => drained,
-                        Err(err) => break Err(err),
-                    };
-                    if drained > 0 {
-                        debug!(drained, "补丁暂存区补投");
-                    }
-                    if patch_staging.over_age(std::time::Instant::now()) {
-                        warn!(
-                            seconds = PATCH_STAGING_MAX_AGE.as_secs_f32(),
-                            staged_bytes = patch_staging.bytes(),
-                            "补丁滞留超过上限（写侧持续跟不上），退出补丁模式"
-                        );
-                        let partial = patch_staging.partial();
-                        exit_patch_mode(
-                            &mut screen_mode,
-                            &mut patch_staging,
-                            &mut force_encode,
-                            &mut last_changed_permille,
-                            &mut capture_tick,
-                            &mut next_capture_at,
-                            PatchExitReason::StagingAge,
-                        );
-                        // 半批横条已发出 → 控制端合成缓冲缺块，只能靠完整 IDR 修复；走与
-                        // `RequestKeyframe` 相同的去重闸门（别为同一幅画面连打 IDR）。
-                        if partial
-                            && !keyframe_request_is_redundant(
-                                force_keyframe,
-                                idr_tracker.in_flight(),
-                                idr_tracker.last_written_us(),
-                                crate::clock::now_us(),
-                            )
-                        {
-                            force_keyframe = true;
-                        }
-                    }
-                }
-                let period = capture_tick_period(screen_mode.mode, &encode);
-                let tick_now = Instant::now();
-                if let Some(last) = last_capture_tick.replace(tick_now) {
-                    let dt_ms = u64::try_from(tick_now.duration_since(last).as_millis())
-                        .unwrap_or(u64::MAX);
-                    tick_dt_sum_ms = tick_dt_sum_ms.saturating_add(dt_ms);
-                    tick_dt_count = tick_dt_count.saturating_add(1);
-                    if dt_ms > 40 {
-                        tick_slow = tick_slow.saturating_add(1);
-                    }
-                }
-                // 固定相位：从上一拍的计划时刻推进。落后超过一整拍（循环被长任务占住）
-                // 才重同步，避免追帧式突发。
-                next_capture_at += period;
-                if next_capture_at <= tick_now {
-                    next_capture_at = tick_now + period;
-                }
-                let scheduled = next_capture_at;
-                schedule_capture(&mut capture_tick, &mut next_capture_at, scheduled);
-                // 串行采集：上一次还没回来就跳过本轮，避免把阻塞线程池堆满。
-                if capture_deadline.is_none() {
-                    // 会话中途「GPU 采集自动升级」（Windows 无人值守实例的登录解锁）：
-                    // 会话建立时可能还在安全桌面（Winlogon），只有 GDI `BitBlt`；用户登录
-                    // 回到 Default 后采集侧才具备 WGC/DXGI 能力，这里让同一场会话切过去，
-                    // 不必重连。
-                    //
-                    // **只做 false → true 的升级**：`gpu_capture_ready()` 的默认实现恒 false，
-                    // 若无条件赋值（而不是只在 false 时查一次）会把别处刚打开的 GPU 采集打掉。
-                    // 首张 GPU 帧会由编码任务按新采集设备重建编码器并以 IDR 编码
-                    // （见 `encode_loop` 的 `encoder_reset` 一次性重建）。
-                    if !gpu_capture
-                        && matches!(codec, CodecId::H264 | CodecId::H265)
-                        && screen.gpu_capture_ready()
-                    {
-                        gpu_capture = true;
-                        // GPU 采集可用后补丁模式的前提（GPU 纹理 + 变化网格）才成立。
-                        if !patch_capable {
-                            patch_capable = screen.supports_patches();
-                        }
-                        // 升级前建的编码器可能绑着 `None`/旧会话的采集设备（NVENC 恒报
-                        // `gpu_input == true`，无法据此判断）：让编码任务在首张 GPU 帧上
-                        // 按新设备重建一次（`encoder_reset` 一次性信号）。
-                        encoder_reset.store(true, Ordering::Relaxed);
-                        info!("采集源已具备 GPU 能力，本会话切换为 GPU 纹理采集");
-                    }
-                    capture_request_us = Some(crate::clock::now_us());
-                    capture_generation = capture_generation.wrapping_add(1);
-                    capture_deadline = Some(Instant::now() + config.capture_watchdog);
-                    let screen = Arc::clone(&screen);
-                    let display_now = display_id;
-                    let generation_now = capture_generation;
-                    let request = if screen_mode.captures_patches() {
-                        CaptureRequest::Patches {
-                            scale: encode.scale,
-                            max_width: max_encode_width,
-                        }
-                    } else {
-                        CaptureRequest::Frame { gpu: gpu_capture }
-                    };
-                    let tx = capture_tx.clone();
-                    // 采集是阻塞调用（xcap 的 portal 路径可能数秒），整体挪出 async worker。
-                    tokio::task::spawn_blocking(move || {
-                        run_capture(&*screen, display_now, generation_now, request, &tx);
-                    });
-                } else {
-                    tick_spawn_skip = tick_spawn_skip.saturating_add(1);
-                }
-            }
+            // 节拍线程到点唤醒；真正的派发由循环顶部的「到期即处理」统一执行
+            // （见上方注释）。
+            _ = tick_rx.recv() => {}
             // 显示器热插拔 / 分辨率变化复查。
             //
             // 会话开始时只枚举了一次，之后不复查会有两个后果：控制器的显示器列表永远陈旧；
@@ -3878,16 +4018,24 @@ pub(crate) async fn run_controlled_inner(
             incoming = reader.next() => {
                 // 出码窗口推进器：每收到一条 `QosFeedback` 推进一次（无论这条反馈会不会被
                 // 补丁模式忽略），窗口因此恰好是「上一条反馈 → 本条反馈」，与控制器
-                // `recv_kbps` 的窗口只差一个单向延迟。首条反馈没有窗口，返回 `None`。
-                let mut advance_meter = |meter: &ScreenSendMeter| -> Option<u32> {
+                // `recv_kbps` 的窗口只差一个单向延迟。首条反馈没有窗口，返回 `(None, None)`。
+                // 同时给出本窗口**实测发出帧率**（`frames`），供 QoS 解码占用率使用。
+                let mut advance_meter = |meter: &ScreenSendMeter| -> (Option<u32>, Option<u32>) {
                     let now = Instant::now();
-                    let total = meter.total_bytes();
-                    let sample = meter_primed
-                        .then(|| window_kbps(meter_bytes, total, now.duration_since(meter_at)));
-                    meter_bytes = total;
+                    let elapsed = now.duration_since(meter_at);
+                    let total_bytes = meter.total_bytes();
+                    let total_frames = meter.total_frames();
+                    let sample = meter_primed.then(|| {
+                        (
+                            window_kbps(meter_bytes, total_bytes, elapsed),
+                            window_fps(meter_frames, total_frames, elapsed),
+                        )
+                    });
+                    meter_bytes = total_bytes;
+                    meter_frames = total_frames;
                     meter_at = now;
                     meter_primed = true;
-                    sample
+                    sample.map_or((None, None), |(kbps, fps)| (Some(kbps), Some(fps)))
                 };
                 match incoming {
                     Some(Ok(frame)) => {
@@ -4059,6 +4207,7 @@ pub(crate) async fn run_controlled_inner(
                             // 出码窗口仍要推进（丢弃返回值）：否则退出补丁模式后的首个窗口会把
                             // 整个补丁期间的字节都算进去，得到一个虚高的 `sent_kbps`。
                             let _ = advance_meter(&screen_send_meter);
+                            // （返回值是 `(kbps, 实测 fps)`，这里只需推进窗口、丢弃样本）
                             debug!(
                                 rtt_ms,
                                 recv_kbps,
@@ -4082,9 +4231,16 @@ pub(crate) async fn run_controlled_inner(
                             // `advance_meter` 推进为「上一条反馈 → 本条反馈」，与控制器回报的
                             // `recv_kbps`（同一段窗口）只差一个单向延迟，可安全算投递率；
                             // 首条反馈没有窗口（`None`），不算投递率。
-                            let sent_kbps_now = advance_meter(&screen_send_meter);
+                            let (sent_kbps_now, measured_fps_now) = advance_meter(&screen_send_meter);
                             let decision = rate.on_feedback(
-                                Feedback { rtt_ms, recv_kbps, decode_ms, backlog },
+                                Feedback {
+                                    rtt_ms,
+                                    recv_kbps,
+                                    decode_ms,
+                                    backlog,
+                                    // 本窗口实测发出帧率（0 = 首条反馈尚无样本 → QoS 回退到生效设定值）。
+                                    fps: measured_fps_now.unwrap_or(0),
+                                },
                                 local_backlog,
                                 sent_kbps_now,
                             );
@@ -4116,7 +4272,7 @@ pub(crate) async fn run_controlled_inner(
                                     |sent| sent.to_string(),
                                 );
                                 info!(
-                                    "QoS 调整 action={:?} rtt={}ms rtt_smooth={:?} baseline={:?} recv_kbps={} sent_kbps={} delivery_ratio={:.2} decode_ms={} backlog={} local_backlog={} bitrate_kbps={} fps={} scale={:.3} changed_permille={} cap_kbps={:?} cap_fps={:?}",
+                                    "QoS 调整 action={:?} rtt={}ms rtt_smooth={:?} baseline={:?} recv_kbps={} sent_kbps={} delivery_ratio={:.2} decode_ms={} backlog={} local_backlog={} bitrate_kbps={} fps={} measured_fps={:?} scale={:.3} changed_permille={} cap_kbps={:?} cap_fps={:?}",
                                     decision.action,
                                     rtt_ms,
                                     rate.smoothed_rtt_ms(),
@@ -4129,6 +4285,7 @@ pub(crate) async fn run_controlled_inner(
                                     local_backlog,
                                     encode.bitrate_kbps,
                                     encode.fps,
+                                    measured_fps_now,
                                     encode.scale,
                                     last_changed_permille,
                                     rate.content_cap_kbps(),
@@ -5437,6 +5594,17 @@ fn kbps_from_bytes(bytes: u64, elapsed: Duration) -> u32 {
     u32::try_from(bytes.saturating_mul(8) / millis).unwrap_or(u32::MAX)
 }
 
+/// 窗口内**实测帧率**（帧/秒）：`帧数差 × 1000 / 窗口毫秒`（与 [`kbps_from_bytes`] 同口径）。
+///
+/// 这是 QoS 解码占用率用的「实际吞吐」：与设定档上限无关（见 [`crate::qos::Feedback::fps`]）。
+fn window_fps(prev_frames: u64, now_frames: u64, elapsed: Duration) -> u32 {
+    let millis = u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    u32::try_from(now_frames.saturating_sub(prev_frames).saturating_mul(1000) / millis)
+        .unwrap_or(u32::MAX)
+}
+
 /// `CodecId` → `u8`（**进程内**约定：0=Vp9、1=H264、2=H265）。
 ///
 /// 编码任务把运行时回退后的 codec 写进 `Arc<AtomicU8>`，主循环据此切换采集/补丁/宽度。
@@ -5917,8 +6085,9 @@ async fn encode_loop(
                     }
                 }
                 // 真正进入画面队列之后才计入出码（QoS 投递率口径，见 [`ScreenSendMeter`]）。
-                // 被背压挡下/取消的帧没有交付，绝不能计入。
+                // 被背压挡下/取消的帧没有交付，绝不能计入。帧数同口径（实测吞吐）。
                 send_meter.add_bytes(u64::try_from(payload_bytes).unwrap_or(u64::MAX));
+                send_meter.add_frame();
                 if keyframe || forced_encode {
                     // 通知会话循环：这块**全帧基准**已经进入出站队列。补丁走同一条 FIFO 队列，
                     // 因此之后的 `RegionUpdate` 必然排在它后面（顺序不变量，见模块文档）。
@@ -6601,10 +6770,7 @@ mod tests {
         );
         // 超时/关闭（None）一律回退 VP9。
         assert_eq!(choose_codec(None, true, true, true, false), CodecId::Vp9);
-        assert_eq!(
-            choose_codec(None, false, false, false, false),
-            CodecId::Vp9
-        );
+        assert_eq!(choose_codec(None, false, false, false, false), CodecId::Vp9);
     }
 
     /// 4:4:4 优先：`prefer_444` 压过 H.265/H.264，但控制器不提供 VP9 时照常回落。
@@ -10866,7 +11032,16 @@ mod tests {
             let stop = Arc::clone(&stop);
             let ctrl = ctrl_tx.clone();
             let audio = audio_tx.clone();
-            move || run_audio_capture(&*source, &ctrl, &audio, &allowed, &SessionStatsReporter::noop(), &stop)
+            move || {
+                run_audio_capture(
+                    &*source,
+                    &ctrl,
+                    &audio,
+                    &allowed,
+                    &SessionStatsReporter::noop(),
+                    &stop,
+                );
+            }
         });
 
         let first = timeout(Duration::from_secs(1), ctrl_rx.recv())
@@ -10904,7 +11079,9 @@ mod tests {
         task.await.expect("阻塞采集任务");
         let last = ctrl_rx.recv().await.expect("控制通道关闭");
         match last.message {
-            SessionMessage::AudioStatus { enabled, reason, .. } => {
+            SessionMessage::AudioStatus {
+                enabled, reason, ..
+            } => {
                 assert!(!enabled);
                 assert!(reason.is_none(), "正常停止不应带原因");
             }
@@ -10928,7 +11105,16 @@ mod tests {
             let source = Arc::clone(&source);
             let ctrl = ctrl_tx.clone();
             let audio = audio_tx.clone();
-            move || run_audio_capture(&*source, &ctrl, &audio, &allowed, &SessionStatsReporter::noop(), &stop)
+            move || {
+                run_audio_capture(
+                    &*source,
+                    &ctrl,
+                    &audio,
+                    &allowed,
+                    &SessionStatsReporter::noop(),
+                    &stop,
+                );
+            }
         });
         task.await.expect("阻塞采集任务");
 

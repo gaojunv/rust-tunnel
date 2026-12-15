@@ -113,6 +113,14 @@ pub trait VideoEncoderApi: Send {
 /// - `readback_us`：DXVA staging 拷贝 + `Map`（系统内存/软件路径恒为 0）；
 /// - `color_us`：像素转换/打包。
 ///
+/// 安卓 MediaCodec 的 **Surface 输出**通路下：帧直接进 Surface，不读回 CPU，
+/// 因此 `color_us` 与 `readback_us` 恒为 0；`output_us` 口径为「出队 + 等渲染信用 +
+/// `releaseOutputBuffer`（含 BufferQueue 背压）」。
+///
+/// 等渲染信用是**背压等待**（渲染线程还没取走上一帧），不是解码算力：单独记在
+/// `credit_wait_us`，控制器把它从 `decode_ms` 里剔除后再喂 QoS（否则「渲染慢」会被
+/// 误判成「解码饱和」并主动降帧）。其它平台恒为 0。
+///
 /// 只有平台解码器会填它；全 0 表示实现不上报（VP9 等），不代表零耗时。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeTimings {
@@ -124,6 +132,8 @@ pub struct DecodeTimings {
     pub readback_us: u64,
     /// 像素转换/打包（NV12 紧包或 RGBA）。
     pub color_us: u64,
+    /// 等渲染信用/上屏缓冲的**背压等待**（安卓 Surface 输出专用；其余平台恒 0）。
+    pub credit_wait_us: u64,
 }
 
 /// 解码器实例接口。

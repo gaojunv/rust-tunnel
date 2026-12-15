@@ -108,7 +108,7 @@ mod bench {
     use std::collections::HashMap;
     use std::io;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
@@ -120,13 +120,14 @@ mod bench {
         DecodeTimings, VideoDecoderApi, VideoDecoderFactory, VideoEncoderApi, VideoEncoderFactory,
     };
     use rust_tunnel_remote::controlled::{
-        run_controlled, ControlledConfig, NullInputSink, CAPTURE_WATCHDOG, UNCHANGED_RESEND_INTERVAL,
+        run_controlled, ControlledConfig, NullInputSink, CAPTURE_WATCHDOG,
+        UNCHANGED_RESEND_INTERVAL,
     };
     use rust_tunnel_remote::controller::{run_controller, ControllerConfig};
     use rust_tunnel_remote::latency::{self, Observer, Side, Stage, WindowReport};
     use rust_tunnel_remote::screen::{
         CaptureInfo, CapturedPatches, DecodedFrame, DecodedPatch, DecoderInfo, DisplayInfo,
-        EncoderInfo, EncodeOptions, FrameSink, GpuFrame, RawFrame, ScreenPatch, ScreenSource,
+        EncodeOptions, EncoderInfo, FrameSink, GpuFrame, RawFrame, ScreenPatch, ScreenSource,
     };
     use rust_tunnel_remote::session::plan_controller_handshake;
     use rust_tunnel_remote::stats::{KeyframeReason, SessionStats, SessionStatsReporter};
@@ -155,7 +156,7 @@ mod bench {
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
         DeleteObject, EndPaint, EnumDisplaySettingsW, FillRect, GetStockObject, InvalidateRect,
         SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, DEFAULT_GUI_FONT, DEVMODEW,
-        ENUM_CURRENT_SETTINGS, HBRUSH, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+        ENUM_CURRENT_SETTINGS, HBITMAP, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{
@@ -163,10 +164,10 @@ mod bench {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, LoadCursorW, MSG, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, CS_OWNDC, IDC_ARROW, PM_REMOVE,
-        WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_TOPMOST,
-        WS_OVERLAPPEDWINDOW, WS_POPUP,
+        GetClientRect, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, ShowWindow, TranslateMessage, CS_OWNDC, IDC_ARROW, MSG, PM_REMOVE,
+        SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WNDCLASSW,
+        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     /// 压测窗口的客户区尺寸（题目要求 1280×720）。
@@ -430,9 +431,7 @@ mod bench {
             }
         }
         // 停顿必须「有间隔、且间隔大于停顿本身」，否则链路永远醒不过来。
-        if args.stall_ms > 0
-            && (args.stall_every_ms == 0 || args.stall_every_ms <= args.stall_ms)
-        {
+        if args.stall_ms > 0 && (args.stall_every_ms == 0 || args.stall_every_ms <= args.stall_ms) {
             panic!("--stall-ms 需要 --stall-every-ms 且周期必须大于停顿长度");
         }
         args
@@ -515,7 +514,11 @@ mod bench {
             client_w,
             client_h,
             args.hz,
-            if args.fullscreen { "（全屏无边框）" } else { "" },
+            if args.fullscreen {
+                "（全屏无边框）"
+            } else {
+                ""
+            },
         );
         if monitor_hz != 0 && args.hz > u64::from(monitor_hz) {
             println!(
@@ -623,7 +626,8 @@ mod bench {
             args.native,
             args.fullscreen,
             args.capture,
-            args.display.map_or_else(|| "primary".to_owned(), |id| id.to_string()),
+            args.display
+                .map_or_else(|| "primary".to_owned(), |id| id.to_string()),
         );
         println!(
             "本机回环：字节流链路（无丢包/乱序；抖动与停顿按字节块注入），\
@@ -874,7 +878,8 @@ mod bench {
             self.encode_calls.fetch_add(1, Ordering::Relaxed);
             if bytes > 0 {
                 self.encoded_frames.fetch_add(1, Ordering::Relaxed);
-                self.encoded_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                self.encoded_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
                 self.encode_done_us
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -988,10 +993,7 @@ mod bench {
             let adapter = source
                 .device()
                 .map_or_else(String::new, |device| device.adapter.name.clone());
-            *self
-                .identity
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
+            *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
                 (source.backend().to_string(), adapter.clone());
             let mut first = None;
             for attempt in 1..=WARMUP_ATTEMPTS {
@@ -1035,16 +1037,12 @@ mod bench {
         ) -> RemoteResult<R> {
             let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
             if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(display) {
-                let source = open_source(display, self.mode).map_err(|err| {
-                    RemoteError::Platform(format!("打开采集源失败: {err}"))
-                })?;
+                let source = open_source(display, self.mode)
+                    .map_err(|err| RemoteError::Platform(format!("打开采集源失败: {err}")))?;
                 let adapter = source
                     .device()
                     .map_or_else(String::new, |device| device.adapter.name.clone());
-                *self
-                    .identity
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) =
+                *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
                     (source.backend().to_string(), adapter);
                 slot.insert(source);
             }
@@ -1118,8 +1116,14 @@ mod bench {
             let rgba = if (captured.width, captured.height) == (width, height) {
                 bgra_to_rgba(&captured.bgra)
             } else {
-                scale_bgra_to_rgba(&captured.bgra, captured.width, captured.height, width, height)
-                    .map_err(|err| RemoteError::Platform(format!("采集下采样失败: {err}")))?
+                scale_bgra_to_rgba(
+                    &captured.bgra,
+                    captured.width,
+                    captured.height,
+                    width,
+                    height,
+                )
+                .map_err(|err| RemoteError::Platform(format!("采集下采样失败: {err}")))?
             };
             Ok(RawFrame {
                 display,
@@ -1289,9 +1293,7 @@ mod bench {
                     Err(err) => {
                         println!("MFT 复用采集设备失败（回退 CPU 输入）: {err}");
                         let encoder = MftH264Encoder::new(width, height, fps, target_bitrate_kbps)
-                            .map_err(|err| {
-                                RemoteError::Encode(format!("MFT 创建失败: {err}"))
-                            })?;
+                            .map_err(|err| RemoteError::Encode(format!("MFT 创建失败: {err}")))?;
                         (encoder, false)
                     }
                 }
@@ -1610,6 +1612,7 @@ mod bench {
                 output_us,
                 readback_us,
                 color_us,
+                ..DecodeTimings::default()
             }
         }
     }
@@ -1642,9 +1645,9 @@ mod bench {
                 return;
             };
             if capture_ts_us != 0 && encoded_at >= capture_ts_us {
-                self.metrics.capture_to_encode_ms.record(
-                    u32::try_from((encoded_at - capture_ts_us) / 1000).unwrap_or(u32::MAX),
-                );
+                self.metrics
+                    .capture_to_encode_ms
+                    .record(u32::try_from((encoded_at - capture_ts_us) / 1000).unwrap_or(u32::MAX));
             }
             if now >= encoded_at {
                 self.metrics
@@ -1744,8 +1747,9 @@ mod bench {
                 }
                 Poll::Ready(Ok(written)) => {
                     if let Some(since) = this.pending_since.take() {
-                        let us = u64::try_from(started.saturating_duration_since(since).as_micros())
-                            .unwrap_or(u64::MAX);
+                        let us =
+                            u64::try_from(started.saturating_duration_since(since).as_micros())
+                                .unwrap_or(u64::MAX);
                         this.stats.record_stall(us);
                     }
                     this.stats.record_write(written);
@@ -1822,7 +1826,8 @@ mod bench {
             let elapsed = at.saturating_duration_since(self.start);
             let every_us = self.stall_every.as_micros().max(1);
             let index = elapsed.as_micros() / every_us;
-            let window_start = self.start + self.stall_every * u32::try_from(index).unwrap_or(u32::MAX);
+            let window_start =
+                self.start + self.stall_every * u32::try_from(index).unwrap_or(u32::MAX);
             let window_end = window_start + self.stall_len;
             (at < window_end).then_some(window_end)
         }
@@ -1841,7 +1846,8 @@ mod bench {
             let elapsed = now.saturating_duration_since(self.start);
             let every_us = self.stall_every.as_micros().max(1);
             let index = elapsed.as_micros() / every_us;
-            let window_start = self.start + self.stall_every * u32::try_from(index).unwrap_or(u32::MAX);
+            let window_start =
+                self.start + self.stall_every * u32::try_from(index).unwrap_or(u32::MAX);
             let end = window_start + self.stall_len;
             (now >= end && now.duration_since(end) <= window).then_some(end)
         }
@@ -1875,7 +1881,9 @@ mod bench {
                 self.rng ^= self.rng << 13;
                 self.rng ^= self.rng >> 7;
                 self.rng ^= self.rng << 17;
-                let span = u64::try_from(profile.jitter.as_micros()).unwrap_or(u64::MAX).max(1);
+                let span = u64::try_from(profile.jitter.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
                 Duration::from_micros(self.rng % span)
             };
             let mut due = (now + profile.base_delay + jitter).max(self.last_due);
@@ -2049,8 +2057,9 @@ mod bench {
                 }
                 SessionStats::Host(host) => {
                     self.host_seconds = self.host_seconds.saturating_add(1);
-                    self.patch_seconds =
-                        self.patch_seconds.saturating_add(u64::from(host.patch_mode));
+                    self.patch_seconds = self
+                        .patch_seconds
+                        .saturating_add(u64::from(host.patch_mode));
                     self.out_queue_depth_max = self.out_queue_depth_max.max(host.out_queue_depth);
                     self.out_queue_skips = self
                         .out_queue_skips
@@ -2058,9 +2067,7 @@ mod bench {
                     self.encoder_rebuilds = self
                         .encoder_rebuilds
                         .saturating_add(u64::from(host.encoder_rebuilds));
-                    self.forced_idrs = self
-                        .forced_idrs
-                        .saturating_add(u64::from(host.forced_idrs));
+                    self.forced_idrs = self.forced_idrs.saturating_add(u64::from(host.forced_idrs));
                     self.sent_kbps = host.sent_kbps;
                     self.capture_us = host.capture_us;
                     self.encode_ms = host.encode_ms;
@@ -2328,9 +2335,18 @@ mod bench {
                 let frames = ctrl_metrics.frames.load(Ordering::Relaxed);
                 let stall_us = video_write.stall_us.load(Ordering::Relaxed);
                 let delta_frames = frames.saturating_sub(previous_frames);
-                let delta_packets = accumulator.controller.packets.saturating_sub(previous_packets);
-                let delta_dropped = accumulator.controller.dropped.saturating_sub(previous_dropped);
-                let delta_patches = accumulator.controller.patches.saturating_sub(previous_patches);
+                let delta_packets = accumulator
+                    .controller
+                    .packets
+                    .saturating_sub(previous_packets);
+                let delta_dropped = accumulator
+                    .controller
+                    .dropped
+                    .saturating_sub(previous_dropped);
+                let delta_patches = accumulator
+                    .controller
+                    .patches
+                    .saturating_sub(previous_patches);
                 let delta_stall_us = stall_us.saturating_sub(previous_stall_us);
                 let keyframe_requests: u64 = accumulator.controller.keyframe_requests.iter().sum();
                 let delta_keyframe_requests =
@@ -2740,7 +2756,11 @@ mod bench {
             accumulator.gaps_ge_500,
             accumulator.max_gap_us as f64 / 1000.0,
         );
-        let rtt_over_300 = accumulator.rtt.iter().filter(|value| **value >= 300).count();
+        let rtt_over_300 = accumulator
+            .rtt
+            .iter()
+            .filter(|value| **value >= 300)
+            .count();
         println!(
             "心跳 RTT(ms): p50 {} p95 {} max {} · ≥300ms {rtt_over_300} 次 ({} 样本)",
             percentile(&rtt, 50),
@@ -2964,7 +2984,8 @@ mod bench {
         // SAFETY: DEVMODEW 是 POD，先清零再写 dmSize；设备名是 NUL 结尾的 UTF-16。
         let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
         mode.dmSize = u16::try_from(std::mem::size_of::<DEVMODEW>()).unwrap_or(0);
-        let ok = unsafe { EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &raw mut mode) };
+        let ok =
+            unsafe { EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &raw mut mode) };
         if ok == 0 {
             0
         } else {
@@ -3106,7 +3127,9 @@ mod bench {
             let mut message = MSG::default();
             loop {
                 // SAFETY: message 是栈上的合法 MSG；只取本线程的窗口消息。
-                let has = unsafe { PeekMessageW(&raw mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) };
+                let has = unsafe {
+                    PeekMessageW(&raw mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE)
+                };
                 if has == 0 {
                     break;
                 }
@@ -3290,21 +3313,20 @@ mod bench {
         }
         text_out(dc, 40, 60, TEXT_LINES[0], rgb(205, 215, 235));
         text_out(dc, 40, 100, TEXT_LINES[3], rgb(150, 170, 200));
-        text_out(dc, 40, height - 60, "IDLE · 8x16 dot flips every 500 ms", rgb(120, 140, 170));
+        text_out(
+            dc,
+            40,
+            height - 60,
+            "IDLE · 8x16 dot flips every 500 ms",
+            rgb(120, 140, 170),
+        );
     }
 
     /// `burst`：其余时间静止，每 `period` tick 整屏切换一次两种明显不同的图案。
     ///
     /// 切换 tick 上的整屏重绘会触发大帧（通常是 IDR）；其余 tick 逐像素相同。
     /// `period` 缺省是 2 秒的 tick 数，`--switch-ms` 可把它压到几百毫秒（快速切应用）。
-    fn paint_burst(
-        state: &WindowState,
-        dc: HDC,
-        width: i32,
-        height: i32,
-        tick: u64,
-        period: u64,
-    ) {
+    fn paint_burst(state: &WindowState, dc: HDC, width: i32, height: i32, tick: u64, period: u64) {
         let first = (tick / period.max(1)).is_multiple_of(2);
         // SAFETY: dc 与所有 GDI 句柄都由 `WindowState` 持有。
         unsafe {

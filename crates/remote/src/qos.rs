@@ -70,9 +70,15 @@
 //! 用户看到的是「画面又糊又卡」，而解码耗时一点没降。
 //!
 //! 判据用**解码占用率** `decode_util = decode_ms × fps / 1000`：控制器每秒回报一帧解码耗时，
-//! 乘以当前帧率就是「解码器被占用的时间比例」。`>= decode_budget_ratio`（0.8）且（有积压或
+//! 乘以**实测吞吐**（[`Feedback::fps`]，被控端本地统计的窗口发送帧率；没有样本才回退到生效
+//! 设定值）就是「解码器被占用的时间比例」。`>= decode_budget_ratio`（0.8）且（有积压或
 //! `>= 1.0`，即单帧已经解不及）即判**饱和**；连续 `decode_bound_ticks`（2）个 tick 才动作，
 //! 避免单帧抖动。饱和优先于网络拥塞判定。
+//!
+//! **不要用设定档帧率算占用率**：档位是用户选的上限（例如 120），实际吞吐可能只有 40 帧/秒。
+//! 拿上限去乘 `decode_ms` 会把占用率放大 3 倍，把“还能跑”误判成“解码器饱和”并一路降帧
+//! （现场 4K120 压测：平板 20 ms/帧、实际 ~43 fps，闭环按 120 算出 2.4 ≥ 1.0，把帧率从
+//! 120 乘性打到 37 再慢慢爬回——采到的是闭环自己造的锯齿，不是真实上限）。
 //!
 //! 网络侧另有一条辅助判据，以及三条**防误判**的硬约束：
 //! - **出/收码率比**：被控端知道自己窗口内实际发出去多少（`sent_kbps`，含补丁字节），控制器
@@ -205,6 +211,11 @@ pub struct Feedback {
     pub decode_ms: u32,
     /// 控制器待解码积压（帧数）。
     pub backlog: u32,
+    /// 本窗口**实测发出帧率**（被控端本地统计，不上线；`0` = 无样本 → 回退到生效设定值）。
+    ///
+    /// 解码占用率必须按实际吞吐算：设定档 120 fps 时实际可能只跑 40 帧/秒，
+    /// 用 120 乘 `decode_ms` 会把“还能跑”误判成“解码器饱和”（见模块文档）。
+    pub fps: u32,
 }
 
 /// 一次闭环决策的动作分类（供日志与断言）。
@@ -395,10 +406,7 @@ impl QosParams {
         }
         match activity {
             Activity::Ui => (Some(self.ui_bitrate_cap_kbps), Some(self.ui_fps_cap)),
-            Activity::Mixed => (
-                Some(self.mixed_bitrate_cap_kbps),
-                Some(self.mixed_fps_cap),
-            ),
+            Activity::Mixed => (Some(self.mixed_bitrate_cap_kbps), Some(self.mixed_fps_cap)),
             Activity::Active => (None, None),
         }
     }
@@ -573,8 +581,8 @@ impl RateController {
     /// 按当前活跃等级 + 编码面积重算内容上限（两处调用点共用，避免口径漂移）。
     fn recompute_content_caps(&mut self) {
         let (cap_kbps, cap_fps) = self.params.activity_caps(self.activity);
-        self.content_cap_kbps = cap_kbps
-            .map(|kbps| kbps.saturating_mul(self.content_area_permille) / 1000);
+        self.content_cap_kbps =
+            cap_kbps.map(|kbps| kbps.saturating_mul(self.content_area_permille) / 1000);
         // 帧率上限与分辨率无关，不按面积放大。
         self.content_cap_fps = cap_fps;
     }
@@ -646,8 +654,8 @@ impl RateController {
                 if let Some(peak) = self.delivered_peak_kbps {
                     let factor = if self.delivered_peak_measured { 3 } else { 5 };
                     let divisor = if self.delivered_peak_measured { 2 } else { 4 };
-                    let cap = (peak.saturating_mul(factor) / divisor)
-                        .max(self.params.min_bitrate_kbps);
+                    let cap =
+                        (peak.saturating_mul(factor) / divisor).max(self.params.min_bitrate_kbps);
                     if cap < self.bitrate_kbps {
                         self.burst_restore_kbps = Some(self.bitrate_kbps);
                         self.bitrate_kbps = cap;
@@ -736,7 +744,8 @@ impl RateController {
     /// 强制一个关键帧（编码尺寸可能变化）。
     pub fn set_ceiling(&mut self, ceiling: EncodeOptions) {
         self.ceiling = ceiling;
-        self.max_scale_level = max_level_for(ceiling.scale, self.params.scale_step, self.params.min_scale);
+        self.max_scale_level =
+            max_level_for(ceiling.scale, self.params.scale_step, self.params.min_scale);
         self.bitrate_kbps = ceiling.target_bitrate_kbps;
         self.fps = ceiling.max_fps;
         self.scale_level = 0;
@@ -771,6 +780,10 @@ impl RateController {
     /// 读数被冻结）：此时绝不走投递率判据，否则会拿两个不可比的窗口算出假丢包并降码率。
     /// `Some` 时才与控制器回报的 `recv_kbps` 一起算**投递率**——RTT 还没抬升时，投递率是
     /// 唯一能看出链路在丢包/限速的信号。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "RTT 基线/平滑 → 丢包与投递率 → 拥塞判定 → 档位升降是一个共享中间量的判定流程，拆开要把基线、平滑值和窗口计数全部外传"
+    )]
     pub fn on_feedback(
         &mut self,
         fb: Feedback,
@@ -780,7 +793,10 @@ impl RateController {
         // 会话内最小 RTT = 地理/路径基线（只降不升）。RTT 为 0 是控制器「尚无样本」的哨兵，
         // 不能让它把基线永久钉在 0（否则真实链路再也判不成健康、也永远相对基线上涨）。
         if fb.rtt_ms > 0 {
-            self.baseline_rtt_ms = Some(self.baseline_rtt_ms.map_or(fb.rtt_ms, |old| old.min(fb.rtt_ms)));
+            self.baseline_rtt_ms = Some(
+                self.baseline_rtt_ms
+                    .map_or(fb.rtt_ms, |old| old.min(fb.rtt_ms)),
+            );
             // 平滑 RTT：单条样本的抖动不该被当成排队时延（见 [`RTT_EWMA_ALPHA`]）。
             let sample = f64::from(fb.rtt_ms);
             self.rtt_smooth_ms = Some(match self.rtt_smooth_ms {
@@ -800,7 +816,13 @@ impl RateController {
 
         // 解码占用率：`decode_ms × fps / 1000` = 解码器忙于解码的时间比例。
         // `decode_ms == 0` 是「尚无解码样本」哨兵（首帧前），不参与饱和判定。
-        let fps = self.current().fps.max(1);
+        // fps 用**本窗口实测发出帧率**（`fb.fps`）；没有样本（0）才回退到生效设定值。
+        let fps = if fb.fps > 0 {
+            fb.fps
+        } else {
+            u32::from(self.current().fps)
+        }
+        .max(1);
         let decode_util = f64::from(fb.decode_ms) * f64::from(fps) / 1000.0;
         let saturated = fb.decode_ms > 0
             && decode_util >= f64::from(self.params.decode_budget_ratio)
@@ -844,20 +866,27 @@ impl RateController {
 
         // 拥塞 = 平滑 RTT 相对基线显著抬升 **或** 持续积压 **或** 投递率持续过低。
         // 尚无基线时退回绝对地板。绝对地板保证基线很低时仍不允许高延迟。
-        let congestion_threshold = self.baseline_rtt_ms.map_or(self.params.delay_threshold_ms, |baseline| {
-            baseline
-                .saturating_add(self.params.rtt_margin_ms)
-                .max(self.params.delay_threshold_ms)
-        });
+        let congestion_threshold =
+            self.baseline_rtt_ms
+                .map_or(self.params.delay_threshold_ms, |baseline| {
+                    baseline
+                        .saturating_add(self.params.rtt_margin_ms)
+                        .max(self.params.delay_threshold_ms)
+                });
         // 用**平滑值**比阈值，并要求连续 `rtt_congestion_ticks` 个 tick：单条心跳样本的抖动
         // （事件循环调度、中继排队尖峰）不该触发降码率。
-        if self.rtt_smooth_ms.is_some_and(|rtt| rtt > f64::from(congestion_threshold)) {
+        if self
+            .rtt_smooth_ms
+            .is_some_and(|rtt| rtt > f64::from(congestion_threshold))
+        {
             self.rtt_congested_streak = self.rtt_congested_streak.saturating_add(1);
         } else {
             self.rtt_congested_streak = 0;
         }
         let rtt_congested = self.rtt_congested_streak >= self.params.rtt_congestion_ticks;
-        let congested = rtt_congested || self.backlog_streak >= self.params.backlog_ticks || delivery_bad_sustained;
+        let congested = rtt_congested
+            || self.backlog_streak >= self.params.backlog_ticks
+            || delivery_bad_sustained;
         // **严重拥塞**（见 [`SEVERE_RTT_FLOOR_MS`] / [`SEVERE_SENT_OVER_RECV`]）：排队已经以秒计，
         // 或本窗口交出去的字节已明显多于链路送出的字节。正常阶梯每秒 ×0.8 要 5–8 秒才追上
         // 一个远超容量的目标码率，这段时间链路里堆满视频——用户看到的就是「切窗口后卡一两秒」。
@@ -876,8 +905,7 @@ impl RateController {
                     && fb.recv_kbps >= 1_000
                     && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.5
                     || (local_backlog >= self.params.local_backlog_frames
-                        && f64::from(sent)
-                            >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
+                        && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
         });
         let severe = severe_rtt || queue_overrun;
         // 健康 = RTT 贴着基线（无基线时按绝对阈值）**且**两侧队列都没到积压门槛，**且**解码
@@ -886,10 +914,14 @@ impl RateController {
         // 注意用 `healthy_rtt`（瞬时样本）而不是 `rtt_congested` 取反：中间地带（平滑值已过
         // 门槛但还没攒够 tick）不升也不降。
         let healthy_rtt = fb.rtt_ms > 0
-            && !self.rtt_smooth_ms.is_some_and(|rtt| rtt > f64::from(congestion_threshold))
-            && self.baseline_rtt_ms.map_or(fb.rtt_ms < ABSOLUTE_FAST_THRESHOLD_MS, |baseline| {
-                fb.rtt_ms <= baseline.saturating_add(self.params.fast_margin_ms)
-            });
+            && !self
+                .rtt_smooth_ms
+                .is_some_and(|rtt| rtt > f64::from(congestion_threshold))
+            && self
+                .baseline_rtt_ms
+                .map_or(fb.rtt_ms < ABSOLUTE_FAST_THRESHOLD_MS, |baseline| {
+                    fb.rtt_ms <= baseline.saturating_add(self.params.fast_margin_ms)
+                });
         let healthy = healthy_rtt && !backed_up && !saturated && !delivery_bad;
 
         // 顺序：解码饱和优先。它说明瓶颈在控制器解码器，降码率只会让画面更糊而不减轻解码负担。
@@ -993,7 +1025,9 @@ impl RateController {
             // 2) 码率已在地板：降帧率。
             self.fps -= 1;
             self.last_action = QosAction::Decrease;
-        } else if decode_ms >= self.params.decode_ms_threshold && self.scale_level < self.max_scale_level {
+        } else if decode_ms >= self.params.decode_ms_threshold
+            && self.scale_level < self.max_scale_level
+        {
             // 3) 帧率也在地板、且**解码**是瓶颈（依据 4K 解码实测 37–58 ms）：降编码分辨率。
             //    这是唯一的「大幅下调」，几何变化 → 重建编码器 + 强制 IDR。
             self.scale_level += 1;
@@ -1022,7 +1056,18 @@ impl RateController {
             self.bitrate_kbps = self.scaled_bitrate(factor);
             self.last_action = QosAction::Increase;
         } else if self.fps < self.ceiling.max_fps {
-            self.fps += 1;
+            // 与解码瓶颈的 ×3/4 下降**对称**：每秒 ×5/4（至少 +1，封顶档位上限）。
+            // 旧的 +1/tick 从 37 爬回 50 要 13 秒，而掉下去只要 1 秒——锯齿均值被拉低一大截。
+            let target = (u32::from(self.fps) * 5 / 4)
+                .max(u32::from(self.fps) + 1)
+                .min(u32::from(self.ceiling.max_fps));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "目标帧率被钳在 [min_fps, ceiling.max_fps] 之间，落在 u8 内"
+            )]
+            {
+                self.fps = target as u8;
+            }
             self.last_action = QosAction::Increase;
         } else if self.scale_level > 0 {
             self.scale_level -= 1;
@@ -1054,8 +1099,15 @@ impl RateController {
 
     /// 当前生效的缩放比例（由 `scale_level` 推出，钳在 `[min_scale, ceiling.scale]`）。
     fn effective_scale(&self) -> f32 {
-        let scale = self.ceiling.scale * self.params.scale_step.powi(i32::try_from(self.scale_level).unwrap_or(i32::MAX));
-        scale.clamp(self.params.min_scale.min(self.ceiling.scale), self.ceiling.scale)
+        let scale = self.ceiling.scale
+            * self
+                .params
+                .scale_step
+                .powi(i32::try_from(self.scale_level).unwrap_or(i32::MAX));
+        scale.clamp(
+            self.params.min_scale.min(self.ceiling.scale),
+            self.ceiling.scale,
+        )
     }
 
     /// AIMD 码率再按内容上限钳制；上限本身不越过档位上限，也不低于地板。
@@ -1091,7 +1143,8 @@ impl RateController {
     }
 
     /// 组装决策结果。
-    fn decision(&self, force_keyframe: bool) -> QosDecision {        QosDecision {
+    fn decision(&self, force_keyframe: bool) -> QosDecision {
+        QosDecision {
             rates: self.current(),
             force_keyframe,
             action: self.last_action,
@@ -1126,6 +1179,7 @@ mod tests {
             recv_kbps: 0,
             decode_ms,
             backlog,
+            fps: 0,
         }
     }
 
@@ -1171,8 +1225,8 @@ mod tests {
     fn congestion_decreases_bitrate_by_20_percent() {
         let mut c = balanced();
         prime(&mut c); // 基线 50，平滑值 50
-        // 单条 300ms 样本只把平滑值抬到 50×0.7 + 300×0.3 = 125（阈值 170），不该立刻降；
-        // 第二条到 177.5（越过阈值，但还没攒够 2 个 tick）；第三条才判拥塞。
+                       // 单条 300ms 样本只把平滑值抬到 50×0.7 + 300×0.3 = 125（阈值 170），不该立刻降；
+                       // 第二条到 177.5（越过阈值，但还没攒够 2 个 tick）；第三条才判拥塞。
         let d = c.on_feedback(fb(300, 10, 0), 0, None);
         assert_eq!(d.action, QosAction::Hold, "单条 RTT 尖峰是噪声，不是拥塞");
         let d = c.on_feedback(fb(300, 10, 0), 0, None);
@@ -1206,6 +1260,7 @@ mod tests {
                 recv_kbps: 12_000,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             2,
             Some(30_000),
@@ -1230,6 +1285,7 @@ mod tests {
                 recv_kbps: 10_000,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             2, // 写队列满
             Some(14_000),
@@ -1253,6 +1309,7 @@ mod tests {
                 recv_kbps: 10_000,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             1,
             Some(14_000),
@@ -1281,6 +1338,7 @@ mod tests {
                 recv_kbps: 10_000,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             0,
             Some(10_000),
@@ -1322,7 +1380,10 @@ mod tests {
         // RTT 回到基线：平滑值要 1–2 个 tick 才衰减回阈值以下（余温最多再降一档），
         // 随后转入回升。
         let ticks = feed_until(&mut c, fb(50, 10, 0), QosAction::Increase);
-        assert!(ticks <= 3, "RTT 回落后应在 3 个 tick 内转为回升，实际 {ticks}");
+        assert!(
+            ticks <= 3,
+            "RTT 回落后应在 3 个 tick 内转为回升，实际 {ticks}"
+        );
         assert!(
             c.current().bitrate_kbps >= 3000,
             "余温最多再降一档，实际 {}",
@@ -1409,7 +1470,10 @@ mod tests {
             c.on_feedback(fb(300, 10, 0), 0, None);
         }
         assert_eq!(c.current().fps, 15, "帧率地板应为 15");
-        assert!((c.current().scale - 1.0).abs() < f32::EPSILON, "解码不慢时不降分辨率");
+        assert!(
+            (c.current().scale - 1.0).abs() < f32::EPSILON,
+            "解码不慢时不降分辨率"
+        );
     }
 
     #[test]
@@ -1448,7 +1512,10 @@ mod tests {
                 decreases += 1;
             }
         }
-        assert!(decreases <= 1, "RTT 回落后余温最多再降一档，实际 {decreases}");
+        assert!(
+            decreases <= 1,
+            "RTT 回落后余温最多再降一档，实际 {decreases}"
+        );
         assert!(c.current().bitrate_kbps > low, "应能回升");
     }
 
@@ -1456,9 +1523,12 @@ mod tests {
     fn rtt_spike_above_baseline_is_congestion() {
         let mut c = balanced();
         prime(&mut c); // 基线 50ms
-        // 基线 50 + 容限 120 = 170，400ms 已显著抬升（但要平滑 + 连续 tick 才动作）。
+                       // 基线 50 + 容限 120 = 170，400ms 已显著抬升（但要平滑 + 连续 tick 才动作）。
         let ticks = feed_until(&mut c, fb(400, 10, 0), QosAction::Decrease);
-        assert!(ticks <= 4, "持续 400ms 应在 3–4 个 tick 内判拥塞，实际 {ticks}");
+        assert!(
+            ticks <= 4,
+            "持续 400ms 应在 3–4 个 tick 内判拥塞，实际 {ticks}"
+        );
         assert_eq!(c.current().bitrate_kbps, 4800);
 
         // 高基线同理：200ms 基线 + 120 容限 = 320，400ms 仍判拥塞。
@@ -1549,25 +1619,103 @@ mod tests {
             ticks += 1;
             assert!(ticks < 200, "码率回升不应无限进行");
         }
-        // 码率到顶后，帧率开始回升。
+        // 码率到顶后，帧率开始回升——与 ×3/4 下降对称的乘性上行（15 → 18）。
         let d = c.on_feedback(fb(50, 10, 0), 0, None);
-        assert_eq!(d.rates.fps, 16, "码率到顶后应恢复帧率");
+        assert_eq!(d.rates.fps, 18, "码率到顶后应乘性恢复帧率");
         assert_eq!(d.action, QosAction::Increase);
+    }
+
+    /// 解码占用率用**实测吞吐**（`Feedback::fps`）算，不是设定档上限。
+    ///
+    /// 现场：4K120 档，平板 20 ms/帧、实际只发出 ~43 fps。按设定档 120 算占用率 = 2.4，
+    /// 立刻判饱和并把帧率乘性打到 37；按实测 43 算 = 0.86（≥0.8 但 <1.0，且无积压）不饱和，
+    /// 不会被自己的上限误杀。
+    #[test]
+    fn decode_util_uses_measured_fps_not_frame_rate_ceiling() {
+        let mut c = RateController::new(QualityPreset::Hd.options());
+        c.set_frame_rate_ceiling(120);
+        prime(&mut c);
+        // 实测 43 fps × 20 ms = 0.86 → 不饱和（单帧还能解、无积压）。
+        let conservative = Feedback {
+            rtt_ms: 50,
+            recv_kbps: 1000,
+            decode_ms: 20,
+            backlog: 0,
+            fps: 43,
+        };
+        for tick in 0..4 {
+            let d = c.on_feedback(conservative, 0, None);
+            assert_ne!(
+                d.action,
+                QosAction::Decrease,
+                "第 {tick} tick：实测 43 fps 时 20 ms/帧不该判解码饱和"
+            );
+            assert_eq!(d.rates.fps, 120, "设定档上限不应被动过");
+        }
+
+        // 同一 decode_ms，实测吞吐升到 60 fps（20×60/1000 = 1.2 ≥ 1.0）→ 才是真饱和。
+        let saturated = Feedback {
+            fps: 60,
+            ..conservative
+        };
+        let d = c.on_feedback(saturated, 0, None);
+        assert_eq!(d.action, QosAction::Hold, "首个饱和 tick 属于迟滞期");
+        let d = c.on_feedback(saturated, 0, None);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.fps, 90, "120 档饱和后乘性 ×3/4");
+    }
+
+    /// 没有实测样本（`fps == 0`）时回退到生效设定值，保持旧行为。
+    #[test]
+    fn decode_util_falls_back_to_effective_fps_without_sample() {
+        let mut c = RateController::new(QualityPreset::Hd.options()); // 60 fps
+        prime(&mut c);
+        let d = c.on_feedback(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 1000,
+                decode_ms: 20,
+                backlog: 1,
+                fps: 0,
+            },
+            0,
+            None,
+        );
+        assert_eq!(d.action, QosAction::Hold, "迟滞期");
+        let d = c.on_feedback(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 1000,
+                decode_ms: 20,
+                backlog: 1,
+                fps: 0,
+            },
+            0,
+            None,
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.fps, 45, "无样本回退到生效 60 fps：×3/4 → 45");
     }
 
     #[test]
     fn bounds_are_never_violated() {
-        let mut c = RateController::with_params(
-            QualityPreset::Smooth.options(),
-            QosParams::default(),
-        );
-        let seq = [fb(300, 60, 5), fb(10, 0, 0), fb(200, 40, 1), fb(5, 0, 0), fb(150, 0, 0)];
+        let mut c =
+            RateController::with_params(QualityPreset::Smooth.options(), QosParams::default());
+        let seq = [
+            fb(300, 60, 5),
+            fb(10, 0, 0),
+            fb(200, 40, 1),
+            fb(5, 0, 0),
+            fb(150, 0, 0),
+        ];
         for _ in 0..200 {
             for f in seq {
                 let d = c.on_feedback(f, 0, None);
                 assert!(d.rates.bitrate_kbps >= 200 && d.rates.bitrate_kbps <= 2000);
                 assert!(d.rates.fps >= 15 && d.rates.fps <= 20);
-                assert!(d.rates.scale >= 0.25 - f32::EPSILON && d.rates.scale <= 0.5 + f32::EPSILON);
+                assert!(
+                    d.rates.scale >= 0.25 - f32::EPSILON && d.rates.scale <= 0.5 + f32::EPSILON
+                );
             }
         }
     }
@@ -1605,7 +1753,10 @@ mod tests {
         assert_eq!(c.ceiling().max_fps, 60, "上限应升到 60");
         assert_eq!(c.current().fps, 60, "生效帧率同步到新上限");
         assert_eq!(c.current().bitrate_kbps, bitrate, "码率不受帧率选择影响");
-        assert!((c.current().scale - scale).abs() < f32::EPSILON, "缩放不受影响");
+        assert!(
+            (c.current().scale - scale).abs() < f32::EPSILON,
+            "缩放不受影响"
+        );
 
         // 选回 30：上限与生效值都降回去（仍是用户显式选择，不留 60 的闭环历史）。
         c.set_frame_rate_ceiling(30);
@@ -1669,11 +1820,19 @@ mod tests {
         c.observe_activity(10);
         assert_eq!(c.current().bitrate_kbps, 6000, "单次安静观测不该收紧上限");
         c.observe_activity(0);
-        assert_eq!(c.current().bitrate_kbps, 1200, "UI 面积应压到 ui_bitrate_cap_kbps");
+        assert_eq!(
+            c.current().bitrate_kbps,
+            1200,
+            "UI 面积应压到 ui_bitrate_cap_kbps"
+        );
         // 帧率**不再**随内容档下调：保持档位上限（Balanced = 30），只压码率。
         assert_eq!(c.current().fps, 30, "UI 面积不应压低帧率");
         assert_eq!(c.content_cap_kbps(), Some(1200));
-        assert_eq!(c.content_cap_fps(), Some(60), "帧率上限默认 60，等于不额外压制");
+        assert_eq!(
+            c.content_cap_fps(),
+            Some(60),
+            "帧率上限默认 60，等于不额外压制"
+        );
     }
 
     #[test]
@@ -1686,7 +1845,11 @@ mod tests {
 
         // 面积变大（视频/拖窗）：**立刻**放开，不等迟滞。
         c.observe_activity(1000);
-        assert_eq!(c.current().bitrate_kbps, 6000, "面积变大应立刻回到 AIMD 水平");
+        assert_eq!(
+            c.current().bitrate_kbps,
+            6000,
+            "面积变大应立刻回到 AIMD 水平"
+        );
         assert_eq!(c.current().fps, 30);
         assert_eq!(c.content_cap_kbps(), None);
         let d = c.on_feedback(fb(50, 10, 0), 0, None);
@@ -1718,7 +1881,8 @@ mod tests {
         c.promote_activity(1000);
         let ceiling = QualityPreset::Hd.options();
         assert_eq!(
-            c.current().fps, ceiling.max_fps,
+            c.current().fps,
+            ceiling.max_fps,
             "逐帧升档必须立刻回到档位帧率"
         );
         assert_eq!(
@@ -1757,12 +1921,20 @@ mod tests {
         // 中途来一帧大变化：连续安静计数被清零。
         c.observe_activity(1000);
         c.observe_activity(0);
-        assert_eq!(c.current().bitrate_kbps, 6000, "安静计数被大变化打断后要重新数");
+        assert_eq!(
+            c.current().bitrate_kbps,
+            6000,
+            "安静计数被大变化打断后要重新数"
+        );
 
         // 还差一次才到迟滞次数：仍不收紧。
         for _ in 1..ticks.saturating_sub(1) {
             c.observe_activity(0);
-            assert_eq!(c.current().bitrate_kbps, 6000, "未达 cap_hold_ticks 时不得收紧");
+            assert_eq!(
+                c.current().bitrate_kbps,
+                6000,
+                "未达 cap_hold_ticks 时不得收紧"
+            );
         }
         // 第 ticks 次连续安静：收紧。
         c.observe_activity(0);
@@ -1911,7 +2083,7 @@ mod tests {
     fn decode_bound_reduces_fps_before_bitrate() {
         let mut c = RateController::new(QualityPreset::Hd.options()); // 10000 kbps / 60 fps
         c.on_feedback(fb(50, 10, 0), 0, None); // 建立 RTT 基线；健康且已在封顶 → Hold
-        // decode_ms=20 @60fps → 占用率 1.2（单帧已解不及），且 backlog>0 → 判饱和。
+                                               // decode_ms=20 @60fps → 占用率 1.2（单帧已解不及），且 backlog>0 → 判饱和。
         let d = c.on_feedback(fb(50, 20, 1), 0, None);
         assert_eq!(d.action, QosAction::Hold, "第一个饱和 tick 属于迟滞期");
         let d = c.on_feedback(fb(50, 20, 1), 0, None);
@@ -1961,7 +2133,10 @@ mod tests {
         for _ in 0..120 {
             let d = c.on_feedback(fb(400, 10, 0), 0, None);
             assert!(!d.force_keyframe, "网络拥塞不得降分辨率/插 IDR");
-            assert!((d.rates.scale - 1.0).abs() < f32::EPSILON, "网络阶梯不动分辨率");
+            assert!(
+                (d.rates.scale - 1.0).abs() < f32::EPSILON,
+                "网络阶梯不动分辨率"
+            );
         }
         assert_eq!(c.current().bitrate_kbps, 200, "码率停在地板");
         assert_eq!(c.current().fps, 15, "阶梯到底后停在帧率下限");
@@ -1983,7 +2158,10 @@ mod tests {
             ticks += 1;
             assert!(ticks < 40, "从地板回到上限不该超过 40 个 tick");
         }
-        assert!(ticks <= 25, "快升阶段应在二十来个 tick 内回到上限，实际 {ticks}");
+        assert!(
+            ticks <= 25,
+            "快升阶段应在二十来个 tick 内回到上限，实际 {ticks}"
+        );
     }
 
     /// 抖动链路（样本在基线上下摆动、长期均值贴基线）不该累积成持续拥塞。
@@ -2028,13 +2206,18 @@ mod tests {
             recv_kbps: 500,
             decode_ms: 10,
             backlog: 0,
+            fps: 0,
         };
         let d = c.on_feedback(bad(), 0, Some(1000));
         assert_eq!(d.action, QosAction::Hold, "1 tick 投递率差是噪声");
         let d = c.on_feedback(bad(), 0, Some(1000));
         assert_eq!(d.action, QosAction::Hold, "2 tick 仍未到阈值");
         let d = c.on_feedback(bad(), 0, Some(1000));
-        assert_eq!(d.action, QosAction::Decrease, "连续 3 tick 投递率 <0.7 判网络拥塞");
+        assert_eq!(
+            d.action,
+            QosAction::Decrease,
+            "连续 3 tick 投递率 <0.7 判网络拥塞"
+        );
         assert_eq!(d.rates.bitrate_kbps, 4800);
     }
 
@@ -2051,11 +2234,16 @@ mod tests {
                 recv_kbps: 0,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             0,
             Some(1000),
         );
-        assert_eq!(d.action, QosAction::Increase, "recv_kbps=0 是「无样本」哨兵");
+        assert_eq!(
+            d.action,
+            QosAction::Increase,
+            "recv_kbps=0 是「无样本」哨兵"
+        );
         assert!(d.rates.bitrate_kbps > low, "健康时应正常回升");
 
         // sent_kbps = None（尚未采样/样本过期）：同样不得触发投递率路径。
@@ -2069,11 +2257,16 @@ mod tests {
                 recv_kbps: 500,
                 decode_ms: 10,
                 backlog: 0,
+                fps: 0,
             },
             0,
             None,
         );
-        assert_eq!(d.action, QosAction::Increase, "sent_kbps=None 是「无样本」哨兵");
+        assert_eq!(
+            d.action,
+            QosAction::Increase,
+            "sent_kbps=None 是「无样本」哨兵"
+        );
         assert!(d.rates.bitrate_kbps > low, "健康时应正常回升");
     }
 
@@ -2098,6 +2291,7 @@ mod tests {
             recv_kbps: 10,
             decode_ms: 10,
             backlog: 0,
+            fps: 0,
         };
         for tick in 0..6 {
             let d = c.on_feedback(bad_recv, 0, None);
