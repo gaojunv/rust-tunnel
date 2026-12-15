@@ -312,7 +312,7 @@ object HostController {
     fun setFrameRate(fps: Int) {
         val handle = _handle.value
         if (handle == 0L) return
-        val clamped = fps.coerceIn(15, 60)
+        val clamped = fps.coerceIn(15, 120)
         _frameRate.value = clamped
         Native.setFrameRate(handle, clamped)
     }
@@ -412,7 +412,7 @@ object HostController {
             if (debugStage >= 2) return
             debugStage = 2
         }
-        if (plan.fps in 15..60) setFrameRate(plan.fps)
+        if (plan.fps in 15..120) setFrameRate(plan.fps)
         if (plan.quality in 0..2) setQuality(plan.quality)
         if (plan.display >= 0) selectDisplay(plan.display)
         if (plan.record) startDebugRecording()
@@ -494,7 +494,7 @@ object HostController {
         if (qualityPreset != null && _quality.value != qualityPreset) {
             _quality.value = qualityPreset
         }
-        if (parsed.fps in 15..60 && _frameRate.value != parsed.fps) {
+        if (parsed.fps in 15..120 && _frameRate.value != parsed.fps) {
             _frameRate.value = parsed.fps
         }
         // 只接受**列表里存在**的显示器 id：快照的 `selected_display` 在会话初期是 0

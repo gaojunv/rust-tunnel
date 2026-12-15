@@ -3,8 +3,12 @@
 //! 惰性生命周期：`configure(width, height)` 只记录尺寸（非 Android 直接报错），
 //! 真正的解码器实例在**首次 `decode`** 时按尺寸创建——这样能把首帧里的 SPS/PPS
 //! 填进 `csd-0`，也避免了「先 configure 后拿到参数集」的时序问题。
+//!
+//! Surface 输出槽位（[`DecoderSurface`]）由工厂构造时注入，原样透传给引擎；为 `None`
+//! 时引擎只走 ByteBuffer 输出（与旧行为一致）。
 
 use crate::nal::Syntax;
+use crate::surface::DecoderSurface;
 use rust_tunnel_remote::codec::DecodeTimings;
 use rust_tunnel_remote::screen::DecoderInfo;
 #[cfg(not(target_os = "android"))]
@@ -12,6 +16,8 @@ use rust_tunnel_remote::RemoteError;
 use rust_tunnel_remote::{
     CodecId, DecodedVideoFrame, RemoteResult, VideoDecoderApi, VideoDecoderFactory,
 };
+use std::fmt;
+use std::sync::Arc;
 
 /// 引擎类型：Android 上是真实 MediaCodec 引擎，其余平台是返回错误的桩。
 #[cfg(target_os = "android")]
@@ -31,8 +37,8 @@ struct Engine {
     reason = "桩引擎的方法不访问 self，只为与 Android 真实引擎保持同一签名"
 )]
 impl Engine {
-    /// 构造桩引擎。
-    fn new(syntax: Syntax) -> Self {
+    /// 构造桩引擎（`_surface` 仅为与 Android 真实引擎保持同一签名）。
+    fn new(syntax: Syntax, _surface: Option<Arc<DecoderSurface>>) -> Self {
         Self { _syntax: syntax }
     }
 
@@ -62,16 +68,26 @@ impl Engine {
 }
 
 /// MediaCodec 解码器工厂（H.264 / H.265 各一个实例）。
-#[derive(Debug)]
 pub(crate) struct MediaCodecDecoderFactory {
     /// 本工厂产出的编码语法。
     syntax: Syntax,
+    /// 渲染线程派发的 Surface 输出槽位（`None` 表示只走 ByteBuffer）。
+    surface: Option<Arc<DecoderSurface>>,
+}
+
+impl fmt::Debug for MediaCodecDecoderFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaCodecDecoderFactory")
+            .field("syntax", &self.syntax)
+            .field("has_surface", &self.surface.is_some())
+            .finish()
+    }
 }
 
 impl MediaCodecDecoderFactory {
-    /// 构造工厂。
-    pub(crate) fn new(syntax: Syntax) -> Self {
-        Self { syntax }
+    /// 构造工厂；`surface` 为 `None` 时解码器只走 ByteBuffer 输出。
+    pub(crate) fn new(syntax: Syntax, surface: Option<Arc<DecoderSurface>>) -> Self {
+        Self { syntax, surface }
     }
 }
 
@@ -81,7 +97,10 @@ impl VideoDecoderFactory for MediaCodecDecoderFactory {
     }
 
     fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
-        Ok(Box::new(MediaCodecAdapter::new(self.syntax)))
+        Ok(Box::new(MediaCodecAdapter::new(
+            self.syntax,
+            self.surface.clone(),
+        )))
     }
 }
 
@@ -93,9 +112,9 @@ struct MediaCodecAdapter {
 
 impl MediaCodecAdapter {
     /// 构造适配器（尚未 `configure`）。
-    fn new(syntax: Syntax) -> Self {
+    fn new(syntax: Syntax, surface: Option<Arc<DecoderSurface>>) -> Self {
         Self {
-            engine: Engine::new(syntax),
+            engine: Engine::new(syntax, surface),
         }
     }
 }

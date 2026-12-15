@@ -8515,6 +8515,7 @@ name = "rust-tunnel-android-video"
 version = "0.1.0"
 dependencies = [
  "rust-tunnel-remote",
+ "tracing",
 ]
 
 [[package]]

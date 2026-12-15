@@ -6,37 +6,51 @@
 //!   记 warning，绝不阻塞；
 //! - `nativeSetSurface`（JNI 线程）只推一条 [`RenderMsg::SetSurface`]，
 //!   **不在 JNI 线程上碰任何 EGL 调用**（EGL 句柄与 GL 上下文都是线程绑定状态）；
-//! - 本模块的专用线程独占 `EGLDisplay`/`EGLContext`/`EGLSurface`/`glow::Context`。
+//! - 本模块的专用线程独占 `EGLDisplay`/`EGLContext`/`EGLSurface`/`glow::Context`，并负责
+//!   创建/消费**解码输出** `SurfaceTexture`（与显示 Surface 解耦：旋转/退后台不重建解码器）。
 //!
 //! 队列里只有整帧与补丁受容量约束；surface 设置/清除与关闭消息**永不丢弃**（丢帧只影响
 //! 画面新旧，丢 surface 消息会让渲染目标错乱）。
 //!
-//! # 两条渲染路径
+//! # 三条渲染路径
 //!
-//! - **RGBA 整帧**（VP9 软解）：上传一张 `GL_RGBA8` 纹理，原样贴屏；
-//! - **NV12**（H.264/H.265 硬解）：整帧替换持久合成缓冲（Y `GL_R8` + UV `GL_RG8`），
-//!   补丁用 `glTexSubImage2D` 只覆写矩形区域，随后按 BT.709 limited 上屏。
+//! - **Surface 整帧**（H.264/H.265 硬解默认）：解码帧直接排进 `SurfaceTexture`，渲染线程
+//!   `updateTexImage()` 后 OES 直贴上屏（零额外 GPU pass）；收到脏矩形补丁时先把 OES 整张
+//!   快照进持久 `GL_RGBA8` **合成纹理**，之后补丁由 CPU 转 RGBA 后 `glTexSubImage2D` 覆写。
+//!   整帧消息只携带几何与代数（`gen`），没有像素；
+//! - **NV12 整帧**（H.264/H.265 硬解 ByteBuffer 回退）：整帧替换持久合成缓冲（Y `GL_R8` +
+//!   UV `GL_RG8`），补丁用 `glTexSubImage2D` 只覆写矩形区域，随后按 BT.709 limited 上屏；
+//! - **RGBA 整帧**（VP9 软解）：上传一张 `GL_RGBA8` 纹理，原样贴屏。
 //!
 //! 补丁**严格应用在上一次整帧之上**：引擎保证 `on_frame`/`on_patch` 同序，队列也保持 FIFO；
-//! 没有基底帧或尺寸不符时丢弃并记 warning（引擎侧会在尺寸不符时请求关键帧）。
+//! Surface 管线用帧代数（`gen`）校验基底（[`RenderHandle::push_frame`] 取号、
+//! [`RenderHandle::push_patch`] 记下 `base_gen`），过期补丁静默丢、无基底的补丁告警丢；
+//! CPU 管线沿用「没有基底帧或尺寸不符时丢弃并记 warning」。
 
 mod egl;
 mod gl;
+pub(crate) mod surface_tex;
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use ndk::native_window::NativeWindow;
+use rust_tunnel_android_video::DecoderSurface;
 use rust_tunnel_controller_core::DecodedPatch;
 use rust_tunnel_remote::DecodedFrame;
 
+use crate::bridge::JniBridge;
 use crate::geometry::contain_rect;
 use crate::queue::{BoundedQueue, MsgKind, PushOutcome, QueuedMsg};
+use surface_tex::JniSurfaceTexture;
 
 /// 整帧队列上限（契约 §6）。
 ///
 /// 16 帧在 60 fps 下约 270 ms：渲染线程偶尔被驱动/合成器卡住时仍能平滑追上，又不会让
-/// 内存无限增长（4K NV12 一帧约 12.4 MB，16 帧即约 200 MB 上限）。
+/// 内存无限增长（4K NV12 一帧约 12.4 MB，16 帧即约 200 MB 上限）。Surface 路径下帧消息
+/// 只是占位（无像素），且信用初值 1 保证在途帧至多一条（D7：上限保持不变）。
 const MAX_QUEUED_FRAMES: usize = 16;
 
 /// 补丁队列上限。
@@ -49,12 +63,26 @@ const MAX_QUEUED_PATCHES: usize = 32;
 pub(crate) enum RenderMsg {
     /// 设置/清除渲染目标（`None` = `nativeSetSurface(null)` 或窗口销毁）。
     SetSurface(Option<NativeWindow>),
+    /// 一帧 Surface 整帧（硬解帧已在 OES 纹理里，这里只带几何与代数）。
+    SurfaceFrame {
+        /// 编码宽度（像素）。
+        width: u32,
+        /// 编码高度（像素）。
+        height: u32,
+        /// 帧代数：`push_frame` 取号时分配的单调递增整数（从 1 开始）。
+        gen: u64,
+    },
     /// 一帧已解码的 RGBA 整帧（VP9）。
     FullRgba(Box<DecodedFrame>),
-    /// 一帧已解码的 NV12 整帧（H.264/H.265）。
+    /// 一帧已解码的 NV12 整帧（H.264/H.265 回退通路）。
     FullNv12(Box<DecodedFrame>),
     /// 一批脏矩形补丁（协议 v6 `RegionUpdate`，已解压为 NV12）。
-    Patch(Box<DecodedPatch>),
+    Patch {
+        /// 该批补丁所依赖的整帧代数（`push_patch` 时 `frame_gen` 的当前值）。
+        base_gen: u64,
+        /// 补丁本体。
+        patch: Box<DecodedPatch>,
+    },
     /// 退出渲染线程并释放全部 EGL/GL 资源。
     Shutdown,
 }
@@ -63,8 +91,8 @@ impl QueuedMsg for RenderMsg {
     fn kind(&self) -> MsgKind {
         match self {
             Self::SetSurface(_) | Self::Shutdown => MsgKind::Control,
-            Self::FullRgba(_) | Self::FullNv12(_) => MsgKind::Frame,
-            Self::Patch(_) => MsgKind::Patch,
+            Self::SurfaceFrame { .. } | Self::FullRgba(_) | Self::FullNv12(_) => MsgKind::Frame,
+            Self::Patch { .. } => MsgKind::Patch,
         }
     }
 }
@@ -141,7 +169,10 @@ fn log_evicted(msg: &RenderMsg) {
                 frame.height
             );
         }
-        RenderMsg::Patch(patch) => {
+        RenderMsg::SurfaceFrame { width, height, gen } => {
+            tracing::trace!("渲染队列已满，丢弃旧 Surface 整帧 gen={gen}（{width}x{height}）");
+        }
+        RenderMsg::Patch { patch, .. } => {
             tracing::warn!(
                 "渲染队列补丁积压，丢弃最旧补丁（{} 个矩形，目标 {}x{}）",
                 patch.rects.len(),
@@ -160,6 +191,11 @@ fn log_evicted(msg: &RenderMsg) {
 pub(crate) struct RenderHandle {
     /// 共享队列。
     queue: Arc<RenderQueue>,
+    /// Surface 帧代数：`push_frame` 取号（`fetch_add(1) + 1`），`push_patch` 读取基底代数。
+    ///
+    /// `push_frame`/`push_patch` 由引擎 `decode_loop` 同一线程串行调用，故 `base_gen` 精确
+    /// 等于「紧邻其前交付的整帧」的代数（D4）；用 `Arc<AtomicU64>` 以便句柄克隆共享。
+    frame_gen: Arc<AtomicU64>,
 }
 
 impl RenderHandle {
@@ -168,9 +204,19 @@ impl RenderHandle {
         self.queue.push(RenderMsg::SetSurface(window));
     }
 
-    /// 投递一帧整帧（按 `nv12` 字段选择 RGBA / NV12 路径；队列满时丢最旧帧，不阻塞）。
+    /// 投递一帧整帧（队列满时丢最旧帧，不阻塞）。
+    ///
+    /// 零拷贝占位帧（[`DecodedFrame::is_surface_frame`]）分配一个新的帧代数，转成不带像素的
+    /// [`RenderMsg::SurfaceFrame`]；否则按 `nv12` 字段选择 NV12 / RGBA 回退路径。
     pub(crate) fn push_frame(&self, frame: DecodedFrame) {
-        let msg = if frame.nv12.is_some() {
+        let msg = if frame.is_surface_frame() {
+            let gen = self.frame_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            RenderMsg::SurfaceFrame {
+                width: frame.width,
+                height: frame.height,
+                gen,
+            }
+        } else if frame.nv12.is_some() {
             RenderMsg::FullNv12(Box::new(frame))
         } else {
             RenderMsg::FullRgba(Box::new(frame))
@@ -179,8 +225,14 @@ impl RenderHandle {
     }
 
     /// 投递一批补丁（与整帧同一条 FIFO，保持引擎侧的顺序；不阻塞）。
+    ///
+    /// 记下发送时刻的帧代数作为 `base_gen`：渲染线程只在 `base_gen == current_gen` 时应用。
     pub(crate) fn push_patch(&self, patch: DecodedPatch) {
-        self.queue.push(RenderMsg::Patch(Box::new(patch)));
+        let base_gen = self.frame_gen.load(Ordering::Acquire);
+        self.queue.push(RenderMsg::Patch {
+            base_gen,
+            patch: Box::new(patch),
+        });
     }
 
     /// 请求渲染线程退出并释放 EGL/GL 资源。
@@ -196,29 +248,53 @@ impl RenderHandle {
 
 /// 启动渲染线程。
 ///
+/// `slot` 是解码输出 Surface 槽位（渲染线程装入 `SurfaceTexture` 的窗口并管理渲染信用）；
+/// `bridge` 提供 `JavaVM`（创建/消费/释放 `SurfaceTexture` 需要 JNI）。
+///
 /// # Errors
 ///
 /// 线程创建失败（资源不足）时返回 `std::io::Error`。
-pub(crate) fn spawn() -> std::io::Result<(RenderHandle, JoinHandle<()>)> {
+pub(crate) fn spawn(
+    slot: Arc<DecoderSurface>,
+    bridge: Arc<JniBridge>,
+) -> std::io::Result<(RenderHandle, JoinHandle<()>)> {
     let queue = Arc::new(RenderQueue::new());
     let thread_queue = Arc::clone(&queue);
     let join = std::thread::Builder::new()
         .name("rt-render".to_owned())
-        .spawn(move || run(&thread_queue))?;
-    Ok((RenderHandle { queue }, join))
+        .spawn(move || run(&thread_queue, slot, bridge))?;
+    Ok((
+        RenderHandle {
+            queue,
+            frame_gen: Arc::new(AtomicU64::new(0)),
+        },
+        join,
+    ))
 }
 
 /// 渲染线程主循环：取消息 → 处理，直到 `Shutdown` 或队列关闭。
-fn run(queue: &RenderQueue) {
-    let mut renderer = Renderer::new();
+fn run(queue: &RenderQueue, slot: Arc<DecoderSurface>, bridge: Arc<JniBridge>) {
+    // 本线程要经 JNI 调 SurfaceTexture（updateTexImage/getTransformMatrix/release/setDefaultBufferSize），
+    // 启动时一次性永久 attach（之后 `JavaVM::get_env` 即可拿到当前线程的 JNIEnv）。
+    if let Err(err) = bridge.vm().attach_current_thread_permanently() {
+        tracing::warn!(
+            "渲染线程附加到 JVM 失败（Surface 硬解输出不可用，将回退 ByteBuffer）：{err}"
+        );
+    }
+    let mut renderer = Renderer::new(slot, bridge);
     tracing::info!("渲染线程已启动");
     while let Some(msg) = queue.pop() {
+        // 每轮消息前处理解码输出杂务：应用待生效的默认缓冲尺寸、回收已无租约的旧 SurfaceTexture。
+        renderer.poll_decoder_housekeeping();
         match msg {
             RenderMsg::SetSurface(window) => renderer.set_surface(window),
+            RenderMsg::SurfaceFrame { width, height, gen } => {
+                renderer.draw_surface_frame(width, height, gen);
+            }
             RenderMsg::FullRgba(frame) | RenderMsg::FullNv12(frame) => {
                 renderer.draw_frame(&frame);
             }
-            RenderMsg::Patch(patch) => renderer.draw_patch(&patch),
+            RenderMsg::Patch { base_gen, patch } => renderer.draw_patch(base_gen, &patch),
             RenderMsg::Shutdown => break,
         }
     }
@@ -226,35 +302,81 @@ fn run(queue: &RenderQueue) {
     tracing::info!("渲染线程已退出");
 }
 
+/// 一份解码输出 Surface：`SurfaceTexture` 的 JNI 封装 + 它的 `ANativeWindow`（保活用）。
+struct LiveSurface {
+    /// `android.graphics.SurfaceTexture` + `android.view.Surface` 的全局引用。
+    st: JniSurfaceTexture,
+    /// 从 `Surface` 取出的窗口（`slot.install` 会再 acquire 一份；这里保留自己的引用直到
+    /// 回收，`Drop` 时由 `NativeWindow` 调 `ANativeWindow_release` 归还）。
+    _window: NativeWindow,
+}
+
+/// 渲染线程与解码任务之间的解码输出槽位 + 待回收的旧 Surface。
+struct DecoderOutput {
+    /// 解码输出槽位（窗口、代次、默认尺寸、租约计数、渲染信用）。
+    slot: Arc<DecoderSurface>,
+    /// 回调桥（取 `JavaVM` 以获取渲染线程的 `JNIEnv`）。
+    bridge: Arc<JniBridge>,
+    /// 当前已装入槽位的解码输出 Surface。
+    live: Option<LiveSurface>,
+    /// 已从槽位卸下、等待解码器归还全部租约后才能释放的旧 Surface。
+    retired: Vec<LiveSurface>,
+}
+
 /// 渲染线程私有的 EGL/GL 状态。
 struct Renderer {
     /// EGL 会话（首次拿到 surface 时创建；靠 `Option` 表达「尚未就绪」）。
     egl: Option<egl::Egl>,
-    /// GLES 管线（RGBA + NV12；context current 之后才能创建）。
+    /// GLES 管线（RGBA + NV12 + OES；context current 之后才能创建）。
     gl: Option<gl::Gl>,
     /// 当前窗口（持有 `ANativeWindow` 的引用，丢弃即释放）。
     window: Option<NativeWindow>,
+    /// 解码输出槽位、回调桥与 Surface 生命周期。
+    decoder: DecoderOutput,
+    /// 最近处理的 Surface 整帧代数（0 = 尚未处理过 Surface 整帧）。
+    current_gen: u64,
+    /// 合成纹理当前对应的帧代数（`Some(current_gen)` 表示可继续叠补丁）。
+    composite_gen: Option<u64>,
+    /// 最近一次 OES 源尺寸（= 编码尺寸）；用于恢复渲染目标时重绘。
+    oes_dims: Option<(u32, u32)>,
+    /// 最近整帧是否来自 Surface 管线（决定补丁走合成纹理还是 NV12 持久缓冲）。
+    surface_pipeline: bool,
     /// 上一次补丁被丢弃的原因（补丁以 30 fps 到来，同一原因只记一次日志，避免刷屏）。
     last_patch_drop: Option<&'static str>,
 }
 
 impl Renderer {
     /// 空渲染器（所有资源延迟到第一次 surface 到来时创建）。
-    fn new() -> Self {
+    fn new(slot: Arc<DecoderSurface>, bridge: Arc<JniBridge>) -> Self {
         Self {
             egl: None,
             gl: None,
             window: None,
+            decoder: DecoderOutput {
+                slot,
+                bridge,
+                live: None,
+                retired: Vec::new(),
+            },
+            current_gen: 0,
+            composite_gen: None,
+            oes_dims: None,
+            surface_pipeline: false,
             last_patch_drop: None,
         }
     }
 
     /// 换 surface：先解绑/销毁旧 EGLSurface，再为新窗口建一条。
+    ///
+    /// 解码输出 Surface 与解码器**不**随显示 surface 重建（D5）：只有首次需要时创建；
+    /// 清除显示目标时只撤销渲染信用（I3），不 `uninstall`。
     fn set_surface(&mut self, window: Option<NativeWindow>) {
-        // 1. 无条件释放旧 surface（`eglMakeCurrent(EGL_NO_SURFACE)` → destroy）。
+        // 1. 无条件释放旧显示 surface（`eglMakeCurrent(EGL_NO_SURFACE)` → destroy）。
         self.release_surface();
 
         let Some(window) = window else {
+            // 没有显示目标：撤销渲染信用，解码端拿不到信用就不会把输出排进 SurfaceTexture。
+            self.decoder.slot.revoke_credit();
             tracing::info!("渲染目标已清除");
             return;
         };
@@ -292,15 +414,210 @@ impl Renderer {
             }
         }
 
-        if let Some((width, height)) = self.egl.as_ref().and_then(egl::Egl::surface_size) {
-            tracing::info!("渲染目标已就绪：{width}x{height}");
-        } else {
+        // 5. 确保解码输出 Surface 就绪（已就绪则复用，旋转/退后台不重建），并复位渲染信用（I3）。
+        let has_decoder_surface = self.ensure_decoder_surface();
+        self.decoder.slot.reset_credit();
+
+        let Some((surface_width, surface_height)) =
+            self.egl.as_ref().and_then(egl::Egl::surface_size)
+        else {
             tracing::warn!("渲染目标已创建但尺寸不可用");
+            return;
+        };
+        tracing::info!("渲染目标已就绪：{surface_width}x{surface_height}");
+
+        // 6. OES 已有内容（旋转/退后台恢复）：立即重绘一次，不等下一帧。
+        if !has_decoder_surface {
+            return;
+        }
+        let Some((width, height)) = self.oes_dims else {
+            return;
+        };
+        let Some(rect) = contain_rect(width, height, surface_width, surface_height) else {
+            return;
+        };
+        let (Some(egl), Some(gl)) = (self.egl.as_ref(), self.gl.as_ref()) else {
+            return;
+        };
+        if let Err(err) = gl.present_oes((surface_width, surface_height), rect) {
+            tracing::debug!("恢复渲染目标时重绘 OES 失败：{err}");
+            return;
+        }
+        if let Err(err) = egl.swap_buffers() {
+            tracing::debug!("交换缓冲失败：{err}");
         }
     }
 
-    /// 绘制一帧整帧（没有 surface / 管线未就绪 / 帧不可用时静默跳过）。
+    /// 确保解码输出 Surface 已就绪：OES 纹理 → `SurfaceTexture` → `slot.install(window)`。
+    ///
+    /// 返回 `true` 表示 `live` 就绪（已存在或刚创建）；失败只 `warn!` 并返回 `false`，槽位
+    /// 保持为空，解码器自然落回 ByteBuffer（I6）。
+    fn ensure_decoder_surface(&mut self) -> bool {
+        if self.decoder.live.is_some() {
+            return true;
+        }
+        let Some(gl) = self.gl.as_mut() else {
+            return false;
+        };
+        let tex_id = match gl.create_external_texture() {
+            Ok(tex_id) => tex_id,
+            Err(err) => {
+                tracing::warn!("创建 OES 纹理失败（解码器将回退 ByteBuffer）：{err}");
+                return false;
+            }
+        };
+        let (st, window) = match JniSurfaceTexture::create(self.decoder.bridge.vm(), tex_id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    "创建解码输出 SurfaceTexture 失败（解码器将回退 ByteBuffer）：{err}"
+                );
+                gl.delete_external_texture();
+                return false;
+            }
+        };
+        // SAFETY: `window` 是刚创建的 SurfaceTexture 的 `ANativeWindow`（由 `SurfaceTexture` /
+        // 本线程的 `NativeWindow` 保活）；`install` 内部会再 `ANativeWindow_acquire` 一份引用。
+        let installed = unsafe {
+            self.decoder
+                .slot
+                .install(window.ptr().as_ptr().cast::<c_void>())
+        };
+        if let Some(generation) = installed {
+            self.decoder.live = Some(LiveSurface {
+                st,
+                _window: window,
+            });
+            tracing::info!(
+                "解码输出 SurfaceTexture 已就绪（tex_id={tex_id}, generation={generation}）"
+            );
+            true
+        } else {
+            tracing::warn!("解码输出 Surface 安装失败（解码器将回退 ByteBuffer）");
+            gl.delete_external_texture();
+            // 半成品不泄漏：留到下一轮杂务用 JNIEnv 调 `release()`。
+            self.decoder.retired.push(LiveSurface {
+                st,
+                _window: window,
+            });
+            false
+        }
+    }
+
+    /// 每轮消息处理前的解码输出杂务。
+    ///
+    /// - 解码任务 `configure` 声明的默认缓冲尺寸尚未应用到 `SurfaceTexture`：应用并确认；
+    /// - 解码器已归还全部窗口租约（`!has_leases()`）时回收 `retired` 里的旧 SurfaceTexture。
+    fn poll_decoder_housekeeping(&mut self) {
+        if let Some((width, height)) = self.decoder.slot.pending_default_size() {
+            if let Some(live) = self.decoder.live.as_ref() {
+                if let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) {
+                    match self.decoder.bridge.vm().get_env() {
+                        Ok(mut env) => {
+                            live.st.set_default_buffer_size(&mut env, w, h);
+                            self.decoder.slot.confirm_default_size(width, height);
+                        }
+                        Err(err) => tracing::warn!("渲染线程获取 JNIEnv 失败：{err}"),
+                    }
+                } else {
+                    tracing::warn!("SurfaceTexture 默认缓冲尺寸超出 i32：{width}x{height}");
+                    self.decoder.slot.confirm_default_size(width, height);
+                }
+            }
+        }
+
+        if self.decoder.retired.is_empty() || self.decoder.slot.has_leases() {
+            return;
+        }
+        // 解码器已归还全部窗口租约：此时释放旧 SurfaceTexture，codec 不会再写进已释放的缓冲队列。
+        let Ok(mut env) = self.decoder.bridge.vm().get_env() else {
+            return;
+        };
+        let retired = std::mem::take(&mut self.decoder.retired);
+        let count = retired.len();
+        for old in retired {
+            old.st.release(&mut env);
+        }
+        tracing::debug!("已回收 {count} 个旧解码 SurfaceTexture");
+    }
+
+    /// 处理一帧 Surface 整帧（像素已在 OES 纹理里，消息只带几何与代数）。
+    fn draw_surface_frame(&mut self, width: u32, height: u32, gen: u64) {
+        self.surface_pipeline = true;
+        // 1) 先 updateTexImage 取帧，再**立刻**归还渲染信用（I3：不等 draw/swap；
+        //    即使 update 失败也归还，否则解码端的信用永久卡在 0）。
+        let Some(live) = self.decoder.live.as_ref() else {
+            tracing::debug!("收到 SurfaceFrame 但解码输出 Surface 未就绪，忽略（gen={gen}）");
+            return;
+        };
+        let (updated, matrix) = match self.decoder.bridge.vm().get_env() {
+            Ok(mut env) => {
+                let updated = live.st.update_tex_image(&mut env);
+                let matrix = if updated {
+                    live.st.transform_matrix(&mut env)
+                } else {
+                    None
+                };
+                (updated, matrix)
+            }
+            Err(err) => {
+                tracing::warn!("渲染线程获取 JNIEnv 失败：{err}");
+                (false, None)
+            }
+        };
+        self.decoder.slot.release_credit();
+        if !updated {
+            tracing::warn!("SurfaceTexture.updateTexImage 失败，跳过本帧（gen={gen}）");
+            return;
+        }
+
+        // 2) 记录变换矩阵与 OES 源尺寸（= 编码尺寸；尺寸变化会销毁旧合成纹理）。
+        let dims_set = self.gl.as_mut().is_some_and(|gl| {
+            if !gl.has_external_texture() {
+                return false;
+            }
+            if let Some(matrix) = matrix {
+                gl.set_oes_matrix(&matrix);
+            }
+            gl.set_oes_dims(width, height)
+        });
+        if !dims_set {
+            tracing::warn!("OES 管线不可用或尺寸非法（{width}x{height}），跳过 Surface 帧");
+            return;
+        }
+        // 3) 新整帧 = 新基底：推进当前代数并把合成纹理标为作废（不立即清，下一批补丁整张重快照）。
+        self.oes_dims = Some((width, height));
+        self.current_gen = gen;
+        self.composite_gen = None;
+        self.last_patch_drop = None;
+
+        // 4) OES 直贴上屏（零额外 GPU pass）。
+        let Some((surface_width, surface_height)) =
+            self.egl.as_ref().and_then(egl::Egl::surface_size)
+        else {
+            return;
+        };
+        let Some(rect) = contain_rect(width, height, surface_width, surface_height) else {
+            return;
+        };
+        let (Some(egl), Some(gl)) = (self.egl.as_ref(), self.gl.as_ref()) else {
+            return;
+        };
+        if let Err(err) = gl.present_oes((surface_width, surface_height), rect) {
+            tracing::debug!("OES 上屏失败：{err}");
+            return;
+        }
+        if let Err(err) = egl.swap_buffers() {
+            // 退后台/切 Surface 时 swap 失败是正常的，降级为 debug。
+            tracing::debug!("交换缓冲失败：{err}");
+        }
+    }
+
+    /// 绘制一帧 CPU 整帧（VP9 RGBA 或硬解 ByteBuffer 回退的 NV12；没有 surface / 管线未就绪 /
+    /// 帧不可用时静默跳过）。
     fn draw_frame(&mut self, frame: &DecodedFrame) {
+        // CPU 整帧意味着最近整帧不在 OES 纹理里：补丁改走 NV12 持久缓冲（回退路径等价）。
+        self.surface_pipeline = false;
         let (Some(egl), Some(gl)) = (self.egl.as_ref(), self.gl.as_mut()) else {
             return;
         };
@@ -340,15 +657,112 @@ impl Renderer {
         }
     }
 
-    /// 把一批补丁叠进持久 NV12 缓冲并重绘（无基底/尺寸不符时丢弃并记 warning）。
-    fn draw_patch(&mut self, patch: &DecodedPatch) {
-        let (Some(egl), Some(gl)) = (self.egl.as_ref(), self.gl.as_mut()) else {
+    /// 处理一批脏矩形补丁。
+    ///
+    /// - Surface 管线（最近整帧来自 `SurfaceFrame`）：先校验 `base_gen == current_gen`，再
+    ///   惰性把 OES 快照进合成纹理、写入矩形并上屏；
+    /// - CPU 管线（VP9 / ByteBuffer 回退）：沿用 NV12 持久缓冲（I6 回退等价）。
+    fn draw_patch(&mut self, base_gen: u64, patch: &DecodedPatch) {
+        if !self.surface_pipeline {
+            self.draw_nv12_patch(patch);
+            return;
+        }
+        // I2：代数匹配才应用。`base_gen == 0` 表示从未有过 Surface 整帧（无基底）；
+        // `base_gen > current_gen` 表示它依赖的整帧被淘汰或尚未处理：告警丢弃，等下一个整帧。
+        if base_gen == 0 || base_gen > self.current_gen {
+            tracing::warn!(
+                "补丁无基底（base_gen={base_gen}, current_gen={}）：目标 {}x{}，{} 个矩形；等下一个整帧恢复",
+                self.current_gen,
+                patch.width,
+                patch.height,
+                patch.rects.len()
+            );
+            return;
+        }
+        if base_gen < self.current_gen {
+            tracing::trace!(
+                "丢弃过期补丁（base_gen={base_gen}, current_gen={}）",
+                self.current_gen
+            );
+            return;
+        }
+        let Some((surface_width, surface_height)) =
+            self.egl.as_ref().and_then(egl::Egl::surface_size)
+        else {
             return;
         };
-        let Some((surface_width, surface_height)) = egl.surface_size() else {
+        if self.decoder.live.is_none() {
+            return;
+        }
+        // 首次补丁（或新整帧后的第一批）：把当前 OES 整张快照进合成纹理，使其成为可写基底。
+        if self.composite_gen != Some(self.current_gen) {
+            let matrix = match self.decoder.bridge.vm().get_env() {
+                Ok(mut env) => self
+                    .decoder
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.st.transform_matrix(&mut env)),
+                Err(err) => {
+                    tracing::warn!("渲染线程获取 JNIEnv 失败：{err}");
+                    None
+                }
+            };
+            let Some(matrix) = matrix else {
+                self.warn_patch_drop("取 SurfaceTexture 变换矩阵失败", patch);
+                return;
+            };
+            let snapshot_ok = self.gl.as_mut().is_some_and(|gl| gl.snapshot_oes(&matrix));
+            if !snapshot_ok {
+                self.warn_patch_drop("OES 快照失败", patch);
+                return;
+            }
+            self.composite_gen = Some(self.current_gen);
+        }
+        let Some(outcome) = self
+            .gl
+            .as_mut()
+            .map(|gl| gl.apply_patch_to_composite(patch))
+        else {
             return;
         };
-        match gl.apply_nv12_patches(patch) {
+        match outcome {
+            gl::PatchOutcome::Applied => self.last_patch_drop = None,
+            // 空矩形 = 保活：合成纹理未变，不需要重绘。
+            gl::PatchOutcome::KeepAlive => {
+                self.last_patch_drop = None;
+                return;
+            }
+            gl::PatchOutcome::Dropped(reason) => {
+                self.warn_patch_drop(reason, patch);
+                return;
+            }
+        }
+        let Some(gl) = self.gl.as_ref() else {
+            return;
+        };
+        let Some((width, height)) = gl.composite_dimensions() else {
+            return;
+        };
+        let Some(rect) = contain_rect(width, height, surface_width, surface_height) else {
+            return;
+        };
+        if let Err(err) = gl.present_composite((surface_width, surface_height), rect) {
+            tracing::debug!("Surface 补丁上屏失败：{err}");
+            return;
+        }
+        if let Some(egl) = self.egl.as_ref() {
+            if let Err(err) = egl.swap_buffers() {
+                tracing::debug!("交换缓冲失败：{err}");
+            }
+        }
+    }
+
+    /// 把一批补丁叠进持久 NV12 缓冲并重绘（CPU 整帧管线：回退路径与 VP9）。
+    fn draw_nv12_patch(&mut self, patch: &DecodedPatch) {
+        let Some(outcome) = self.gl.as_mut().map(|gl| gl.apply_nv12_patches(patch)) else {
+            return;
+        };
+        match outcome {
             gl::PatchOutcome::Applied => self.last_patch_drop = None,
             // 空矩形 = 保活：缓冲未变，不需要重绘。
             gl::PatchOutcome::KeepAlive => {
@@ -356,31 +770,46 @@ impl Renderer {
                 return;
             }
             gl::PatchOutcome::Dropped(reason) => {
-                // 补丁以固定节拍到来；同一原因只记一次（否则「没有基底」会刷屏 30 行/秒）。
-                if self.last_patch_drop != Some(reason) {
-                    tracing::warn!(
-                        "丢弃补丁（{reason}）：目标 {}x{}，{} 个矩形；等下一个整帧恢复",
-                        patch.width,
-                        patch.height,
-                        patch.rects.len()
-                    );
-                    self.last_patch_drop = Some(reason);
-                }
+                self.warn_patch_drop(reason, patch);
                 return;
             }
         }
-        let Some((width, height)) = gl.nv12_dimensions() else {
+        let Some((surface_width, surface_height)) =
+            self.egl.as_ref().and_then(egl::Egl::surface_size)
+        else {
+            return;
+        };
+        let Some((width, height)) = self.gl.as_ref().and_then(gl::Gl::nv12_dimensions) else {
             return;
         };
         let Some(rect) = contain_rect(width, height, surface_width, surface_height) else {
             return;
         };
-        if let Err(err) = gl.draw_nv12((surface_width, surface_height), rect) {
+        let drawn = match self.gl.as_ref() {
+            Some(gl) => gl.draw_nv12((surface_width, surface_height), rect),
+            None => return,
+        };
+        if let Err(err) = drawn {
             tracing::debug!("补丁重绘失败：{err}");
             return;
         }
-        if let Err(err) = egl.swap_buffers() {
-            tracing::debug!("交换缓冲失败：{err}");
+        if let Some(egl) = self.egl.as_ref() {
+            if let Err(err) = egl.swap_buffers() {
+                tracing::debug!("交换缓冲失败：{err}");
+            }
+        }
+    }
+
+    /// 丢弃一批补丁并按原因节流告警（同一原因只记一次，避免「没有基底」刷屏 30 行/秒）。
+    fn warn_patch_drop(&mut self, reason: &'static str, patch: &DecodedPatch) {
+        if self.last_patch_drop != Some(reason) {
+            tracing::warn!(
+                "丢弃补丁（{reason}）：目标 {}x{}，{} 个矩形；等下一个整帧恢复",
+                patch.width,
+                patch.height,
+                patch.rects.len()
+            );
+            self.last_patch_drop = Some(reason);
         }
     }
 
@@ -393,8 +822,34 @@ impl Renderer {
         self.window = None;
     }
 
-    /// 线程退出：删除 GL 对象 → 销毁 EGL（EGL 的 `Drop` 负责 context/display）。
+    /// 线程退出：卸下解码输出槽位 → 释放 SurfaceTexture → 删除 GL 对象 → 销毁 EGL。
+    ///
+    /// 顺序很重要：必须先 `uninstall` 并等 codec 归还租约（由宿主先 `host.stop()` 保证），
+    /// 再 `SurfaceTexture.release()`，最后才删 OES 纹理/合成纹理（GL 对象需要 current 上下文）。
     fn teardown(&mut self) {
+        self.decoder.slot.uninstall();
+        self.release_decoder_surfaces();
+        self.destroy_gl();
+    }
+
+    /// 释放解码输出的 `SurfaceTexture`（live + 尚未回收的 retired）。
+    fn release_decoder_surfaces(&mut self) {
+        let Ok(mut env) = self.decoder.bridge.vm().get_env() else {
+            tracing::warn!("渲染线程无法获取 JNIEnv，跳过 SurfaceTexture.release");
+            self.decoder.live = None;
+            self.decoder.retired.clear();
+            return;
+        };
+        if let Some(live) = self.decoder.live.take() {
+            live.st.release(&mut env);
+        }
+        for old in self.decoder.retired.drain(..) {
+            old.st.release(&mut env);
+        }
+    }
+
+    /// 删除 GL 对象并销毁 EGL 会话（需要 current 上下文）。
+    fn destroy_gl(&mut self) {
         if let (Some(egl), Some(mut pipeline)) = (self.egl.as_ref(), self.gl.take()) {
             // GL 对象删除需要一个 current 的上下文（不需要 drawable）。
             if let Err(err) = egl.make_context_only() {
@@ -404,6 +859,10 @@ impl Renderer {
         }
         self.release_surface();
         self.egl = None;
+        self.surface_pipeline = false;
+        self.current_gen = 0;
+        self.composite_gen = None;
+        self.oes_dims = None;
     }
 }
 

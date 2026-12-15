@@ -121,32 +121,44 @@ impl HostSlot {
 
     /// 干净收尾（可重复调用；第二次起全部为空操作）。
     ///
-    /// 顺序：停渲染投递/线程 → 停状态镜像 → 停宿主 → 关运行时。
-    /// 渲染先停是刻意的：宿主停止过程中引擎仍可能交来最后几帧，队列已关闭后这些帧
-    /// 直接被丢弃，不会再触碰即将释放的 EGL 资源。
+    /// 顺序：停状态镜像 → 停宿主（等解码任务退出、codec teardown、Surface 租约归零）→
+    /// 停渲染投递/线程（释放 `SurfaceTexture` 与 GL 对象）→ 关运行时。
+    ///
+    /// **必须先停宿主、后停渲染**：解码器 `MediaCodec` 持有渲染线程创建的
+    /// `SurfaceTexture`/`ANativeWindow` 租约，`SurfaceTexture.release()` 必须晚于所有 codec
+    /// 的 `delete`（否则 codec 仍会向已释放的 BufferQueue 写帧，原生层直接崩溃）。
+    /// 宿主停止后引擎不再交来新帧，渲染线程把队列耗尽并 teardown 时 `has_leases()` 已为假。
     pub(crate) fn shutdown(&self) {
-        self.render.shutdown();
-        self.render.close();
-        if let Some(thread) = take(&self.render_thread) {
-            if thread.join().is_err() {
-                tracing::warn!("渲染线程在收尾时 panic");
-            }
-        }
-
         if let Some(task) = take(&self.mirror_task) {
             task.abort();
         }
 
         let host = take(&self.host);
         let runtime = take(&self.runtime);
+        // `ControllerHost::stop` 是 async 且吃掉 self：先在运行时上跑完（解码任务退出、所有
+        // `MediaCodec` teardown、Surface 租约归还归零），再关运行时；渲染线程此时仍活着。
         match (host, runtime) {
             (Some(host), Some(runtime)) => {
-                // `ControllerHost::stop` 是 async 且吃掉 self；在运行时上跑完再关运行时。
                 runtime.block_on(async move { host.stop().await });
+                self.stop_render();
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             }
-            (None, Some(runtime)) => runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT),
-            _ => {}
+            (None, Some(runtime)) => {
+                self.stop_render();
+                runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            }
+            _ => self.stop_render(),
+        }
+    }
+
+    /// 停掉渲染线程：先投递 `Shutdown` 再关闭队列，确保渲染线程把队列里剩余消息处理完后退出。
+    fn stop_render(&self) {
+        self.render.shutdown();
+        self.render.close();
+        if let Some(thread) = take(&self.render_thread) {
+            if thread.join().is_err() {
+                tracing::warn!("渲染线程在收尾时 panic");
+            }
         }
     }
 }

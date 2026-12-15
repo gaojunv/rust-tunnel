@@ -315,11 +315,13 @@ mod tests {
         snap.codec = Some(CodecId::H264);
         snap.latency_ms = Some(23);
 
-        let mut remote = RemoteUiState::default();
-        remote.encode_dims = Some((1920, 1080));
-        remote.selected_display = 2;
-        remote.recv_kbps = Some(2400);
-        remote.audio_available = true;
+        let remote = RemoteUiState {
+            encode_dims: Some((1920, 1080)),
+            selected_display: 2,
+            recv_kbps: Some(2400),
+            audio_available: true,
+            ..RemoteUiState::default()
+        };
 
         let v = parse(&state_json(
             &snap,
@@ -348,8 +350,10 @@ mod tests {
     #[test]
     fn encode_dims_used_before_first_frame() {
         let snap = snapshot_default();
-        let mut remote = RemoteUiState::default();
-        remote.encode_dims = Some((1280, 720));
+        let remote = RemoteUiState {
+            encode_dims: Some((1280, 720)),
+            ..RemoteUiState::default()
+        };
         let v = parse(&state_json(&snap, &remote, FrameGeometry::default(), "pc"));
         assert_eq!(v["remote_width"], 1280);
         assert_eq!(v["remote_height"], 720);

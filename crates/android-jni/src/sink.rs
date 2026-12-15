@@ -6,8 +6,10 @@
 //! - 尺寸变化才回调 `onFrameInfo`（Kotlin 用它把触摸坐标映射成远端像素）；
 //! - 显示器列表/剪贴板/光标/关闭都转成 JSON 或整数回调，调用频率都很低。
 //!
-//! 补丁（协议 v6 `RegionUpdate`）与整帧走**同一条队列**，渲染线程按 FIFO 顺序把它们叠进
-//! 持久 NV12 合成缓冲——顺序就是引擎解码队列的顺序，不需要在这里再做同步。
+//! 整帧（CPU NV12/RGBA 整帧，或硬解 Surface 输出的**占位帧**——像素已在 OES 纹理里，只带
+//! 几何与帧代数）与补丁（协议 v6 `RegionUpdate`）走**同一条 FIFO**，严格保持引擎交付顺序：
+//! 渲染线程据此把补丁叠在它依赖的那一帧之上（Surface 路径用帧代数校验基底），不需要在这里
+//! 再做同步，也不因切换 Surface 输出而关闭补丁（`supports_patches()` 始终为 `true`）。
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -96,6 +98,8 @@ impl FrameSink for AndroidFrameSink {
         self.bridge.displays(&displays_json(&displays));
     }
 
+    /// 整帧（CPU NV12/RGBA 或 Surface 占位帧）：只记几何并投递，路由与帧代数取号在
+    /// [`RenderHandle::push_frame`] 内完成。
     fn on_frame(&self, frame: DecodedFrame) {
         self.frame_info
             .note(&self.bridge, frame.width, frame.height, frame.display);
@@ -103,8 +107,8 @@ impl FrameSink for AndroidFrameSink {
         self.render.push_frame(frame);
     }
 
+    /// 补丁：与整帧同一条 FIFO，渲染线程会在上一次整帧之上按序合成。
     fn on_patch(&self, patch: DecodedPatch) {
-        // 补丁与整帧同一条 FIFO：渲染线程会在上一次整帧之上按序合成。
         self.render.push_patch(patch);
     }
 

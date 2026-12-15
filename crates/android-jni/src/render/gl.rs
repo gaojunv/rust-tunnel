@@ -1,19 +1,24 @@
-//! GLES 上屏管线：RGBA（VP9 软解）与 NV12（H.264/H.265 硬解）两条路径。
+//! GLES 上屏管线：RGBA（VP9 软解）、NV12（H.264/H.265 硬解回退）与 OES Surface（H.264/H.265 硬解默认）。
 //!
 //! 用 [`glow`] 的薄封装而不是手写 `extern "C"` 声明：函数表来自 EGL 的
 //! `eglGetProcAddress`（见 [`super::egl::Egl::proc_address`]），本模块只关心着色器与绘制。
 //!
-//! # 两条路径
+//! # 三条路径
 //!
 //! - **RGBA**：一张 `GL_RGBA8` 纹理，片元着色器原样输出（VP9 4:4:4 路径，逐字节不变）；
 //! - **NV12**：两张平面纹理（Y `GL_R8`、交织 UV `GL_RG8`），片元着色器按 **BT.709 limited**
-//!   定点换算成 RGB。H.264/H.265 固定 4:2:0，解码器直接产出紧包 NV12，不需要 CPU 转换。
+//!   定点换算成 RGB。H.264/H.265 固定 4:2:0，解码器直接产出紧包 NV12，不需要 CPU 转换
+//!   （Surface 不可用时的回退通路）；
+//! - **OES Surface**（仅 GLES3）：解码帧直接进 `SurfaceTexture`，渲染线程用
+//!   `TEXTURE_EXTERNAL_OES` 纹理直贴上屏（零额外 GPU pass）；收到脏矩形补丁时把 OES 整张
+//!   快照进一张持久 `GL_RGBA8` **合成纹理**（编码尺寸、row0 = 画面顶行），之后补丁矩形由
+//!   CPU 转 RGBA 后 `glTexSubImage2D` 覆写，上屏复用 RGBA 程序。
 //!
 //! NV12 的**持久合成缓冲**是本模块的状态：整帧替换两张纹理的全部内容；脏矩形补丁（协议 v6
 //! `RegionUpdate`）用 `glTexSubImage2D` 只覆写矩形区域，叠在上一帧之上。几何全部由
 //! [`crate::nv12_geom`] 校验并算出（纯逻辑、主机可单测），这里只负责喂给驱动。
 //!
-//! 全部对象（程序/顶点缓冲/纹理）归本结构所有，[`Gl::destroy`] 必须在 GL 上下文仍当前时
+//! 全部对象（程序/顶点缓冲/纹理/FBO）归本结构所有，[`Gl::destroy`] 必须在 GL 上下文仍当前时
 //! 调用（渲染线程的收尾顺序见 [`super::Renderer`]）。
 
 use std::ffi::c_void;
@@ -24,6 +29,10 @@ use rust_tunnel_remote::DecodedFrame;
 
 use crate::geometry::Rect;
 use crate::nv12_geom::{nv12_frame_dims, patch_upload};
+use crate::nv12_rgba::nv12_rect_to_rgba;
+
+/// `GL_TEXTURE_EXTERNAL_OES`（glow 0.16 未导出该常量；`bind_texture` 的 target 形参是 `u32`）。
+const TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 
 /// 顶点着色器（GLES2 / `#version 100`）：直接输出 NDC 坐标与纹理坐标。
 ///
@@ -69,6 +78,49 @@ void main() {
     float g = yv - 0.1873 * u - 0.4681 * v;
     float b = yv + 1.8556 * u;
     gl_FragColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+}
+";
+
+/// OES 顶点着色器（GLES3）：常规上屏，不翻转 NDC。
+const OES_VERTEX_SHADER: &str = r"#version 300 es
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+";
+
+/// OES 顶点着色器（GLES3，写 FBO 用）：NDC y 取反。
+///
+/// FBO 的纹理 row0 在 NDC y=-1；取反后 QUAD 的「画面左上角」顶点落到 row0，保证合成纹理
+/// row0 = 画面顶行（与 `draw()`/`upload()` 的 v=0=顶部约定一致）。
+const OES_FLIP_VERTEX_SHADER: &str = r"#version 300 es
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos.x, -a_pos.y, 0.0, 1.0);
+    v_uv = a_uv;
+}
+";
+
+/// OES 片元着色器（GLES3）：`samplerExternalOES` 采样 + `SurfaceTexture` 变换矩阵。
+///
+/// `v_uv` 是 QUAD 的自顶向下坐标（v=0 是屏幕顶）；先翻成常规坐标再乘 ST 矩阵，
+/// 与 `present_oes`（不翻转 VS）和 `snapshot_oes`（翻转 VS 写 FBO）共用同一段采样公式。
+const OES_FRAGMENT_SHADER: &str = r"#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform highp samplerExternalOES u_tex;
+uniform mat4 u_tex_matrix;
+in vec2 v_uv;
+out vec4 o_color;
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec2 t = (u_tex_matrix * vec4(uv, 0.0, 1.0)).xy;
+    o_color = vec4(texture(u_tex, t).rgb, 1.0);
 }
 ";
 
@@ -139,6 +191,32 @@ struct Nv12Pipe {
     u_tex_uv: Option<glow::UniformLocation>,
 }
 
+/// OES 管线（程序 + 属性/采样器/矩阵位置）。
+struct OesPipe {
+    /// 着色器程序。
+    program: glow::Program,
+    /// `a_pos` 属性位置。
+    pos: u32,
+    /// `a_uv` 属性位置。
+    uv: u32,
+    /// `u_tex` 采样器位置。
+    u_tex: Option<glow::UniformLocation>,
+    /// `u_tex_matrix` 变换矩阵位置。
+    u_tex_matrix: Option<glow::UniformLocation>,
+}
+
+/// Surface 补丁模式的持久合成纹理及其 FBO（尺寸恒为编码尺寸）。
+struct Composite {
+    /// `GL_RGBA8` 合成纹理（row0 = 画面顶行）。
+    texture: glow::Texture,
+    /// 挂合成纹理到 `COLOR_ATTACHMENT0` 的帧缓冲。
+    fbo: glow::Framebuffer,
+    /// 宽（= 编码尺寸宽）。
+    width: u32,
+    /// 高（= 编码尺寸高）。
+    height: u32,
+}
+
 /// 一批补丁的处理结果（由渲染线程决定要不要重绘/记日志）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PatchOutcome {
@@ -170,6 +248,18 @@ pub(crate) struct Gl {
     gles3: bool,
     /// 是否已经记过「GLES2 不支持 NV12」的日志（避免每帧刷屏）。
     nv12_unsupported_logged: bool,
+    /// OES 上屏程序（仅 GLES3 且着色器可用时存在）。
+    oes_present: Option<OesPipe>,
+    /// OES 写 FBO 快照程序（仅 GLES3 且着色器可用时存在）。
+    oes_snapshot: Option<OesPipe>,
+    /// 解码端 `SurfaceTexture` 消费的 OES 纹理（渲染线程创建、`destroy` 删除）。
+    oes_texture: Option<glow::Texture>,
+    /// 最近一次 `SurfaceTexture.getTransformMatrix()`（列主序 16 个 f32）。
+    oes_matrix: [f32; 16],
+    /// 当前 OES 源尺寸（= 编码尺寸；由 [`Gl::set_oes_dims`] 记录）。
+    oes_dims: Option<(u32, u32)>,
+    /// Surface 补丁模式的合成纹理 + FBO（首次快照时按 OES 尺寸惰性创建）。
+    composite: Option<Composite>,
 }
 
 impl Gl {
@@ -198,6 +288,21 @@ impl Gl {
                     tracing::warn!("NV12 着色器不可用（H.264/H.265 上屏将失败）：{err}");
                     None
                 }
+            };
+            // OES 着色器只在 GLES3 下编译（`#version 300 es` + external OES 扩展）；失败只
+            // 禁用 Surface 硬解路径（解码器落回 ByteBuffer），不影响 RGBA/NV12 管线。
+            let (oes_present, oes_snapshot) = if gles3 {
+                match build_oes_pipes(&gl) {
+                    Ok((present, snapshot)) => (Some(present), Some(snapshot)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "OES 着色器不可用（安卓 Surface 硬解路径将回退 ByteBuffer）：{err}"
+                        );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
             };
             let vbo = gl
                 .create_buffer()
@@ -253,6 +358,12 @@ impl Gl {
                 vao,
                 gles3,
                 nv12_unsupported_logged: false,
+                oes_present,
+                oes_snapshot,
+                oes_texture: None,
+                oes_matrix: identity_mat4(),
+                oes_dims: None,
+                composite: None,
             })
         }
     }
@@ -451,6 +562,376 @@ impl Gl {
     pub(crate) fn invalidate_nv12(&mut self) {
         if let Some(textures) = self.nv12_textures.as_mut() {
             textures.has_base = false;
+        }
+    }
+
+    /// 创建一张 `TEXTURE_EXTERNAL_OES` 纹理并返回其纹理名（供 JNI `SurfaceTexture(texName)`）。
+    ///
+    /// 只在 GLES3 且 OES 着色器可用时成功；OES 纹理不能用 `glTexImage2D` 分配存储，
+    /// 只设 LINEAR + CLAMP_TO_EDGE 采样参数，缓冲由 `SurfaceTexture.updateTexImage()` 绑定。
+    /// 若已有旧 OES 纹理先删除。
+    ///
+    /// # Errors
+    ///
+    /// OES 着色器不可用（ES2 上下文/编译失败）或纹理创建失败时返回可读原因；此时
+    /// `Gl` 不持有 OES 纹理，调用方应让解码器回退 ByteBuffer。
+    pub(crate) fn create_external_texture(&mut self) -> Result<i32, String> {
+        if self.oes_present.is_none() || self.oes_snapshot.is_none() {
+            return Err(
+                "OES 着色器不可用（需 GLES3 + GL_OES_EGL_image_external_essl3）".to_owned(),
+            );
+        }
+        // 旧纹理（若有）先删：新纹理名交给新的 SurfaceTexture。
+        self.delete_external_texture();
+        // SAFETY: 上下文 current；对象句柄由本结构持有并统一在 destroy 里删除。
+        let handle = unsafe {
+            let handle = self
+                .context
+                .create_texture()
+                .map_err(|err| format!("创建 OES 纹理失败：{err}"))?;
+            self.context
+                .bind_texture(TEXTURE_EXTERNAL_OES, Some(handle));
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                self.context
+                    .tex_parameter_i32(TEXTURE_EXTERNAL_OES, parameter, enum_i32(value));
+            }
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, None);
+            handle
+        };
+        let raw_name = handle.0.get();
+        let Ok(name) = i32::try_from(raw_name) else {
+            // SAFETY: 上下文 current；刚创建的纹理尚未交给任何人，这里直接删除。
+            unsafe { self.context.delete_texture(handle) };
+            return Err(format!("OES 纹理名超出 i32 范围：{raw_name}"));
+        };
+        self.oes_texture = Some(handle);
+        self.oes_dims = None;
+        Ok(name)
+    }
+
+    /// 删除 OES 纹理（会话结束/回收旧解码 Surface 时）。
+    pub(crate) fn delete_external_texture(&mut self) {
+        let Some(handle) = self.oes_texture.take() else {
+            return;
+        };
+        // SAFETY: 上下文 current；句柄只删除一次（已 take 走）。
+        unsafe {
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, None);
+            self.context.delete_texture(handle);
+        }
+        self.oes_dims = None;
+    }
+
+    /// 是否持有 OES 纹理。
+    pub(crate) fn has_external_texture(&self) -> bool {
+        self.oes_texture.is_some()
+    }
+
+    /// 记录最近一次 `SurfaceTexture.getTransformMatrix()`（列主序 16 个 f32），
+    /// 供 [`Gl::present_oes`] 使用；[`Gl::snapshot_oes`] 传入的矩阵也会同步记录。
+    pub(crate) fn set_oes_matrix(&mut self, matrix: &[f32; 16]) {
+        self.oes_matrix = *matrix;
+    }
+
+    /// 记录当前 OES 源尺寸（= 编码尺寸）；若合成纹理尺寸不同则销毁（下次快照重建）。
+    ///
+    /// 返回 `false` 表示 OES 路径不可用（GLES3 上下文/着色器/OES 纹理缺失，或尺寸为 0）。
+    pub(crate) fn set_oes_dims(&mut self, width: u32, height: u32) -> bool {
+        if self.oes_present.is_none()
+            || self.oes_snapshot.is_none()
+            || self.oes_texture.is_none()
+            || width == 0
+            || height == 0
+        {
+            return false;
+        }
+        self.oes_dims = Some((width, height));
+        let stale = self
+            .composite
+            .as_ref()
+            .is_some_and(|composite| composite.width != width || composite.height != height);
+        if stale {
+            self.destroy_composite();
+        }
+        true
+    }
+
+    /// 把当前 OES 内容整张 blit 进合成纹理（一次性 FBO pass，尺寸 = OES 源尺寸）。
+    ///
+    /// `matrix` 是 `SurfaceTexture.getTransformMatrix()` 的列主序 16 个 f32；写 FBO 用
+    /// 翻转顶点着色器，保证合成纹理 row0 = 画面顶行（与既有 `draw()`/`upload()` 一致）。
+    /// 合成纹理不存在或尺寸不符时先重建。返回 `false` 表示快照失败（OES 尺寸未知/纹理缺失/
+    /// 着色器缺失/FBO 不可用），调用方应丢弃本批补丁。
+    pub(crate) fn snapshot_oes(&mut self, matrix: &[f32; 16]) -> bool {
+        let Some((width, height)) = self.oes_dims else {
+            return false;
+        };
+        let needs_new = self
+            .composite
+            .as_ref()
+            .is_none_or(|composite| composite.width != width || composite.height != height);
+        if needs_new && !self.create_composite(width, height) {
+            return false;
+        }
+        self.oes_matrix = *matrix;
+        let Some(pipe) = self.oes_snapshot.as_ref() else {
+            return false;
+        };
+        let Some(oes) = self.oes_texture else {
+            return false;
+        };
+        let Some(composite) = self.composite.as_ref() else {
+            return false;
+        };
+        let (Ok(width_i), Ok(height_i)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        // SAFETY: 上下文 current；OES 纹理与合成 FBO 都由本结构持有，尺寸已校验非零。
+        unsafe {
+            self.context
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(composite.fbo));
+            self.context.viewport(0, 0, width_i, height_i);
+            self.context.disable(glow::BLEND);
+            self.context.use_program(Some(pipe.program));
+            self.bind_vertex_layout(pipe.pos, pipe.uv);
+            self.context.active_texture(glow::TEXTURE0);
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, Some(oes));
+            self.context.uniform_1_i32(pipe.u_tex.as_ref(), 0);
+            self.context
+                .uniform_matrix_4_f32_slice(pipe.u_tex_matrix.as_ref(), false, matrix);
+            self.context.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, None);
+            self.context.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        true
+    }
+
+    /// 把一批脏矩形补丁写进 Surface 合成纹理（CPU NV12 → RGBA8，`glTexSubImage2D`）。
+    ///
+    /// 校验与 [`Gl::apply_nv12_patches`] 同源：空矩形保活；无合成纹理/尺寸不符/任一矩形
+    /// 几何非法/转换失败都整批 `Dropped`；**先全部校验并转换成功、再统一下写**，不写半个字节。
+    pub(crate) fn apply_patch_to_composite(&mut self, patch: &DecodedPatch) -> PatchOutcome {
+        if patch.rects.is_empty() {
+            return PatchOutcome::KeepAlive;
+        }
+        let Some(composite) = self.composite.as_ref() else {
+            return PatchOutcome::Dropped("Surface 合成纹理不可用");
+        };
+        if composite.width != patch.width || composite.height != patch.height {
+            return PatchOutcome::Dropped("补丁尺寸与当前缓冲不符");
+        }
+        // 先全验 + 全转换：任一矩形非法/长度不符就整批丢弃，GL 一个字节都不碰。
+        let mut uploads = Vec::with_capacity(patch.rects.len());
+        for rect in &patch.rects {
+            if patch_upload(patch.width, patch.height, rect).is_none() {
+                return PatchOutcome::Dropped("补丁几何非法");
+            }
+            let (Ok(width), Ok(height)) =
+                (usize::try_from(rect.width), usize::try_from(rect.height))
+            else {
+                return PatchOutcome::Dropped("补丁几何非法");
+            };
+            let Some(rgba) = nv12_rect_to_rgba(&rect.nv12, width, height) else {
+                return PatchOutcome::Dropped("补丁 NV12 长度非法");
+            };
+            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                i32::try_from(rect.x),
+                i32::try_from(rect.y),
+                i32::try_from(rect.width),
+                i32::try_from(rect.height),
+            ) else {
+                return PatchOutcome::Dropped("补丁几何非法");
+            };
+            uploads.push((x, y, w, h, rgba));
+        }
+        // SAFETY: 上下文 current；尺寸/长度已全部校验；`rgba` 紧包（行宽 = w*4 字节），
+        // `UNPACK_ALIGNMENT=1`、`UNPACK_ROW_LENGTH=0` 已在 `new` 里设置，无需再改。
+        unsafe {
+            self.context
+                .bind_texture(glow::TEXTURE_2D, Some(composite.texture));
+            for (x, y, w, h, rgba) in &uploads {
+                self.context.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    *x,
+                    *y,
+                    *w,
+                    *h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+            }
+        }
+        PatchOutcome::Applied
+    }
+
+    /// 当前 Surface 合成纹理的尺寸（= 编码尺寸；尚未创建时返回 `None`）。
+    pub(crate) fn composite_dimensions(&self) -> Option<(u32, u32)> {
+        self.composite
+            .as_ref()
+            .map(|composite| (composite.width, composite.height))
+    }
+
+    /// 把 OES 纹理按 `rect`（已含等比 contain 与黑边）直接贴到窗口。
+    ///
+    /// 采样矩阵取自 [`Gl::set_oes_matrix`]/[`Gl::snapshot_oes`] 记录的最近一次 ST 变换矩阵。
+    ///
+    /// # Errors
+    ///
+    /// OES 着色器或 OES 纹理缺失时返回原因。
+    pub(crate) fn present_oes(&self, surface_size: (i32, i32), rect: Rect) -> Result<(), String> {
+        let Some(pipe) = self.oes_present.as_ref() else {
+            return Err("OES 着色器不可用".to_owned());
+        };
+        let Some(oes) = self.oes_texture else {
+            return Err("没有 OES 纹理".to_owned());
+        };
+        // SAFETY: 上下文 current；对象句柄由本结构持有。
+        unsafe {
+            self.begin_frame(surface_size);
+            self.context
+                .viewport(rect.x, rect.y, rect.width, rect.height);
+            self.context.use_program(Some(pipe.program));
+            self.bind_vertex_layout(pipe.pos, pipe.uv);
+            self.context.active_texture(glow::TEXTURE0);
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, Some(oes));
+            self.context.uniform_1_i32(pipe.u_tex.as_ref(), 0);
+            self.context.uniform_matrix_4_f32_slice(
+                pipe.u_tex_matrix.as_ref(),
+                false,
+                &self.oes_matrix,
+            );
+            self.context.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.context.bind_texture(TEXTURE_EXTERNAL_OES, None);
+        }
+        Ok(())
+    }
+
+    /// 把 Surface 合成纹理按 `rect` 绘制（复用 RGBA 程序；**不覆盖** VP9 用的 `self.texture`）。
+    ///
+    /// # Errors
+    ///
+    /// 合成纹理尚未创建（未快照或快照失败）时返回原因。
+    pub(crate) fn present_composite(
+        &self,
+        surface_size: (i32, i32),
+        rect: Rect,
+    ) -> Result<(), String> {
+        let Some(composite) = self.composite.as_ref() else {
+            return Err("没有 Surface 合成纹理".to_owned());
+        };
+        // SAFETY: 上下文 current；对象句柄由本结构持有。
+        unsafe {
+            self.begin_frame(surface_size);
+            self.context
+                .viewport(rect.x, rect.y, rect.width, rect.height);
+            self.context.use_program(Some(self.rgba.program));
+            self.bind_vertex_layout(self.rgba.pos, self.rgba.uv);
+            self.context.active_texture(glow::TEXTURE0);
+            self.context
+                .bind_texture(glow::TEXTURE_2D, Some(composite.texture));
+            self.context.uniform_1_i32(self.rgba.u_tex.as_ref(), 0);
+            self.context.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+        Ok(())
+    }
+
+    /// 按 `width × height` 重建 Surface 合成纹理（RGBA8 + 颜色附件 FBO）。
+    ///
+    /// 失败时清掉半成品并返回 `false`（之后所有补丁都会 `Dropped("Surface 合成纹理不可用")`）。
+    fn create_composite(&mut self, width: u32, height: u32) -> bool {
+        self.destroy_composite();
+        let (Ok(width_i), Ok(height_i)) = (i32::try_from(width), i32::try_from(height)) else {
+            tracing::warn!("Surface 合成纹理尺寸超出 i32：{width}x{height}");
+            return false;
+        };
+        if width_i <= 0 || height_i <= 0 {
+            return false;
+        }
+        // SAFETY: 上下文 current；失败路径上已把半成品（纹理/FBO）全部删除。
+        let created = unsafe {
+            let texture = match self.context.create_texture() {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::warn!("创建 Surface 合成纹理失败：{err}");
+                    return false;
+                }
+            };
+            self.context.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                self.context
+                    .tex_parameter_i32(glow::TEXTURE_2D, parameter, enum_i32(value));
+            }
+            self.context.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                enum_i32(glow::RGBA8),
+                width_i,
+                height_i,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            let fbo = match self.context.create_framebuffer() {
+                Ok(fbo) => fbo,
+                Err(err) => {
+                    tracing::warn!("创建 Surface 合成 FBO 失败：{err}");
+                    self.context.bind_texture(glow::TEXTURE_2D, None);
+                    self.context.delete_texture(texture);
+                    return false;
+                }
+            };
+            self.context.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.context.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            self.context.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+            let status = self.context.check_framebuffer_status(glow::FRAMEBUFFER);
+            self.context.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.context.bind_texture(glow::TEXTURE_2D, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                tracing::warn!("Surface 合成 FBO 不完整：status=0x{status:x}");
+                self.context.delete_framebuffer(fbo);
+                self.context.delete_texture(texture);
+                return false;
+            }
+            Composite {
+                texture,
+                fbo,
+                width,
+                height,
+            }
+        };
+        tracing::info!("Surface 合成纹理已就绪：{width}x{height}");
+        self.composite = Some(created);
+        true
+    }
+
+    /// 删除 Surface 合成纹理与其 FBO。
+    fn destroy_composite(&mut self) {
+        let Some(composite) = self.composite.take() else {
+            return;
+        };
+        // SAFETY: 上下文 current；句柄只删除一次（已 take 走）。
+        unsafe {
+            self.context.delete_framebuffer(composite.fbo);
+            self.context.delete_texture(composite.texture);
         }
     }
 
@@ -708,7 +1189,9 @@ impl Gl {
 
     /// 删除全部 GL 对象（必须在上下文仍 current 时调用）。
     pub(crate) fn destroy(&mut self) {
-        // SAFETY: 调用方保证上下文 current；句柄只删除一次（纹理先 take 走）。
+        self.destroy_composite();
+        self.delete_external_texture();
+        // SAFETY: 调用方保证上下文 current；句柄只删除一次（纹理/程序先 take 走）。
         unsafe {
             if let Some(texture) = self.texture.take() {
                 self.context.delete_texture(texture.handle);
@@ -723,6 +1206,12 @@ impl Gl {
             }
             self.context.delete_program(self.rgba.program);
             if let Some(pipe) = self.nv12.take() {
+                self.context.delete_program(pipe.program);
+            }
+            if let Some(pipe) = self.oes_present.take() {
+                self.context.delete_program(pipe.program);
+            }
+            if let Some(pipe) = self.oes_snapshot.take() {
                 self.context.delete_program(pipe.program);
             }
         }
@@ -899,6 +1388,65 @@ unsafe fn build_nv12_pipe(gl: &glow::Context) -> Result<Nv12Pipe, String> {
             uv,
             u_tex_y: gl.get_uniform_location(program, "u_tex_y"),
             u_tex_uv: gl.get_uniform_location(program, "u_tex_uv"),
+        })
+    }
+}
+
+/// 4×4 单位矩阵（列主序）：OES 变换矩阵尚未取得时的默认值。
+const fn identity_mat4() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// 构造两个 OES 管线（上屏 + 写 FBO 快照），任一失败都会清理已建对象。
+///
+/// # Safety
+///
+/// 调用方必须保证上下文 current 且为 GLES3（`#version 300 es`）。
+unsafe fn build_oes_pipes(gl: &glow::Context) -> Result<(OesPipe, OesPipe), String> {
+    // SAFETY: 由调用方保证上下文 current。
+    unsafe {
+        let present = build_oes_pipe(gl, OES_VERTEX_SHADER)?;
+        match build_oes_pipe(gl, OES_FLIP_VERTEX_SHADER) {
+            Ok(snapshot) => Ok((present, snapshot)),
+            Err(err) => {
+                gl.delete_program(present.program);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// 用指定顶点着色器 + OES 片元着色器建一条 OES 管线。
+///
+/// # Safety
+///
+/// 调用方必须保证上下文 current。
+unsafe fn build_oes_pipe(gl: &glow::Context, vertex_source: &str) -> Result<OesPipe, String> {
+    // SAFETY: 由调用方保证上下文 current。
+    unsafe {
+        let program = link_program(gl, vertex_source, OES_FRAGMENT_SHADER)?;
+        let pos = match attrib_location(gl, program, "a_pos") {
+            Ok(location) => location,
+            Err(err) => {
+                gl.delete_program(program);
+                return Err(err);
+            }
+        };
+        let uv = match attrib_location(gl, program, "a_uv") {
+            Ok(location) => location,
+            Err(err) => {
+                gl.delete_program(program);
+                return Err(err);
+            }
+        };
+        Ok(OesPipe {
+            program,
+            pos,
+            uv,
+            u_tex: gl.get_uniform_location(program, "u_tex"),
+            u_tex_matrix: gl.get_uniform_location(program, "u_tex_matrix"),
         })
     }
 }

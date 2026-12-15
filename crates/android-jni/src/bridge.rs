@@ -37,6 +37,12 @@ impl JniBridge {
         Ok(Self { vm, events })
     }
 
+    /// 进程级 `JavaVM` 的借用（渲染线程用它附加当前线程并获取 `JNIEnv` 创建/驱动
+    /// `SurfaceTexture`）。
+    pub(crate) fn vm(&self) -> &JavaVM {
+        &self.vm
+    }
+
     /// `onState(json)`：控制通道/会话状态变化（已节流）。
     pub(crate) fn state(&self, json: &str) {
         self.call_string("onState", json);

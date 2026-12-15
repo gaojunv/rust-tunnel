@@ -3,16 +3,28 @@
 //! 本模块手写 `extern "C"` 绑定（不引入 bindgen），直接链接系统库 `libmediandk.so`。
 //! 只用 **API 21** 起就存在的符号，确保 `--platform 21` 的最低设备也能跑。
 //!
-//! # 输出通路：字节缓冲（ByteBuffer），不是 Surface
+//! # 输出通路：双通路（Surface 默认 / ByteBuffer 回退）
 //!
-//! 引擎把解码结果读回 CPU 的**紧包 NV12**（[`rust_tunnel_remote::screen::DecodedNv12`]），
-//! 因此 `configure` 时 **surface 传 null**（字节缓冲输出模式）。
+//! - **Surface 零拷贝（默认）**：`create_codec` 从 [`DecoderSurface`] 借一份渲染线程创建
+//!   的 `ANativeWindow*`，`configure` 时传给 MediaCodec；输出经
+//!   `releaseOutputBuffer(index, true)` 直接进 `SurfaceTexture`（OES 纹理）。
+//!   解码任务只产出**哨兵帧** `DecodedVideoFrame { width, height, rgba: [], nv12: None }`，
+//!   通知渲染线程取帧；真正的像素由 GL 消费。Surface 模式受渲染信用闸门约束
+//!   （[`DecoderSurface::acquire_credit`] / [`CREDIT_WAIT`]），超时则
+//!   `releaseOutputBuffer(index, false)` 丢弃该输出帧（不产哨兵帧、不请求关键帧）。
+//! - **ByteBuffer 回退**：开关关闭、槽位为空、或 Surface configure/start 失败时，
+//!   `configure` 的 surface 传 null，引擎把解码结果读回 CPU 的**紧包 NV12**
+//!   （[`rust_tunnel_remote::screen::DecodedNv12`]）。与改造前行为逐字节等价。
+//!
+//! 通路切换在每个 `decode()` 入口由 `check_output_epoch` 检查（开关翻转 / Surface
+//! 代次变化或窗口被卸下），需要切换时拆掉当前解码器并报错，复用控制器既有的
+//! 「解码失败 → 重建 + 关键帧」恢复路径。
 //!
 //! # 关于 `AMediaCodec_getOutputImage`
 //!
 //! NDK 的 `NdkMediaCodec.h` **没有**声明 `AMediaCodec_getOutputImage`（本机 NDK r29
-//! 的 `libmediandk.so` 桩里也没有该符号），所以无法链接该函数。输出一律走
-//! `AMediaCodec_getOutputBuffer` + 输出格式里的 `color-format` 解释平面布局：
+//! 的 `libmediandk.so` 桩里也没有该符号），所以无法链接该函数。ByteBuffer 回退通路
+//! 走 `AMediaCodec_getOutputBuffer` + 输出格式里的 `color-format` 解释平面布局：
 //! `21`（NV12）/ `0x7F420888`（Flexible，按 NV12 处理）/ `19`（I420，交织成 NV12）。
 //!
 //! # 线程
@@ -23,11 +35,13 @@
 
 use crate::nal::{self, Syntax};
 use crate::nv12::{self, ColorFormat};
+use crate::surface::{surface_decode_enabled, DecoderSurface, SurfaceTarget, CREDIT_WAIT};
 use rust_tunnel_remote::codec::DecodeTimings;
 use rust_tunnel_remote::screen::{DecodedNv12, DecoderInfo};
 use rust_tunnel_remote::{DecodedVideoFrame, RemoteError, RemoteResult};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// `AMEDIA_OK`。
@@ -45,6 +59,13 @@ const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
 
 /// 单次 `dequeue*` 的等待上限（微秒）。
 const DEQUEUE_TIMEOUT_US: i64 = 10_000;
+/// 等**本帧**解码输出的最长等待（微秒）；拿到输出后的排空一律不再等。
+///
+/// 不能用 [`DEQUEUE_TIMEOUT_US`] 的 10 ms 当「本帧出图」的等待上限：4K HEVC 的硬件解码
+/// 延迟 p50 ≈ 9 ms，抖动时轻松超过 10 ms，超时即返回 `Ok(None)`（这帧不上屏，画面平白
+/// 多积一帧）。它和「排空」是两件事：单帧输入只对应单帧输出，拿到一帧后再按 10 ms 去
+/// 确认「没有更多」会让每一帧白等一个完整超时周期。
+const OUTPUT_WAIT_US: i64 = 20_000;
 /// 输入缓冲不可用时最多重试的次数（每次等待 [`DEQUEUE_TIMEOUT_US`]）。
 const MAX_INPUT_ATTEMPTS: u32 = 10;
 /// 名义帧间隔（微秒，60 fps）；只用于 `pts` 单调递增，不影响解码正确性。
@@ -60,6 +81,19 @@ const KEY_WIDTH: &[u8] = b"width\0";
 const KEY_HEIGHT: &[u8] = b"height\0";
 /// `color-format` 键。
 const KEY_COLOR_FORMAT: &[u8] = b"color-format\0";
+/// `color-standard` 键（自声明字节串：`AMEDIAFORMAT_KEY_COLOR_*` 宏是 API 28+ 导出符号，
+/// `--platform 21` 链接不到；仅 Surface 模式写入）。
+const KEY_COLOR_STANDARD: &[u8] = b"color-standard\0";
+/// `color-range` 键（仅 Surface 模式写入）。
+const KEY_COLOR_RANGE: &[u8] = b"color-range\0";
+/// `color-transfer` 键（仅 Surface 模式写入）。
+const KEY_COLOR_TRANSFER: &[u8] = b"color-transfer\0";
+/// `color-standard` 取值：BT.709。
+const COLOR_STANDARD_BT709: i32 = 1;
+/// `color-range` 取值：LIMITED（16-235）。
+const COLOR_RANGE_LIMITED: i32 = 1;
+/// `color-transfer` 取值：SDR_VIDEO。
+const COLOR_TRANSFER_SDR: i32 = 3;
 /// `max-input-size` 键。
 const KEY_MAX_INPUT_SIZE: &[u8] = b"max-input-size\0";
 /// `low-latency` 键（尽力设置，未必被支持）。
@@ -90,7 +124,8 @@ struct AMediaFormat {
     _private: [u8; 0],
 }
 
-/// 不透明句柄：`ANativeWindow`（本层恒传 null）。
+/// 不透明句柄：`ANativeWindow`（Surface 模式指向 `SurfaceTexture` 的生产者窗口；
+/// ByteBuffer 回退模式传 null）。
 #[repr(C)]
 struct ANativeWindow {
     _private: [u8; 0],
@@ -212,6 +247,25 @@ fn dequeue_input(codec: *mut AMediaCodec) -> RemoteResult<usize> {
     ))
 }
 
+/// 解码输出通路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    /// 字节缓冲输出（CPU 读回紧包 NV12），回退通路。
+    ByteBuffer,
+    /// Surface 零拷贝输出（解码帧直接进 `SurfaceTexture`，解码任务只产哨兵帧）。
+    Surface,
+}
+
+/// 当前已创建解码器的输出目标（用于代次校验与 lease 归还）。
+struct OutputTarget {
+    /// 该解码器实际使用的输出模式。
+    mode: DecodeMode,
+    /// Surface 模式下借出窗口时的代次；ByteBuffer 模式为 0。
+    generation: u64,
+    /// Surface 模式借出的窗口引用（独占一份引用）；ByteBuffer 模式为 `None`。
+    _window: Option<SurfaceTarget>,
+}
+
 /// MediaCodec 解码引擎（惰性创建：`configure` 记尺寸，首次 `decode` 才建解码器）。
 pub(crate) struct MediaCodecEngine {
     /// 编码语法。
@@ -240,6 +294,14 @@ pub(crate) struct MediaCodecEngine {
     next_pts_us: u64,
     /// 上次 `decode` 的子阶段耗时。
     timings: DecodeTimings,
+    /// 渲染线程发布的解码输出槽位（`None` 表示只走 ByteBuffer）。
+    surface: Option<Arc<DecoderSurface>>,
+    /// 当前解码器的输出目标；`None` 表示尚未创建解码器。
+    output: Option<OutputTarget>,
+    /// 最近一次成功安装的解码器所用输出模式（仅用于 `info()` 名称展示与 `drain` 分叉）。
+    mode: DecodeMode,
+    /// Surface configure/start 失败后置位：本引擎实例后续只走 ByteBuffer，避免失败循环。
+    surface_fallback: bool,
 }
 
 // SAFETY: MediaCodec 句柄不是线程安全的。本类型由控制器单个解码任务独占持有
@@ -248,7 +310,7 @@ unsafe impl Send for MediaCodecEngine {}
 
 impl MediaCodecEngine {
     /// 构造一个尚未创建解码器实例的引擎。
-    pub(crate) fn new(syntax: Syntax) -> Self {
+    pub(crate) fn new(syntax: Syntax, surface: Option<Arc<DecoderSurface>>) -> Self {
         Self {
             syntax,
             codec: ptr::null_mut(),
@@ -263,6 +325,10 @@ impl MediaCodecEngine {
             slice_height: None,
             next_pts_us: 0,
             timings: DecodeTimings::default(),
+            surface,
+            output: None,
+            mode: DecodeMode::ByteBuffer,
+            surface_fallback: false,
         }
     }
 
@@ -293,18 +359,22 @@ impl MediaCodecEngine {
         // 输出格式尚未上报时先按紧凑尺寸处理；`refresh_format` 会覆盖。
         self.buf_width = self.fmt_width;
         self.buf_height = self.fmt_height;
+        if let Some(surface) = self.surface.as_ref() {
+            surface.set_default_size(width, height);
+        }
         Ok(())
     }
 
     /// 解码一批长度前缀拼接的码流，返回**最后**一帧；无输出时 `Ok(None)`。
     ///
     /// # Errors
-    /// 尚未 `configure`、码流非法、或 MediaCodec 处理失败时返回错误。
+    /// 尚未 `configure`、码流非法、输出模式/窗口变化、或 MediaCodec 处理失败时返回错误。
     pub(crate) fn decode(&mut self, data: &[u8]) -> RemoteResult<Option<DecodedVideoFrame>> {
         self.timings = DecodeTimings::default();
         if data.is_empty() {
             return Ok(None);
         }
+        self.check_output_epoch()?;
         let (width, height) = self.size.ok_or_else(|| {
             RemoteError::Encode(format!("{} 解码器尚未 configure", self.syntax.label()))
         })?;
@@ -330,12 +400,16 @@ impl MediaCodecEngine {
         Ok(last)
     }
 
-    /// 本解码器的遥测信息。
+    /// 本解码器的遥测信息（名称带当前输出通路，便于真机 logcat 判定）。
     #[must_use]
     pub(crate) fn info(&self) -> DecoderInfo {
+        let mode = match self.mode {
+            DecodeMode::Surface => "Surface",
+            DecodeMode::ByteBuffer => "ByteBuffer",
+        };
         DecoderInfo {
             backend: "MediaCodec".to_owned(),
-            name: format!("{} (MediaCodec)", self.syntax.label()),
+            name: format!("{} (MediaCodec/{mode})", self.syntax.label()),
             adapter: String::new(),
             hardware: true,
         }
@@ -347,8 +421,40 @@ impl MediaCodecEngine {
         self.timings
     }
 
-    /// 创建并 configure+start 一个解码器；首帧的参数集可选填进 `csd-0`。
-    fn create_codec(&mut self, width: u32, height: u32, csd: &[u8]) -> RemoteResult<()> {
+    /// 校验当前解码器输出目标是否仍与期望一致；不一致则拆掉解码器并报错。
+    ///
+    /// 触发条件：
+    /// - Surface 模式：开关被关闭、已降级、窗口代次变化（被重新 install / uninstall）。
+    /// - ByteBuffer 模式：开关打开且未降级、且槽位现在有窗口（例如 `SurfaceTexture`
+    ///   晚于首个解码器就绪）→ 升级重建为 Surface；槽位为空则继续留在 ByteBuffer，
+    ///   不触发重建循环。
+    fn check_output_epoch(&mut self) -> RemoteResult<()> {
+        let Some((mode, generation)) = self.output.as_ref().map(|out| (out.mode, out.generation))
+        else {
+            return Ok(());
+        };
+        let enabled = surface_decode_enabled();
+        let fallback = self.surface_fallback;
+        let (has_window, generation_matches) = match self.surface.as_ref() {
+            Some(surface) => (surface.has_window(), surface.generation() == generation),
+            None => (false, false),
+        };
+        let rebuild = match mode {
+            DecodeMode::Surface => !enabled || fallback || !has_window || !generation_matches,
+            DecodeMode::ByteBuffer => enabled && !fallback && has_window,
+        };
+        if rebuild {
+            self.teardown();
+            return Err(RemoteError::Encode(format!(
+                "{} 解码输出模式/窗口变化，重建解码器",
+                self.syntax.label()
+            )));
+        }
+        Ok(())
+    }
+
+    /// 创建一个新的 `MediaCodec` 解码器句柄（未 configure）。
+    fn spawn_codec(&self) -> RemoteResult<*mut AMediaCodec> {
         let mime = self.syntax.mime();
         // SAFETY: mime 是 NUL 结尾的静态字节串。
         let codec = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr().cast()) };
@@ -358,24 +464,102 @@ impl MediaCodecEngine {
                 self.syntax.label()
             )));
         }
-        match configure_and_start(codec, self.syntax, width, height, csd) {
-            Ok(()) => {
-                self.codec = codec;
-                self.started = true;
-                self.fmt_width = usize::try_from(width).unwrap_or(0);
-                self.fmt_height = usize::try_from(height).unwrap_or(0);
-                self.color = ColorFormat::Flexible;
-                self.row_stride = None;
-                self.slice_height = None;
-                self.next_pts_us = 0;
-                Ok(())
-            }
-            Err(err) => {
-                // SAFETY: codec 由上面的 createDecoderByType 成功返回，未 start。
-                unsafe { AMediaCodec_delete(codec) };
-                Err(err)
+        Ok(codec)
+    }
+
+    /// 登记已 configure+start 的解码器及其输出目标。
+    fn install_codec(
+        &mut self,
+        codec: *mut AMediaCodec,
+        width: u32,
+        height: u32,
+        output: OutputTarget,
+    ) {
+        let mode_label = match output.mode {
+            DecodeMode::Surface => "Surface",
+            DecodeMode::ByteBuffer => "ByteBuffer",
+        };
+        tracing::info!(
+            "{} 解码输出目标：{mode_label}（{}x{}，generation={}）",
+            self.syntax.label(),
+            width,
+            height,
+            output.generation
+        );
+        self.codec = codec;
+        self.started = true;
+        self.mode = output.mode;
+        self.output = Some(output);
+        self.fmt_width = usize::try_from(width).unwrap_or(0);
+        self.fmt_height = usize::try_from(height).unwrap_or(0);
+        self.color = ColorFormat::Flexible;
+        self.row_stride = None;
+        self.slice_height = None;
+        self.next_pts_us = 0;
+    }
+
+    /// 创建并 configure+start 一个解码器；首帧的参数集可选填进 `csd-0`。
+    ///
+    /// 默认优先 Surface 输出（需要从槽位借到窗口）；Surface configure/start 失败则
+    /// 删除并按 ByteBuffer 重建同一引擎，且标记 `surface_fallback` 不再重试 Surface。
+    fn create_codec(&mut self, width: u32, height: u32, csd: &[u8]) -> RemoteResult<()> {
+        let want_surface = surface_decode_enabled() && !self.surface_fallback;
+        let target = if want_surface {
+            self.surface
+                .as_ref()
+                .and_then(|surface| surface.acquire_lease())
+        } else {
+            None
+        };
+        if let Some((window, generation)) = target {
+            let codec = self.spawn_codec()?;
+            match configure_and_start(codec, self.syntax, width, height, csd, Some(window.raw())) {
+                Ok(()) => {
+                    self.install_codec(
+                        codec,
+                        width,
+                        height,
+                        OutputTarget {
+                            mode: DecodeMode::Surface,
+                            generation,
+                            _window: Some(window),
+                        },
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "{} Surface 输出 configure 失败，回退 ByteBuffer：{err}",
+                        self.syntax.label()
+                    );
+                    // SAFETY: codec 由 spawn_codec 返回且尚未 start，可直接 delete。
+                    unsafe { AMediaCodec_delete(codec) };
+                    // 先归还窗口引用再减 lease 计数，避免渲染线程过早回收 SurfaceTexture。
+                    drop(window);
+                    if let Some(surface) = self.surface.as_ref() {
+                        surface.release_lease();
+                    }
+                    self.surface_fallback = true;
+                }
             }
         }
+        let codec = self.spawn_codec()?;
+        if let Err(err) = configure_and_start(codec, self.syntax, width, height, csd, None) {
+            // SAFETY: codec 由 spawn_codec 返回且尚未 start，可直接 delete。
+            unsafe { AMediaCodec_delete(codec) };
+            return Err(err);
+        }
+        self.install_codec(
+            codec,
+            width,
+            height,
+            OutputTarget {
+                mode: DecodeMode::ByteBuffer,
+                generation: 0,
+                _window: None,
+            },
+        );
+        Ok(())
     }
 
     /// 把一个 Annex B 访问单元送进解码器。
@@ -384,7 +568,7 @@ impl MediaCodecEngine {
         let index = dequeue_input(codec)?;
         let mut capacity = 0usize;
         // SAFETY: codec 有效且已 start；index 来自 dequeueInputBuffer。
-        let buffer = unsafe { AMediaCodec_getInputBuffer(codec, index, &mut capacity) };
+        let buffer = unsafe { AMediaCodec_getInputBuffer(codec, index, &raw mut capacity) };
         if buffer.is_null() {
             return Err(RemoteError::Encode("MediaCodec 返回空输入缓冲".to_owned()));
         }
@@ -415,14 +599,18 @@ impl MediaCodecEngine {
         let codec = self.codec;
         let output_started = Instant::now();
         let mut last = None;
+        // 第一轮等本帧出图（[`OUTPUT_WAIT_US`]），**之后排空只做非阻塞轮询**：解码器正常
+        // 每帧只产一帧输出，拿到它就已达成目的；继续按 10 ms 等待只会白耗一个超时周期
+        // （真机 4K HEVC：9 ms 出图 + 10 ms 空等 = 20 ms/帧，解码上限被砍半）。
+        let mut wait_us = OUTPUT_WAIT_US;
         loop {
             let mut info = AMediaCodecBufferInfo::default();
             // SAFETY: codec 有效；info 指向本栈帧。
-            let index =
-                unsafe { AMediaCodec_dequeueOutputBuffer(codec, &mut info, DEQUEUE_TIMEOUT_US) };
+            let index = unsafe { AMediaCodec_dequeueOutputBuffer(codec, &raw mut info, wait_us) };
             if index == INFO_TRY_AGAIN_LATER {
                 break;
             }
+            wait_us = 0;
             if index == INFO_OUTPUT_FORMAT_CHANGED {
                 self.refresh_format();
                 continue;
@@ -441,19 +629,78 @@ impl MediaCodecEngine {
             }
             let frame_index = usize::try_from(index)
                 .map_err(|_| RemoteError::Encode("MediaCodec 输出缓冲索引非法".to_owned()))?;
-            let frame = self.take_output(frame_index, &info);
-            // SAFETY: frame_index 来自 dequeueOutputBuffer；render=false（不上屏）。
-            unsafe { AMediaCodec_releaseOutputBuffer(codec, frame_index, false) };
-            match frame {
-                Ok(Some(frame)) => last = Some(frame),
-                Ok(None) => {}
-                Err(err) => {
+            let produced = if self.mode == DecodeMode::Surface {
+                // Surface 模式输出缓冲的 size 常为 0，只能按 CODEC_CONFIG 标志判配置缓冲。
+                let is_config = info.flags & BUFFER_FLAG_CODEC_CONFIG != 0;
+                // 等渲染信用是**背压等待**（渲染线程还没取走上一帧），不是解码算力：
+                // 单独累计到 `credit_wait_us`，供控制器从 `decode_ms` 里剔除（见
+                // `DecodeTimings::credit_wait_us`）——否则平板渲染节奏慢会被 QoS 误判成
+                // 「解码饱和」并主动把帧率乘性打下去。
+                let credit_started = Instant::now();
+                let credited = if is_config {
+                    false
+                } else {
+                    self.surface
+                        .as_ref()
+                        .is_some_and(|surface| surface.acquire_credit(CREDIT_WAIT))
+                };
+                if !is_config {
+                    self.timings.credit_wait_us = self
+                        .timings
+                        .credit_wait_us
+                        .saturating_add(elapsed_us(credit_started));
+                }
+                // SAFETY: frame_index 来自 dequeueOutputBuffer；render=true 时把该输出排进
+                // SurfaceTexture 的 BufferQueue（仅在有渲染信用时），否则只归还缓冲不渲染。
+                let status =
+                    unsafe { AMediaCodec_releaseOutputBuffer(codec, frame_index, credited) };
+                if status != AMEDIA_OK {
+                    // 已拿到的信用没有对应哨兵帧，归还以免解码器重建后信用卡死在 0。
+                    if credited {
+                        if let Some(surface) = self.surface.as_ref() {
+                            surface.release_credit();
+                        }
+                    }
                     self.timings.output_us = self
                         .timings
                         .output_us
                         .saturating_add(elapsed_us(output_started));
-                    return Err(err);
+                    return Err(RemoteError::Encode(format!(
+                        "MediaCodec releaseOutputBuffer 失败：status={status}"
+                    )));
                 }
+                if credited {
+                    // 哨兵帧：只通知渲染线程取 OES 纹理，不携带像素。
+                    Some(DecodedVideoFrame {
+                        width: u32::try_from(self.fmt_width).unwrap_or(0),
+                        height: u32::try_from(self.fmt_height).unwrap_or(0),
+                        rgba: Vec::new(),
+                        nv12: None,
+                    })
+                } else {
+                    if !is_config {
+                        tracing::trace!("{} 无渲染信用，丢弃 Surface 输出帧", self.syntax.label());
+                    }
+                    None
+                }
+            } else {
+                let frame = self.take_output(frame_index, &info);
+                // SAFETY: frame_index 来自 dequeueOutputBuffer；字节缓冲回退通路不上屏（render=false）。
+                unsafe { AMediaCodec_releaseOutputBuffer(codec, frame_index, false) };
+                match frame {
+                    Ok(Some(frame)) => Some(frame),
+                    Ok(None) => None,
+                    Err(err) => {
+                        self.timings.output_us = self
+                            .timings
+                            .output_us
+                            .saturating_add(elapsed_us(output_started));
+                        return Err(err);
+                    }
+                }
+            };
+            if produced.is_some() {
+                last = produced;
             }
             if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
                 break;
@@ -481,7 +728,7 @@ impl MediaCodecEngine {
             .map_err(|_| RemoteError::Encode("MediaCodec 输出缓冲长度非法".to_owned()))?;
         let mut capacity = 0usize;
         // SAFETY: codec 有效；index 来自 dequeueOutputBuffer。
-        let buffer = unsafe { AMediaCodec_getOutputBuffer(self.codec, index, &mut capacity) };
+        let buffer = unsafe { AMediaCodec_getOutputBuffer(self.codec, index, &raw mut capacity) };
         if buffer.is_null() {
             return Err(RemoteError::Encode("MediaCodec 返回空输出缓冲".to_owned()));
         }
@@ -563,15 +810,15 @@ impl MediaCodecEngine {
         let mut slice = 0i32;
         // SAFETY: fmt 有效；各 out 指针指向本栈帧的 i32。
         let has_width =
-            unsafe { AMediaFormat_getInt32(fmt, KEY_WIDTH.as_ptr().cast(), &mut width) };
+            unsafe { AMediaFormat_getInt32(fmt, KEY_WIDTH.as_ptr().cast(), &raw mut width) };
         let has_height =
-            unsafe { AMediaFormat_getInt32(fmt, KEY_HEIGHT.as_ptr().cast(), &mut height) };
+            unsafe { AMediaFormat_getInt32(fmt, KEY_HEIGHT.as_ptr().cast(), &raw mut height) };
         let has_color =
-            unsafe { AMediaFormat_getInt32(fmt, KEY_COLOR_FORMAT.as_ptr().cast(), &mut color) };
+            unsafe { AMediaFormat_getInt32(fmt, KEY_COLOR_FORMAT.as_ptr().cast(), &raw mut color) };
         let has_stride =
-            unsafe { AMediaFormat_getInt32(fmt, KEY_STRIDE.as_ptr().cast(), &mut stride) };
+            unsafe { AMediaFormat_getInt32(fmt, KEY_STRIDE.as_ptr().cast(), &raw mut stride) };
         let has_slice =
-            unsafe { AMediaFormat_getInt32(fmt, KEY_SLICE_HEIGHT.as_ptr().cast(), &mut slice) };
+            unsafe { AMediaFormat_getInt32(fmt, KEY_SLICE_HEIGHT.as_ptr().cast(), &raw mut slice) };
         // SAFETY: fmt 由 getOutputFormat 返回，必须释放。
         unsafe { AMediaFormat_delete(fmt) };
         // 只更新**缓冲**尺寸，逻辑尺寸保持 `configure` 的值：解码器上报的
@@ -599,7 +846,7 @@ impl MediaCodecEngine {
         }
     }
 
-    /// 释放解码器实例（幂等）。
+    /// 释放解码器实例并归还 Surface lease（幂等）。
     fn teardown(&mut self) {
         if !self.codec.is_null() {
             // SAFETY: codec 由本结构独占；started 反映是否已 start。
@@ -612,6 +859,15 @@ impl MediaCodecEngine {
             self.codec = ptr::null_mut();
         }
         self.started = false;
+        if let Some(target) = self.output.take() {
+            if target.mode == DecodeMode::Surface {
+                // 先释放本层持有的窗口引用，再减 lease 计数（渲染线程据此回收旧 SurfaceTexture）。
+                drop(target);
+                if let Some(surface) = self.surface.as_ref() {
+                    surface.release_lease();
+                }
+            }
+        }
     }
 }
 
@@ -622,12 +878,16 @@ impl Drop for MediaCodecEngine {
 }
 
 /// configure + start 一个新建的解码器（失败时由调用方 delete）。
+///
+/// `surface` 为 `Some(window)` 时走 Surface 输出（不设 `color-format`，显式声明
+/// BT.709 / LIMITED / SDR 色彩键）；为 `None` 时走 ByteBuffer 回退（键集与改造前一致）。
 fn configure_and_start(
     codec: *mut AMediaCodec,
     syntax: Syntax,
     width: u32,
     height: u32,
     csd: &[u8],
+    surface: Option<*mut c_void>,
 ) -> RemoteResult<()> {
     let width_i = i32::try_from(width)
         .map_err(|_| RemoteError::Encode("解码宽度超过 i32 上限".to_owned()))?;
@@ -646,11 +906,25 @@ fn configure_and_start(
         AMediaFormat_setString(fmt, KEY_MIME.as_ptr().cast(), mime.as_ptr().cast());
         AMediaFormat_setInt32(fmt, KEY_WIDTH.as_ptr().cast(), width_i);
         AMediaFormat_setInt32(fmt, KEY_HEIGHT.as_ptr().cast(), height_i);
-        AMediaFormat_setInt32(
-            fmt,
-            KEY_COLOR_FORMAT.as_ptr().cast(),
-            nv12::COLOR_FORMAT_FLEXIBLE,
-        );
+        if surface.is_none() {
+            // ByteBuffer 回退：键集与改造前逐键一致。
+            AMediaFormat_setInt32(
+                fmt,
+                KEY_COLOR_FORMAT.as_ptr().cast(),
+                nv12::COLOR_FORMAT_FLEXIBLE,
+            );
+        } else {
+            // Surface 模式不设 color-format（由 codec 自选 Surface 兼容格式）。
+            // 显式声明 BT.709 / LIMITED / SDR：与补丁着色器口径一致，避免 OES 基底与
+            // 补丁块出现色差/接缝；设备忽略时无害。
+            AMediaFormat_setInt32(
+                fmt,
+                KEY_COLOR_STANDARD.as_ptr().cast(),
+                COLOR_STANDARD_BT709,
+            );
+            AMediaFormat_setInt32(fmt, KEY_COLOR_RANGE.as_ptr().cast(), COLOR_RANGE_LIMITED);
+            AMediaFormat_setInt32(fmt, KEY_COLOR_TRANSFER.as_ptr().cast(), COLOR_TRANSFER_SDR);
+        }
         AMediaFormat_setInt32(fmt, KEY_MAX_INPUT_SIZE.as_ptr().cast(), MAX_INPUT_SIZE);
         AMediaFormat_setInt32(fmt, KEY_LOW_LATENCY.as_ptr().cast(), 1);
         // 60 fps 的期望节奏 + 实时优先级：不保证被所有解码器接受（不支持时静默忽略），
@@ -666,8 +940,13 @@ fn configure_and_start(
             );
         }
     }
-    // SAFETY: codec 有效；surface/crypto 传 null 表示字节缓冲输出、不解密。
-    let status = unsafe { AMediaCodec_configure(codec, fmt, ptr::null_mut(), ptr::null_mut(), 0) };
+    let window = match surface {
+        Some(window) => window.cast::<ANativeWindow>(),
+        None => ptr::null_mut(),
+    };
+    // SAFETY: codec 有效；surface 为 null 表示字节缓冲输出，否则为 SurfaceTexture 的
+    // ANativeWindow*（configure 内部会自行 retain）；crypto 传 null 表示不解密。
+    let status = unsafe { AMediaCodec_configure(codec, fmt, window, ptr::null_mut(), 0) };
     // SAFETY: fmt 不再使用，必须释放。
     unsafe { AMediaFormat_delete(fmt) };
     if status != AMEDIA_OK {

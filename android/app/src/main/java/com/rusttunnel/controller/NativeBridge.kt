@@ -26,6 +26,13 @@ object NativeBridge {
     @JvmStatic
     external fun nativeSetSurface(handle: Long, surface: Surface?)
 
+    /**
+     * 切换硬解输出通路（进程级开关，`handle` 仅用于签名对齐）：`true` = Surface
+     * 零拷贝（默认），`false` = ByteBuffer（回退/对照）。下一次 `decode()` 起生效。
+     */
+    @JvmStatic
+    external fun nativeSetSurfaceDecode(handle: Long, enabled: Boolean)
+
     @JvmStatic
     external fun nativeConnect(handle: Long, targetClient: String, mode: Int)
 
@@ -135,6 +142,9 @@ object Native {
 
     fun setSurface(handle: Long, surface: Surface?) =
         guard(Unit) { NativeBridge.nativeSetSurface(handle, surface) }
+
+    fun setSurfaceDecode(handle: Long, enabled: Boolean) =
+        guard(Unit) { NativeBridge.nativeSetSurfaceDecode(handle, enabled) }
 
     fun connect(handle: Long, target: String, mode: Int) =
         guard(Unit) { NativeBridge.nativeConnect(handle, target, mode) }

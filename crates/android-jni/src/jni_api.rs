@@ -60,6 +60,38 @@ fn round_to_i32(value: f32) -> i32 {
     clamped as i32
 }
 
+/// 把 H.264/H.265 硬解解码器工厂装进配置（共用同一个解码输出 Surface 槽位）。
+///
+/// 硬解优先，**创建式探测**：真的能建出 MediaCodec 解码器才声明对应 codec。探测失败时
+/// `CodecOffer` 里不出现该 codec，协商自动回退（H.265 → H.264 → VP9），不会出现
+/// 「协商成功、解码时才失败」的半失效状态。
+fn configure_hardware_decoders(
+    mut config: ControllerConfig,
+    decoder_surface: &Arc<rust_tunnel_android_video::DecoderSurface>,
+) -> ControllerConfig {
+    if rust_tunnel_android_video::codec_available(CodecId::H264) {
+        config = config.with_h264_decoder(
+            rust_tunnel_android_video::h264_decoder_factory_with_surface(Some(Arc::clone(
+                decoder_surface,
+            ))),
+        );
+        tracing::info!("MediaCodec H.264 解码器可用");
+    } else {
+        tracing::warn!("本机 MediaCodec 无法创建 H.264 解码器，仅声明 VP9");
+    }
+    if rust_tunnel_android_video::codec_available(CodecId::H265) {
+        config = config.with_h265_decoder(
+            rust_tunnel_android_video::h265_decoder_factory_with_surface(Some(Arc::clone(
+                decoder_surface,
+            ))),
+        );
+        tracing::info!("MediaCodec H.265 解码器可用");
+    } else {
+        tracing::info!("本机 MediaCodec 无法创建 H.265 解码器，协商时回退 H.264");
+    }
+    config
+}
+
 /// 停止并释放一个句柄（`nativeStop`；重复调用安全）。
 ///
 /// # Safety
@@ -121,39 +153,29 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeStart<'
         .with_download_dir(dir)
         .with_tls(tls != 0, tls_insecure != 0);
     logcat::install(&config.log_level);
-    // 诊断：debug 级别下打开引擎的分阶段延迟汇总（每秒一行 stage p50/p99/max），
-    // 慢帧还会打 `controller_decode_slow`（submit/output/readback/color 四段）。
-    // 压测取数：`adb logcat -s rust-tunnel`（logcat 标签固定为 `rust-tunnel`）。
-    // 生产（info）不打开；需要现场诊断时把 `ControllerConfig` 的日志级别设为 debug。
+    // 诊断：打开引擎的分阶段延迟汇总（每秒一行 `controller packets=... drop_split=...`，
+    // 丢帧还会打 `controller_drop reason=awaiting|queue_full`）。日志是 `info` 级别，
+    // `logcat::install("info")` 就能放行，不需要把全局级别降到 debug（那会每帧刷屏、干扰压测）。
+    // 取数：`adb logcat -s rust-tunnel`（logcat 标签固定为 `rust-tunnel`）。
+    rust_tunnel_remote::latency::set_mode(rust_tunnel_remote::latency::Mode::Summary);
     if config.log_level == "debug" {
-        rust_tunnel_remote::latency::set_mode(rust_tunnel_remote::latency::Mode::Summary);
         // 每帧都打解码四段细分（submit/output/readback/color），用于定位平板解码耗时构成。
         rust_tunnel_remote::controller::set_slow_decode_threshold_us(1);
     }
 
-    // 硬解优先：**创建式探测**，真的能建出 MediaCodec 解码器才声明对应 codec。
-    // 探测失败时 `CodecOffer` 里不出现该 codec，协商自动回退（H.265 → H.264 → VP9），
-    // 不会出现「协商成功、解码时才失败」的半失效状态。
-    if rust_tunnel_android_video::codec_available(CodecId::H264) {
-        config = config.with_h264_decoder(rust_tunnel_android_video::h264_decoder_factory());
-        tracing::info!("MediaCodec H.264 解码器可用");
-    } else {
-        tracing::warn!("本机 MediaCodec 无法创建 H.264 解码器，仅声明 VP9");
-    }
-    if rust_tunnel_android_video::codec_available(CodecId::H265) {
-        config = config.with_h265_decoder(rust_tunnel_android_video::h265_decoder_factory());
-        tracing::info!("MediaCodec H.265 解码器可用");
-    } else {
-        tracing::info!("本机 MediaCodec 无法创建 H.265 解码器，协商时回退 H.264");
-    }
+    // 解码输出 Surface 槽位：渲染线程装入 `SurfaceTexture` 窗口，解码器借窗口走零拷贝输出；
+    // 槽位为空或 configure 失败时解码器自动回退 ByteBuffer。
+    let decoder_surface = rust_tunnel_android_video::DecoderSurface::new();
+    config = configure_hardware_decoders(config, &decoder_surface);
 
-    let (render_handle, render_thread) = match render::spawn() {
-        Ok(pair) => pair,
-        Err(err) => {
-            bridge.error(&format!("创建渲染线程失败：{err}"));
-            return 0;
-        }
-    };
+    let (render_handle, render_thread) =
+        match render::spawn(Arc::clone(&decoder_surface), Arc::clone(&bridge)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                bridge.error(&format!("创建渲染线程失败：{err}"));
+                return 0;
+            }
+        };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKER_THREADS)
@@ -253,6 +275,31 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetSurf
         tracing::warn!("Surface 无法转换成 ANativeWindow");
         slot.bridge.error("Surface 无法转换成 ANativeWindow");
     }
+}
+
+/// 强制开/关硬解 Surface 零拷贝输出（`enabled != 0` = 开）。
+///
+/// 进程级开关，对**下一次** `decode()` 入口生效：已创建的解码器发现翻转后自行拆解并报错，
+/// 由控制器重建解码器 + 请求关键帧（Surface → ByteBuffer 回退或反向切换）。默认开启。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetSurfaceDecode<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    _handle: jlong,
+    enabled: jboolean,
+) {
+    let enabled = enabled != 0;
+    rust_tunnel_android_video::set_surface_decode(enabled);
+    tracing::info!(
+        "Surface 硬解输出已{}（下一次 decode 生效）",
+        if enabled { "开启" } else { "关闭" }
+    );
 }
 
 /// 连接某个在线客户端；`mode`：0=Control、1=ViewOnly、2=FileTransfer。

@@ -21,6 +21,7 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeStart(server, token, clientName, downloadDir, tls, tlsInsecure): Long` | 启动控制通道 + 引擎；`server` 形如 `host:port`；`downloadDir` 必须是应用私有目录 |
 | `nativeStop(handle)` | 停止并释放 |
 | `nativeSetSurface(handle, surface: Surface?)` | 设置/清除渲染目标（ANativeWindow） |
+| `nativeSetSurfaceDecode(handle, enabled: Boolean)` | 强制开/关硬解 Surface 零拷贝输出（进程级开关，下一次 `decode()` 生效；默认开，关闭即回退 ByteBuffer） |
 | `nativeConnect(handle, targetClient: String, mode: Int)` | `mode`: 0=Control，1=ViewOnly，2=FileTransfer |
 | `nativeCancelSession(handle)` | 取消当前会话 |
 | `nativeSendMouseMove(handle, x: Float, y: Float, display: Int)` | 远端像素坐标 |
@@ -98,8 +99,11 @@ Kotlin 侧必须自己 `runOnUiThread`。
 
 ## 6. 渲染
 
-- Rust 的 `FrameSink::on_frame` 在 VP9 会话里拿到整帧 RGBA8；在 H.264/H.265 会话里拿到
-  **紧包 NV12**（`DecodedFrame::nv12`，Y `w*h` + 交织 UV `w*h/2`）。
+- Rust 的 `FrameSink::on_frame` 在 VP9 会话里拿到整帧 RGBA8；在 H.264/H.265 回退通路里拿到
+  **紧包 NV12**（`DecodedFrame::nv12`，Y `w*h` + 交织 UV `w*h/2`）；在 H.264/H.265 默认的
+  **Surface 零拷贝通路**里拿到不带像素的**占位帧**（`DecodedFrame::is_surface_frame()`，
+  像素已由解码器直接写入原生侧创建的 `SurfaceTexture`，`SurfaceTexture` 由渲染线程
+  创建/消费/释放，Kotlin 无需改动，`SurfaceHolder.Callback` 契约不变）。
 - Rust 用 EGL + GLES 直接渲染到 `nativeSetSurface` 给的 `ANativeWindow`：
   - EGL 上下文**优先 GLES3**（`EGL_OPENGL_ES3_BIT`），失败回退 GLES2 并记日志；
     NV12 平面纹理（`GL_R8` / `GL_RG8`）只在 GLES3 下可用，GLES2 时 NV12 帧会被跳过。
