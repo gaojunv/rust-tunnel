@@ -443,3 +443,50 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
   不再被裁掉（实测 1340dp 时最后一项「更多」右边缘 3216px，屏幕宽 3408px，仍有余量）。
 - 统计卡片最大宽度 **380dp**，不再横跨整屏遮挡远端画面。
 - 工具栏自动隐藏 4s → **6s**，减少测试/操作时误隐藏。
+
+## 8. 2026-12-16 切窗口卡顿排查与优化（4K60，最小化/最大化浏览器）
+
+场景：4K60（H.265 / NVENC，`quality=2` 原生分辨率），Windows 桌面用 Edge 最大化显示 4K 动画页
+（`anim120.html`），每 2.0 s 最大化 / 1.3 s 最小化循环 30 s，双端日志：被控端逐帧
+`latency: controlled` / `controlled_wire`（`.tmp-host/local/instance.log`），控制器
+`latency: controller*`（logcat `rust-tunnel`）。被控端为无头实例（`--instance`，`host.toml`
+`latency_log=true`），路径 relay（本机中继）。
+
+### 8.1 瓶颈定位（改前基线）
+
+- 稳态 4K60 动画本身没问题：60 fps、10–16 Mbps、解码 8–9 ms/帧、e2e p50 ~34 ms、0 丢帧。
+- 问题只在**窗口切换瞬间**：整屏重绘在 QP 地板（20）下连出 5–10 帧 80–120 KB 的 P 帧
+  （44–48 Mbps 瞬时突发，最小化时 ~1 MB / 190 ms），超过链路排水（实测 ~13–25 Mbps）→
+  被控端 `write_us` 阻塞 30–70 ms、中继/无线里堆 150–500 ms → 平板 `DecodeQueue(8)` 整队溢出
+  （`controller_drop reason=queue_full flushed=8`）→ 参考链断 → 等 IDR。
+- 等待被**关键帧去重窗口**放大：被控端 `KEYFRAME_DEDUP_WINDOW=1200 ms` 把丢帧后的请求以
+  `since_written_ms=Some(345..818)` 连续吸收（那张 IDR 是丢帧**之前**写出的），IDR 要
+  1.4–1.6 s 才到 → 用户看到每次切窗口**冻结 1.4–1.6 s**（基线 8 次事件中 4 次 >1.3 s，
+  总计丢 308 帧）。
+
+### 8.2 优化
+
+1. `KEYFRAME_DEDUP_WINDOW` 1200 → **200 ms**（`crates/remote/src/controlled.rs`）：只吸收与刚写出
+   IDR 抢跑的重复请求；在途 IDR 仍由 `IdrTracker::in_flight` 精确覆盖；IDR 风暴交给控制器侧
+   `KeyframeGate` 的指数退避（400→2400 ms）。
+2. 编码前**链路预算令牌桶** `EncodeBudget`（`controlled.rs`，50 ms 突发额度；关键帧/强制帧不设限）：
+   预算为负时跳过可选帧（不编码，不破坏参考链）；预算速率 `RateController::link_budget_kbps()`
+   = 上次活跃交付峰值 × 1.25，钳在 4–24 Mbps（`qos.rs`）。
+3. 「安静 → 活跃」的突发封顶从**只压一帧**改为持续 `ACTIVE_BURST_WINDOW = 700 ms`
+   （`qos.rs`，只钳生效码率/关键帧码率，不改 AIMD 状态）。
+
+### 8.3 复测（同一场景，30 s，三轮）
+
+| 轮次 | 丢帧总数 | queue_full 事件 | 冻结时长 ms | e2e 中位/最大 | 活跃秒 收 fps |
+|---|---|---|---|---|---|
+| 基线（改前） | 308 | 8 | 127,129,144,**1375,1416,1428,1603,1603** | 56 / 150 ms | 42.2 |
+| 迭代 1（去重 200ms + 突发封顶 700ms） | 180 | 14 | 133…231（14 次），起点 571 | 30 / 216 ms | 42.5 |
+| **迭代 2（+ 链路预算令牌桶）** | **1** | **1**（建连瞬间，64 ms） | — | **35 / 161 ms** | 39.7 |
+| 迭代 2 复测 | **0** | **0** | — | 27 / 113 ms | 39.4 |
+
+- 稳态 4K60 全屏动画 30 s：56–59 fps、11–13 Mbps、e2e p50 ~29 ms、33 s 内仅 1 次 212 ms 抖断。
+- 4K60 全屏**高熵视频**（4K120 片源降 60 帧）：受链路 ~21–24 Mbps 排水限制，预算内约
+  19 fps、e2e 56–170 ms、0 丢帧——这是 QP 地板 20 下 4K60 视频需要 ~48 Mbps 的物理限制，
+  不属于本次切窗口问题；要 60 fps 需放宽 QP 或提高预算上限（当前封顶 24 Mbps）。
+- 已知未改：补丁模式在动画静默期进入、窗口还原时以 `no_patches` 退出并把重入冷却翻到
+  20 s（静止桌面在冷却期内退回 15 fps 整帧保活，约 1–2 Mbps）；不影响流畅度，留作后续。

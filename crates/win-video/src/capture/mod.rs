@@ -99,6 +99,7 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// 的帧（60 档避免相位错拍空转），实测 4K120 目标:
 ///   * 25 ms：capture ~17.6 ms，被控 ~50 fps
 ///   * 4 ms ：capture ~2.9 ms，被控 ~50-55 fps（达到动画源本身的新帧上限）
+///
 /// 同时未命中时 4 ms 的阻塞很短，输入/心跳不受影响。
 const NEXT_FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(4);
 
