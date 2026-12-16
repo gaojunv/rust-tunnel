@@ -332,9 +332,10 @@ struct BudgetState {
     primed: bool,
 }
 
-/// 令牌桶容量 = 预算速率 × 该秒数（50 ms 的突发额度；4K60 预算 20 Mbps 时 ≈ 125 KB，
-/// 刚好容纳「一张整屏帧 + 少量小帧」，再多的可选帧被跳过）。
-const BUDGET_BURST_SECS: f64 = 0.05;
+/// 令牌桶容量 = 预算速率 × 该秒数（150 ms 的突发额度；50 Mbps 预算时 ≈ 937 KB，
+/// 能容纳一张 4K 整屏重绘帧 + 紧随的几张过渡帧，而不是一帧超额就让下一帧被跳过——
+/// 跳帧在 60 fps 下是肉眼可见的顿挫；持续超预算（平移/长视频）才会真正跳帧）。
+const BUDGET_BURST_SECS: f64 = 0.15;
 
 impl EncodeBudget {
     fn new() -> Self {
@@ -1764,7 +1765,22 @@ fn refresh_activity(
 /// （[`EncodeBudget`]）。两处都是「一个原子数字」，在主循环更新 QoS 生效值后统一写。
 fn apply_rate_budget(queues: &OutboundQueues, rate: &RateController) {
     queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
-    queues.set_link_budget_kbps(rate.link_budget_kbps());
+    // 链路预算不得低于编码器当前生效码率的 1.25 倍：`link_budget_kbps` 来自「实测交付
+    // 峰值 × 1.25」，而实测交付字节本身受预算限制——静止/低复杂度内容把峰值拉低后，
+    // 切换到大面积重绘时预算会卡在 4–10 Mbps 的自我强化低点，把 40 Mbps 档位的正常出码
+    // 连续跳过（2026-12-16 本地 4K60 高熵视频：启动 3 秒仅 7 fps，QP 放宽后才慢慢恢复）。
+    // 真实慢链路时 QoS 会先把生效码率降下来，这个下限随之下移，不会过度灌满慢链路。
+    let budget_kbps = if rate.network_pressure() {
+        // 已出现网络压力：按实测交付峰值（×1.0）收紧，避免继续 25% 超发堆排队时延。
+        rate.link_budget_kbps()
+            .min(rate.constrained_budget_kbps())
+    } else {
+        // 健康链路：预算不低于当前生效码率 × 1.25，避免「预算限制实测峰值 → 预算更低」
+        // 的自我强化低点把 40 Mbps 档位的正常出码连续跳过。
+        let floor_kbps = rate.current().bitrate_kbps.saturating_mul(5).div_ceil(4);
+        rate.link_budget_kbps().max(floor_kbps)
+    };
+    queues.set_link_budget_kbps(budget_kbps);
 }
 
 /// 退出补丁模式：回到全帧视频，并让采集节拍**立刻**到期（先把用户操作的那一帧抓上来）。
@@ -4355,7 +4371,7 @@ pub(crate) async fn run_controlled_inner(
                             // `recv_kbps`（同一段窗口）只差一个单向延迟，可安全算投递率；
                             // 首条反馈没有窗口（`None`），不算投递率。
                             let (sent_kbps_now, measured_fps_now) = advance_meter(&screen_send_meter);
-                            let decision = rate.on_feedback(
+                            let decision = rate.on_feedback_at(
                                 Feedback {
                                     rtt_ms,
                                     recv_kbps,
@@ -4366,6 +4382,7 @@ pub(crate) async fn run_controlled_inner(
                                 },
                                 local_backlog,
                                 sent_kbps_now,
+                                std::time::Instant::now(),
                             );
                             if decision.rates.fps != encode.fps {
                                 // 帧率变了：采集节拍要立刻跟着变（与 `SetQuality` 同款）。
@@ -11004,19 +11021,19 @@ mod tests {
         budget.charge(500_000, t0);
         assert!(budget.admit(t0), "关闭时扣账无效");
 
-        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 50 ms × 3 MB/s = 150 KB
+        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 150 ms × 3 MB/s = 450 KB
         assert!(budget.admit(t0), "刚开始满额度");
-        budget.charge(100_000, t0);
-        assert!(budget.admit(t0), "还剩 50 KB 额度，允许继续");
-        budget.charge(120_000, t0);
-        assert!(!budget.admit(t0), "欠账 70 KB：可选帧应被跳过");
+        budget.charge(300_000, t0);
+        assert!(budget.admit(t0), "还剩 150 KB 额度，允许继续");
+        budget.charge(300_000, t0);
+        assert!(!budget.admit(t0), "欠账 150 KB：可选帧应被跳过");
         assert!(
-            !budget.admit(t0 + Duration::from_millis(10)),
-            "10 ms 只补 30 KB，仍欠账"
+            !budget.admit(t0 + Duration::from_millis(40)),
+            "40 ms 只补 120 KB，仍欠账 30 KB"
         );
         assert!(
-            budget.admit(t0 + Duration::from_millis(25)),
-            "25 ms 补 75 KB 后回正，恢复放行"
+            budget.admit(t0 + Duration::from_millis(60)),
+            "60 ms 补 180 KB 后回正，恢复放行"
         );
         // 再次关闭：恒放行。
         budget.set_rate_kbps(0);

@@ -1777,6 +1777,17 @@ impl FrameSink for GuiFrameSink {
         self.ctx.request_repaint_of(self.viewport);
     }
 
+    /// 一帧已解码但已被更新载荷取代的迟到帧（解码队列积压时）：**不上屏**。
+    ///
+    /// 旧实现没有覆盖这个方法，走 `FrameSink::on_frame_stale` 的默认实现（等于 `on_frame`）：
+    /// Windows 控制端把积压的旧帧一帧帧盖进合成缓冲、每帧都唤醒重绘，用户看到的是
+    /// 慢放回放且延迟随队列深度拉长（安卓早已覆盖为只归还解码缓冲）。这里直接丢弃：
+    /// 后续帧照常走 [`Self::on_frame`]，下一次重绘自然拿到最新画面。
+    fn on_frame_stale(&self, _frame: DecodedFrame) {
+        // 丢弃迟到整帧；不更新 `arrived_at` / `frame_count`，不唤醒重绘。
+        // 补丁在排队时引擎不会调用 `on_frame_stale`（`has_patch`），基底不会被跳过带偏。
+    }
+
     /// 一批脏矩形补丁：**原地**拼进共享合成帧，并登记脏区供渲染侧增量上传。
     ///
     /// 没有基底（还没收到全帧）、尺寸与基底不符、或任一矩形非法时整批丢弃：缓冲一个字节都不改

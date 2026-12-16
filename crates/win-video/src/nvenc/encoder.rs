@@ -362,11 +362,17 @@ fn intra_refresh_frames(fps: u32) -> u32 {
 /// 链路只有 20–30 Mbps 时编码器被地板顶住、出码远超目标码率，发送侧编码预算只能跳帧——
 /// 实测帧率掉到 19 fps。这里按窗口统计「每帧实际字节数 vs 目标均值码率的每帧预算」：
 /// - 持续超预算（> 1.25×）→ QP 上限 +3（编码器可以量化得更狠，帧变小、帧率保住）；
-/// - 持续远低于预算（< 0.6×）→ QP 上限 -2，回到 [`Self::base_qp`] 为止（静止/低熵内容恢复画质）；
+/// - 明显欠预算（< 0.5×）→ QP 上限 -4，回到 [`Self::base_qp`] 为止；
+/// - 远低于预算（< 0.25×，静止桌面/保活帧）→ **立刻回到**画质地板，保证停止运动后
+///   下一个窗口就恢复清晰，而不是按 -2/窗 慢慢回落（旧实现从 40 回到 20 要 10 个窗口，
+///   静止桌面的 66 ms 保活帧下约 10 秒——这就是「切窗口/最小化后动不动模糊」的来源）；
 /// - 中间地带不动。
 ///
-/// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR），静止桌面很快回落到
-/// 画质地板，所以「看视频时清晰度让步换 60 fps、停下来文字重新锐利」。
+/// 窗口按**时间**（约 250 ms）或帧数（`fps / 4`，取先到者）结算：旧实现只按帧数，
+/// 而编码预算跳帧时实际帧率只有 7 fps，一个 15 帧窗口被拉长到 2 秒，QP 还没放宽
+/// 就已经卡了好几秒。时间窗口让高帧率时行为不变、低帧率时仍按真实时间收敛。
+///
+/// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR）。
 #[derive(Debug, Clone)]
 struct AdaptiveQp {
     /// 画质地板（`crate::max_qp()`，即静止/文本场景使用的 QP 上限）。
@@ -382,13 +388,17 @@ struct AdaptiveQp {
     /// 本窗口累计的编码帧数与字节数。
     window: u32,
     bytes: u64,
+    /// 本窗口的起始时刻（时间窗口，见类型文档）。
+    window_started: std::time::Instant,
 }
 
-/// 自适应 QP 的上限（HEVC/H.264 8-bit QP 范围到 51；40 以上运动画面已明显有块效应）。
-const ADAPTIVE_QP_CAP: u32 = 40;
+/// 自适应 QP 的上限。32 是 4K 高熵 60 fps 在 40 Mbps 档位下实测够用的上限
+/// （QP 29 已能 59 fps / 25 Mbps）；40 以上时 4K 桌面文字会出现明显块效应，且紧接
+/// 静止桌面时恢复窗口太长，故不再放到 40。
+const ADAPTIVE_QP_CAP: u32 = 32;
 
-/// 自适应调整的窗口长度（约 250 ms：`fps / 4` 帧）。
-const ADAPTIVE_QP_WINDOW_SECS_DIVISOR: u32 = 4;
+/// 自适应调整的窗口长度（约 250 ms：`fps / 4` 帧，先到者触发）。
+const ADAPTIVE_QP_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl AdaptiveQp {
     fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32) -> Self {
@@ -401,11 +411,12 @@ impl AdaptiveQp {
             fps: fps.max(1),
             window: 0,
             bytes: 0,
+            window_started: std::time::Instant::now(),
         }
     }
 
     fn window_frames(&self) -> u32 {
-        (self.fps / ADAPTIVE_QP_WINDOW_SECS_DIVISOR).max(1)
+        (self.fps / 4).max(1)
     }
 
     /// 当前生效的 QP 上限（仅单测断言用）。
@@ -417,6 +428,7 @@ impl AdaptiveQp {
     fn reset_window(&mut self) {
         self.window = 0;
         self.bytes = 0;
+        self.window_started = std::time::Instant::now();
     }
 
     fn set_peak_bps(&mut self, peak_bps: u32) {
@@ -435,22 +447,28 @@ impl AdaptiveQp {
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.window < self.window_frames() {
+        let window_full = self.window >= self.window_frames()
+            || self.window_started.elapsed() >= ADAPTIVE_QP_WINDOW;
+        if !window_full {
             return None;
         }
         // 窗口预算（字节）= 均值码率 / 8 / fps × 帧数 = vbr_average(peak) × n / (8 × fps)。
-        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.6 判欠。
+        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.5 判欠，
+        // < 预算 × 0.25 判「远欠」（静止/保活，直接回地板）。
         let total = u128::from(self.bytes);
         let frames = u128::from(self.window);
         let fps = u128::from(self.fps);
         let avg_bps = u128::from(vbr_average(self.peak_bps));
         let over = total * 8 * fps * 4 > avg_bps * frames * 5;
-        let under = total * 40 * fps < avg_bps * frames * 3;
+        let under = total * 16 * fps < avg_bps * frames;
+        let very_under = total * 32 * fps < avg_bps * frames;
         self.reset_window();
         let next = if over {
             self.current_qp.saturating_add(3).min(self.hard_cap)
+        } else if very_under {
+            self.base_qp
         } else if under {
-            self.current_qp.saturating_sub(2).max(self.base_qp)
+            self.current_qp.saturating_sub(4).max(self.base_qp)
         } else {
             self.current_qp
         };
@@ -1785,7 +1803,7 @@ mod tests {
             }
         }
         assert_eq!(raises[..3], [23, 26, 29], "每 250 ms 窗口 +3");
-        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在 40");
+        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在硬上限");
     }
 
     /// 低熵内容（静止/打字）：CF 远低于预算时逐窗回落，但绝不跌破画质地板。
@@ -1797,15 +1815,14 @@ mod tests {
             aqp.on_frame(162_000);
         }
         assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
-        // 静止画面每帧 2 KB（远低于 35 KB × 0.6）：每窗 -2，最终停在地板 20。
-        let mut lowers = Vec::new();
-        for _ in 0..(15 * 15) {
-            if let Some(qp) = aqp.on_frame(2_000) {
-                lowers.push(qp);
-            }
+        // 静止画面每帧 2 KB（远低于 35 KB × 0.25）：**一个窗口直接回到地板 20**
+        // （60 fps 下窗口 15 帧 ≈ 250 ms；时间窗口语义下低帧率也按 250 ms 收敛）。
+        let mut qp = None;
+        for _ in 0..15 {
+            qp = aqp.on_frame(2_000).or(qp);
         }
-        assert_eq!(lowers.first(), Some(&(ADAPTIVE_QP_CAP - 2)));
-        assert_eq!(lowers.last().copied(), Some(20), "回落到画质地板为止");
+        assert_eq!(qp, Some(20), "静止/保活帧下直接回落到画质地板");
+        assert_eq!(aqp.current_qp(), 20);
         // 已在地板时继续低熵不再产出调整。
         for _ in 0..(2 * 15) {
             assert_eq!(aqp.on_frame(2_000), None);

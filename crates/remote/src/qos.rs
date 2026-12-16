@@ -209,6 +209,19 @@ const ACTIVE_RESUME_QUIET: Duration = Duration::from_millis(250);
 /// 回到 AIMD 值——持续运动（视频、拖窗）在 0.7 s 后仍能拿到档位上限的码率。
 const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(700);
 
+/// 两次码率/帧率**决策**之间的最小间隔。
+///
+/// 1 Hz 的 `QosFeedback` 原本就是决策节拍；2026-12-16 的即时反馈在积压 ≥4 帧时
+/// 每 150 ms 发一条，若每条都按一次 tick 推进 streak，持续积压会在 0.5 s 内连下
+/// 4–6 次 ×0.8 降码率（40 Mbps → 200 kbps）并把帧率从 60 一路乘到 24——真机日志里
+/// 每次切窗口/视频缓冲都会触发。这里让**首条**即时反馈仍能提前触发第一次降档
+/// （几百毫秒内刹车），之后决策最短间隔 1 s，与 1 Hz 节拍口径一致。
+const QOS_DECISION_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 两条 `on_feedback` 间隔小于它视为「短窗即时反馈」（其 recv_kbps 与上一整秒窗口
+/// 不可比，不参与投递率/严重拥塞的比值判据）。
+const SHORT_FEEDBACK_GAP: Duration = Duration::from_millis(500);
+
 /// 发送侧链路预算（[`RateController::link_budget_kbps`]）的下限 / 上限（kbps）。
 ///
 /// 预算 = 上次活跃实测交付峰值 × 1.25：慢链路（实测 ~20–25 Mbps 的 Wi-Fi 中继）自然被压在
@@ -497,6 +510,18 @@ pub struct RateController {
     /// 初始估计用更紧的 1.25 倍封顶（首帧只是探针）；实测峰值用 1.5 倍，给 AIMD 留出向上
     /// 爬的空间，避免低复杂度内容把目标码率钉在交付速率附近。
     delivered_peak_measured: bool,
+    /// 下一次允许做码率/帧率决策的时刻（见 [`QOS_DECISION_MIN_INTERVAL`]）。
+    next_decision_at: Option<Instant>,
+    /// 上一次 `on_feedback_at` 的时刻（识别短窗即时反馈，见 [`SHORT_FEEDBACK_GAP`]）。
+    last_feedback_at: Option<Instant>,
+    /// 最近一次反馈时链路是否处于「网络压力」状态（RTT 抬升/投递率差/写侧积压）。
+    ///
+    /// 用于发送侧链路预算（[`crate::controlled`] 的 `apply_rate_budget`）：健康链路上
+    /// 预算至少给到「当前生效码率 × 1.25」，避免实测峰值被预算自身压低后形成 4–10 Mbps
+    /// 的自我强化低点；一旦出现网络压力则收紧到实测交付峰值（×1.0），不再允许超发。
+    network_pressure: bool,
+    /// 单测/旧调用路径的逻辑时钟：每次 [`Self::on_feedback`] 前进 1 s。
+    sim_clock: Instant,
     /// 内容上限的**面积倍数**（千分比，1080p = 1000）。
     ///
     /// 面积上限的语义是「只改了一小块，别为整帧花光预算」。但同样的**比例**面积在更高
@@ -539,6 +564,10 @@ impl RateController {
             last_active_at: None,
             burst_cap: None,
             delivered_peak_measured: false,
+            next_decision_at: None,
+            last_feedback_at: None,
+            network_pressure: false,
+            sim_clock: Instant::now(),
             content_area_permille: 1000,
         }
     }
@@ -674,8 +703,16 @@ impl RateController {
                 if let Some(peak) = self.delivered_peak_kbps {
                     let factor = if self.delivered_peak_measured { 3 } else { 5 };
                     let divisor = if self.delivered_peak_measured { 2 } else { 4 };
-                    let cap =
+                    let raw_cap =
                         (peak.saturating_mul(factor) / divisor).max(self.params.min_bitrate_kbps);
+                    // 下限：档位上限的 3/4。冷启动静止桌面（尚无实测峰值，初始估计 8 Mbps →
+                    // 首帧封顶 10 Mbps）或上一次活跃只是滚动文字（实测峰值 2–5 Mbps）时，
+                    // 裸峰值封顶会把 40 Mbps 档的首次开浏览器/整屏重绘压到 10–18 Mbps 达
+                    // 700 ms：编码预算随之跳帧、自适应 QP 误判为高熵超预算而升到 29+，
+                    // 用户看到一次明显卡顿 + 模糊。压到 3/4 仍能削掉最尖的整屏突发（配合
+                    // 150 ms-1 s 的即时 QoS 反馈与编码预算收紧），不再把正常出码腰斩。
+                    let floor_cap = self.ceiling.target_bitrate_kbps.saturating_mul(3) / 4;
+                    let cap = raw_cap.max(floor_cap).max(self.params.min_bitrate_kbps);
                     if cap < self.bitrate_kbps {
                         self.burst_cap = Some((cap, now + ACTIVE_BURST_WINDOW));
                     }
@@ -704,6 +741,21 @@ impl RateController {
             .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
         peak.saturating_add(peak / 4)
             .clamp(LINK_BUDGET_MIN_KBPS, LINK_BUDGET_MAX_KBPS)
+    }
+
+    /// 最近一次反馈时链路是否处于网络压力状态（见 [`Self::network_pressure`]）。
+    #[must_use]
+    pub fn network_pressure(&self) -> bool {
+        self.network_pressure
+    }
+
+    /// 网络有压力时的发送预算：实测交付峰值本身（不再 ×1.25 加余量），钳在预算上下限。
+    #[must_use]
+    pub fn constrained_budget_kbps(&self) -> u32 {
+        let peak = self
+            .delivered_peak_kbps
+            .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
+        peak.clamp(LINK_BUDGET_MIN_KBPS, LINK_BUDGET_MAX_KBPS)
     }
 
     /// 把 AIMD 码率再按（仍有效的）突发封顶钳一次。
@@ -805,6 +857,8 @@ impl RateController {
         self.delivery_bad_streak = 0;
         self.rtt_congested_streak = 0;
         self.burst_cap = None;
+        self.next_decision_at = None;
+        self.network_pressure = false;
         self.last_action = QosAction::Hold;
     }
 
@@ -832,16 +886,37 @@ impl RateController {
     /// 读数被冻结）：此时绝不走投递率判据，否则会拿两个不可比的窗口算出假丢包并降码率。
     /// `Some` 时才与控制器回报的 `recv_kbps` 一起算**投递率**——RTT 还没抬升时，投递率是
     /// 唯一能看出链路在丢包/限速的信号。
-    #[expect(
-        clippy::too_many_lines,
-        reason = "RTT 基线/平滑 → 丢包与投递率 → 拥塞判定 → 档位升降是一个共享中间量的判定流程，拆开要把基线、平滑值和窗口计数全部外传"
-    )]
     pub fn on_feedback(
         &mut self,
         fb: Feedback,
         local_backlog: u32,
         sent_kbps: Option<u32>,
     ) -> QosDecision {
+        // 旧调用/单测路径：逻辑时钟每次前进 1 s，保持「每个 on_feedback 即一个 1 Hz 节拍」。
+        self.sim_clock += Duration::from_secs(1);
+        let now = self.sim_clock;
+        self.on_feedback_at(fb, local_backlog, sent_kbps, now)
+    }
+
+    /// 带时间戳的反馈处理（生产路径传入 `Instant::now()`）。
+    ///
+    /// `now` 用于两个时间口径：短窗即时反馈识别（[`SHORT_FEEDBACK_GAP`]）与决策节流
+    /// （[`QOS_DECISION_MIN_INTERVAL`]）。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "与旧 on_feedback 相同的共享中间量流程，仅新增时间口径"
+    )]
+    pub fn on_feedback_at(
+        &mut self,
+        fb: Feedback,
+        local_backlog: u32,
+        sent_kbps: Option<u32>,
+        now: Instant,
+    ) -> QosDecision {
+        let short_feedback = self
+            .last_feedback_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SHORT_FEEDBACK_GAP);
+        self.last_feedback_at = Some(now);
         // 会话内最小 RTT = 地理/路径基线（只降不升）。RTT 为 0 是控制器「尚无样本」的哨兵，
         // 不能让它把基线永久钉在 0（否则真实链路再也判不成健康、也永远相对基线上涨）。
         if fb.rtt_ms > 0 {
@@ -894,10 +969,14 @@ impl RateController {
                 && f64::from(fb.recv_kbps) / f64::from(sent)
                     < f64::from(self.params.delivery_ratio_threshold)
         });
-        if delivery_bad {
-            self.delivery_bad_streak = self.delivery_bad_streak.saturating_add(1);
-        } else {
-            self.delivery_bad_streak = 0;
+        // 短窗即时反馈的 recv_kbps 与 sent_kbps（上一整秒窗口）不可比：不计入也不清零
+        // 投递率 streak，等下一个 1 s 节拍再判。
+        if !short_feedback {
+            if delivery_bad {
+                self.delivery_bad_streak = self.delivery_bad_streak.saturating_add(1);
+            } else {
+                self.delivery_bad_streak = 0;
+            }
         }
         let delivery_bad_sustained = self.delivery_bad_streak >= self.params.delivery_ratio_ticks;
 
@@ -950,15 +1029,17 @@ impl RateController {
             && fb.rtt_ms >= u32::try_from(SEVERE_RTT_FLOOR_MS).unwrap_or(u32::MAX)
             && u64::from(fb.rtt_ms)
                 >= u64::from(self.baseline_rtt_ms.unwrap_or(0)).saturating_mul(3);
-        let queue_overrun = sent_kbps.is_some_and(|sent| {
-            sent >= 1_000
-                && fb.recv_kbps > 0
-                && (sent >= 3_000
-                    && fb.recv_kbps >= 1_000
-                    && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.5
-                    || (local_backlog >= self.params.local_backlog_frames
-                        && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
-        });
+        // 短窗反馈的 recv 与 sent 窗口不可比，不据此判严重拥塞（RTT 判据不受影响）。
+        let queue_overrun = !short_feedback
+            && sent_kbps.is_some_and(|sent| {
+                sent >= 1_000
+                    && fb.recv_kbps > 0
+                    && (sent >= 3_000
+                        && fb.recv_kbps >= 1_000
+                        && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.5
+                        || (local_backlog >= self.params.local_backlog_frames
+                            && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
+            });
         let severe = severe_rtt || queue_overrun;
         // 健康 = RTT 贴着基线（无基线时按绝对阈值）**且**两侧队列都没到积压门槛，**且**解码
         // 未饱和、投递率未恶化。
@@ -975,9 +1056,28 @@ impl RateController {
                     fb.rtt_ms <= baseline.saturating_add(self.params.fast_margin_ms)
                 });
         let healthy = healthy_rtt && !backed_up && !saturated && !delivery_bad;
+        // 网络压力（只描述链路/发送侧，不含解码饱和）：用于发送侧预算是否允许按「生效码率
+        // × 1.25」下限放量。RTT 平滑值一旦越过拥塞阈值即视为有压力（不等连续 tick）。
+        self.network_pressure = self
+            .rtt_smooth_ms
+            .is_some_and(|rtt| rtt > f64::from(congestion_threshold))
+            || congested
+            || delivery_bad
+            || severe_rtt
+            || queue_overrun
+            || local_backlog >= self.params.local_backlog_frames;
 
+        // 决策节流：距上一次码率/帧率决策不足 [`QOS_DECISION_MIN_INTERVAL`] 时只更新
+        // streak、不动作（即时反馈用于提前触发**第一次**降档，不允许 150 ms 连砍）。
+        if self
+            .next_decision_at
+            .is_some_and(|deadline| now < deadline)
+        {
+            self.last_action = QosAction::Hold;
+            return self.decision(false);
+        }
         // 顺序：解码饱和优先。它说明瓶颈在控制器解码器，降码率只会让画面更糊而不减轻解码负担。
-        if self.decode_bound_streak >= self.params.decode_bound_ticks {
+        let decision = if self.decode_bound_streak >= self.params.decode_bound_ticks {
             self.decide_decrease_decode()
         } else if severe {
             self.decide_decrease_severe(fb.recv_kbps, fb.decode_ms)
@@ -989,7 +1089,14 @@ impl RateController {
             // 中间地带：既不降也不升。
             self.last_action = QosAction::Hold;
             self.decision(false)
+        };
+        if decision.action != QosAction::Hold {
+            // 进入冷却：下一次动作至少间隔 [`QOS_DECISION_MIN_INTERVAL`]。streak 不在这里
+            // 清零——旧 1 Hz 节拍下持续拥塞本来就每个节拍降一档；保持 streak 让冷却到期时
+            // 若拥塞仍在就照常继续降，行为与旧版一致。
+            self.next_decision_at = Some(now + QOS_DECISION_MIN_INTERVAL);
         }
+        decision
     }
 
     /// 解码瓶颈路径：**先降帧率**（直接减轻单位时间的解码量），再降分辨率，最后才砍码率。
@@ -1302,6 +1409,55 @@ mod tests {
         assert!((d.rates.scale - 1.0).abs() < f32::EPSILON);
     }
 
+    /// 回归（2026-12-16）：即时积压反馈（间隔 150 ms）不能按 1 Hz tick 放大成连续降档。
+    ///
+    /// 场景：4K60 解码偶尔落后（积压 6、decode_ms=25）→ 控制器发即时 QosFeedback。
+    /// 旧实现每条反馈都推进 streak，0.5 s 内连下 4 次 ×3/4 帧率（60→45→33→24）或
+    /// 4 次 ×0.8 码率（40M→16M）。这里断言：第一次降档可在 2 条反馈（300 ms）后
+    /// 提前发生，但 1 s 冷却内的后续即时反馈一律 Hold。
+    #[test]
+    fn urgent_feedbacks_do_not_multiply_decisions() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        let t0 = Instant::now();
+        // 先建立低 RTT 基线（健康反馈，不触发动作）。
+        let d = c.on_feedback_at(fb(5, 10, 0), 0, None, t0);
+        assert_eq!(d.action, QosAction::Hold);
+        // 解码饱和路径：60 fps × 25 ms = 1.5 ≥ 0.8，且积压 ≥ 4；每 150 ms 一条即时反馈。
+        let mut actions = Vec::new();
+        let mut last = None;
+        for step in 1..=8 {
+            let at = t0 + Duration::from_millis(150 * step);
+            let d = c.on_feedback_at(
+                Feedback {
+                    rtt_ms: 5,
+                    recv_kbps: 9_000,
+                    decode_ms: 25,
+                    backlog: 6,
+                    fps: 60,
+                },
+                0,
+                Some(40_000),
+                at,
+            );
+            actions.push(d.action);
+            last = Some(d);
+        }
+        let decreases = actions
+            .iter()
+            .filter(|action| **action == QosAction::Decrease)
+            .count();
+        assert_eq!(decreases, 1, "1.2 s 内的即时反馈只允许一次降档");
+        assert_eq!(actions[0], QosAction::Hold);
+        assert_eq!(actions[1], QosAction::Decrease, "第二条即时反馈可提前触发第一次降档");
+        let last = last.unwrap_or_else(|| panic!("应有决策"));
+        assert_eq!(last.rates.fps, 45, "只降一档（60 × 3/4），不是 60→45→33→24");
+        assert_eq!(last.rates.bitrate_kbps, 40_000, "解码瓶颈路径不动码率");
+    }
+
     /// **严重拥塞（RTT 以秒计）一步降到实测容量**：4K 原生档位起步 60 Mbps、链路只有 12 Mbps
     /// 时，正常 ×0.8 阶梯要 5–8 秒才追上，链路里会堆 1–2 秒视频。这里要求一个 tick 内降到位。
     #[test]
@@ -1406,15 +1562,18 @@ mod tests {
         // 补丁模式里 `observe_activity` 不跑、活跃档会停在 Active；这里**不依赖跳变**：
         // 距上一张整屏帧超过 `ACTIVE_RESUME_QUIET` 就按上次交付峰值封顶。
         c.promote_activity(1000);
-        assert_eq!(c.current().bitrate_kbps, 15_000, "10 Mbps × 1.5");
-        assert_eq!(c.burst_cap_kbps(), Some(15_000));
+        assert_eq!(
+            c.current().bitrate_kbps, 18_000,
+            "10 Mbps × 1.5 = 15 Mbps，但不得低于 24 Mbps 上限的 3/4（18 Mbps）"
+        );
+        assert_eq!(c.burst_cap_kbps(), Some(18_000));
         // 封顶窗口内后续帧不恢复上限（突发有十几帧），且不续期。
         for _ in 0..8 {
             c.promote_activity(1000);
-            assert_eq!(c.current().bitrate_kbps, 15_000, "窗口内持续封顶");
+            assert_eq!(c.current().bitrate_kbps, 18_000, "窗口内持续封顶");
             assert_eq!(
                 c.keyframe_bitrate_kbps(),
-                15_000,
+                18_000,
                 "关键帧是最大的一笔突发，同样封顶"
             );
         }
@@ -1426,10 +1585,10 @@ mod tests {
         // 安静一段时间后再次操作：重新封顶。
         c.set_last_active_ago(ACTIVE_RESUME_QUIET * 2);
         c.promote_activity(1000);
-        assert_eq!(c.current().bitrate_kbps, 15_000);
+        assert_eq!(c.current().bitrate_kbps, 18_000);
 
-        // 会话刚开始（还没有任何交付样本）：用保守初始峰值 8 Mbps → 首帧封顶 10 Mbps（1.25×），
-        // 让它作为探针；之后每秒按实测交付速率 ×1.5 向上探。
+        // 会话刚开始（还没有任何交付样本）：初始峰值 8 Mbps → 原始封顶 10 Mbps（1.25×），
+        // 但受 3/4 档位下限保护，实际按 18 Mbps 封顶（见 promote_activity 注释）。
         let mut fresh = RateController::new(EncodeOptions {
             target_bitrate_kbps: 24_000,
             scale: 1.0,
@@ -1438,7 +1597,7 @@ mod tests {
         fresh.observe_activity(0);
         fresh.observe_activity(0);
         fresh.promote_activity(1000);
-        assert_eq!(fresh.current().bitrate_kbps, 10_000);
+        assert_eq!(fresh.current().bitrate_kbps, 18_000);
     }
 
     /// 发送侧链路预算 = 实测交付峰值 × 1.25，钳在 [4, 24] Mbps；无样本时用保守初始峰值

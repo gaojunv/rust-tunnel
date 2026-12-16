@@ -941,10 +941,11 @@ pub(crate) async fn run_controller_inner(
     let mut last_rtt_ms: Option<u32> = None;
     // QoS 窗口内收到的画面字节数（算收码率）。
     let mut recv_bytes: u64 = 0;
-    // 累计收到的画面字节数（**不随 1 s 统计窗口清零**）：即时反馈的短窗口收码率用。
+    // 累计收到的画面字节数（**不随 1 s 统计窗口清零**）：即时反馈的收码率用它与同一
+    // 1 s 窗口的起点/字节数求当前窗口速率（与 sent_kbps 口径接近，不另起 150 ms 短窗）。
     let mut recv_bytes_total: u64 = 0;
-    let mut urgent_feedback_bytes: u64 = 0;
-    let mut urgent_feedback_at = Instant::now();
+    // 上一个 1 s 节拍时刻的 `recv_bytes_total`（即时反馈的窗口起点）。
+    let mut recv_bytes_total_at_tick: u64 = 0;
     let mut last_urgent_feedback: Option<Instant> = None;
     // 本窗口收到的视频包数 / 丢弃数（含等待 IDR 时主动丢掉的 P 帧与队列满）。
     let mut window_packets: u32 = 0;
@@ -1173,6 +1174,7 @@ pub(crate) async fn run_controller_inner(
                     last_transport = Some(now_snapshot);
                 }
                 recv_bytes = 0;
+                recv_bytes_total_at_tick = recv_bytes_total;
                 window_packets = 0;
                 window_dropped = 0;
                 window_drop_awaiting = 0;
@@ -1734,12 +1736,15 @@ pub(crate) async fn run_controller_inner(
                                 });
                                 if due {
                                     last_urgent_feedback = Some(now);
-                                    let elapsed = urgent_feedback_at
+                                    // 收码率按**当前 1 s 统计窗口**（自上次 1 s 节拍起）算，
+                                    // 而不是另起 150 ms 短窗：被控端会拿它和上一整秒的
+                                    // `sent_kbps` 比投递率，短窗与整秒窗口不可比。
+                                    let elapsed = qos_window_start
                                         .elapsed()
                                         .as_secs_f64()
                                         .max(f64::EPSILON);
                                     let bytes = recv_bytes_total
-                                        .saturating_sub(urgent_feedback_bytes);
+                                        .saturating_sub(recv_bytes_total_at_tick);
                                     #[expect(
                                         clippy::cast_possible_truncation,
                                         clippy::cast_sign_loss,
@@ -1748,8 +1753,6 @@ pub(crate) async fn run_controller_inner(
                                     )]
                                     let recv_kbps =
                                         (bytes as f64 * 8.0 / 1000.0 / elapsed).round() as u32;
-                                    urgent_feedback_bytes = recv_bytes_total;
-                                    urgent_feedback_at = now;
                                     let feedback = SessionMessage::QosFeedback {
                                         rtt_ms: last_rtt_ms.unwrap_or(0),
                                         recv_kbps,
