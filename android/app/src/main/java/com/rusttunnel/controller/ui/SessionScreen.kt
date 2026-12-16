@@ -10,34 +10,44 @@ import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Monitor
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -83,6 +93,7 @@ private class SessionViewRefs {
 fun SessionScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val rt = LocalRt.current
     val prefs = remember(context) { Prefs(context) }
     val recorder = remember { StatsRecorder() }
     val views = remember { SessionViewRefs() }
@@ -133,6 +144,19 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     var confirmLock by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var recordingFile by remember { mutableStateOf<File?>(null) }
+    // 会话时长（统计 HUD 头部显示）：仅在活跃会话期间每秒递增，离开会话归零。
+    var sessionSecs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(state.session) {
+        if (state.session == "active") {
+            sessionSecs = 0L
+            while (true) {
+                delay(1_000L)
+                sessionSecs += 1L
+            }
+        } else {
+            sessionSecs = 0L
+        }
+    }
 
     /** 工具栏上的任何操作都刷新自动隐藏计时。 */
     fun pokeChrome() {
@@ -420,18 +444,44 @@ fun SessionScreen(modifier: Modifier = Modifier) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    strokeWidth = 2.5.dp,
-                    color = Color.White.copy(alpha = 0.85f),
-                    trackColor = Color.White.copy(alpha = 0.12f),
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = rt.glass,
+                    border = BorderStroke(1.dp, rt.glassBorder),
+                    shadowElevation = 8.dp,
+                ) {
+                    Box(
+                        modifier = Modifier.size(72.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Monitor,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.12f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "正在接收远程画面",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White.copy(alpha = 0.92f),
+                    )
+                }
                 Text(
-                    text = "正在接收远程画面…",
-                    color = Color.White.copy(alpha = 0.78f),
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "首帧到达后自动显示",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.55f),
                 )
             }
         }
@@ -452,9 +502,11 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     displayWidth = inputDisplay?.width ?: 0,
                     displayHeight = inputDisplay?.height ?: 0,
                     display = currentDisplay,
+                    displayCount = displays.size.coerceAtLeast(1),
                     cursor = cursor,
                     zoom = zoom,
                     inputMode = inputMode,
+                    sessionSecs = sessionSecs,
                     recording = recording,
                     recordingFile = recordingFile,
                     onToggleRecording = actions.onToggleRecording,
@@ -488,6 +540,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
             )
             ChromeRevealPill(
                 onReveal = { pokeChrome() },
+                statusColor = if (state.isActiveSession) rt.success else connectionColor(state),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -497,31 +550,32 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     }
 
     if (confirmDisconnect) {
-        ConfirmDialog(
+        RtDialog(
+            icon = Icons.Rounded.PowerSettingsNew,
             title = "断开远程会话？",
-            text = "画面与控制会立即结束（被控端不受影响）。会话中未完成的文件传输会中断。",
+            message = "画面与控制会立即结束（被控端不受影响）。会话中未完成的文件传输会中断。",
             confirmLabel = "断开",
-            onConfirm = { HostController.cancelSession() },
+            tone = RtTone.Danger,
+            onConfirm = {
+                confirmDisconnect = false
+                HostController.cancelSession()
+            },
             onDismiss = { confirmDisconnect = false },
         )
     }
 
     if (confirmLock) {
-        AlertDialog(
-            onDismissRequest = { confirmLock = false },
-            title = { Text("锁定远端屏幕？") },
-            text = { Text("被控端会立即锁定。GUI 模式的被控端锁屏后无法继续采集画面，会话可能需要重新连接。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmLock = false
-                        HostController.lockScreen()
-                    },
-                ) { Text("锁定") }
+        RtDialog(
+            icon = Icons.Rounded.Lock,
+            title = "锁定远端屏幕？",
+            message = "被控端会立即锁定。GUI 模式的被控端锁屏后无法继续采集画面，会话可能需要重新连接。",
+            confirmLabel = "锁定",
+            tone = RtTone.Danger,
+            onConfirm = {
+                confirmLock = false
+                HostController.lockScreen()
             },
-            dismissButton = {
-                TextButton(onClick = { confirmLock = false }) { Text("取消") }
-            },
+            onDismiss = { confirmLock = false },
         )
     }
 }

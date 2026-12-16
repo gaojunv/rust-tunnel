@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -37,11 +38,11 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Monitor
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -49,7 +50,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -122,7 +123,7 @@ fun SessionStatusPill(
         modifier = modifier
             .statusBarsPadding()
             .padding(top = 4.dp)
-            .widthIn(max = 460.dp),
+            .widthIn(max = 480.dp),
         shape = RoundedCornerShape(50),
         color = rt.glass,
         contentColor = Color.White,
@@ -130,21 +131,21 @@ fun SessionStatusPill(
         shadowElevation = 8.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+            modifier = Modifier.padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
+                    .background(rt.danger.copy(alpha = 0.2f))
                     .clickable(role = Role.Button, onClick = onDisconnect),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "断开连接",
-                    tint = Color(0xFFFF9B9B),
+                    tint = Color(0xFFFFA8A8),
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -158,7 +159,7 @@ fun SessionStatusPill(
                         color = Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 220.dp),
+                        modifier = Modifier.widthIn(max = 240.dp),
                     )
                     if (recording) {
                         Spacer(Modifier.width(8.dp))
@@ -205,11 +206,12 @@ fun RecordingBadge(modifier: Modifier = Modifier) {
     }
 }
 
-/** 工具栏隐藏时浮现的小胶囊，点一下唤出顶部/底部工具条。 */
+/** 工具栏隐藏时浮现的小胶囊：连接状态点 + 「显示工具栏」，点一下唤出顶部/底部工具条。 */
 @Composable
 fun ChromeRevealPill(
     onReveal: () -> Unit,
     modifier: Modifier = Modifier,
+    statusColor: Color = Color.White,
 ) {
     val rt = LocalRt.current
     Surface(
@@ -220,23 +222,25 @@ fun ChromeRevealPill(
         color = rt.glass,
         contentColor = Color.White,
         border = BorderStroke(1.dp, rt.glassBorder),
-        shadowElevation = 6.dp,
+        shadowElevation = 8.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            StatusDot(statusColor, size = 5.dp)
+            Spacer(Modifier.width(3.dp))
+            Text(
+                text = "显示工具栏",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.86f),
+            )
+            Spacer(Modifier.width(2.dp))
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowUp,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.85f),
                 modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(2.dp))
-            Text(
-                text = "工具栏",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.85f),
             )
         }
     }
@@ -750,78 +754,90 @@ private fun SensitivityItem(
 /** 操作手势说明弹窗（原设备页底部的手势卡收进会话内「更多」菜单）。 */
 @Composable
 fun GestureHelpDialog(onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        title = { Text("操作手势", style = MaterialTheme.typography.titleLarge) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                GestureGroup(
-                    title = "触控（默认）",
-                    lines = listOf(
-                        "单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键",
-                        "双指上下滑 = 滚轮 · 双指轻点 = 右键",
-                        "双指捏合 = 本机缩放 / 平移",
-                    ),
-                )
-                GestureGroup(
-                    title = "触控板",
-                    lines = listOf(
-                        "单指拖动 = 移动虚拟光标 · 单指点按 = 左键",
-                        "长按 / 双指点按 = 右键 · 三指点按 = 中键",
-                        "双指拖动 = 滚轮",
-                    ),
-                )
-                GestureGroup(
-                    title = "指针锁定",
-                    lines = listOf(
-                        "外接鼠标被捕获后相对移动，按 Esc 或经工具条退出",
-                        "触摸仍按绝对位置工作",
-                    ),
-                )
-                GestureGroup(
-                    title = "外接鼠标 / 触控板",
-                    lines = listOf("悬停移动 · 左 / 右 / 中键 · 竖向与横向滚轮"),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("知道了") }
-        },
-    )
+    RtDialog(
+        icon = Icons.Rounded.HelpOutline,
+        title = "操作手势",
+        confirmLabel = "知道了",
+        dismissLabel = null,
+        tone = RtTone.Neutral,
+        onConfirm = onDismiss,
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .heightIn(max = 380.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            GestureGroup(
+                title = "触控（默认）",
+                lines = listOf(
+                    "单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键",
+                    "双指上下滑 = 滚轮 · 双指轻点 = 右键",
+                    "双指捏合 = 本机缩放 / 平移",
+                ),
+            )
+            GestureGroup(
+                title = "触控板",
+                lines = listOf(
+                    "单指拖动 = 移动虚拟光标 · 单指点按 = 左键",
+                    "长按 / 双指点按 = 右键 · 三指点按 = 中键",
+                    "双指拖动 = 滚轮",
+                ),
+            )
+            GestureGroup(
+                title = "指针锁定",
+                lines = listOf(
+                    "外接鼠标被捕获后相对移动，按 Esc 或经工具条退出",
+                    "触摸仍按绝对位置工作",
+                ),
+            )
+            GestureGroup(
+                title = "外接鼠标 / 触控板",
+                lines = listOf("悬停移动 · 左 / 右 / 中键 · 竖向与横向滚轮"),
+            )
+        }
+    }
 }
 
 @Composable
 private fun GestureGroup(title: String, lines: List<String>) {
-    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
         )
         lines.forEach { line ->
-            Text(
-                text = line,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(verticalAlignment = Alignment.Top) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 6.dp, end = 8.dp)
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)),
+                )
+                Text(
+                    text = line,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
 // ── 会话统计卡片 ────────────────────────────────────────────────────────────
 
+private const val UNKNOWN_VALUE = "—"
+
 /**
- * 可开合的会话统计卡片（点标题栏折叠/展开）。
+ * 可开合的会话统计 HUD（点标题栏折叠 / 展开）。
  *
- * 首屏是三块核心指标（帧率 / 延迟 / 码率），下面按「画面 · 链路 · 输入 · 记录」列出细节；
- * 是否显示由会话页的「统计」开关控制（默认隐藏）。
+ * 对齐桌面端会话角标：
+ * - 头部：图标 + 标题 +（记录中徽标）+ 会话时长 + 折叠箭头；
+ * - 首屏三块核心指标砖（延迟按档位上色 / 实测帧率 / 码率）+ 右对齐的摘要读数行；
+ * - 「展开详细遥测」按组展开半透明面板：链路 / 被控端 / 本端·解码，每行并排两对标签-值。
  */
 @Composable
 fun SessionStatsCard(
@@ -831,9 +847,11 @@ fun SessionStatsCard(
     displayWidth: Int,
     displayHeight: Int,
     display: Int,
+    displayCount: Int,
     cursor: Int,
     zoom: Float,
     inputMode: InputMode,
+    sessionSecs: Long,
     recording: Boolean,
     recordingFile: File?,
     onToggleRecording: () -> Unit,
@@ -841,13 +859,17 @@ fun SessionStatsCard(
 ) {
     val rt = LocalRt.current
     var expanded by rememberSaveable { mutableStateOf(true) }
+    var detailed by rememberSaveable { mutableStateOf(false) }
+    val screenWidth = LocalConfiguration.current.screenWidthDp.dp
+    val panelWidth = (screenWidth - 24.dp).coerceIn(292.dp, 420.dp)
+
     Surface(
-        modifier = modifier.widthIn(max = 360.dp),
+        modifier = modifier.width(panelWidth),
         shape = RoundedCornerShape(20.dp),
         color = rt.glassStrong,
         contentColor = Color.White,
         border = BorderStroke(1.dp, rt.glassBorder),
-        shadowElevation = 8.dp,
+        shadowElevation = 10.dp,
     ) {
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(
@@ -858,6 +880,13 @@ fun SessionStatsCard(
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Icon(
+                    imageVector = Icons.Rounded.BarChart,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
                 Text(
                     text = "会话统计",
                     style = MaterialTheme.typography.titleSmall,
@@ -868,8 +897,20 @@ fun SessionStatsCard(
                     RecordingBadge()
                     Spacer(Modifier.width(6.dp))
                 }
+                if (sessionSecs > 0) {
+                    Text(
+                        text = formatDuration(sessionSecs),
+                        style = MaterialTheme.typography.labelSmall.merge(TabularNums),
+                        color = Color.White.copy(alpha = 0.55f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
                 Icon(
-                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    imageVector = if (expanded) {
+                        Icons.Rounded.KeyboardArrowUp
+                    } else {
+                        Icons.Rounded.KeyboardArrowDown
+                    },
                     contentDescription = if (expanded) "收起" else "展开",
                     tint = Color.White.copy(alpha = 0.7f),
                     modifier = Modifier.size(20.dp),
@@ -877,72 +918,145 @@ fun SessionStatsCard(
             }
             if (expanded) {
                 Spacer(Modifier.height(8.dp))
-                val (bitrateValue, bitrateUnit) = bitrateParts(state.kbps)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricTile(
-                        label = "帧率",
-                        value = if (state.fps > 0) "${state.fps}" else "—",
-                        unit = if (state.fps > 0) "fps" else "",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricTile(
-                        label = "延迟",
-                        value = state.latencyMs?.toString() ?: "—",
-                        unit = if (state.latencyMs != null) "ms" else "",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricTile(
-                        label = "码率",
-                        value = bitrateValue,
-                        unit = bitrateUnit,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                StatLine("路径", pathText(state.path))
-                StatLine("编码", codecText(state.codec))
-                StatLine("会话", sessionText(state))
-                StatLine("画面", if (frameWidth > 0) "${frameWidth}×${frameHeight}" else "—")
-                // 编码帧尺寸 vs 显示器物理尺寸：两者不同时输入坐标按后者换算，是排查光标
-                // 落点偏移的第一现场。
-                StatLine("显示器尺寸", if (displayWidth > 0) "${displayWidth}×${displayHeight}" else "—")
-                StatLine("显示器", "${display + 1} · 缩放 ${(zoom * 100).toInt()}%")
-                StatLine("光标", cursorText(cursor))
-                StatLine("输入", inputModeText(inputMode))
-                StatLine("音频", if (state.audioAvailable) "可用" else "不可用")
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 8.dp),
-                    color = Color.White.copy(alpha = 0.1f),
-                )
-                Row(
+                // 头部固定，内容区按视口高度限高滚动（预留顶部状态栏与底部控制坞）：详细遥测
+                // 在矮屏（横屏手机）上也不会把卡片顶出屏幕或盖住底部控制坞。
+                val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+                val maxStatsHeight = (screenHeight - 300.dp).coerceAtLeast(120.dp)
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onToggleRecording)
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .heightIn(max = maxStatsHeight)
+                        .verticalScroll(rememberScrollState()),
                 ) {
-                    Icon(
-                        imageVector = if (recording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
-                        contentDescription = null,
-                        tint = if (recording) rt.danger else Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = if (recording) "停止性能记录" else "开始性能记录",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
+                    val (kbpsValue, kbpsUnit) = bitrateParts(state.kbps)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile(
+                            label = "延迟",
+                            value = state.latencyMs?.toString() ?: UNKNOWN_VALUE,
+                            unit = if (state.latencyMs != null) "ms" else "",
+                            valueColor = latencyValueColor(state.latencyMs, rt),
+                            modifier = Modifier.weight(1f),
                         )
-                        if (recording) {
+                        MetricTile(
+                            label = "实测帧率",
+                            value = if (state.fps > 0) "${state.fps}" else UNKNOWN_VALUE,
+                            unit = if (state.fps > 0) "fps" else "",
+                            valueColor = Color.White,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricTile(
+                            label = "码率",
+                            value = kbpsValue,
+                            unit = kbpsUnit,
+                            valueColor = Color.White,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    StatLine("路径", pathText(state.path))
+                    StatLine("编码", codecText(state.codec))
+                    StatLine("画面", if (frameWidth > 0) "${frameWidth}×${frameHeight}" else UNKNOWN_VALUE)
+                    StatLine(
+                        "显示器",
+                        displaySummary(display, displayCount, displayWidth, displayHeight, zoom),
+                    )
+                    StatLine("输入", inputModeText(inputMode))
+                    StatLine("光标", cursorText(cursor))
+                    StatLine("音频", if (state.audioAvailable) "可用" else "不可用")
+
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { detailed = !detailed }
+                            .padding(vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (detailed) "收起详细遥测" else "展开详细遥测（链路 / 被控端 / 解码）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (detailed) {
+                                Icons.Rounded.KeyboardArrowUp
+                            } else {
+                                Icons.Rounded.KeyboardArrowDown
+                            },
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (detailed) {
+                        Spacer(Modifier.height(2.dp))
+                        TelemetryPanel("链路", linkTelemetryRows(state))
+                        Spacer(Modifier.height(6.dp))
+                        TelemetryPanel("被控端", hostTelemetryRows(state))
+                        Spacer(Modifier.height(6.dp))
+                        TelemetryPanel(
+                            "本端 / 解码",
+                            localTelemetryRows(
+                                state = state,
+                                frameWidth = frameWidth,
+                                frameHeight = frameHeight,
+                                displayWidth = displayWidth,
+                                displayHeight = displayHeight,
+                                zoom = zoom,
+                                cursor = cursor,
+                                inputMode = inputMode,
+                            ),
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(top = 10.dp, bottom = 8.dp),
+                        color = Color.White.copy(alpha = 0.1f),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onToggleRecording)
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (recording) {
+                                Icons.Rounded.Stop
+                            } else {
+                                Icons.Rounded.FiberManualRecord
+                            },
+                            contentDescription = null,
+                            tint = if (recording) rt.danger else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
                             Text(
-                                text = recordingFile?.name ?: "—",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.55f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = if (recording) "停止性能记录" else "开始性能记录",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
                             )
+                            if (recording) {
+                                Text(
+                                    text = recordingFile?.name ?: UNKNOWN_VALUE,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -951,8 +1065,15 @@ fun SessionStatsCard(
     }
 }
 
+/** 核心指标砖：小标签在上、大数字 + 单位在下（单位贴数字基线）。 */
 @Composable
-private fun MetricTile(label: String, value: String, unit: String, modifier: Modifier = Modifier) {
+private fun MetricTile(
+    label: String,
+    value: String,
+    unit: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
@@ -960,43 +1081,46 @@ private fun MetricTile(label: String, value: String, unit: String, modifier: Mod
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleLarge.merge(TabularNums),
-                color = Color.White,
-                maxLines = 1,
-            )
-            if (unit.isNotEmpty()) {
-                Text(
-                    text = " $unit",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.55f),
-                    modifier = Modifier.padding(bottom = 3.dp),
-                )
-            }
-        }
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.55f),
+            maxLines = 1,
         )
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleLarge.merge(TabularNums),
+                color = valueColor,
+                maxLines = 1,
+            )
+            if (unit.isNotEmpty()) {
+                Text(
+                    text = unit,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.55f),
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 3.dp, bottom = 4.dp),
+                )
+            }
+        }
     }
 }
 
+/** 摘要读数行：标签靠左、值靠右（等宽数字），扫一眼就能对上数值。 */
 @Composable
 private fun StatLine(label: String, value: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .padding(vertical = 2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.55f),
-            modifier = Modifier.width(68.dp),
+            color = Color.White.copy(alpha = 0.52f),
+            modifier = Modifier.width(72.dp),
         )
         Text(
             text = value,
@@ -1004,10 +1128,196 @@ private fun StatLine(label: String, value: String) {
             color = Color.White.copy(alpha = 0.92f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
     }
 }
+
+/** 详细遥测面板：半透明浅底 + 细描边 + 强调色竖条标题，行内并排两对「标签 → 值」。 */
+@Composable
+private fun TelemetryPanel(title: String, rows: List<Pair<String, String>>) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.055f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(11.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.primary),
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White,
+            )
+        }
+        rows.chunked(2).forEach { pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                pair.forEach { (label, value) ->
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.5f),
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = value,
+                            style = MaterialTheme.typography.labelSmall.merge(TabularNums),
+                            color = Color.White.copy(alpha = 0.9f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.End,
+                        )
+                    }
+                }
+                if (pair.size == 1) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+// ── 统计行数据 ──────────────────────────────────────────────────────────────
+
+private fun latencyValueColor(ms: Int?, rt: RtPalette): Color = when {
+    ms == null -> Color.White.copy(alpha = 0.55f)
+    ms < 60 -> rt.success
+    ms < 150 -> rt.warning
+    else -> rt.danger
+}
+
+private fun kbpsText(kbps: Int?): String {
+    if (kbps == null) return UNKNOWN_VALUE
+    val (value, unit) = bitrateParts(kbps)
+    return if (unit.isEmpty()) value else "$value $unit"
+}
+
+private fun msText(value: Int?): String = value?.let { "$it ms" } ?: UNKNOWN_VALUE
+
+private fun perSecText(value: Int?): String = value?.let { "$it/s" } ?: UNKNOWN_VALUE
+
+private fun yesNoText(value: Boolean?): String = when (value) {
+    true -> "是"
+    false -> "否"
+    null -> UNKNOWN_VALUE
+}
+
+private fun textOrDash(value: String?): String = value?.takeIf { it.isNotBlank() } ?: UNKNOWN_VALUE
+
+private fun gpuFlag(gpu: Boolean?): String = when (gpu) {
+    true -> "GPU 零拷贝"
+    false -> "CPU"
+    null -> UNKNOWN_VALUE
+}
+
+private fun displaySummary(
+    display: Int,
+    displayCount: Int,
+    width: Int,
+    height: Int,
+    zoom: Float,
+): String {
+    val parts = mutableListOf("第 ${display + 1}${if (displayCount > 1) " / $displayCount" else ""} 台")
+    if (width > 0 && height > 0) parts.add("${width}×${height}")
+    parts.add("缩放 ${(zoom * 100).toInt()}%")
+    return parts.joinToString(" · ")
+}
+
+private fun formatDuration(secs: Long): String = when {
+    secs < 60 -> "${secs}s"
+    secs < 3600 -> "${secs / 60}m ${secs % 60}s"
+    else -> "${secs / 3600}h ${(secs % 3600) / 60}m"
+}
+
+private fun linkTelemetryRows(state: ControllerState): List<Pair<String, String>> {
+    val transport = state.transportRto?.let { rto ->
+        val fast = state.transportFastRetransmit?.let { " · 快重传 $it" }.orEmpty()
+        "RTO $rto$fast"
+    } ?: UNKNOWN_VALUE
+    return listOf(
+        "延迟" to msText(state.latencyMs),
+        "抖动" to msText(state.jitterMs),
+        "解码" to msText(state.decodeMs),
+        "端到端" to msText(state.e2eMs),
+        "上屏" to msText(state.presentMs),
+        "丢帧" to perSecText(state.decodeDropped),
+        "收包" to perSecText(state.decodePackets),
+        "补丁" to perSecText(state.decodePatches),
+        "积压" to (state.decodeBacklog?.let { "$it 帧" } ?: UNKNOWN_VALUE),
+        "重传" to transport,
+        "乱序" to (state.transportOutOfOrder?.toString() ?: UNKNOWN_VALUE),
+    )
+}
+
+private fun hostTelemetryRows(state: ControllerState): List<Pair<String, String>> {
+    val queue = if (state.hostOutQueueDepth != null || state.hostOutQueueSkips != null) {
+        "${state.hostOutQueueDepth ?: 0} 帧 / ${state.hostOutQueueSkips ?: 0}/s"
+    } else {
+        UNKNOWN_VALUE
+    }
+    return listOf(
+        "采集" to textOrDash(state.hostCapture),
+        "编码器" to textOrDash(state.hostEncoder),
+        "GPU 采集" to gpuFlag(state.hostGpuCapture),
+        "GPU 编码" to gpuFlag(state.hostGpuEncode),
+        "原生分辨率" to yesNoText(state.hostNative),
+        "采集耗时" to (
+            state.hostCaptureUs?.let { String.format(Locale.US, "%.1f ms", it / 1000f) }
+                ?: UNKNOWN_VALUE
+            ),
+        "编码耗时" to msText(state.hostEncodeMs),
+        "实测帧率" to (state.hostFps?.let { "$it fps" } ?: UNKNOWN_VALUE),
+        "发送码率" to kbpsText(state.hostSentKbps),
+        "目标码率" to kbpsText(state.hostBitrateKbps),
+        "关键帧" to perSecText(state.hostKeyframes),
+        "变化面积" to (
+            state.hostChangedPermille?.let { String.format(Locale.US, "%.1f%%", it / 10f) }
+                ?: UNKNOWN_VALUE
+            ),
+        "补丁模式" to yesNoText(state.hostPatchMode),
+        "队列 / 跳过" to queue,
+    )
+}
+
+@Suppress("LongParameterList")
+private fun localTelemetryRows(
+    state: ControllerState,
+    frameWidth: Int,
+    frameHeight: Int,
+    displayWidth: Int,
+    displayHeight: Int,
+    zoom: Float,
+    cursor: Int,
+    inputMode: InputMode,
+): List<Pair<String, String>> = listOf(
+    "解码后端" to textOrDash(state.decodeBackend),
+    "硬件解码" to yesNoText(state.decodeHardware),
+    "编码帧" to if (frameWidth > 0) "${frameWidth}×${frameHeight}" else UNKNOWN_VALUE,
+    "显示尺寸" to if (displayWidth > 0) "${displayWidth}×${displayHeight}" else UNKNOWN_VALUE,
+    "缩放" to "${(zoom * 100).toInt()}%",
+    "输入模式" to inputModeText(inputMode),
+    "光标" to cursorText(cursor),
+    "音频" to if (state.audioAvailable) "可用" else "不可用",
+)
 
 // ── 文案 / 格式化 ───────────────────────────────────────────────────────────
 

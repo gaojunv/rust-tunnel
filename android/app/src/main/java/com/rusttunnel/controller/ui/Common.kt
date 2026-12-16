@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,6 +55,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -278,6 +281,144 @@ fun SecondaryButton(
             Spacer(Modifier.width(8.dp))
         }
         Text(text = text, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+// ── 弹窗 ────────────────────────────────────────────────────────────────────
+
+/** 弹窗语义色调：确认操作的危险程度（图标砖配色与主按钮颜色）。 */
+enum class RtTone {
+    Primary,
+    Danger,
+    Neutral,
+}
+
+/**
+ * 统一风格弹窗（替代裸 Material `AlertDialog`）：
+ *
+ * - 24dp 圆角 + 抬升面 + 细描边；头部 42dp 图标砖 + 标题；
+ * - 正文弱色、行高放宽；`content` 可插入自定义内容（如手势说明的滚动列表）；
+ * - 底部按钮右对齐：次按钮「取消」在左、主操作在右（Windows/桌面端一致的确认顺序），
+ *   危险操作主按钮用错误色。
+ *
+ * @param dismissLabel 传 `null` 时只显示单个确认按钮（提示型弹窗）。
+ */
+@Composable
+fun RtDialog(
+    icon: ImageVector,
+    title: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    message: String? = null,
+    tone: RtTone = RtTone.Primary,
+    dismissLabel: String? = "取消",
+    content: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    val rt = LocalRt.current
+    val scheme = MaterialTheme.colorScheme
+    val iconContainer = when (tone) {
+        RtTone.Danger -> rt.dangerContainer
+        RtTone.Neutral -> scheme.surfaceContainerHighest
+        RtTone.Primary -> rt.accentSoft
+    }
+    val iconTint = when (tone) {
+        RtTone.Danger -> rt.danger
+        RtTone.Neutral -> scheme.onSurfaceVariant
+        RtTone.Primary -> scheme.primary
+    }
+    val confirmContainer = if (tone == RtTone.Danger) scheme.error else scheme.primary
+    val confirmContent = if (tone == RtTone.Danger) scheme.onError else scheme.onPrimary
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                modifier = modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = scheme.surfaceContainerHigh,
+                contentColor = scheme.onSurface,
+                border = BorderStroke(1.dp, rt.hairline),
+                tonalElevation = 0.dp,
+                shadowElevation = 14.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(
+                            icon = icon,
+                            tint = iconTint,
+                            container = iconContainer,
+                            size = 42.dp,
+                            iconSize = 21.dp,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = scheme.onSurface,
+                        )
+                    }
+                    if (message != null) {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    if (content != null) {
+                        content()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (dismissLabel != null) {
+                            OutlinedButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.height(44.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, scheme.outlineVariant),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = Color.Transparent,
+                                    contentColor = scheme.onSurface,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 18.dp),
+                            ) {
+                                Text(dismissLabel, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        Button(
+                            onClick = onConfirm,
+                            modifier = Modifier.height(44.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = confirmContainer,
+                                contentColor = confirmContent,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                        ) {
+                            Text(confirmLabel, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

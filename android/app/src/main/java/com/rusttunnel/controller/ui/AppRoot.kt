@@ -17,8 +17,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,7 +28,6 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -308,7 +307,7 @@ private fun StartingPlaceholder(modifier: Modifier = Modifier) {
     }
 }
 
-/** 通用确认对话框（危险操作：确认按钮用主题错误色）。 */
+/** 通用确认对话框（危险操作：确认按钮用主题错误色，统一走 [RtDialog]）。 */
 @Composable
 fun ConfirmDialog(
     title: String,
@@ -317,30 +316,16 @@ fun ConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
-        text = { Text(text, style = MaterialTheme.typography.bodyMedium) },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    onDismiss()
-                    onConfirm()
-                },
-            ) {
-                Text(
-                    text = confirmLabel,
-                    color = LocalRt.current.danger,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+    RtDialog(
+        icon = Icons.Rounded.ErrorOutline,
+        title = title,
+        message = text,
+        confirmLabel = confirmLabel,
+        tone = RtTone.Danger,
+        onConfirm = {
+            onDismiss()
+            onConfirm()
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
+        onDismiss = onDismiss,
     )
 }
