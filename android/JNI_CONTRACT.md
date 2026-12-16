@@ -38,6 +38,7 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeRequestClipboard(handle)` | 请求远端剪贴板 |
 | `nativeLockScreen(handle)` | 锁定远端 |
 | `nativeSnapshot(handle): String` | 当前状态 JSON（字段见 §5） |
+| `nativeSetAudioEnabled(handle, enabled: Boolean)` | 请求被控端启停声音转发；`false` 同时是本地静音（停止采集并立即清空播放缓冲） |
 
 所有方法都允许在任意线程调用；Rust 内部只做入队/转发，不做阻塞操作。
 
@@ -55,6 +56,8 @@ Kotlin 侧必须自己 `runOnUiThread`。
 | `onCursor(shape: Int)` | 光标形状（协议 v9 判别式：0=Arrow…）；`-1` 表示未知 |
 | `onSessionEnded(reason: String)` | 会话结束原因 |
 | `onError(message: String)` | 可恢复/不可恢复错误提示 |
+| `onAudioPacket(seq: Long, data: ByteArray)` | 被控端转发的 Opus 编码包（48 kHz 立体声、20 ms/帧、96 kbps；约 50 次/秒）。引擎线程调用，Kotlin 只能入队，解码/播放在独立线程 |
+| `onAudioStatus(available: Boolean, enabled: Boolean, reason: String?)` | 被控端音频能力/启停状态变化（`reason` 为不可用原因，可为 `null`） |
 
 ## 4. 输入编码
 
@@ -96,6 +99,23 @@ Kotlin 侧必须自己 `runOnUiThread`。
   contain 渲染几何；输入坐标必须按 `onDisplays` 的显示器尺寸换算（见 §6）。
 - `display` 是当前显示器的不透明 id（与 `onDisplays` 同一套）。**会话初期可能是 0**
   （引擎默认值、尚未选择），Kotlin 必须以 `onDisplays` 为准，不要用不在列表里的 id 查尺寸。
+
+## 5.1 音频（控制器播放被控端声音）
+
+- 传输：被控端 Windows WASAPI loopback → Opus（48 kHz / 立体声 / 20 ms / 96 kbps）→ `Lane::Audio`；
+  控制器引擎经 `AudioSink::on_packet` 交给 Android 的 `AndroidAudioSink`（`crates/android-jni/src/audio.rs`），
+  再以 `onAudioPacket(seq, data)` 回调 Kotlin。
+- 解码与播放（Kotlin `audio/RemoteAudioPlayer.kt`）：`MediaCodec("audio/opus")`（配置 csd-0 =
+  最小 OpusHead）→ PCM → `AudioTrack`（USAGE_MEDIA / MUSIC、80 ms 缓冲、`WRITE_BLOCKING`）。
+  `onAudioPacket` 只入队；播放线程起播前预缓冲 3 包（≤60 ms），队列上限 80 包（1.6 s，超出丢最旧），
+  1.5 s 无新包自动释放解码器与 AudioTrack。
+- 启停：`ControllerConfig::with_audio_sink` 注入后引擎默认自动请求转发声音（会话收到
+  `AudioStatus{available:true}` 即发 `SetAudioEnabled{true}`）；用户开关走 `nativeSetAudioEnabled`，
+  走引擎 `RemoteManager::set_audio_enabled`（同时写偏好位，下一会话沿用）。本地静音还会立即
+  `RemoteAudioPlayer.stop()` 丢弃已缓冲包。
+- 状态：`audio_available` 仍在状态 JSON（§5）里，工具栏「声音」按钮在不可用时置灰；统计卡片
+  「音频」显示 不可用 / 播放中 / 已静音。日志标签 `rt_audio`（每 2 s：解码帧数、输出字节、队列深度、
+  欠载、累计收/丢包、PCM RMS dBFS、AudioTrack 状态）。
 
 ## 6. 渲染
 

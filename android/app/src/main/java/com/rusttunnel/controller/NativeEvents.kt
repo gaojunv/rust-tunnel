@@ -44,4 +44,16 @@ object NativeEvents {
     fun onError(message: String) {
         HostController.onError(message)
     }
+
+    /** 远端 Opus 音频包（约 20 ms 一帧）；引擎线程调用，只入队不阻塞。 */
+    @JvmStatic
+    fun onAudioPacket(seq: Long, data: ByteArray) {
+        HostController.onAudioPacket(seq, data)
+    }
+
+    /** 被控端音频能力/启停状态变化（可用性、是否已开启、不可用原因）。 */
+    @JvmStatic
+    fun onAudioStatus(available: Boolean, enabled: Boolean, reason: String?) {
+        HostController.onAudioStatus(available, enabled, reason)
+    }
 }

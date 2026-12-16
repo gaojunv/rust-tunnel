@@ -10,7 +10,7 @@
 //! 回调失败（类/方法不在、Java 端抛异常）只记日志并清掉待处理异常，绝不让异常穿越 JNI
 //! 边界——那会让下一次 JNI 调用看到「pending exception」而行为不可预期。
 
-use jni::objects::{GlobalRef, JValue};
+use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 
 /// 回调类（Kotlin 侧全限定名，JNI 描述符用 `/` 分隔）。
@@ -106,6 +106,75 @@ impl JniBridge {
             .map(|_| ());
         if let Err(err) = result {
             tracing::debug!("回调 {method} 失败：{err}");
+        }
+        clear_exception(env);
+    }
+
+    /// `onAudioPacket(seq, data)`：被控端转发的 Opus 编码包（约 20 ms 一帧）。
+    ///
+    /// 每个包一次 JNI 调用（50 次/秒）；Kotlin 侧只入队，解码/播放都在独立线程。
+    pub(crate) fn audio_packet(&self, seq: u64, data: &[u8]) {
+        let Ok(mut guard) = self.vm.attach_current_thread() else {
+            tracing::warn!("回调 onAudioPacket 失败：无法附加到 JVM");
+            return;
+        };
+        let env = &mut *guard;
+        let bytes = match env.byte_array_from_slice(data) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!("回调 onAudioPacket 失败：无法分配 byte[]（{err}）");
+                clear_exception(env);
+                return;
+            }
+        };
+        let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let result = env.call_static_method(
+            &self.events,
+            "onAudioPacket",
+            "(J[B)V",
+            &[JValue::Long(seq), JValue::Object(&bytes)],
+        );
+        if let Err(err) = result {
+            tracing::debug!("回调 onAudioPacket 失败：{err}");
+        }
+        clear_exception(env);
+    }
+
+    /// `onAudioStatus(available, enabled, reason)`：被控端音频能力/启停状态变化。
+    pub(crate) fn audio_status(&self, available: bool, enabled: bool, reason: Option<&str>) {
+        let Ok(mut guard) = self.vm.attach_current_thread() else {
+            tracing::warn!("回调 onAudioStatus 失败：无法附加到 JVM");
+            return;
+        };
+        let env = &mut *guard;
+        let reason_string = match reason {
+            Some(text) => match env.new_string(text) {
+                Ok(string) => Some(string),
+                Err(err) => {
+                    tracing::debug!("回调 onAudioStatus 失败：无法创建字符串（{err}）");
+                    clear_exception(env);
+                    None
+                }
+            },
+            None => None,
+        };
+        let null = JObject::null();
+        let reason_value = match reason_string.as_ref() {
+            Some(text) => JValue::Object(text),
+            None => JValue::Object(&null),
+        };
+        let result = env.call_static_method(
+            &self.events,
+            "onAudioStatus",
+            "(ZZLjava/lang/String;)V",
+            &[
+                JValue::Bool(u8::from(available)),
+                JValue::Bool(u8::from(enabled)),
+                reason_value,
+            ],
+        );
+        if let Err(err) = result {
+            tracing::debug!("回调 onAudioStatus 失败：{err}");
         }
         clear_exception(env);
     }

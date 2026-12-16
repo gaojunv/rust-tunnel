@@ -163,6 +163,12 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeStart<'
         rust_tunnel_remote::controller::set_slow_decode_threshold_us(1);
     }
 
+    // 音频播放：引擎收到的 Opus 包经 JNI 回调交给 Kotlin 的 RemoteAudioPlayer
+    // （MediaCodec 解码 + AudioTrack 播放）。注入后会话开始时会自动请求被控端转发声音。
+    config = config.with_audio_sink(Arc::new(crate::audio::AndroidAudioSink::new(Arc::clone(
+        &bridge,
+    ))));
+
     // 解码输出 Surface 槽位：渲染线程装入 `SurfaceTexture` 窗口，解码器借窗口走零拷贝输出；
     // 槽位为空或 configure 失败时解码器自动回退 ByteBuffer。
     let decoder_surface = rust_tunnel_android_video::DecoderSurface::new();
@@ -643,6 +649,26 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeLockScr
 ) {
     if let Some(slot) = lookup(handle) {
         slot.commands.lock_screen();
+    }
+}
+
+/// 请求被控端启停声音转发（控制端本地播放开关）。
+///
+/// `enabled == 0` 同时是静音：被控端停止采集，网关不再有音频包；重新开启后由引擎重新
+/// 发送 `SetAudioEnabled{true}`。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetAudioEnabled<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if let Some(slot) = lookup(handle) {
+        slot.commands.set_audio_enabled(enabled != 0);
     }
 }
 

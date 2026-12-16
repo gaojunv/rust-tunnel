@@ -1,6 +1,7 @@
 package com.rusttunnel.controller
 
 import android.content.Context
+import com.rusttunnel.controller.audio.RemoteAudioPlayer
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.RemoteDisplay
 import com.rusttunnel.controller.model.StateParser
@@ -98,6 +99,10 @@ object HostController {
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 32)
     val events: SharedFlow<Event> = _events.asSharedFlow()
 
+    /** 远端声音开关（用户偏好；默认开，对应桌面控制端的 `remote_audio_enabled`）。 */
+    private val _soundEnabled = MutableStateFlow(true)
+    val soundEnabled: StateFlow<Boolean> = _soundEnabled.asStateFlow()
+
     @Volatile
     private var polling = false
 
@@ -123,6 +128,7 @@ object HostController {
     fun attach(context: Context) {
         if (!::appContext.isInitialized) {
             appContext = context.applicationContext
+            _soundEnabled.value = Prefs(appContext).audioEnabled
         }
     }
 
@@ -208,6 +214,9 @@ object HostController {
         if (handle == 0L) {
             return Native.lastError?.let { "启动失败：$it" } ?: "启动失败（地址或 token 无效？）"
         }
+        // 把持久化的声音开关同步给引擎：引擎在注入播放器时默认「自动请求转发声音」，
+        // 静音偏好必须在下一次会话发出 SetAudioEnabled{true} 之前落到偏好原子位。
+        Native.setAudioEnabled(handle, _soundEnabled.value)
         _handle.value = handle
         // 手动启动成功即恢复自动启动资格（`stop()` 曾禁止过）。
         suppressAutoStart = false
@@ -227,6 +236,7 @@ object HostController {
     fun stop() {
         // 用户显式停止后，本次进程运行内不再自动拉起。
         suppressAutoStart = true
+        RemoteAudioPlayer.stop()
         synchronized(startLock) {
             val handle = _handle.value
             if (handle == 0L) return
@@ -340,6 +350,22 @@ object HostController {
         val handle = _handle.value
         if (handle == 0L) return
         Native.lockScreen(handle)
+    }
+
+    /** 开关远端声音：立即作用于当前会话（被控端起停采集）并持久化为下次默认值。 */
+    fun setAudioEnabled(enabled: Boolean) {
+        if (::appContext.isInitialized) {
+            Prefs(appContext).audioEnabled = enabled
+        }
+        _soundEnabled.value = enabled
+        val handle = _handle.value
+        if (handle != 0L) {
+            Native.setAudioEnabled(handle, enabled)
+        }
+        if (!enabled) {
+            // 立即静音：丢弃已缓冲的包并释放播放器；重新开启后新包会自动重启播放线程。
+            RemoteAudioPlayer.stop()
+        }
     }
 
     fun refreshSnapshot() {
@@ -513,6 +539,7 @@ object HostController {
         }
         if (sessionChanged && !parsed.isActiveSession) {
             _frameInfo.value = FrameInfo(0, 0, _display.value)
+            RemoteAudioPlayer.stop()
         }
         maybeRunDebugPlan(parsed)
     }
@@ -552,6 +579,19 @@ object HostController {
 
     fun onError(message: String) {
         _events.tryEmit(Event.Error(message))
+    }
+
+    /** Rust 引擎线程回调：远端 Opus 包（只入队，不阻塞）。 */
+    fun onAudioPacket(seq: Long, data: ByteArray) {
+        RemoteAudioPlayer.onPacket(seq, data)
+    }
+
+    /** Rust 引擎线程回调：被控端音频能力/启停状态（日志用于现场核对；UI 可用性来自状态 JSON）。 */
+    fun onAudioStatus(available: Boolean, enabled: Boolean, reason: String?) {
+        android.util.Log.i(
+            "rt_audio",
+            "远端音频状态：available=$available enabled=$enabled reason=${reason ?: "-"}",
+        )
     }
 
     private fun notifySessionEnded(reason: String) {

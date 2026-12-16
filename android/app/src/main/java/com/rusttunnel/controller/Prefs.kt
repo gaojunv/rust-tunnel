@@ -47,6 +47,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat(KEY_TRACKPAD_SENSITIVITY, 1.0f)
         set(value) = sp.edit().putFloat(KEY_TRACKPAD_SENSITIVITY, value).apply()
 
+    /** 远端声音开关（默认开启；与桌面控制端 `remote_audio_enabled` 默认一致）。 */
+    var audioEnabled: Boolean
+        get() = sp.getBoolean(KEY_AUDIO_ENABLED, true)
+        set(value) = sp.edit().putBoolean(KEY_AUDIO_ENABLED, value).apply()
+
     companion object {
         const val DEFAULT_CLIENT_NAME = "android-tablet"
         const val DEFAULT_INPUT_MODE = "touch"
@@ -58,5 +63,6 @@ class Prefs(context: Context) {
         private const val KEY_AUTO_START = "auto_start"
         private const val KEY_INPUT_MODE = "input_mode"
         private const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
+        private const val KEY_AUDIO_ENABLED = "audio_enabled"
     }
 }

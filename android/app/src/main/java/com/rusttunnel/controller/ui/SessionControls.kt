@@ -26,6 +26,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -90,6 +92,8 @@ data class SessionBarState(
     val zoom: Float,
     val statsVisible: Boolean,
     val recording: Boolean,
+    val audioAvailable: Boolean,
+    val audioEnabled: Boolean,
 )
 
 /** 底部控制条的回调集合；会话页给每个动作包一层 `pokeChrome()` 以重置自动隐藏计时。 */
@@ -106,6 +110,7 @@ data class SessionBarActions(
     val onToggleStats: () -> Unit,
     val onResetZoom: () -> Unit,
     val onToggleRecording: () -> Unit,
+    val onToggleAudio: () -> Unit,
 )
 
 // ── 顶部状态胶囊 ────────────────────────────────────────────────────────────
@@ -252,7 +257,7 @@ fun ChromeRevealPill(
  * 底部浮动控制坞（玻璃质感胶囊）。
  *
  * - 分组：输入模式 ｜ 画面（宽屏直接展开画质 / 帧率 / 显示器分段；紧凑屏收进「画面」菜单）｜ 工具；
- * - 工具：键盘 / 剪贴板（发送 · 拉取）/ 锁屏 / 统计 / 更多（灵敏度 · 重置缩放 · 手势说明 · 性能记录）；
+ * - 工具：声音 / 键盘 / 剪贴板（发送 · 拉取）/ 锁屏 / 统计 / 更多（灵敏度 · 重置缩放 · 手势说明 · 性能记录）；
  * - 宽屏单行排开，紧凑屏两行，各自可横向滚动。
  */
 @Composable
@@ -452,10 +457,21 @@ private fun DockButton(
     }
 }
 
-/** 工具组：键盘 / 剪贴板 / 锁屏 / 统计 / 更多。 */
+/** 工具组：声音 / 键盘 / 剪贴板 / 锁屏 / 统计 / 更多。 */
 @Composable
 private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
     Row(verticalAlignment = Alignment.CenterVertically) {
+        DockButton(
+            icon = if (bar.audioEnabled) {
+                Icons.AutoMirrored.Rounded.VolumeUp
+            } else {
+                Icons.AutoMirrored.Rounded.VolumeOff
+            },
+            label = if (bar.audioEnabled) "声音" else "静音",
+            selected = bar.audioEnabled,
+            enabled = bar.audioAvailable,
+            onClick = actions.onToggleAudio,
+        )
         DockButton(icon = Icons.Rounded.Keyboard, label = "键盘", onClick = actions.onKeyboard)
         ClipboardMenu(actions)
         DockButton(icon = Icons.Rounded.Lock, label = "锁屏", onClick = actions.onLockScreen)
@@ -854,6 +870,7 @@ fun SessionStatsCard(
     sessionSecs: Long,
     recording: Boolean,
     recordingFile: File?,
+    audioEnabled: Boolean,
     onToggleRecording: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -961,7 +978,14 @@ fun SessionStatsCard(
                     )
                     StatLine("输入", inputModeText(inputMode))
                     StatLine("光标", cursorText(cursor))
-                    StatLine("音频", if (state.audioAvailable) "可用" else "不可用")
+                    StatLine(
+                        "音频",
+                        when {
+                            !state.audioAvailable -> "不可用"
+                            audioEnabled -> "播放中"
+                            else -> "已静音"
+                        },
+                    )
 
                     Spacer(Modifier.height(6.dp))
                     Row(
@@ -1015,6 +1039,7 @@ fun SessionStatsCard(
                                 zoom = zoom,
                                 cursor = cursor,
                                 inputMode = inputMode,
+                                audioEnabled = audioEnabled,
                             ),
                         )
                     }
@@ -1308,6 +1333,7 @@ private fun localTelemetryRows(
     zoom: Float,
     cursor: Int,
     inputMode: InputMode,
+    audioEnabled: Boolean,
 ): List<Pair<String, String>> = listOf(
     "解码后端" to textOrDash(state.decodeBackend),
     "硬件解码" to yesNoText(state.decodeHardware),
@@ -1316,7 +1342,11 @@ private fun localTelemetryRows(
     "缩放" to "${(zoom * 100).toInt()}%",
     "输入模式" to inputModeText(inputMode),
     "光标" to cursorText(cursor),
-    "音频" to if (state.audioAvailable) "可用" else "不可用",
+    "音频" to when {
+        !state.audioAvailable -> "不可用"
+        audioEnabled -> "播放中"
+        else -> "已静音"
+    },
 )
 
 // ── 文案 / 格式化 ───────────────────────────────────────────────────────────
