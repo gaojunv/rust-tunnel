@@ -107,6 +107,12 @@ impl FrameSink for AndroidFrameSink {
         self.render.push_frame(frame);
     }
 
+    /// 迟到的整帧（已被更新载荷取代）：只让渲染线程消费解码缓冲/归还渲染信用，不上屏。
+    /// 跳过呈现后画面直接跳到下一张最新帧，避免积压旧帧被按显示节拍逐张慢放。
+    fn on_frame_stale(&self, frame: DecodedFrame) {
+        self.render.push_frame_stale(frame);
+    }
+
     /// 补丁：与整帧同一条 FIFO，渲染线程会在上一次整帧之上按序合成。
     fn on_patch(&self, patch: DecodedPatch) {
         self.render.push_patch(patch);

@@ -63,6 +63,7 @@ data class ControllerState(
     // ── 压测监控（控制器侧；无样本时为 null） ─────────────────────────────
     val decodeMs: Int? = null,
     val e2eMs: Int? = null,
+    val presentMs: Int? = null,
     val jitterMs: Int? = null,
     val decodeDropped: Int? = null,
     val decodePackets: Int? = null,
@@ -145,6 +146,7 @@ object StateParser {
             capability = obj.nullableBoolean("capability", previous.capability),
             decodeMs = obj.nullableInt("decode_ms", previous.decodeMs),
             e2eMs = obj.nullableInt("e2e_ms", previous.e2eMs),
+            presentMs = obj.nullableInt("present_ms", previous.presentMs),
             jitterMs = obj.nullableInt("jitter_ms", previous.jitterMs),
             decodeDropped = obj.nullableInt("decode_dropped", previous.decodeDropped),
             decodePackets = obj.nullableInt("decode_packets", previous.decodePackets),

@@ -112,6 +112,8 @@ pub(crate) fn state_json(
         // ── 压测监控（控制器侧） ──
         "decode_ms": remote.decode_ms,
         "e2e_ms": remote.e2e_ms,
+        // 解码完成 → EGL swap 返回（Android 渲染线程写入；非 Surface 路径可能为 0/旧值）。
+        "present_ms": crate::render::last_present_us() / 1000,
         "jitter_ms": remote.jitter_ms,
         "decode_dropped": remote.decode_dropped,
         "decode_packets": remote.decode_packets,

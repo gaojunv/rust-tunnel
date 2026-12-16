@@ -782,6 +782,16 @@ pub trait FrameSink: Send + Sync + 'static {
     /// 一帧已解码画面（VP9 时域编码下**一律是整帧**）。
     fn on_frame(&self, frame: DecodedFrame);
 
+    /// 一帧**已解码但已被更新载荷取代**的迟到帧（解码队列积压时）。
+    ///
+    /// 调用方保证：该帧之后队列里还有更新的视频载荷、且没有任何待应用补丁；下一帧会照常走
+    /// [`FrameSink::on_frame`]。默认实现退化为 [`FrameSink::on_frame`]（保持旧行为）；零拷贝
+    /// 解码输出（如安卓 Surface）可覆写为「消费解码缓冲/归还渲染信用但不呈现」——否则一帧
+    /// 传输停顿后会把积压的旧帧按显示节拍逐张慢放出来，用户看到的是回放而不是最新画面。
+    fn on_frame_stale(&self, frame: DecodedFrame) {
+        self.on_frame(frame);
+    }
+
     /// 一批脏矩形补丁（H.264 补丁模式；已解压为 NV12）。
     ///
     /// **必须应用在上一次 [`FrameSink::on_frame`] 的全帧之上**：引擎保证两者严格同序

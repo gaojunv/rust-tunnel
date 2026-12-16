@@ -204,6 +204,12 @@ pub(crate) const FILE_QUEUE: usize = 2;
 /// 因为它的时延比画面更敏感，而 96 kbps 的体量不可能饿死画面。
 pub(crate) const AUDIO_QUEUE: usize = 8;
 
+/// 音频写侧判定「陈旧积压」的队列深度（含当前取出的这一包）。
+///
+/// 4 包 × 20 ms = 80 ms：正常调度抖动攒下 2–3 包时不丢（照常按序写），达到它说明写任务
+/// 被大画面帧/背压占住了一段，此时只保留最新包（见 [`writer_loop`] 的 audio 分支）。
+const AUDIO_STALE_BACKLOG: usize = 4;
+
 /// 编码侧读数的上报间隔（见 [`EncodeStatsWindow`]）。
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -307,7 +313,7 @@ pub(crate) fn outbound_class(msg: &SessionMessage) -> OutboundClass {
 /// 平板解码队列（8 帧 = 133 ms）整队溢出 → 断链等 IDR（2026-12-16 真机 A/B：每次切窗口
 /// 都丢 9–100 帧）。
 ///
-/// 机制：按 [`RateController::link_budget_kbps`]（上次活跃交付峰值 × 1.25，钳在 4–24 Mbps）
+/// 机制：按 [`RateController::link_budget_kbps`]（上次活跃交付峰值 × 1.25，钳在 4–40 Mbps）
 /// 补充字节额度；编码产出 `bytes` 后扣账（可为负）。额度为负时编码任务**跳过可选帧**
 /// （不编码、不发送；下一拍采集的新帧自然替换），参考链不受影响——与「出站队列满 → 编码前
 /// 跳过」同一原则，只是把触发条件从队列深度换成了字节速率。关键帧 / 强制编码帧**不受限**
@@ -1111,6 +1117,10 @@ enum PatchExitReason {
     /// 补丁在暂存区滞留超过 [`PATCH_STAGING_MAX_AGE`]。
     StagingAge,
     /// 补丁采集本拍未产出补丁（平台判定不适合补丁）。
+    ///
+    /// 典型场景是**用户把窗口还原/切回来**：画面一次性大面积变化，平台判定不适合出补丁。
+    /// 这是「内容回来了」而不是自抖动——不计冷却、不翻退避（见 [`Self::penalizes_reentry`]），
+    /// 否则一次窗口还原会把静止桌面的重入冷却打到 20 s，期间退回 15 fps 整帧保活（1–2 Mbps）。
     NoPatches,
     /// 补丁尺寸与当前编码尺寸不符（几何已变）。
     SizeMismatch,
@@ -1151,18 +1161,17 @@ impl PatchExitReason {
     /// - [`Self::Activity`] / [`Self::Rects`] / [`Self::Budget`]：用户间歇操作，进出会循环；
     /// - [`Self::StagingFull`] / [`Self::StagingAge`]：写侧跟不上，刚进去就退出，进去也没用。
     ///
+    /// [`Self::NoPatches`] **不算**：它是「本拍不适合补丁」（窗口还原/大面积重绘），退出后
+    /// 重新进入本来就要连续 [`PATCH_ENTER_TICKS`] 个安静拍，已自带迟滞；再罚 5–20 s 冷却只会
+    /// 让静止桌面长期停在 15 fps 整帧保活上（2026-12-16 切窗口压测里观测到）。
+    ///
     /// 几何/参考链重建（[`Self::Reconfigure`] / [`Self::SizeMismatch`] / [`Self::RebaseTimeout`]）
     /// 或 codec 运行时回退（[`Self::CodecChanged`]）不是自抖动：前者是用户主动换显示器/画质，
     /// 后者是编码器创建失败后的一次性降级，恢复后应当立刻能再进（`exit` 对它们连冷却都不设）。
     const fn penalizes_reentry(self) -> bool {
         matches!(
             self,
-            Self::Activity
-                | Self::Rects
-                | Self::Budget
-                | Self::StagingFull
-                | Self::StagingAge
-                | Self::NoPatches
+            Self::Activity | Self::Rects | Self::Budget | Self::StagingFull | Self::StagingAge
         )
     }
 }
@@ -1431,7 +1440,16 @@ impl PatchMode {
         self.base_deadline = None;
         // 冷却只对自抖动生效：几何/参考链重建退出后没必要再罚站 5 秒——重新进入本来就要
         // 连续 [`PATCH_ENTER_TICKS`] 个安静拍，那已经是迟滞了。
-        let holdoff = if reason.penalizes_reentry() {
+        //
+        // [`PatchExitReason::NoPatches`] 单独处理：给**固定基础冷却**（不翻退避、不吃
+        // `holdoff_backoff`）。它常见于「窗口还原/大面积重绘」，不该像自抖动那样被罚到
+        // 20 s；但若完全不留冷却，60 fps 采集下 8 个安静拍只要 ~133 ms，会变成「进入 →
+        // 下一拍平台判不适合 → 退出 → 再进入」的百毫秒级抖动循环，每次进入还白付一张基准
+        // IDR（2026-12-16 真机日志：3 秒内连续进入/退出 10 次、每秒 3 张 IDR）。固定 5 s
+        // 既有足够迟滞，也远短于旧的 20 s 锁死。
+        let holdoff = if reason == PatchExitReason::NoPatches {
+            PATCH_REENTRY_HOLDOFF
+        } else if reason.penalizes_reentry() {
             self.holdoff_backoff
         } else {
             Duration::ZERO
@@ -4944,7 +4962,23 @@ pub(crate) async fn writer_loop(
                     cancelled,
                 );
             }
-            Some(frame) = rx.audio.recv(), if !cancelled => {
+            Some(mut frame) = rx.audio.recv(), if !cancelled => {
+                // 单条 TCP/字节流出站时帧与帧之间不能插队（整帧字节连续），写任务被一个大画面帧
+                // 占住时音频队列会积压旧包。积压到 [`AUDIO_STALE_BACKLOG`] 包（≥80 ms）时只写
+                // 最新一包、把更旧的丢掉：补写迟到的旧音频只会同时拉长「声音相对画面」的延迟，
+                // 播放侧对序号断层有 Opus PLC 抹平。阈值取 4 而不是 1：正常调度抖动偶尔让队列
+                // 攒 2–3 包（40–60 ms）时不丢包，仍按序播出；只有写任务真被大帧占住造成的明显
+                // 积压才裁剪。
+                if rx.audio.len() >= AUDIO_STALE_BACKLOG - 1 {
+                    let mut stale_audio = 0_u32;
+                    while let Ok(newer) = rx.audio.try_recv() {
+                        frame = newer;
+                        stale_audio = stale_audio.saturating_add(1);
+                    }
+                    if stale_audio > 0 {
+                        debug!(stale_audio, "音频队列积压：丢弃陈旧包，仅保留最新一包");
+                    }
+                }
                 let barrier = mig_handle.as_ref().and_then(|h| h.write_barrier(&frame.message));
                 if !write_ordinary(&mut writer, &cancel, frame, &mut cancelled).await {
                     break;
@@ -9797,6 +9831,32 @@ mod tests {
         ] {
             assert_eq!(reason.as_str(), want);
             assert_eq!(reason.to_string(), want, "Display 必须与 as_str 同值");
+        }
+    }
+
+    /// 回归：`NoPatches`（窗口还原等大面积重绘）退出**不翻退避**、冷却固定为基础 5 s，
+    /// 既避免被 20 s 锁在整帧保活路径上，也避免无冷却时的百毫秒级进入/退出抖动循环。
+    #[test]
+    fn no_patches_exit_is_not_penalized_with_holdoff() {
+        assert!(!PatchExitReason::NoPatches.penalizes_reentry());
+        let mut mode = PatchMode::new();
+        let t0 = std::time::Instant::now();
+        // 连续两次短命进入（各 300 ms）后都以 NoPatches 退出：退避保持基础值（不升级），
+        // 冷却固定为基础值 5 s（不是 10/20 s，也不是 0 导致百毫秒级抖动重入）。
+        for _ in 0..2 {
+            mode.mode = ScreenMode::Patches;
+            mode.entered_at = Some(t0);
+            mode.exit(PatchExitReason::NoPatches, t0 + Duration::from_millis(300));
+            assert_eq!(mode.mode, ScreenMode::Video);
+            assert_eq!(
+                mode.holdoff_until,
+                Some(t0 + Duration::from_millis(300) + PATCH_REENTRY_HOLDOFF),
+                "NoPatches 退出冷却固定为基础值"
+            );
+            assert_eq!(
+                mode.holdoff_backoff, PATCH_REENTRY_HOLDOFF,
+                "NoPatches 不得把退避指数翻倍"
+            );
         }
     }
 
