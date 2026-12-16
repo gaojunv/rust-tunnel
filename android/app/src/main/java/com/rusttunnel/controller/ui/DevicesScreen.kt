@@ -1,7 +1,7 @@
 package com.rusttunnel.controller.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,29 +15,42 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DevicesOther
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Monitor
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.rusttunnel.controller.HostController
@@ -48,9 +61,10 @@ import com.rusttunnel.controller.model.PeerInfo
 /**
  * 设备列表页：控制通道状态 + 在线可被控客户端 + 会话进度。
  *
- * - 紧凑屏（[expanded] = false）：保持原单页流，点设备直接 `HostController.connect(peer, 0)`。
- * - 宽屏（[expanded] = true）：左列表（约 380dp）+ 右选中设备详情；
- *   左栏点选只更新 [selectedPeer]（经 [onPeerSelected]），连接由右侧详情卡发起。
+ * - 紧凑屏（[expanded] = false）：单页流，点设备卡片直接 `HostController.connect(peer, 0)`；
+ * - 宽屏（[expanded] = true）：左列表（388dp）+ 右选中设备详情；
+ *   左栏点选只更新 [selectedPeer]（经 [onPeerSelected]），连接由右侧详情卡发起；
+ * - 会话等待确认 / 建立数据面期间，内容区整体切换为 [PendingSessionView]，避免列表上方再叠状态卡。
  */
 @Composable
 fun DevicesScreen(
@@ -65,6 +79,7 @@ fun DevicesScreen(
     if (expanded) {
         WideDevicesScreen(
             state = state,
+            onOpenSettings = onOpenSettings,
             onRefresh = onRefresh,
             selectedPeer = selectedPeer,
             onPeerSelected = onPeerSelected,
@@ -89,114 +104,130 @@ private fun CompactDevicesScreen(
     onRefresh: () -> Unit,
     modifier: Modifier,
 ) {
+    val context = LocalContext.current
+    val prefs = remember { Prefs(context) }
+    val canConnect = state.connection == "connected" && !state.isPendingSession
+
     Column(modifier.fillMaxSize()) {
-        CompactHeader(
-            state = state,
-            onOpenSettings = onOpenSettings,
-            onRefresh = onRefresh,
-        )
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item { ConnectionCard(state) }
-            if (state.isPendingSession) {
-                item { PendingCard(state) }
-            }
-            item { PeersHeader(state) }
-            if (state.peers.isEmpty()) {
-                item { EmptyCard(state) }
-            } else {
-                items(state.peers, key = { it.clientName }) { peer ->
-                    CompactPeerCard(
-                        peer = peer,
-                        enabled = state.connection == "connected" && !state.isPendingSession,
-                        onConnect = { HostController.connect(peer, 0) },
+        CompactTopBar(onOpenSettings = onOpenSettings, onRefresh = onRefresh)
+        if (state.isPendingSession) {
+            PendingSessionView(
+                state = state,
+                onCancel = { HostController.cancelSession() },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                bottomInset = 24.dp,
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "hero") { ConnectionHero(state = state, prefs = prefs) }
+                item(key = "section") {
+                    SectionHeader(
+                        title = "在线设备",
+                        count = "${state.peers.size} 台",
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
-            }
-            item { GestureHelpCard() }
-            item { Spacer(Modifier.height(12.dp)) }
-        }
-    }
-}
-
-@Composable
-private fun CompactHeader(
-    state: ControllerState,
-    onOpenSettings: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Rust Tunnel",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(connectionColor(state))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = connectionText(state),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                if (state.peers.isEmpty()) {
+                    item(key = "empty") { EmptyPeers(state = state, onOpenSettings = onOpenSettings) }
+                } else {
+                    items(state.peers, key = { it.clientName }) { peer ->
+                        PeerCard(
+                            peer = peer,
+                            enabled = canConnect,
+                            onClick = { HostController.connect(peer, 0) },
                         )
                     }
                 }
-                TextButton(onClick = onRefresh) { Text("刷新") }
-                TextButton(onClick = onOpenSettings) { Text("设置") }
             }
         }
     }
 }
 
 @Composable
-private fun CompactPeerCard(peer: PeerInfo, enabled: Boolean, onConnect: () -> Unit) {
-    val shape = MaterialTheme.shapes.medium
-    Card(
+private fun CompactTopBar(onOpenSettings: () -> Unit, onRefresh: () -> Unit) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .clickable(enabled = enabled, onClick = onConnect),
+            .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PeerAvatar(peer)
+        BrandMark(size = 36.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = "Rust Tunnel",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "远程控制台",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        CircleIconButton(
+            icon = Icons.Rounded.Refresh,
+            contentDescription = "刷新设备列表",
+            onClick = onRefresh,
+            container = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.width(8.dp))
+        CircleIconButton(
+            icon = Icons.Rounded.Settings,
+            contentDescription = "设置",
+            onClick = onOpenSettings,
+            container = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+/** 紧凑屏设备卡片：整卡可点即连接。 */
+@Composable
+private fun PeerCard(peer: PeerInfo, enabled: Boolean, onClick: () -> Unit) {
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onClick,
+        enabled = enabled,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PlatformAvatar(peer = peer, size = 46.dp)
             Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
                     text = peer.label,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = peerDetails(peer),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                PeerMetaRow(peer)
                 if (peer.clientName.isNotBlank() && peer.clientName != peer.label) {
                     Text(
-                        text = "客户端名：${peer.clientName}",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "客户端名 ${peer.clientName}",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Text(
-                text = if (enabled) "连接" else "不可用",
-                style = MaterialTheme.typography.labelLarge,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
+            Spacer(Modifier.width(10.dp))
+            ConnectPill(enabled = enabled)
         }
     }
 }
@@ -206,6 +237,7 @@ private fun CompactPeerCard(peer: PeerInfo, enabled: Boolean, onConnect: () -> U
 @Composable
 private fun WideDevicesScreen(
     state: ControllerState,
+    onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
     selectedPeer: PeerInfo?,
     onPeerSelected: (PeerInfo) -> Unit,
@@ -221,21 +253,23 @@ private fun WideDevicesScreen(
     }
 
     Row(modifier.fillMaxSize()) {
-        Column(Modifier.width(380.dp).fillMaxHeight()) {
-            WideListHeader(state = state, onRefresh = onRefresh)
+        Column(Modifier.width(388.dp).fillMaxHeight()) {
+            WideListHeader(onRefresh = onRefresh)
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item { ConnectionCard(state) }
-                if (state.isPendingSession) {
-                    item { PendingCard(state) }
+                item(key = "hero") { ConnectionHero(state = state, prefs = prefs) }
+                item(key = "section") {
+                    SectionHeader(
+                        title = "在线设备",
+                        count = "${state.peers.size} 台",
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
-                item { IdentityCard(state = state, prefs = prefs) }
-                item { PeersHeader(state) }
                 if (state.peers.isEmpty()) {
-                    item { EmptyCard(state) }
+                    item(key = "empty") { EmptyPeers(state = state, onOpenSettings = onOpenSettings) }
                 } else {
                     items(state.peers, key = { it.clientName }) { peer ->
                         WidePeerRow(
@@ -245,7 +279,6 @@ private fun WideDevicesScreen(
                         )
                     }
                 }
-                item { Spacer(Modifier.height(8.dp)) }
             }
         }
 
@@ -253,21 +286,25 @@ private fun WideDevicesScreen(
             Modifier
                 .width(1.dp)
                 .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                .background(LocalRt.current.hairline),
         )
 
         Box(
-            Modifier
+            modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
         ) {
-            if (current == null) {
-                WideGuidePanel()
-            } else {
-                PeerDetailPanel(
+            when {
+                state.isPendingSession -> PendingSessionView(
+                    state = state,
+                    onCancel = { HostController.cancelSession() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                current == null -> WideGuidePanel()
+                else -> PeerDetailPanel(
                     peer = current,
                     canConnect = canConnect,
-                    pending = state.isPendingSession,
                     onConnect = { HostController.connect(current, 0) },
                 )
             }
@@ -276,59 +313,47 @@ private fun WideDevicesScreen(
 }
 
 @Composable
-private fun WideListHeader(state: ControllerState, onRefresh: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "设备",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(connectionColor(state))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = connectionText(state),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            TextButton(onClick = onRefresh) { Text("刷新") }
-        }
-    }
-}
-
-@Composable
-private fun IdentityCard(state: ControllerState, prefs: Prefs) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
+private fun WideListHeader(onRefresh: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 24.dp, end = 16.dp, top = 20.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SectionTitle("本机身份")
-            InfoRow("客户端名", prefs.clientName.ifBlank { "—" })
-            InfoRow("远程 ID", state.selfRdId?.takeIf { it.isNotBlank() } ?: "—")
-            prefs.server.takeIf { it.isNotBlank() }?.let { InfoRow("服务端", it) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "设备",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "选择在线设备发起远程控制",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+        CircleIconButton(
+            icon = Icons.Rounded.Refresh,
+            contentDescription = "刷新设备列表",
+            onClick = onRefresh,
+            container = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
 @Composable
 private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) {
-    val shape = MaterialTheme.shapes.medium
+    val shape = RoundedCornerShape(18.dp)
     val container = if (selected) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val borderColor = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+    } else {
+        LocalRt.current.hairline
     }
     val titleColor = if (selected) {
         MaterialTheme.colorScheme.onPrimaryContainer
@@ -336,50 +361,51 @@ private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) 
         MaterialTheme.colorScheme.onSurface
     }
     val detailColor = if (selected) {
-        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(containerColor = container),
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
+        color = container,
+        contentColor = titleColor,
+        border = androidx.compose.foundation.BorderStroke(1.dp, borderColor),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PeerAvatar(peer)
+            PlatformAvatar(peer = peer, size = 42.dp)
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     text = peer.label,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
                     color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = peerDetails(peer),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = detailColor,
-                )
+                PeerMetaRow(peer = peer, detailColor = detailColor)
                 if (peer.clientName.isNotBlank() && peer.clientName != peer.label) {
                     Text(
-                        text = "客户端名：${peer.clientName}",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "客户端名 ${peer.clientName}",
+                        style = MaterialTheme.typography.bodySmall,
                         color = detailColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            if (selected) {
-                Text(
-                    text = "已选中",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = if (selected) MaterialTheme.colorScheme.primary else detailColor,
+                modifier = Modifier.size(22.dp),
+            )
         }
     }
 }
@@ -388,307 +414,559 @@ private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) 
 private fun PeerDetailPanel(
     peer: PeerInfo,
     canConnect: Boolean,
-    pending: Boolean,
     onConnect: () -> Unit,
 ) {
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Card {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+        Column(
+            modifier = Modifier
+                .widthIn(max = 620.dp)
+                .fillMaxWidth()
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // 身份卡
+            RtCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentPadding = PaddingValues(24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PeerAvatar(peer = peer, size = 76.dp, large = true)
-                Text(
-                    text = peer.label,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                )
-                if (peer.clientName.isNotBlank() && peer.clientName != peer.label) {
-                    Text(
-                        text = "客户端名：${peer.clientName}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (peer.platform.isNotBlank()) {
-                    Pill(peer.platform)
-                }
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                InfoRow("平台", peer.platform.ifBlank { "—" })
-                InfoRow("显示器", "${peer.displays} 个")
-                InfoRow("远程 ID", peer.rdId.ifBlank { "—" })
-                Spacer(Modifier.height(4.dp))
-                Button(
-                    onClick = onConnect,
-                    enabled = canConnect,
+                Column(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(if (pending) "会话建立中…" else "连接")
-                }
-                if (!canConnect) {
+                    PlatformAvatar(peer = peer, size = 88.dp)
                     Text(
-                        text = if (pending) {
-                            "已有会话正在建立或等待确认，请先取消。"
-                        } else {
-                            "控制通道未就绪，暂不可连接。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (pending) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        text = peer.label,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
                         textAlign = TextAlign.Center,
                     )
+                    if (peer.clientName.isNotBlank() && peer.clientName != peer.label) {
+                        Text(
+                            text = "客户端名 ${peer.clientName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val tint = platformTint(peer.platform)
+                        if (peer.platform.isNotBlank()) {
+                            Pill(
+                                text = platformLabel(peer.platform),
+                                color = tint.copy(alpha = 0.16f),
+                                contentColor = tint,
+                            )
+                        }
+                        Pill(
+                            text = "${peer.displays} 个显示器",
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                Text(
-                    text = "连接后被控端（默认）会弹窗请求确认，请在被控电脑上点击「允许」；" +
-                        "超过 45 秒未确认会自动拒绝。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
+            }
+
+            // 关键信息砖
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                DetailTile(
+                    label = "远程 ID",
+                    value = peer.rdId.ifBlank { "—" },
+                    mono = true,
+                    modifier = Modifier.weight(1f),
+                )
+                DetailTile(
+                    label = "平台",
+                    value = platformLabel(peer.platform).ifBlank { "—" },
+                    modifier = Modifier.weight(1f),
                 )
             }
+
+            // 主操作
+            PrimaryButton(
+                text = "发起远程控制",
+                onClick = onConnect,
+                enabled = canConnect,
+                icon = Icons.Rounded.PlayArrow,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = if (canConnect) {
+                    "被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                } else {
+                    "控制通道未就绪，暂不可发起连接。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (canConnect) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    LocalRt.current.warning
+                },
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
-        GestureHelpCard()
+    }
+}
+
+@Composable
+private fun DetailTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    mono: Boolean = false,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .border(1.dp, LocalRt.current.hairline, RoundedCornerShape(18.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium.merge(
+                if (mono) androidx.compose.ui.text.TextStyle(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace) else TabularNums,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
 @Composable
 private fun WideGuidePanel() {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Card {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(28.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 340.dp)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(92.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow, CircleShape)
+                    .border(1.dp, LocalRt.current.hairline, CircleShape),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "选择一台设备",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "从左侧在线列表中选择设备，查看详情并发起远程控制。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
+                Icon(
+                    imageVector = Icons.Rounded.Monitor,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(38.dp),
                 )
             }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "选择一台设备",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "从左侧在线列表中选择设备，查看详情并发起远程控制。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
         }
-        GestureHelpCard()
     }
 }
 
 // ── 共用卡片 / 小部件 ───────────────────────────────────────────────────────
 
+/** 平台图标头像：按平台着色的圆角图标砖。 */
 @Composable
-private fun PeerAvatar(
-    peer: PeerInfo,
-    size: Dp = 42.dp,
-    large: Boolean = false,
-) {
-    Surface(
-        modifier = Modifier.size(size),
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
+private fun PlatformAvatar(peer: PeerInfo, size: Dp = 46.dp) {
+    val tint = platformTint(peer.platform)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(tint.copy(alpha = 0.15f), RoundedCornerShape(size * 0.3f)),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = peer.label.take(1).uppercase().ifBlank { "?" },
-                style = if (large) {
-                    MaterialTheme.typography.headlineMedium
-                } else {
-                    MaterialTheme.typography.titleMedium
+        Icon(
+            imageVector = platformIcon(peer.platform),
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(size * 0.48f),
+        )
+    }
+}
+
+/** 设备副信息行：平台胶囊 + 显示器数 + 远程 ID。 */
+@Composable
+private fun PeerMetaRow(
+    peer: PeerInfo,
+    detailColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (peer.platform.isNotBlank()) {
+            val tint = platformTint(peer.platform)
+            Pill(
+                text = platformLabel(peer.platform),
+                color = tint.copy(alpha = 0.15f),
+                contentColor = tint,
+            )
+        }
+        Text(
+            text = peerMetaText(peer),
+            style = MaterialTheme.typography.bodySmall,
+            color = detailColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun peerMetaText(peer: PeerInfo): String = buildList {
+    add("${peer.displays} 个显示器")
+    if (peer.rdId.isNotBlank()) add("ID ${peer.rdId}")
+}.joinToString(" · ")
+
+/** 行为召唤小胶囊：可连接时用主色浅底，不可用时降为中性底色。 */
+@Composable
+private fun ConnectPill(enabled: Boolean) {
+    val rt = LocalRt.current
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (enabled) rt.accentSoft else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = if (enabled) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+        },
+    ) {
+        Text(
+            text = if (enabled) "连接" else "不可用",
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 顶部主状态卡：渐变底 + 连接状态 + 本机身份摘要。
+ *
+ * 整页唯一的「控制通道状态」出口；顶部标题栏不再重复显示状态文案。
+ */
+@Composable
+private fun ConnectionHero(
+    state: ControllerState,
+    prefs: Prefs,
+    modifier: Modifier = Modifier,
+) {
+    val rt = LocalRt.current
+    val shape = RoundedCornerShape(24.dp)
+    val dotColor = heroStatusColor(state)
+    val connected = state.connection == "connected"
+    val headline = when {
+        connected && state.peers.isNotEmpty() -> "${state.peers.size} 台设备在线"
+        connected -> "已连接服务器"
+        state.connection == "connecting" -> "正在连接服务器"
+        state.connection == "disconnected" -> "连接已断开"
+        state.connection == "rejected" -> "注册被拒绝"
+        state.connection == "stopped" -> "宿主已停止"
+        else -> "宿主未启动"
+    }
+    val caption = when {
+        connected && state.peers.isNotEmpty() -> "控制通道已就绪，选择设备即可发起远程控制。"
+        connected -> "控制通道已就绪，等待被控端上线。"
+        state.connection == "connecting" -> "正在注册本机客户端名，请稍候…"
+        state.connection == "disconnected" -> "宿主正在自动重连；若长时间无响应，请检查服务器地址与网络。"
+        state.connection == "rejected" -> "服务端拒绝了本机注册，请在设置中核对客户端名与 Token。"
+        else -> "请前往设置填写服务器信息并启动宿主。"
+    }
+    val meta = buildList {
+        prefs.server.takeIf { it.isNotBlank() }?.let { add("服务器 $it") }
+        prefs.clientName.takeIf { it.isNotBlank() }?.let { add("本机 $it") }
+        state.selfRdId?.takeIf { it.isNotBlank() }?.let { add("ID $it") }
+    }.joinToString("  ·  ")
+
+    val error = state.error ?: state.reason?.takeIf { state.connection == "disconnected" || state.connection == "rejected" }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Brush.linearGradient(listOf(rt.heroStart, rt.heroEnd)))
+            .border(1.dp, rt.heroBorder, shape),
+    ) {
+        // 右上角柔光装饰（纯白低透明度，不影响文字对比度）。
+        Box(
+            Modifier
+                .matchParentSize()
+                .drawBehind {
+                    // 径向渐隐的柔光，避免出现硬边圆弧。
+                    val radius = size.width * 0.55f
+                    val center = Offset(size.width * 0.98f, -size.height * 0.1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.12f), Color.Transparent),
+                            center = center,
+                            radius = radius,
+                        ),
+                        radius = radius,
+                        center = center,
+                    )
                 },
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                fontWeight = FontWeight.SemiBold,
+        )
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color.White.copy(alpha = 0.14f),
+                contentColor = Color.White,
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 6.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(dotColor, size = 7.dp)
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        text = connectionShortText(state),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text(
+                text = headline,
+                style = MaterialTheme.typography.headlineMedium,
+                color = Color.White,
+            )
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.8f),
+            )
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.62f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!error.isNullOrBlank()) {
+                HeroNotice(
+                    icon = Icons.Rounded.ErrorOutline,
+                    text = error,
+                    container = Color(0x38FF6B6B),
+                    contentColor = Color(0xFFFFD9D9),
+                )
+            }
+            if (state.capability == false) {
+                HeroNotice(
+                    icon = Icons.Rounded.Info,
+                    text = "服务端未启用远程控制中继，在线设备列表会一直为空。",
+                    container = Color(0x38FFB547),
+                    contentColor = Color(0xFFFFE4BC),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroNotice(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    container: Color,
+    contentColor: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(container, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(16.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = contentColor,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** 渐变卡上的状态点颜色（亮色系，保证在深蓝渐变上清晰）。 */
+private fun heroStatusColor(state: ControllerState): Color = when (state.connection) {
+    "connected" -> Color(0xFF5CF0B0)
+    "connecting" -> Color(0xFFFFD166)
+    "disconnected", "rejected" -> Color(0xFFFF9B9B)
+    else -> Color(0xFFC9D5E6)
+}
+
+/** 空状态：图标 + 一句说明 + 三条排查提示（或去设置入口）。 */
+@Composable
+private fun EmptyPeers(state: ControllerState, onOpenSettings: () -> Unit) {
+    val connected = state.connection == "connected"
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconTile(
+                icon = Icons.Rounded.DevicesOther,
+                size = 48.dp,
+                iconSize = 24.dp,
+                container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "暂无可控设备",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = if (connected) "在线设备会实时出现在这里" else "控制通道未连接",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (connected) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                TipRow("1", "被控端已上线，并开启「允许被远程控制」")
+                TipRow("2", "服务端已启用远程控制中继")
+                TipRow("3", "两台设备连接同一台服务器")
+            }
+        } else {
+            SecondaryButton(
+                text = "前往设置",
+                onClick = onOpenSettings,
+                icon = Icons.Rounded.Settings,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }
 }
 
-private fun peerDetails(peer: PeerInfo): String = buildList {
-    if (peer.platform.isNotBlank()) add(peer.platform)
-    add("${peer.displays} 个显示器")
-    if (peer.rdId.isNotBlank()) add("ID ${peer.rdId}")
-}.joinToString(" · ")
-
 @Composable
-private fun PeersHeader(state: ControllerState) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+private fun TipRow(index: String, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .background(LocalRt.current.accentSoft, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = index,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
         Text(
-            text = "可被控的客户端",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = "${state.peers.size} 台在线",
-            style = MaterialTheme.typography.labelMedium,
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
 
+/** 会话等待确认 / 建立数据面期间的全屏进度视图。 */
 @Composable
-private fun ConnectionCard(state: ControllerState) {
-    val error = state.error ?: state.reason
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(connectionColor(state))
-                Spacer(Modifier.width(8.dp))
-                Text(connectionText(state), style = MaterialTheme.typography.titleSmall)
-            }
-            when (state.connection) {
-                "connected" -> Text(
-                    text = "控制通道已就绪。点下面任意一台在线设备发起远程控制；" +
-                        "被控端（默认）会弹窗请求确认。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                "connecting" -> Text(
-                    text = "正在连接服务端并注册本机客户端名…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                else -> Text(
-                    text = "无法使用服务端。请检查服务器地址、token、TLS 设置与网络；" +
-                        "宿主会自动重连，也可回设置页停止后重启。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (state.capability == false) {
-                Text(
-                    text = "服务端未启用远程控制（RustDesk 会合/中继），在线设备列表会一直为空。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            if (!error.isNullOrBlank()) {
-                Text(
-                    text = "原因：$error",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            if (state.session == "ended" && !state.reason.isNullOrBlank()) {
-                Text(
-                    text = "上次会话：${state.reason}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+private fun PendingSessionView(
+    state: ControllerState,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
+) {
+    val target = state.target?.takeIf { it.isNotBlank() }
+    val peer = target?.let { t -> state.peers.firstOrNull { it.clientName == t || it.label == t } }
+    val awaiting = state.session == "awaiting_approval"
+    val title = target ?: "远程设备"
+    val hint = if (awaiting) {
+        "请在被控端电脑上点击「允许」，45 秒内未确认将自动拒绝。"
+    } else {
+        "正在协商打洞 / 直连 / 中继，通常 1–5 秒。"
     }
-}
-
-@Composable
-private fun PendingCard(state: ControllerState) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(22.dp),
-                strokeWidth = 2.5.dp,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = sessionText(state),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Text(
-                    text = if (state.session == "awaiting_approval") {
-                        "请在被控端电脑上点击「允许」。超过 45 秒未确认会自动拒绝。"
-                    } else {
-                        "正在通过打洞/直连/中继建立数据面，通常 1–5 秒。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-            TextButton(onClick = { HostController.cancelSession() }) {
-                Text("取消", color = MaterialTheme.colorScheme.onPrimaryContainer)
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyCard(state: ControllerState) {
-    Card {
+    Box(modifier.padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
         Column(
-            Modifier.fillMaxWidth().padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("暂无在线可被控的客户端", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = if (state.connection == "connected") {
-                    "请确认：\n" +
-                        "1. 服务端已启用远程控制（RustDesk 会合/中继）；\n" +
-                        "2. 被控端客户端已上线，并在「远程」里打开「允许被远程控制」；\n" +
-                        "3. 被控端与本控制器连的是同一台服务端。"
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(112.dp),
+                    strokeWidth = 3.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = LocalRt.current.track,
+                )
+                if (peer != null) {
+                    PlatformAvatar(peer = peer, size = 68.dp)
                 } else {
-                    "控制通道尚未就绪，先让上面的状态变成「已连接服务器」。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun GestureHelpCard() {
-    Card(colors = CardDefaults.cardColors(containerColor = Color.Transparent)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconTile(
+                        icon = Icons.Rounded.Monitor,
+                        size = 68.dp,
+                        iconSize = 32.dp,
+                        shape = RoundedCornerShape(20.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
             Text(
-                text = "操作手势",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = title,
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+            StatusPill(
+                text = if (awaiting) "等待被控端确认" else "正在建立数据通道",
+                color = MaterialTheme.colorScheme.primary,
+                container = LocalRt.current.accentSoft,
             )
             Text(
-                text = "触摸：单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键\n" +
-                    "双指上下滑 = 滚轮 · 双指轻点 = 右键 · 双指捏合 = 本机缩放/平移\n" +
-                    "外接触控板/鼠标：悬停移动、左/右/中键、滚轮\n" +
-                    "会话内可切换触控板 / 指针锁定输入模式；软键盘文字整段发送",
-                style = MaterialTheme.typography.bodySmall,
+                text = hint,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(8.dp))
+            SecondaryButton(
+                text = "取消连接",
+                onClick = onCancel,
+                icon = Icons.Rounded.Close,
+                contentColor = LocalRt.current.danger,
+                borderColor = LocalRt.current.danger.copy(alpha = 0.4f),
             )
         }
     }

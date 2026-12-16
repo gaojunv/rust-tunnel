@@ -1,8 +1,11 @@
 package com.rusttunnel.controller.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -12,19 +15,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,16 +48,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.rusttunnel.controller.BuildConfig
 import com.rusttunnel.controller.HostController
 import com.rusttunnel.controller.Native
 import com.rusttunnel.controller.Prefs
+import com.rusttunnel.controller.model.ControllerState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,7 +71,8 @@ import kotlinx.coroutines.withContext
  * 配置页：服务器 / token / 客户端名 / TLS / 自动启动，以及宿主启动与停止。
  *
  * - 所有输入即时写入 SharedPreferences；宿主运行中连接相关字段锁定（修改需先停止）。
- * - 宽屏（[expanded]）两列：左「服务器/身份」，右「安全 / 自动启动 / 操作」；窄屏单列。
+ * - 宽屏（[expanded]）两列：左「服务器」，右「安全 / 启动」；窄屏单列。
+ * - 启动 / 停止主操作固定在底部操作坞，内容滚动时始终可达。
  */
 @Composable
 fun ConfigScreen(
@@ -121,42 +141,93 @@ fun ConfigScreen(
             .fillMaxSize()
             .imePadding(),
     ) {
-        // 顶部：返回 / 版本号
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (canGoBack) {
-                TextButton(onClick = onBack) { Text("← 返回") }
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = "v${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        ConfigTopBar(canGoBack = canGoBack, flat = expanded, onBack = onBack)
 
-        if (expanded) {
-            // 宽屏两列：左列服务器/身份，右列安全/自动启动/操作。
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (expanded) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        if (!Native.loaded) NativeMissingBanner()
+                        if (running) LockNotice()
+                        ServerCard(
+                            server = server,
+                            onServerChange = {
+                                server = it
+                                prefs.server = it
+                            },
+                            token = token,
+                            onTokenChange = {
+                                token = it
+                                prefs.token = it
+                            },
+                            clientName = clientName,
+                            onClientNameChange = {
+                                clientName = it
+                                prefs.clientName = it
+                            },
+                            showToken = showToken,
+                            onToggleShowToken = { showToken = !showToken },
+                            enabled = !running,
+                        )
+                        Spacer(Modifier.height(108.dp))
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        SecurityCard(
+                            tls = tls,
+                            onTlsChange = {
+                                tls = it
+                                prefs.tls = it
+                            },
+                            insecure = insecure,
+                            onInsecureChange = {
+                                insecure = it
+                                prefs.insecure = it
+                            },
+                            enabled = !running,
+                        )
+                        AutoStartCard(
+                            checked = autoStart,
+                            onCheckedChange = {
+                                autoStart = it
+                                prefs.autoStart = it
+                            },
+                        )
+                        if (running) HostStatusCard(state)
+                        VersionFooter()
+                        Spacer(Modifier.height(108.dp))
+                    }
+                }
+            } else {
                 Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    TitleBlock()
-                    if (!Native.loaded) NativeMissingCard()
+                    if (!Native.loaded) NativeMissingBanner()
+                    if (running) LockNotice()
                     ServerCard(
                         server = server,
                         onServerChange = {
@@ -177,14 +248,6 @@ fun ConfigScreen(
                         onToggleShowToken = { showToken = !showToken },
                         enabled = !running,
                     )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
                     SecurityCard(
                         tls = tls,
                         onTlsChange = {
@@ -205,84 +268,79 @@ fun ConfigScreen(
                             prefs.autoStart = it
                         },
                     )
-                    MessageText(message)
                     if (running) HostStatusCard(state)
-                    ActionButtons(
-                        running = running,
-                        busy = busy,
-                        canStart = canStart,
-                        onStart = { startHost() },
-                        onStop = { confirmStop = true },
-                    )
-                    ValidityHint(valid)
-                    Footnote()
-                    Spacer(Modifier.height(16.dp))
+                    VersionFooter()
+                    Spacer(Modifier.height(116.dp))
                 }
             }
-        } else {
-            // 紧凑屏单列。
+
+            // 底部操作坞：渐变遮罩 + 主操作按钮 + 校验 / 错误提示。
             Column(
                 modifier = Modifier
-                    .weight(1f)
+                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background.copy(alpha = 0f),
+                                MaterialTheme.colorScheme.background,
+                                MaterialTheme.colorScheme.background,
+                            ),
+                        ),
+                    )
+                    .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                TitleBlock()
-                if (!Native.loaded) NativeMissingCard()
-                ServerCard(
-                    server = server,
-                    onServerChange = {
-                        server = it
-                        prefs.server = it
-                    },
-                    token = token,
-                    onTokenChange = {
-                        token = it
-                        prefs.token = it
-                    },
-                    clientName = clientName,
-                    onClientNameChange = {
-                        clientName = it
-                        prefs.clientName = it
-                    },
-                    showToken = showToken,
-                    onToggleShowToken = { showToken = !showToken },
-                    enabled = !running,
-                )
-                SecurityCard(
-                    tls = tls,
-                    onTlsChange = {
-                        tls = it
-                        prefs.tls = it
-                    },
-                    insecure = insecure,
-                    onInsecureChange = {
-                        insecure = it
-                        prefs.insecure = it
-                    },
-                    enabled = !running,
-                )
-                AutoStartCard(
-                    checked = autoStart,
-                    onCheckedChange = {
-                        autoStart = it
-                        prefs.autoStart = it
-                    },
-                )
-                MessageText(message)
-                if (running) HostStatusCard(state)
-                ActionButtons(
-                    running = running,
-                    busy = busy,
-                    canStart = canStart,
-                    onStart = { startHost() },
-                    onStop = { confirmStop = true },
-                )
-                ValidityHint(valid)
-                Footnote()
-                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = if (expanded) 640.dp else 560.dp)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    message?.let {
+                        Banner(
+                            icon = Icons.Rounded.ErrorOutline,
+                            text = it,
+                            container = LocalRt.current.dangerContainer,
+                            contentColor = LocalRt.current.onDangerContainer,
+                        )
+                    }
+                    if (!running && !valid) {
+                        HintLine(
+                            icon = Icons.Rounded.Info,
+                            text = "请补全服务器地址、客户端 Token 与客户端名",
+                            color = LocalRt.current.warning,
+                        )
+                    }
+                    if (!Native.loaded) {
+                        HintLine(
+                            icon = Icons.Rounded.Info,
+                            text = "原生库未加载，无法启动宿主",
+                            color = LocalRt.current.danger,
+                        )
+                    }
+                    if (running) {
+                        SecondaryButton(
+                            text = "停止宿主",
+                            onClick = { confirmStop = true },
+                            loading = busy,
+                            icon = Icons.Rounded.Stop,
+                            contentColor = LocalRt.current.danger,
+                            borderColor = LocalRt.current.danger.copy(alpha = 0.4f),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        PrimaryButton(
+                            text = "启动宿主",
+                            onClick = { startHost() },
+                            enabled = canStart,
+                            loading = busy,
+                            icon = Icons.Rounded.PlayArrow,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
             }
         }
     }
@@ -298,41 +356,97 @@ fun ConfigScreen(
     }
 }
 
+// ── 顶部栏 ──────────────────────────────────────────────────────────────────
+
 @Composable
-private fun TitleBlock() {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            text = "Rust Tunnel",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            text = "Android 远程控制器 · 只控制，不被控制",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+private fun ConfigTopBar(canGoBack: Boolean, flat: Boolean, onBack: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = if (flat && !canGoBack) 28.dp else 8.dp,
+                end = 16.dp,
+                top = 20.dp,
+                bottom = 12.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (flat && !canGoBack) {
+            // 宽屏：左侧导航已有品牌标，这里直接是页面标题。
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "设置",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "服务器、安全与宿主控制",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (canGoBack) {
+            CircleIconButton(
+                icon = Icons.Rounded.ArrowBack,
+                contentDescription = "返回",
+                onClick = onBack,
+                container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "设置",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "服务器、安全与宿主控制",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            Spacer(Modifier.width(8.dp))
+            BrandMark(size = 36.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "连接配置",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "填写服务器信息并启动宿主",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
+// ── 分区卡片 ────────────────────────────────────────────────────────────────
+
+/** 卡片头：图标砖 + 标题 + 一句说明。 */
 @Composable
-private fun NativeMissingCard() {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer,
-        ),
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+private fun CardHeader(icon: ImageVector, title: String, subtitle: String?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconTile(icon = icon, size = 38.dp, iconSize = 19.dp, shape = RoundedCornerShape(12.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
-                text = "原生库未加载",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
             )
-            Text(
-                text = "libandroid_jni.so 不可用：${Native.loadError ?: "未知原因"}。\n" +
-                    "请用 scripts/build-android-apk.sh 构建（会把 .so 打进 APK）。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -349,52 +463,110 @@ private fun ServerCard(
     onToggleShowToken: () -> Unit,
     enabled: Boolean,
 ) {
-    Card {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SectionTitle("服务器")
-            OutlinedTextField(
-                value = server,
-                onValueChange = onServerChange,
-                label = { Text("服务器地址") },
-                placeholder = { Text("例如 192.168.1.10:3000") },
-                supportingText = { Text("host:port，服务端控制通道端口") },
-                singleLine = true,
-                enabled = enabled,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = token,
-                onValueChange = onTokenChange,
-                label = { Text("客户端 token") },
-                supportingText = { Text("服务端 Web 管理里的 client_token / 接入口令") },
-                singleLine = true,
-                enabled = enabled,
-                visualTransformation = if (showToken) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                trailingIcon = {
-                    TextButton(onClick = onToggleShowToken) {
-                        Text(if (showToken) "隐藏" else "显示")
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = clientName,
-                onValueChange = onClientNameChange,
-                label = { Text("客户端名") },
-                supportingText = {
-                    Text("服务端按客户端名唯一标识；同名客户端会互相踢下线，请为每台平板取唯一名称。")
-                },
-                singleLine = true,
-                enabled = enabled,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        CardHeader(
+            icon = Icons.Rounded.Dns,
+            title = "服务器",
+            subtitle = "控制通道地址与接入凭证",
+        )
+        ConfigField(
+            value = server,
+            onValueChange = onServerChange,
+            label = "服务器地址",
+            placeholder = "192.168.1.10:3000",
+            supporting = "host:port，服务端控制通道端口",
+            enabled = enabled,
+            keyboardType = KeyboardType.Uri,
+        )
+        ConfigField(
+            value = token,
+            onValueChange = onTokenChange,
+            label = "客户端 Token",
+            placeholder = "服务端 client_token",
+            supporting = "位于服务端 Web 管理的接入配置",
+            enabled = enabled,
+            visualTransformation = if (showToken) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                IconButton(onClick = onToggleShowToken, enabled = enabled) {
+                    Icon(
+                        imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showToken) "隐藏 Token" else "显示 Token",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+        )
+        ConfigField(
+            value = clientName,
+            onValueChange = onClientNameChange,
+            label = "客户端名",
+            placeholder = "例如 android-tablet",
+            supporting = "每台平板需唯一，同名会互相踢下线",
+            enabled = enabled,
+        )
     }
+}
+
+/** 圆角填充式输入框：统一底色、描边、标签与辅助文案配色。 */
+@Composable
+private fun ConfigField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String,
+    supporting: String,
+    enabled: Boolean,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    trailingIcon: (@Composable () -> Unit)? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        placeholder = { Text(placeholder) },
+        supportingText = { Text(supporting) },
+        singleLine = true,
+        enabled = enabled,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        visualTransformation = visualTransformation,
+        trailingIcon = trailingIcon,
+        shape = RoundedCornerShape(14.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = scheme.primary,
+            unfocusedBorderColor = scheme.outlineVariant,
+            disabledBorderColor = LocalRt.current.hairline,
+            focusedLabelColor = scheme.primary,
+            unfocusedLabelColor = scheme.onSurfaceVariant,
+            disabledLabelColor = scheme.onSurfaceVariant.copy(alpha = 0.5f),
+            cursorColor = scheme.primary,
+            focusedContainerColor = LocalRt.current.inputBg,
+            unfocusedContainerColor = LocalRt.current.inputBg,
+            disabledContainerColor = LocalRt.current.inputBg.copy(alpha = 0.55f),
+            focusedTextColor = scheme.onSurface,
+            unfocusedTextColor = scheme.onSurface,
+            disabledTextColor = scheme.onSurface.copy(alpha = 0.55f),
+            focusedPlaceholderColor = scheme.onSurfaceVariant.copy(alpha = 0.6f),
+            unfocusedPlaceholderColor = scheme.onSurfaceVariant.copy(alpha = 0.6f),
+            disabledPlaceholderColor = scheme.onSurfaceVariant.copy(alpha = 0.35f),
+            focusedSupportingTextColor = scheme.onSurfaceVariant,
+            unfocusedSupportingTextColor = scheme.onSurfaceVariant,
+            disabledSupportingTextColor = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+            focusedTrailingIconColor = scheme.primary,
+            unfocusedTrailingIconColor = scheme.onSurfaceVariant,
+            disabledTrailingIconColor = scheme.onSurfaceVariant.copy(alpha = 0.4f),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
@@ -405,24 +577,32 @@ private fun SecurityCard(
     onInsecureChange: (Boolean) -> Unit,
     enabled: Boolean,
 ) {
-    Card {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionTitle("安全")
-            SwitchRow(
-                title = "使用 TLS",
-                subtitle = "控制通道加密（默认开启）",
-                checked = tls,
-                enabled = enabled,
-                onCheckedChange = onTlsChange,
-            )
-            SwitchRow(
-                title = "不安全模式",
-                subtitle = "接受自签证书（服务端默认使用自签名证书，建议保持开启）",
-                checked = insecure,
-                enabled = enabled && tls,
-                onCheckedChange = onInsecureChange,
-            )
-        }
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        CardHeader(
+            icon = Icons.Rounded.Shield,
+            title = "安全",
+            subtitle = "控制通道加密与证书校验",
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "使用 TLS",
+            subtitle = "加密控制通道（推荐开启）",
+            checked = tls,
+            enabled = enabled,
+            onCheckedChange = onTlsChange,
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "允许自签证书",
+            subtitle = "服务端默认使用自签名证书，内网环境建议开启",
+            checked = insecure,
+            enabled = enabled && tls,
+            onCheckedChange = onInsecureChange,
+        )
     }
 }
 
@@ -431,138 +611,148 @@ private fun AutoStartCard(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    Card {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionTitle("启动")
-            SwitchRow(
-                title = "启动时自动启动",
-                subtitle = "有完整配置时，冷启动自动连接服务端；手动停止后本次运行不再自动拉起。",
-                checked = checked,
-                enabled = true,
-                onCheckedChange = onCheckedChange,
-            )
-        }
-    }
-}
-
-@Composable
-private fun MessageText(message: String?) {
-    message?.let {
-        Text(
-            text = it,
-            color = MaterialTheme.colorScheme.error,
-            style = MaterialTheme.typography.bodyMedium,
-        )
-    }
-}
-
-@Composable
-private fun HostStatusCard(state: com.rusttunnel.controller.model.ControllerState) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(connectionColor(state))
-                Spacer(Modifier.width(8.dp))
-                Text("宿主已启动", style = MaterialTheme.typography.titleSmall)
-            }
-            Text(
-                text = connectionText(state),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            state.error?.let {
-                Text(
-                    text = "最近错误：$it",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ActionButtons(
-    running: Boolean,
-    busy: Boolean,
-    canStart: Boolean,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-) {
-    if (running) {
-        OutlinedButton(
-            onClick = onStop,
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) {
-                CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-            }
-            Text("停止宿主")
-        }
-    } else {
-        Button(
-            onClick = onStart,
-            enabled = canStart,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) {
-                CircularProgressIndicator(
-                    Modifier.height(18.dp).width(18.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-            Text("启动宿主")
-        }
-    }
-}
-
-@Composable
-private fun ValidityHint(valid: Boolean) {
-    if (!valid) {
-        Text(
-            text = "服务器地址、token 与客户端名都不能为空。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error,
+        CardHeader(
+            icon = Icons.Rounded.Bolt,
+            title = "启动",
+            subtitle = "应用启动后的宿主行为",
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "打开应用时自动连接",
+            subtitle = "配置完整时冷启动自动启动宿主；手动停止后本次不再自动拉起",
+            checked = checked,
+            enabled = true,
+            onCheckedChange = onCheckedChange,
         )
     }
 }
 
+// ── 提示 / 状态件 ───────────────────────────────────────────────────────────
+
 @Composable
-private fun Footnote() {
-    Text(
-        text = "启动后本机以控制器身份注册到服务端（不会开放在本机被控的端口）。" +
-            "宿主在后台保持连接；退出应用或点击「停止宿主」才会释放。",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+private fun LockNotice() {
+    val scheme = MaterialTheme.colorScheme
+    Banner(
+        icon = Icons.Rounded.Lock,
+        text = "宿主运行中，连接配置已锁定；停止宿主后可修改。",
+        container = LocalRt.current.accentSoft,
+        contentColor = scheme.primary,
     )
 }
 
 @Composable
-private fun SwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+private fun NativeMissingBanner() {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Banner(
+            icon = Icons.Rounded.ErrorOutline,
+            text = "原生库 libandroid_jni.so 未加载：${Native.loadError ?: "未知原因"}",
+            container = LocalRt.current.dangerContainer,
+            contentColor = LocalRt.current.onDangerContainer,
+        )
+        Text(
+            text = "请用 scripts/build-android-apk.sh 构建（会把 .so 打进 APK）。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun Banner(
+    icon: ImageVector,
+    text: String,
+    container: Color,
+    contentColor: Color,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(container, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.height(18.dp).width(18.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = contentColor,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun HintLine(icon: ImageVector, text: String, color: Color) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.height(14.dp).width(14.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = color,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun HostStatusCard(state: ControllerState) {
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(connectionColor(state))
+            Spacer(Modifier.width(6.dp))
             Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = "宿主运行状态",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = connectionShortText(state),
+                style = MaterialTheme.typography.labelMedium,
+                color = connectionColor(state),
+                fontWeight = FontWeight.SemiBold,
             )
         }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        Text(
+            text = connectionText(state),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        state.error?.let {
+            Text(
+                text = "最近错误：$it",
+                style = MaterialTheme.typography.bodySmall,
+                color = LocalRt.current.danger,
+            )
+        }
     }
+}
+
+@Composable
+private fun VersionFooter() {
+    Text(
+        text = "Rust Tunnel for Android · v${BuildConfig.VERSION_NAME}\n仅作为控制端，不开放本机被控端口",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+    )
 }

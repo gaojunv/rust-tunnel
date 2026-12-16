@@ -1,5 +1,6 @@
 package com.rusttunnel.controller.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,17 +16,40 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Monitor
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,13 +58,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rusttunnel.controller.input.InputMode
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.RemoteDisplay
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -76,7 +107,9 @@ data class SessionBarActions(
     val onToggleRecording: () -> Unit,
 )
 
-/** 顶部浮动状态胶囊：断开、目标名、连接状态（路径 / fps / 延迟）与记录标识。 */
+// ── 顶部状态胶囊 ────────────────────────────────────────────────────────────
+
+/** 顶部浮动状态胶囊：断开按钮 + 目标名 + 连接状态（路径 / fps / 延迟）+ 记录标识。 */
 @Composable
 fun SessionStatusPill(
     state: ControllerState,
@@ -84,40 +117,67 @@ fun SessionStatusPill(
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier.statusBarsPadding()) {
-        Surface(
-            shape = RoundedCornerShape(50),
-            color = Color(0xC4111820),
-            contentColor = Color.White,
-            shadowElevation = 4.dp,
+    val rt = LocalRt.current
+    Surface(
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(top = 4.dp)
+            .widthIn(max = 460.dp),
+        shape = RoundedCornerShape(50),
+        color = rt.glass,
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, rt.glassBorder),
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable(role = Role.Button, onClick = onDisconnect),
+                contentAlignment = Alignment.Center,
             ) {
-                ToolChip(label = "断开", onClick = onDisconnect)
-                Column(modifier = Modifier.padding(horizontal = 2.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "断开连接",
+                    tint = Color(0xFFFF9B9B),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = state.target?.takeIf { it.isNotBlank() } ?: "远程会话",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 220.dp),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(
-                            if (state.isActiveSession) Color(0xFF4ADE80) else connectionColor(state),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = statusLine(state),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.72f),
-                        )
+                    if (recording) {
+                        Spacer(Modifier.width(8.dp))
+                        RecordingBadge()
                     }
                 }
-                if (recording) {
-                    Spacer(Modifier.width(8.dp))
-                    RecordingBadge()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(
+                        color = if (state.isActiveSession) rt.success else connectionColor(state),
+                        size = 6.dp,
+                    )
+                    Spacer(Modifier.width(1.dp))
+                    Text(
+                        text = statusLine(state),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -127,18 +187,19 @@ fun SessionStatusPill(
 /** 「● 记录中」小标识（顶部胶囊与统计卡片共用）。 */
 @Composable
 fun RecordingBadge(modifier: Modifier = Modifier) {
+    val rt = LocalRt.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = Color(0x33F87171),
-        contentColor = Color(0xFFFCA5A5),
+        color = rt.danger.copy(alpha = 0.22f),
+        contentColor = Color(0xFFFFB4B4),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(Color(0xFFF87171))
-            Spacer(Modifier.width(5.dp))
+            StatusDot(rt.danger, size = 6.dp)
+            Spacer(Modifier.width(1.dp))
             Text("记录中", style = MaterialTheme.typography.labelSmall)
         }
     }
@@ -150,34 +211,45 @@ fun ChromeRevealPill(
     onReveal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val rt = LocalRt.current
     Surface(
-        modifier = modifier.clickable(onClick = onReveal),
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(role = Role.Button, onClick = onReveal),
         shape = RoundedCornerShape(50),
-        color = Color(0xB3111820),
+        color = rt.glass,
         contentColor = Color.White,
-        shadowElevation = 4.dp,
+        border = BorderStroke(1.dp, rt.glassBorder),
+        shadowElevation = 6.dp,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            modifier = Modifier.padding(start = 10.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("☰", style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(2.dp))
             Text(
                 text = "工具栏",
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 color = Color.White.copy(alpha = 0.85f),
             )
         }
     }
 }
 
+// ── 底部控制坞 ──────────────────────────────────────────────────────────────
+
 /**
- * 底部浮动控制条。
+ * 底部浮动控制坞（玻璃质感胶囊）。
  *
- * - 第一行：画质 / 帧率 / 显示器；
- * - 第二行：输入模式 / 键盘 / 剪贴板 / 锁屏 / 统计 / 重置缩放 / 更多（灵敏度 + 性能记录）；
- * - 宽屏一行排开，窄屏两行各自横向滚动；外框圆角半透明，不贴满整宽。
+ * - 分组：输入模式 ｜ 画面（宽屏直接展开画质 / 帧率 / 显示器分段；紧凑屏收进「画面」菜单）｜ 工具；
+ * - 工具：键盘 / 剪贴板（发送 · 拉取）/ 锁屏 / 统计 / 更多（灵敏度 · 重置缩放 · 手势说明 · 性能记录）；
+ * - 宽屏单行排开，紧凑屏两行，各自可横向滚动。
  */
 @Composable
 fun SessionControlBar(
@@ -185,6 +257,7 @@ fun SessionControlBar(
     actions: SessionBarActions,
     modifier: Modifier = Modifier,
 ) {
+    val rt = LocalRt.current
     Surface(
         modifier = modifier
             .imePadding()
@@ -192,34 +265,43 @@ fun SessionControlBar(
             .padding(horizontal = 12.dp)
             .padding(bottom = 10.dp)
             .widthIn(max = 1340.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xDD0E141C),
+        shape = RoundedCornerShape(26.dp),
+        color = rt.glassStrong,
         contentColor = Color.White,
-        shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, rt.glassBorder),
+        shadowElevation = 12.dp,
     ) {
-        BoxWithConstraints(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+        BoxWithConstraints(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
             if (maxWidth >= 760.dp) {
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    QualityFrameDisplay(bar, actions)
-                    GroupDivider()
-                    InputAndTools(bar, actions)
+                    InputModeSegment(bar, actions)
+                    DockDivider()
+                    QualitySegment(bar, actions)
+                    Spacer(Modifier.width(6.dp))
+                    FrameRateSegment(bar, actions)
+                    Spacer(Modifier.width(6.dp))
+                    DisplayMenu(bar, actions)
+                    DockDivider()
+                    DockActions(bar, actions)
                 }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        QualityFrameDisplay(bar, actions)
+                        InputModeSegment(bar, actions)
+                        DockDivider()
+                        ScreenMenu(bar, actions)
                     }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        InputAndTools(bar, actions)
+                        DockActions(bar, actions)
                     }
                 }
             }
@@ -228,44 +310,14 @@ fun SessionControlBar(
 }
 
 @Composable
-private fun QualityFrameDisplay(bar: SessionBarState, actions: SessionBarActions) {
-    // 画质档位与引擎约定：1=流畅、0=均衡、2=高清。
-    Segmented(
-        labels = listOf("流畅", "均衡", "高清"),
-        selected = when (bar.quality) {
-            1 -> 0
-            2 -> 2
-            else -> 1
-        },
-        onSelect = { index ->
-            actions.onQuality(
-                when (index) {
-                    0 -> 1
-                    2 -> 2
-                    else -> 0
-                },
-            )
-        },
-    )
-    Spacer(Modifier.width(6.dp))
-    Segmented(
-        labels = listOf("30 fps", "60 fps"),
-        selected = if (bar.frameRate >= 60) 1 else 0,
-        onSelect = { actions.onFrameRate(if (it == 0) 30 else 60) },
-    )
-    Spacer(Modifier.width(6.dp))
-    DisplayMenu(bar, actions)
-}
-
-@Composable
-private fun InputAndTools(bar: SessionBarState, actions: SessionBarActions) {
+private fun InputModeSegment(bar: SessionBarState, actions: SessionBarActions) {
     val modeIndex = when (bar.inputMode) {
         InputMode.Touch -> 0
         InputMode.Trackpad -> 1
         InputMode.Lock -> 2
     }
-    Segmented(
-        labels = listOf("触控", "触控板", "锁定"),
+    SegmentedTrack(
+        options = listOf("触控", "触控板", "锁定"),
         selected = modeIndex,
         enabled = { index -> index != 2 || bar.pointerAvailable },
         onSelect = { index ->
@@ -278,45 +330,216 @@ private fun InputAndTools(bar: SessionBarState, actions: SessionBarActions) {
             )
         },
     )
-    if (!bar.pointerAvailable) {
-        Text(
-            text = "需外接鼠标",
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.45f),
-            modifier = Modifier.padding(end = 8.dp),
-        )
-    }
-    ToolChip(label = "键盘", onClick = actions.onKeyboard)
-    ToolChip(label = "发送剪贴板", onClick = actions.onSendClipboard)
-    ToolChip(label = "请求剪贴板", onClick = actions.onRequestClipboard)
-    ToolChip(label = "锁屏", onClick = actions.onLockScreen)
-    ToolChip(
-        label = "统计",
-        selected = bar.statsVisible,
-        onClick = actions.onToggleStats,
-    )
-    ToolChip(
-        label = "重置缩放",
-        enabled = bar.zoom > 1.001f,
-        onClick = actions.onResetZoom,
-    )
-    MoreMenu(bar, actions)
 }
 
+/** 画质档位与引擎约定：1=流畅、0=均衡、2=高清。 */
+private fun qualityIndex(quality: Int): Int = when (quality) {
+    1 -> 0
+    2 -> 2
+    else -> 1
+}
+
+private fun qualityValue(index: Int): Int = when (index) {
+    0 -> 1
+    2 -> 2
+    else -> 0
+}
+
+@Composable
+private fun QualitySegment(bar: SessionBarState, actions: SessionBarActions) {
+    SegmentedTrack(
+        options = listOf("流畅", "均衡", "高清"),
+        selected = qualityIndex(bar.quality),
+        onSelect = { actions.onQuality(qualityValue(it)) },
+    )
+}
+
+@Composable
+private fun FrameRateSegment(bar: SessionBarState, actions: SessionBarActions) {
+    SegmentedTrack(
+        options = listOf("30 fps", "60 fps"),
+        selected = if (bar.frameRate >= 60) 1 else 0,
+        onSelect = { actions.onFrameRate(if (it == 0) 30 else 60) },
+    )
+}
+
+/** 触控 / 触控板 / 锁定 分段控件：轨道 + 选中滑块，44dp 触控高度。 */
+@Composable
+private fun SegmentedTrack(
+    options: List<String>,
+    selected: Int,
+    modifier: Modifier = Modifier,
+    enabled: (Int) -> Boolean = { true },
+    onSelect: (Int) -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.White.copy(alpha = 0.08f))
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEachIndexed { index, label ->
+            val isSelected = index == selected
+            val isEnabled = enabled(index)
+            val background = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent
+            val foreground = when {
+                !isEnabled -> Color.White.copy(alpha = 0.28f)
+                isSelected -> MaterialTheme.colorScheme.onPrimary
+                else -> Color.White.copy(alpha = 0.82f)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(background)
+                    .clickable(enabled = isEnabled, role = Role.RadioButton) { onSelect(index) }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = foreground,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** 工具坞里的图标按钮：图标 + 小字标签，最小 48dp 高触控区。 */
+@Composable
+private fun DockButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    tint: Color? = null,
+) {
+    val foreground = when {
+        !enabled -> Color.White.copy(alpha = 0.3f)
+        selected -> MaterialTheme.colorScheme.primary
+        tint != null -> tint
+        else -> Color.White.copy(alpha = 0.9f)
+    }
+    val background = when {
+        selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+        else -> Color.Transparent
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(background)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(22.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = foreground,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 工具组：键盘 / 剪贴板 / 锁屏 / 统计 / 更多。 */
+@Composable
+private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        DockButton(icon = Icons.Rounded.Keyboard, label = "键盘", onClick = actions.onKeyboard)
+        ClipboardMenu(actions)
+        DockButton(icon = Icons.Rounded.Lock, label = "锁屏", onClick = actions.onLockScreen)
+        DockButton(
+            icon = Icons.Rounded.BarChart,
+            label = "统计",
+            selected = bar.statsVisible,
+            onClick = actions.onToggleStats,
+        )
+        MoreMenu(bar, actions)
+    }
+}
+
+@Composable
+private fun DockDivider() {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 8.dp)
+            .width(1.dp)
+            .height(24.dp)
+            .background(Color.White.copy(alpha = 0.14f)),
+    )
+}
+
+/** 剪贴板菜单：发送本机剪贴板 / 拉取远端剪贴板，合并为单一入口。 */
+@Composable
+private fun ClipboardMenu(actions: SessionBarActions) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        DockButton(
+            icon = Icons.Rounded.ContentPaste,
+            label = "剪贴板",
+            selected = open,
+            onClick = { open = true },
+        )
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            DropdownMenuItem(
+                text = { Text("发送本机剪贴板到远端") },
+                leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onSendClipboard()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("拉取远端剪贴板到本机") },
+                leadingIcon = { Icon(Icons.Rounded.ContentPaste, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onRequestClipboard()
+                },
+            )
+        }
+    }
+}
+
+/** 显示器下拉。 */
 @Composable
 private fun DisplayMenu(bar: SessionBarState, actions: SessionBarActions) {
     var open by remember { mutableStateOf(false) }
     val items = bar.displays.ifEmpty { listOf(RemoteDisplay(bar.display, 0, 0, true)) }
+    val currentIndex = items.indexOfFirst { it.id == bar.display }.coerceAtLeast(0)
     Box {
-        ToolChip(
-            label = "显示器 ${bar.display + 1}/${items.size}",
+        DockButton(
+            icon = Icons.Rounded.Monitor,
+            label = "显示器 ${currentIndex + 1}/${items.size}",
+            selected = open,
             onClick = { open = true },
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
             items.forEach { item ->
                 DropdownMenuItem(
                     text = { Text(item.label) },
-                    trailingIcon = { if (item.id == bar.display) Text("✓") },
+                    trailingIcon = {
+                        if (item.id == bar.display) {
+                            Icon(Icons.Rounded.Check, contentDescription = "当前", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    },
                     onClick = {
                         open = false
                         actions.onSelectDisplay(item.id)
@@ -327,44 +550,182 @@ private fun DisplayMenu(bar: SessionBarState, actions: SessionBarActions) {
     }
 }
 
-/** 「更多」菜单：触控板/锁定灵敏度 + 性能记录开关。 */
+/** 紧凑屏的「画面」菜单：画质 / 帧率 / 显示器三组合并。 */
+@Composable
+private fun ScreenMenu(bar: SessionBarState, actions: SessionBarActions) {
+    var open by remember { mutableStateOf(false) }
+    val displays = bar.displays.ifEmpty { listOf(RemoteDisplay(bar.display, 0, 0, true)) }
+    val currentDisplay = displays.indexOfFirst { it.id == bar.display }.coerceAtLeast(0)
+    Box {
+        DockButton(
+            icon = Icons.Rounded.Tune,
+            label = "画面",
+            selected = open,
+            onClick = { open = true },
+        )
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            MenuSection("画质")
+            listOf("流畅", "均衡", "高清").forEachIndexed { index, label ->
+                MenuCheckItem(
+                    label = label,
+                    selected = qualityIndex(bar.quality) == index,
+                    onClick = {
+                        open = false
+                        actions.onQuality(qualityValue(index))
+                    },
+                )
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            MenuSection("帧率")
+            listOf(30, 60).forEach { fps ->
+                MenuCheckItem(
+                    label = "$fps fps",
+                    selected = (bar.frameRate >= 60) == (fps == 60),
+                    onClick = {
+                        open = false
+                        actions.onFrameRate(fps)
+                    },
+                )
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            MenuSection("显示器")
+            displays.forEachIndexed { index, item ->
+                MenuCheckItem(
+                    label = item.label,
+                    selected = item.id == bar.display || (currentDisplay == index && displays.none { it.id == bar.display }),
+                    onClick = {
+                        open = false
+                        actions.onSelectDisplay(item.id)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** 「更多」菜单：灵敏度、重置缩放、手势说明、性能记录开关。 */
 @Composable
 private fun MoreMenu(bar: SessionBarState, actions: SessionBarActions) {
     var open by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
     Box {
-        ToolChip(
-            label = if (bar.recording) "更多 · 记录中" else "更多",
-            selected = bar.recording,
+        DockButton(
+            icon = Icons.Rounded.MoreHoriz,
+            label = "更多",
+            selected = open || bar.recording,
             onClick = { open = true },
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            Text(
-                text = "输入灵敏度（触控板 / 锁定）",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            )
-            SensitivityItem("低（0.7×）", 0.7f, bar, actions) { open = false }
-            SensitivityItem("中（1.0×）", 1.0f, bar, actions) { open = false }
-            SensitivityItem("高（1.4×）", 1.4f, bar, actions) { open = false }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            MenuSection("输入灵敏度（触控板 / 锁定）")
+            SensitivityItem("低 · 0.7×", 0.7f, bar, actions) { open = false }
+            SensitivityItem("标准 · 1.0×", 1.0f, bar, actions) { open = false }
+            SensitivityItem("高 · 1.4×", 1.4f, bar, actions) { open = false }
             if (!bar.pointerAvailable) {
                 Text(
-                    text = "提示：锁定模式需要外接鼠标",
+                    text = "锁定模式需要外接鼠标",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text(if (bar.recording) "停止性能记录" else "开始性能记录") },
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            MenuCheckItem(
+                label = "重置缩放（${(bar.zoom * 100).toInt()}%）",
+                selected = false,
+                enabled = bar.zoom > 1.001f,
+                icon = Icons.Rounded.RestartAlt,
+                onClick = {
+                    open = false
+                    actions.onResetZoom()
+                },
+            )
+            MenuCheckItem(
+                label = if (bar.recording) "停止性能记录" else "开始性能记录",
+                selected = bar.recording,
+                icon = if (bar.recording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                tint = if (bar.recording) LocalRt.current.danger else null,
                 onClick = {
                     open = false
                     actions.onToggleRecording()
                 },
             )
+            MenuCheckItem(
+                label = "操作手势",
+                selected = false,
+                icon = Icons.Rounded.HelpOutline,
+                onClick = {
+                    open = false
+                    showHelp = true
+                },
+            )
         }
     }
+    if (showHelp) {
+        GestureHelpDialog(onDismiss = { showHelp = false })
+    }
+}
+
+@Composable
+private fun MenuSection(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+    )
+}
+
+@Composable
+private fun MenuCheckItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    icon: ImageVector? = null,
+    tint: Color? = null,
+) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                },
+            )
+        },
+        leadingIcon = {
+            when {
+                icon != null -> Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                selected -> Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "已选中",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+
+                else -> Spacer(Modifier.width(24.dp))
+            }
+        },
+        enabled = enabled,
+        onClick = onClick,
+    )
 }
 
 @Composable
@@ -376,8 +737,9 @@ private fun SensitivityItem(
     onDone: () -> Unit,
 ) {
     val selected = abs(bar.sensitivity - value) < 0.01f
-    DropdownMenuItem(
-        text = { Text(if (selected) "✓ $label" else label) },
+    MenuCheckItem(
+        label = label,
+        selected = selected,
         onClick = {
             onDone()
             actions.onSensitivity(value)
@@ -385,41 +747,81 @@ private fun SensitivityItem(
     )
 }
 
-/** 通用分段按钮行（用 [ToolChip] 渲染，选中项高亮）。 */
+/** 操作手势说明弹窗（原设备页底部的手势卡收进会话内「更多」菜单）。 */
 @Composable
-private fun Segmented(
-    labels: List<String>,
-    selected: Int,
-    enabled: (Int) -> Boolean = { true },
-    onSelect: (Int) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        labels.forEachIndexed { index, label ->
-            ToolChip(
-                label = label,
-                selected = index == selected,
-                enabled = enabled(index),
-                onClick = { onSelect(index) },
+fun GestureHelpDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        title = { Text("操作手势", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                GestureGroup(
+                    title = "触控（默认）",
+                    lines = listOf(
+                        "单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键",
+                        "双指上下滑 = 滚轮 · 双指轻点 = 右键",
+                        "双指捏合 = 本机缩放 / 平移",
+                    ),
+                )
+                GestureGroup(
+                    title = "触控板",
+                    lines = listOf(
+                        "单指拖动 = 移动虚拟光标 · 单指点按 = 左键",
+                        "长按 / 双指点按 = 右键 · 三指点按 = 中键",
+                        "双指拖动 = 滚轮",
+                    ),
+                )
+                GestureGroup(
+                    title = "指针锁定",
+                    lines = listOf(
+                        "外接鼠标被捕获后相对移动，按 Esc 或经工具条退出",
+                        "触摸仍按绝对位置工作",
+                    ),
+                )
+                GestureGroup(
+                    title = "外接鼠标 / 触控板",
+                    lines = listOf("悬停移动 · 左 / 右 / 中键 · 竖向与横向滚轮"),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("知道了") }
+        },
+    )
+}
+
+@Composable
+private fun GestureGroup(title: String, lines: List<String>) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        lines.forEach { line ->
+            Text(
+                text = line,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
 }
 
-@Composable
-private fun GroupDivider() {
-    Box(
-        modifier = Modifier
-            .padding(horizontal = 6.dp)
-            .width(1.dp)
-            .height(18.dp)
-            .background(Color.White.copy(alpha = 0.18f)),
-    )
-}
+// ── 会话统计卡片 ────────────────────────────────────────────────────────────
 
 /**
  * 可开合的会话统计卡片（点标题栏折叠/展开）。
  *
- * 默认展开；是否显示由会话页的「统计」开关控制（默认隐藏）。
+ * 首屏是三块核心指标（帧率 / 延迟 / 码率），下面按「画面 · 链路 · 输入 · 记录」列出细节；
+ * 是否显示由会话页的「统计」开关控制（默认隐藏）。
  */
 @Composable
 fun SessionStatsCard(
@@ -437,108 +839,177 @@ fun SessionStatsCard(
     onToggleRecording: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val rt = LocalRt.current
     var expanded by rememberSaveable { mutableStateOf(true) }
     Surface(
-        modifier = modifier.widthIn(max = 380.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xDD0B1018),
+        modifier = modifier.widthIn(max = 360.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = rt.glassStrong,
         contentColor = Color.White,
-        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, rt.glassBorder),
+        shadowElevation = 8.dp,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expanded = !expanded },
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = "会话统计",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
                     modifier = Modifier.weight(1f),
                 )
-                RecordingBadgeVisible(recording)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (expanded) "收起" else "展开",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                if (recording) {
+                    RecordingBadge()
+                    Spacer(Modifier.width(6.dp))
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(20.dp),
                 )
             }
             if (expanded) {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(8.dp))
+                val (bitrateValue, bitrateUnit) = bitrateParts(state.kbps)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile(
+                        label = "帧率",
+                        value = if (state.fps > 0) "${state.fps}" else "—",
+                        unit = if (state.fps > 0) "fps" else "",
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = "延迟",
+                        value = state.latencyMs?.toString() ?: "—",
+                        unit = if (state.latencyMs != null) "ms" else "",
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = "码率",
+                        value = bitrateValue,
+                        unit = bitrateUnit,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                StatLine("路径", pathText(state.path))
+                StatLine("编码", codecText(state.codec))
+                StatLine("会话", sessionText(state))
                 StatLine("画面", if (frameWidth > 0) "${frameWidth}×${frameHeight}" else "—")
                 // 编码帧尺寸 vs 显示器物理尺寸：两者不同时输入坐标按后者换算，是排查光标
                 // 落点偏移的第一现场。
-                StatLine(
-                    "显示器尺寸",
-                    if (displayWidth > 0) "${displayWidth}×${displayHeight}" else "—",
-                )
-                StatLine("会话", sessionText(state))
-                StatLine("编码", codecText(state.codec))
-                StatLine("路径", pathText(state.path))
-                StatLine("帧率", if (state.fps > 0) "${state.fps} fps" else "—")
-                StatLine("码率", formatKbps(state.kbps))
-                StatLine("延迟", state.latencyMs?.let { "$it ms" } ?: "—")
-                StatLine("显示器", "${display + 1}")
-                StatLine("缩放", "${(zoom * 100).toInt()}%")
+                StatLine("显示器尺寸", if (displayWidth > 0) "${displayWidth}×${displayHeight}" else "—")
+                StatLine("显示器", "${display + 1} · 缩放 ${(zoom * 100).toInt()}%")
                 StatLine("光标", cursorText(cursor))
                 StatLine("输入", inputModeText(inputMode))
                 StatLine("音频", if (state.audioAvailable) "可用" else "不可用")
-                StatLine(
-                    label = "记录",
-                    value = if (recording) "记录中（点此停止）" else "关闭（点此开始）",
-                    onClick = onToggleRecording,
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    color = Color.White.copy(alpha = 0.1f),
                 )
-                if (recording) {
-                    StatLine("文件", recordingFile?.name ?: "—")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onToggleRecording)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = if (recording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                        contentDescription = null,
+                        tint = if (recording) rt.danger else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = if (recording) "停止性能记录" else "开始性能记录",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                        )
+                        if (recording) {
+                            Text(
+                                text = recordingFile?.name ?: "—",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.55f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/** 统计卡片标题行里只显示一个紧凑的「● 记录中」，避免复用过大的胶囊。 */
 @Composable
-private fun RecordingBadgeVisible(recording: Boolean) {
-    if (!recording) return
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(Color(0xFFF87171))
-        Spacer(Modifier.width(4.dp))
+private fun MetricTile(label: String, value: String, unit: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.07f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleLarge.merge(TabularNums),
+                color = Color.White,
+                maxLines = 1,
+            )
+            if (unit.isNotEmpty()) {
+                Text(
+                    text = " $unit",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.55f),
+                    modifier = Modifier.padding(bottom = 3.dp),
+                )
+            }
+        }
         Text(
-            text = "记录中",
+            text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFFFCA5A5),
+            color = Color.White.copy(alpha = 0.55f),
         )
     }
 }
 
 @Composable
-private fun StatLine(
-    label: String,
-    value: String,
-    onClick: (() -> Unit)? = null,
-) {
+private fun StatLine(label: String, value: String) {
     Row(
-        modifier = Modifier.then(
-            if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
-        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.6f),
-            modifier = Modifier.width(52.dp),
+            color = Color.White.copy(alpha = 0.55f),
+            modifier = Modifier.width(68.dp),
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White,
+            style = MaterialTheme.typography.labelSmall.merge(TabularNums),
+            color = Color.White.copy(alpha = 0.92f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
     }
 }
+
+// ── 文案 / 格式化 ───────────────────────────────────────────────────────────
 
 private fun statusLine(state: ControllerState): String = buildString {
     append(if (state.isActiveSession) "已连接" else connectionText(state))
@@ -553,8 +1024,9 @@ private fun inputModeText(mode: InputMode): String = when (mode) {
     InputMode.Lock -> "锁定"
 }
 
-private fun formatKbps(kbps: Int): String = when {
-    kbps <= 0 -> "—"
-    kbps >= 1000 -> String.format(java.util.Locale.US, "%.1f Mbps", kbps / 1000f)
-    else -> "$kbps kbps"
+/** 码率拆成「数值 + 单位」，供指标砖分字号排版。 */
+private fun bitrateParts(kbps: Int): Pair<String, String> = when {
+    kbps <= 0 -> "—" to ""
+    kbps >= 1000 -> String.format(Locale.US, "%.1f", kbps / 1000f) to "Mbps"
+    else -> "$kbps" to "kbps"
 }
