@@ -251,8 +251,10 @@ pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
         prefer_h265: config.prefer_h265,
         prefer_444: false,
         audio_source: None,
-        audio_sink: None,
-        audio_enabled: false,
+        audio_sink: config.audio_sink.clone(),
+        // 有播放器时默认请求转发声音（用户静音由宿主在会话前调用 set_audio_enabled(false)
+        // 覆盖偏好原子位，不会在这里写死成 false 导致「声音开关默认关闭」）。
+        audio_enabled: config.audio_sink.is_some(),
         audio_allowed: Arc::new(AtomicBool::new(false)),
         punch_migration: true,
     }
@@ -394,7 +396,7 @@ mod tests {
         assert!(engine.share_dir.is_none());
         assert!(engine.audio_source.is_none());
         assert!(engine.audio_sink.is_none());
-        assert!(!engine.audio_enabled);
+        assert!(!engine.audio_enabled, "无播放器时不请求转发声音");
         assert_eq!(engine.self_client_name, cfg.client_name);
         assert_eq!(engine.server_host, cfg.server);
         assert_eq!(engine.download_dir, cfg.download_dir);
@@ -432,5 +434,26 @@ mod tests {
         assert!(engine.h264_decoder_factory.is_some());
         assert!(engine.h265_decoder_factory.is_none());
         assert!(engine.prefer_h265);
+    }
+
+    /// 只用来验证注入透传的音频播放目标。
+    struct StubSink;
+
+    impl rust_tunnel_remote::AudioSink for StubSink {
+        fn on_packet(&self, _packet: rust_tunnel_remote::ReceivedAudio) {}
+
+        fn on_status(&self, _state: &rust_tunnel_remote::AudioState) {}
+    }
+
+    /// 注入播放目标：原样透传到引擎，且控制端默认请求转发声音（auto-play）。
+    #[test]
+    fn manager_config_passes_audio_sink_and_enables_audio() {
+        let sink: Arc<dyn rust_tunnel_remote::AudioSink> = Arc::new(StubSink);
+        let cfg = ControllerConfig::new("host:3000", "tok").with_audio_sink(sink);
+        assert!(cfg.audio_sink.is_some());
+        let engine = manager_config(&cfg);
+        assert!(engine.audio_sink.is_some());
+        assert!(engine.audio_enabled, "注入播放器后默认自动请求声音");
+        assert!(engine.audio_source.is_none(), "控制器不承担被控采集");
     }
 }

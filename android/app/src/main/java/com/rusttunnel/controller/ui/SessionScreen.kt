@@ -91,6 +91,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     val quality by HostController.quality.collectAsState()
     val frameRate by HostController.frameRate.collectAsState()
     val cursor by HostController.cursorShape.collectAsState()
+    val soundEnabled by HostController.soundEnabled.collectAsState()
 
     // 所选显示器的物理像素尺寸（输入坐标系）。在组合期读取，变化时由下面的 effect 更新。
     // id 对不上时（快照里可能是默认 0 或列表更新瞬间）回退主显示器/第一台：**绝不能**
@@ -286,6 +287,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         zoom = zoom,
         statsVisible = statsVisible,
         recording = recording,
+        audioAvailable = state.audioAvailable,
+        audioEnabled = soundEnabled,
     )
     val actions = SessionBarActions(
         onQuality = { pokeChrome(); HostController.setQuality(it) },
@@ -309,6 +312,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         onToggleStats = { pokeChrome(); statsVisible = !statsVisible },
         onResetZoom = { pokeChrome(); views.inputView?.resetZoom() },
         onToggleRecording = { pokeChrome(); toggleRecording() },
+        onToggleAudio = { pokeChrome(); HostController.setAudioEnabled(!soundEnabled) },
     )
 
     Box(
@@ -442,6 +446,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     inputMode = inputMode,
                     recording = recording,
                     recordingFile = recordingFile,
+                    audioEnabled = soundEnabled,
                     onToggleRecording = actions.onToggleRecording,
                     modifier = Modifier
                         .align(Alignment.TopEnd)

@@ -57,6 +57,8 @@ mod queue;
 mod state_json;
 
 #[cfg(target_os = "android")]
+mod audio;
+#[cfg(target_os = "android")]
 mod bridge;
 #[cfg(target_os = "android")]
 mod handle;

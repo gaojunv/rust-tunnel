@@ -26,6 +26,17 @@ use rust_tunnel_controller_core::{ConnectionState, ControllerSnapshot, SessionPh
 use rust_tunnel_remote::{CodecId, DisplayInfo, QualityPreset, RemoteUiState, TransportPath};
 use serde_json::{json, Value};
 
+/// 最近一帧「解码完成 → swap 返回」耗时（微秒）。Android 渲染线程持续更新；主机单测恒 0。
+#[cfg(target_os = "android")]
+fn last_present_us() -> u32 {
+    crate::render::last_present_us()
+}
+
+#[cfg(not(target_os = "android"))]
+fn last_present_us() -> u32 {
+    0
+}
+
 /// 最近一帧远端画面的几何信息（由 [`FrameSink`](rust_tunnel_remote::FrameSink) 更新）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FrameGeometry {
@@ -113,7 +124,7 @@ pub(crate) fn state_json(
         "decode_ms": remote.decode_ms,
         "e2e_ms": remote.e2e_ms,
         // 解码完成 → EGL swap 返回（Android 渲染线程写入；非 Surface 路径可能为 0/旧值）。
-        "present_ms": crate::render::last_present_us() / 1000,
+        "present_ms": last_present_us() / 1000,
         "jitter_ms": remote.jitter_ms,
         "decode_dropped": remote.decode_dropped,
         "decode_packets": remote.decode_packets,

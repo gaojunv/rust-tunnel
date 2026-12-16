@@ -58,6 +58,8 @@ data class SessionBarState(
     val zoom: Float,
     val statsVisible: Boolean,
     val recording: Boolean,
+    val audioAvailable: Boolean,
+    val audioEnabled: Boolean,
 )
 
 /** 底部控制条的回调集合；会话页给每个动作包一层 `pokeChrome()` 以重置自动隐藏计时。 */
@@ -74,6 +76,7 @@ data class SessionBarActions(
     val onToggleStats: () -> Unit,
     val onResetZoom: () -> Unit,
     val onToggleRecording: () -> Unit,
+    val onToggleAudio: () -> Unit,
 )
 
 /** 顶部浮动状态胶囊：断开、目标名、连接状态（路径 / fps / 延迟）与记录标识。 */
@@ -176,7 +179,7 @@ fun ChromeRevealPill(
  * 底部浮动控制条。
  *
  * - 第一行：画质 / 帧率 / 显示器；
- * - 第二行：输入模式 / 键盘 / 剪贴板 / 锁屏 / 统计 / 重置缩放 / 更多（灵敏度 + 性能记录）；
+ * - 第二行：输入模式 / 声音开关 / 键盘 / 剪贴板 / 锁屏 / 统计 / 重置缩放 / 更多（灵敏度 + 性能记录）；
  * - 宽屏一行排开，窄屏两行各自横向滚动；外框圆角半透明，不贴满整宽。
  */
 @Composable
@@ -286,6 +289,12 @@ private fun InputAndTools(bar: SessionBarState, actions: SessionBarActions) {
             modifier = Modifier.padding(end = 8.dp),
         )
     }
+    ToolChip(
+        label = if (bar.audioEnabled) "声音" else "静音",
+        selected = bar.audioEnabled,
+        enabled = bar.audioAvailable,
+        onClick = actions.onToggleAudio,
+    )
     ToolChip(label = "键盘", onClick = actions.onKeyboard)
     ToolChip(label = "发送剪贴板", onClick = actions.onSendClipboard)
     ToolChip(label = "请求剪贴板", onClick = actions.onRequestClipboard)
@@ -434,6 +443,7 @@ fun SessionStatsCard(
     inputMode: InputMode,
     recording: Boolean,
     recordingFile: File?,
+    audioEnabled: Boolean,
     onToggleRecording: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -485,7 +495,14 @@ fun SessionStatsCard(
                 StatLine("缩放", "${(zoom * 100).toInt()}%")
                 StatLine("光标", cursorText(cursor))
                 StatLine("输入", inputModeText(inputMode))
-                StatLine("音频", if (state.audioAvailable) "可用" else "不可用")
+                StatLine(
+                    "音频",
+                    when {
+                        !state.audioAvailable -> "不可用"
+                        audioEnabled -> "播放中"
+                        else -> "已静音"
+                    },
+                )
                 StatLine(
                     label = "记录",
                     value = if (recording) "记录中（点此停止）" else "关闭（点此开始）",

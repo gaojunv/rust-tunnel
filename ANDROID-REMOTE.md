@@ -221,8 +221,9 @@ SERIAL=adb-XXXXXX-YYYYYY._adb-tls-connect._tcp bash scripts/android-adb-test.sh 
 - **Ctrl+Alt+Del** 无法注入（Windows 安全注意序列不允许普通注入）。
 - 触控板 / 锁定模式的相对移动是**本机虚拟光标累加**，远端 OS 不参与指针加速曲线。
 - **非 Windows 被控端未验证**（Linux / macOS 被控端尚未做真机验收）。
-- **音频不转发**：协议 v11 有音频能力，但 Android 控制器本期未实现 `AudioSink`；统计卡片
-  会显示「音频 可用（本期不转发）」或「不可用」。
+- **音频播放**：已支持（见 §10）；依赖设备自带 `MediaCodec("audio/opus")` 解码器（Android
+  6+ 标准配置一般都有，缺失时日志 `rt_audio` 会报异常并保持静音）与 `AudioTrack` 输出。
+  没有 libopus PLC：丢包/断流时靠 AudioTrack 缓冲自然抹平。
 - H.265 依赖平板 MediaCodec 是否真有 HEVC 解码器；探测失败会自动回 H.264 / VP9。
 - 宿主没有前台服务，极端省电策略下后台进程可能被回收。
 
@@ -561,3 +562,57 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
   内回到 20；若希望桌面文字始终锐利可把 `ADAPTIVE_QP_CAP` 降到 30 左右（会牺牲高熵视频帧率）。
 - 单字节流上音频/控制帧无法插进大画面帧内部（协议分帧约束），P0-2 是裁剪陈旧包而非真正
   抢占；彻底解决需要独立数据面连接或分片协议。
+
+## 10. 2026-12-16 安卓控制端支持播放远端声音
+
+### 10.1 通路
+
+- **被控端（已有）**：Windows WASAPI loopback → Opus（48 kHz / 立体声 / 20 ms / 96 kbps）→
+  `Lane::Audio`；由控制端 `SetAudioEnabled{true}` 驱动启停（`host.toml` 的 `audio` 必须为
+  `true`，桌面 GUI 默认允许）。
+- **引擎（已有，Android 接线）**：`controller-core` 的 `ControllerConfig` 新增
+  `audio_sink: Option<Arc<dyn AudioSink>>` 与 `with_audio_sink`；`manager_config` 在原样透传
+  `audio_sink` 的同时把 `audio_enabled` 置为「是否有播放器」——有播放器时会话收到
+  `AudioStatus{available:true}` 即自动发 `SetAudioEnabled{true}`。
+- **JNI（`crates/android-jni`）**：
+  - 新增 `audio.rs`：`AndroidAudioSink` 实现 `AudioSink`，`on_packet` 调
+    `NativeEvents.onAudioPacket(seq, byte[])`（`(J[B)V`），`on_status` 调
+    `NativeEvents.onAudioStatus(available, enabled, reason)`（`(ZZLjava/lang/String;)V`）；
+  - `nativeStart` 里把 `AndroidAudioSink` 注入 `ControllerConfig`；
+  - 新增 `NativeBridge.nativeSetAudioEnabled(handle, enabled)`（`ControllerCommands::set_audio_enabled`）。
+- **Kotlin**：
+  - 新增 `audio/RemoteAudioPlayer.kt`：`MediaCodec("audio/opus")`（csd-0 = 19 字节 OpusHead，
+    csd-1/2 各 8 字节零）+ `AudioTrack`（USAGE_MEDIA / MUSIC、80 ms 缓冲、`WRITE_BLOCKING`）；
+    `onAudioPacket` 只入队并唤醒播放线程；起播预缓冲 3 包（≤60 ms），队列上限 80 包
+    （1.6 s，超出丢最旧），停顿 ≥250 ms 重新预缓冲，1.5 s 无新包自动释放解码器与
+    AudioTrack（下个包到来再启动）；`stop()` 立即清队列并让线程退出。
+  - `HostController`：`soundEnabled` StateFlow（默认 `Prefs.audioEnabled = true`，与桌面
+    `remote_audio_enabled` 默认一致）；`start()` 拿到句柄后立即把持久化开关同步给引擎；
+    `setAudioEnabled` 写偏好 + 下发引擎 + 静音时 `RemoteAudioPlayer.stop()`；停止宿主或会话
+    离开 active 时也停止播放器。
+  - UI：底部工具条新增「声音 / 静音」按钮（`audio_available=false` 时置灰），统计卡片
+    「音频」显示 不可用 / 播放中 / 已静音。
+  - 日志标签 `rt_audio`：每 2 s 输出解码帧数、输出字节、队列深度、欠载增量、累计收/丢包、
+    PCM RMS（dBFS）与 `AudioTrack.playState`。
+
+### 10.2 真机验证（M367FC / Android 16 / SDK 37，本地中继，无头被控实例 `audio=true`）
+
+- 被控端播放 440 Hz 测试音（`ffplay tone440.wav`），平板 4K60 会话 15 s 与 40 s 各一轮：
+
+```text
+I/rt_audio: 远端音频状态：available=true enabled=false reason=-
+I/rt_audio: 远端音频状态：available=true enabled=true reason=-
+I/rt_audio: Opus 解码器已启动（c2.android.opus.decoder）
+I/rt_audio: 音频输出格式：48000Hz/2ch/encoding=2 track=true
+I/rt_audio: 播放中：解码+100 输出+375KB 队列=0 欠载+0 累计收包=203 丢包=0 RMS=688(-33.5dBFS) state=3
+...（每 2 s 一行；40 s 累计解码 2167 帧 / 0 丢包 / 0 欠载）
+I/rt_audio: 音频播放线程退出（解码=2167 丢包=0 欠载=0）
+```
+
+- 50 包/s（20 ms/帧），`state=3` 即 `AudioTrack.PLAYSTATE_PLAYING`，RMS 稳定 688
+  （−33.5 dBFS，对应测试音音量），解码/输出连续无欠载；会话结束后约 1.5 s 线程自行释放。
+- **静音偏好路径**：把 `Prefs` 的 `audio_enabled` 置 `false` 后建会话，日志只有
+  `available=true enabled=false`，被控端未出现「音频采集已启动」——静音时不下发
+  `SetAudioEnabled{true}`、不采集、不占带宽。
+- 说明：平板当时前台是另一个应用（ToDesk），所以没有自动点按验证工具条按钮本身；按钮接线
+  经 Gradle 编译，开关逻辑与偏好/引擎下发路径分别由上述两轮日志覆盖。

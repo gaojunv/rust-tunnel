@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rust_tunnel_client::ClientConfig;
-use rust_tunnel_remote::VideoDecoderFactory;
+use rust_tunnel_remote::{AudioSink, VideoDecoderFactory};
 
 use crate::error::{ControllerError, ControllerResult};
 
@@ -23,7 +23,7 @@ pub const DEFAULT_LOG_LEVEL: &str = "info";
 ///
 /// `PartialEq` 是**手写**的：工厂是 trait 对象，按「是否注入 + 它声明的 `CodecId`」比较
 /// （同一 codec 的两个工厂视为相等），其余字段逐个比较。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControllerConfig {
     /// 服务端地址（`host:port`，可带 IPv6 方括号）。
     pub server: String,
@@ -57,6 +57,13 @@ pub struct ControllerConfig {
     ///
     /// 注入了解码器工厂且对端也声明 H.265 时才生效，否则按 `H.265 → H.264 → VP9` 自动回退。
     pub prefer_h265: bool,
+    /// 可选的音频播放目标（控制端用）。
+    ///
+    /// `None` = 本端不能播放声音：引擎不会请求被控端采集，收到 `AudioStatus` 只更新 UI
+    /// 可用性。注入后（Android 上是转发 Opus 包给 Kotlin 播放器的 `AndroidAudioSink`）
+    /// 会话开始时会自动请求转发声音，用户开关走
+    /// [`ControllerCommands::set_audio_enabled`](crate::ControllerCommands::set_audio_enabled)。
+    pub audio_sink: Option<Arc<dyn AudioSink>>,
 }
 
 impl ControllerConfig {
@@ -128,6 +135,16 @@ impl ControllerConfig {
     #[must_use]
     pub fn with_prefer_h265(mut self, prefer: bool) -> Self {
         self.prefer_h265 = prefer;
+        self
+    }
+
+    /// 注入控制端音频播放目标。
+    ///
+    /// 宿主在 `ControllerHost::start` 之前调用；注入后引擎会在收到被控端「音频可用」时
+    /// 自动请求转发声音，并把收到的 Opus 包交给 `sink`（`AudioSink::on_packet`）。
+    #[must_use]
+    pub fn with_audio_sink(mut self, sink: Arc<dyn AudioSink>) -> Self {
+        self.audio_sink = Some(sink);
         self
     }
 
@@ -203,7 +220,28 @@ impl Default for ControllerConfig {
             h264_decoder_factory: None,
             h265_decoder_factory: None,
             prefer_h265: true,
+            audio_sink: None,
         }
+    }
+}
+
+impl std::fmt::Debug for ControllerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn AudioSink` 没有 `Debug` 约束：只记录是否注入，不打印实现细节。
+        f.debug_struct("ControllerConfig")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .field("client_name", &self.client_name)
+            .field("tls", &self.tls)
+            .field("tls_insecure", &self.tls_insecure)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("log_level", &self.log_level)
+            .field("download_dir", &self.download_dir)
+            .field("h264_decoder_factory", &self.h264_decoder_factory)
+            .field("h265_decoder_factory", &self.h265_decoder_factory)
+            .field("prefer_h265", &self.prefer_h265)
+            .field("audio_sink", &self.audio_sink.is_some())
+            .finish()
     }
 }
 
@@ -226,6 +264,7 @@ impl PartialEq for ControllerConfig {
                 self.h265_decoder_factory.as_ref(),
                 other.h265_decoder_factory.as_ref(),
             )
+            && self.audio_sink.is_some() == other.audio_sink.is_some()
     }
 }
 

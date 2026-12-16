@@ -80,6 +80,10 @@ object NativeBridge {
 
     @JvmStatic
     external fun nativeSnapshot(handle: Long): String
+
+    /** 请求被控端启停声音转发（控制端本地播放开关；`false` 同时是静音）。 */
+    @JvmStatic
+    external fun nativeSetAudioEnabled(handle: Long, enabled: Boolean)
 }
 
 /**
@@ -187,4 +191,7 @@ object Native {
     fun lockScreen(handle: Long) = guard(Unit) { NativeBridge.nativeLockScreen(handle) }
 
     fun snapshot(handle: Long): String = guard("") { NativeBridge.nativeSnapshot(handle) }
+
+    fun setAudioEnabled(handle: Long, enabled: Boolean) =
+        guard(Unit) { NativeBridge.nativeSetAudioEnabled(handle, enabled) }
 }
