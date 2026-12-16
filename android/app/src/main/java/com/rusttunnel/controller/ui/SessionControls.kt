@@ -341,23 +341,28 @@ private fun InputModeSegment(bar: SessionBarState, actions: SessionBarActions) {
     )
 }
 
-/** 画质档位与引擎约定：1=流畅、0=均衡、2=高清。 */
+/** 画质档位与引擎约定：1=流畅、0=均衡、2=高清、3=原生。 */
 private fun qualityIndex(quality: Int): Int = when (quality) {
     1 -> 0
     2 -> 2
+    3 -> 3
     else -> 1
 }
 
 private fun qualityValue(index: Int): Int = when (index) {
     0 -> 1
     2 -> 2
+    3 -> 3
     else -> 0
 }
+
+/** 画质档位标签，下标与 [qualityValue] 一致。 */
+private val QUALITY_LABELS = listOf("流畅", "均衡", "高清", "原生")
 
 @Composable
 private fun QualitySegment(bar: SessionBarState, actions: SessionBarActions) {
     SegmentedTrack(
-        options = listOf("流畅", "均衡", "高清"),
+        options = QUALITY_LABELS,
         selected = qualityIndex(bar.quality),
         onSelect = { actions.onQuality(qualityValue(it)) },
     )
@@ -590,7 +595,7 @@ private fun ScreenMenu(bar: SessionBarState, actions: SessionBarActions) {
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             MenuSection("画质")
-            listOf("流畅", "均衡", "高清").forEachIndexed { index, label ->
+            QUALITY_LABELS.forEachIndexed { index, label ->
                 MenuCheckItem(
                     label = label,
                     selected = qualityIndex(bar.quality) == index,

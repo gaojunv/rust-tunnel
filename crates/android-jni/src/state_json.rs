@@ -221,6 +221,7 @@ fn quality_str(preset: QualityPreset) -> &'static str {
         QualityPreset::Smooth => "smooth",
         QualityPreset::Balanced => "balanced",
         QualityPreset::Hd => "hd",
+        QualityPreset::Native => "native",
     }
 }
 

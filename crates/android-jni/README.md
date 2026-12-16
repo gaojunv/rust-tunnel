@@ -51,7 +51,7 @@ cargo test --target x86_64-pc-windows-gnu -p rust-tunnel-android-jni --lib
 - `nativeStop` 重复调用安全（第二次起为空操作）。
 - `nativeSetSurface(null)` 后再设置新 Surface 是正常流程（旋转/退后台）。
 - `nativeMapKey` 不支持时返回 `-1`；`nativeSendMouseButton` 的 `button` 0=左、1=右、2=中。
-- `nativeSetQuality` 的 `preset`：0=Balanced、1=Smooth、2=Hd。
+- `nativeSetQuality` 的 `preset`：0=Balanced、1=Smooth、2=Hd、3=Native（原生）。
 
 ## 回调（`com.rusttunnel.controller.NativeEvents`）
 
@@ -84,7 +84,7 @@ Rust 侧追加的字段（Kotlin 忽略即可）：
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `peers` | array | 可被远程控制的在线客户端，见下表 |
-| `quality` | string | `smooth` / `balanced` / `hd` |
+| `quality` | string | `smooth` / `balanced` / `hd` / `native` |
 | `latency_ms` | number? | 最近实测延迟 |
 | `codec` | string? | `vp9` / `h264` / `h265` |
 | `session_id` | string? | 当前会话 ID |

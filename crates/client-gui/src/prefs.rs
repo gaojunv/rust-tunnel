@@ -190,9 +190,9 @@ pub struct GuiPrefs {
     /// 会话建立时自动下发一次。
     #[serde(default = "default_remote_frame_rate")]
     pub remote_frame_rate: u8,
-    /// 远程控制画质档位（流畅 / 均衡 / 高清；默认 Balanced）。
+    /// 远程控制画质档位（流畅 / 均衡 / 高清 / 原生；默认 Balanced）。
     ///
-    /// 档位是**上限**，实际码率/帧率仍由 QoS 闭环在上限之下浮动。会话建立时自动下发一次。
+    /// 档位是**上限**；网络流量限制关闭时始终按档位上限编码。会话建立时自动下发一次。
     #[serde(default)]
     pub remote_quality: QualityPreset,
     /// 被控端是否使用**原生分辨率**（不缩放到 1920 宽）编码。**默认开启**。
