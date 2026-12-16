@@ -103,7 +103,18 @@ fn env_path(var: &str) -> Option<PathBuf> {
 }
 
 /// 实例数据根目录：**`%ProgramData%\rust-tunnel`**（与用户 profile 无关的常量路径）。
+///
+/// 设置了机器级 `RUST_TUNNEL_HOME` 时改到 `<它>\data`，与 `win_platform::paths` 的
+/// 覆盖规则一致（见那边的模块文档；本 crate 在非 Windows 上不依赖 win-platform，
+/// 故这里重写一遍同样的判断——服务会把 `--config/--share/--download` 显式传给实例，
+/// 平时不会走到这份默认值）。
 fn program_data_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("RUST_TUNNEL_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+    {
+        return home.join("data");
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(pd) = std::env::var_os("ProgramData") {

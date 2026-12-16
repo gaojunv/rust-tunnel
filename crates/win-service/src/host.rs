@@ -922,9 +922,10 @@ fn install_service(
     //    exe 映像）已经退出，随后的覆盖不会撞上共享冲突。
     stop_running_service()?;
 
-    // 2) 两个 exe 复制到非管理员不可写的目录，并把 DACL 写实。
+    // 2) 两个 exe 复制到非管理员不可写的目录，并把 DACL 写实。exe 目录额外给
+    //    `BUILTIN\Users` 只读执行（数据目录不给）——否则普通身份连 GUI 都启动不了。
     let exe_dir = paths::program_files_root();
-    security::harden_directory(&exe_dir)
+    security::harden_exe_directory(&exe_dir)
         .map_err(|err| format!("加固 {} 失败：{err}", exe_dir.display()))?;
     copy_exe(&service_exe, &paths::installed_service_exe())?;
     copy_exe(&gui_exe, &paths::installed_instance_exe())?;

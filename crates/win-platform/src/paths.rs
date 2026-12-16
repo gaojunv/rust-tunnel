@@ -25,17 +25,34 @@
 //! （以 SYSTEM 身份任意写文件）；而报告里含**锁屏/登录界面的截图**，本就不该全局可读。
 //! 故与日志、`host.toml` 一并收敛到产品目录下（见 [`probe_dir`]）。
 //!
+//! # 安装根目录覆盖（`RUST_TUNNEL_HOME`）
+//!
+//! 默认落点是 `%ProgramFiles%\rust-tunnel`（exe）与 `%ProgramData%\rust-tunnel`（数据）。
+//! 若设置了**机器级**环境变量 `RUST_TUNNEL_HOME`（绝对路径，例如 `D:\rust-tunnel`），
+//! 两者都改到该根目录下：exe 在 `RUST_TUNNEL_HOME\`，数据在 `RUST_TUNNEL_HOME\data\`。
+//! 服务由 SCM 拉起，读的是**机器级**环境变量（用户级的不算数）——GUI、提权安装器与服务
+//! 必须看到同一个值，否则它们对「东西放在哪」会各说各话。
+//!
 //! # 与 `crates/client-gui/src/instance.rs` 的重复
 //!
-//! 那边也有一份 `%ProgramData%\rust-tunnel` 的默认值（`--instance` 单独手工跑时用）。
-//! 本 crate **不能**依赖 `client-gui`（那是 GUI crate，会把 libvpx 拖进来），故两处
-//! 各写一份。服务总是把 `--config/--share/--download` **显式**传给实例，所以两份默认值
-//! 即使漂移也不会静默走错——但改路径时两处都要改。
+//! 那边也有一份 `%ProgramData%\rust-tunnel` 的默认值（`--instance` 单独手工跑时用），
+//! 同样认 `RUST_TUNNEL_HOME`。本 crate **不能**被（非 Windows 的）GUI crate 无条件依赖，
+//! 故两处各写一份。服务总是把 `--config/--share/--download` **显式**传给实例，所以两份
+//! 默认值即使漂移也不会静默走错——但改路径时两处都要改。
 
 use std::path::{Path, PathBuf};
 
 /// 产品目录名（`%ProgramData%\<它>` 与 `%ProgramFiles%\<它>` 的最后一段）。
 pub const PRODUCT_DIR: &str = "rust-tunnel";
+
+/// 安装根目录覆盖的环境变量名（**机器级**；值必须是绝对路径）。
+///
+/// 设置后例：`RUST_TUNNEL_HOME=D:\rust-tunnel` → exe 在 `D:\rust-tunnel\`，
+/// 数据（`host.toml` / 日志 / `share` / `download` / `probe`）在 `D:\rust-tunnel\data\`。
+pub const HOME_ENV: &str = "RUST_TUNNEL_HOME";
+
+/// 数据目录在覆盖根目录下的子目录名（与 [`PRODUCT_DIR`] 下的内容一一对应）。
+const DATA_DIR_NAME: &str = "data";
 
 /// 服务 exe **安装后**的文件名（`%ProgramFiles%\rust-tunnel\` 下）。
 ///
@@ -54,8 +71,13 @@ pub const INSTANCE_EXE_NAME: &str = "rust-tunnel-client-gui.exe";
 ///
 /// **不是** `%ProgramData%` 本身：那个目录对 `BUILTIN\Users` 给了 read/create，
 /// 直接放它下面等于全局可读——而 `host.toml` 含服务端全局 token。
+///
+/// 设置了 `RUST_TUNNEL_HOME` 时是 `<它>\data`（见模块文档）。
 #[must_use]
 pub fn program_data_root() -> PathBuf {
+    if let Some(home) = home_override() {
+        return home.join(DATA_DIR_NAME);
+    }
     env_dir("ProgramData").map_or_else(|| PathBuf::from(PRODUCT_DIR), |base| base.join(PRODUCT_DIR))
 }
 
@@ -102,13 +124,32 @@ pub fn probe_dir() -> PathBuf {
 /// `%ProgramFiles%` 默认不授予非管理员写权限，所以放在这里的 exe 不会被普通用户替换
 /// ——服务以 SYSTEM 运行，若能替换它启动的 exe 就等于拿到了 SYSTEM（见
 /// `security::harden_directory` 的威胁模型）。
+///
+/// 设置了 `RUST_TUNNEL_HOME` 时就是该根目录本身（见模块文档）；`--install` 仍会对它
+/// 做同样的 DACL 加固，所以放在 D 盘也不比 `%ProgramFiles%` 宽松。
 #[must_use]
 pub fn program_files_root() -> PathBuf {
+    if let Some(home) = home_override() {
+        return home;
+    }
     // `ProgramW6432` 恒指 64 位 Program Files（即便从 32 位进程读也是它），
     // 优先用它以免 32 位上下文把 exe 装到 `Program Files (x86)`。
     env_dir("ProgramW6432")
         .or_else(|| env_dir("ProgramFiles"))
         .map_or_else(|| PathBuf::from(PRODUCT_DIR), |base| base.join(PRODUCT_DIR))
+}
+
+/// 安装根目录覆盖（`RUST_TUNNEL_HOME`）；只接受非空绝对路径。
+#[must_use]
+pub fn home_override() -> Option<PathBuf> {
+    filter_home(std::env::var_os(HOME_ENV))
+}
+
+/// [`home_override`] 的纯逻辑部分（便于单测）。
+fn filter_home(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
 }
 
 /// 服务 exe 安装后的完整路径。
@@ -155,9 +196,17 @@ mod tests {
     fn the_product_dir_is_a_subdirectory_not_program_data_itself() {
         // 直接把 host.toml 放在 %ProgramData% 下等于全局可读（那个目录对 Users 开放），
         // 而它含服务端全局 token。故落点必须是子目录。
+        //
+        // 机器上设置了 `RUST_TUNNEL_HOME` 时默认落点改到 `<home>\data`（见模块文档），
+        // 这时只校验「数据根是覆盖根的子目录、host.toml 在它下面」。
         let root = program_data_root();
-        assert!(root.ends_with(PRODUCT_DIR), "{}", root.display());
         let host = host_config_path();
+        if let Some(home) = home_override() {
+            assert_eq!(root, home.join(DATA_DIR_NAME));
+            assert_eq!(host, root.join("host.toml"));
+            return;
+        }
+        assert!(root.ends_with(PRODUCT_DIR), "{}", root.display());
         assert!(host.ends_with(Path::new(PRODUCT_DIR).join("host.toml")));
         assert_eq!(host.file_name().unwrap_or_default(), "host.toml");
     }
@@ -204,14 +253,33 @@ mod tests {
 
     #[test]
     fn program_files_root_is_the_executable_root() {
-        assert!(program_files_root().ends_with(PRODUCT_DIR));
         assert!(is_under_program_files(&installed_service_exe()));
         assert!(is_under_program_files(&installed_instance_exe()));
+        if let Some(home) = home_override() {
+            // 覆盖模式：exe 落在覆盖根下，数据在 `<home>\data`（与 exe 根**不同**）。
+            assert_eq!(program_files_root(), home);
+            assert_eq!(program_data_root(), home.join(DATA_DIR_NAME));
+            assert_ne!(program_files_root(), program_data_root());
+            return;
+        }
+        assert!(program_files_root().ends_with(PRODUCT_DIR));
         // 真机上两者必须是**不同**的根（可执行文件落点 vs 数据落点）。macOS 上两个
         // 环境变量都不存在、都回退到相对路径，故只在环境变量存在时才断言。
         if env_dir("ProgramData").is_some() && env_dir("ProgramW6432").is_some() {
             assert_ne!(program_files_root(), program_data_root());
             assert!(!is_under_program_files(&service_log_path()));
         }
+    }
+
+    #[test]
+    fn home_override_accepts_only_absolute_non_empty_paths() {
+        let abs = std::env::temp_dir();
+        assert_eq!(filter_home(Some(abs.clone().into_os_string())), Some(abs));
+        assert_eq!(filter_home(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            filter_home(Some(std::ffi::OsString::from("relative"))),
+            None
+        );
+        assert_eq!(filter_home(None), None);
     }
 }

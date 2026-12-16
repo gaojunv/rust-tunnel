@@ -42,8 +42,17 @@ const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 /// `ACCESS_ALLOWED_ACE_TYPE`（WinNT.h）。windows-sys 0.61.2 没导出这个名字，故自带一份。
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
-/// 期望出现在产品目录 DACL 里的两条 ACE 的 SID 数量。
+/// 期望出现在**数据目录** DACL 里的 ACE 数量（SYSTEM + Administrators）。
 const EXPECTED_ACE_COUNT: u32 = 2;
+
+/// 期望出现在**exe 目录** DACL 里的 ACE 数量（SYSTEM + Administrators + Users 只读执行）。
+const EXE_DIR_ACE_COUNT: u32 = 3;
+
+/// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`：exe 目录给 `BUILTIN\Users` 的权限。
+///
+/// 只是「能读、能执行」，**没有写权限**——普通用户不能替换/改动 exe，但能以普通身份运行它。
+/// 这是 `%ProgramFiles%` 目录本身的默认语义；数据目录（含 `host.toml`）**不**给这条 ACE。
+const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
 
 /// 建目录（若不存在）并把它（及之后在其中新建的子项）的 DACL 设为
 /// 「仅 SYSTEM + Administrators 完全控制、不继承父目录」。
@@ -62,34 +71,67 @@ const EXPECTED_ACE_COUNT: u32 = 2;
 /// 建目录、`SetNamedSecurityInfoW`、或读回校验任一步失败时返回 [`WinError`]。
 /// **校验失败也要整体失败**：那说明我们没能证明目录已经安全。
 pub fn harden_directory(path: &Path) -> WinResult<()> {
+    harden(path, false)
+}
+
+/// 建目录并把它（及之后在其中新建的子项）的 DACL 设为「仅 SYSTEM + Administrators 完全控制
+/// + `BUILTIN\Users` 只读执行」，不继承父目录。
+///
+/// 只用于**exe 目录**：`Users` 要能以普通（未提权）身份启动 GUI，而写权限仍然只属于
+/// SYSTEM + Administrators（替换 exe 仍需要管理员）。数据目录（含 `host.toml`）继续用
+/// [`harden_directory`]，**不**给 Users 读权限。
+///
+/// # Errors
+///
+/// 同 [`harden_directory`]：任一步失败或读回校验不符都整体失败。
+pub fn harden_exe_directory(path: &Path) -> WinResult<()> {
+    harden(path, true)
+}
+
+/// [`harden_directory`] / [`harden_exe_directory`] 的共同实现。
+fn harden(path: &Path, allow_users_rx: bool) -> WinResult<()> {
     std::fs::create_dir_all(path).map_err(|err| {
         tracing::error!(dir = %path.display(), error = %err, "创建目录失败");
         WinError::new("CreateDirectory", 0)
     })?;
-    set_restricted_dacl(path)?;
-    verify_restricted_dacl(path)?;
-    tracing::info!(dir = %path.display(), "目录已加固（仅 SYSTEM + Administrators，无继承）");
+    set_restricted_dacl(path, allow_users_rx)?;
+    verify_restricted_dacl(path, allow_users_rx)?;
+    tracing::info!(
+        dir = %path.display(),
+        allow_users_rx,
+        "目录已加固（仅 SYSTEM + Administrators，无继承）"
+    );
     Ok(())
 }
 
 /// 给 `path` 设一条 protected DACL：SYSTEM 与 Administrators 完全控制，
 /// 两条 ACE 都带 `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`，于是**之后**在目录里
 /// 新建的文件/子目录会继承这条限制。
-fn set_restricted_dacl(path: &Path) -> WinResult<()> {
+fn set_restricted_dacl(path: &Path, allow_users_rx: bool) -> WinResult<()> {
     use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAceEx, InitializeAcl, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+        AddAccessAllowedAceEx, InitializeAcl, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
+        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
     };
 
     let system = well_known_sid(WinLocalSystemSid)?;
     let admins = well_known_sid(WinBuiltinAdministratorsSid)?;
+    let users = if allow_users_rx {
+        Some(well_known_sid(WinBuiltinUsersSid)?)
+    } else {
+        None
+    };
 
-    // ACL 缓冲：两条 ACE，每条含一个最大长度的 SID。用 `Vec<u32>` 保证 4 字节对齐
+    // ACL 缓冲：两/三条 ACE，每条含一个最大长度的 SID。用 `Vec<u32>` 保证 4 字节对齐
     // （`ACL` 与 `ACCESS_ALLOWED_ACE` 都按 4 字节对齐）。
+    let expected = if allow_users_rx {
+        EXE_DIR_ACE_COUNT
+    } else {
+        EXPECTED_ACE_COUNT
+    };
     let per_ace = std::mem::size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE;
-    let needed = std::mem::size_of::<ACL>() + EXPECTED_ACE_COUNT as usize * per_ace;
+    let needed = std::mem::size_of::<ACL>() + expected as usize * per_ace;
     let words = needed.div_ceil(std::mem::size_of::<u32>());
     let mut storage = vec![0_u32; words];
     let acl = storage.as_mut_ptr().cast::<ACL>();
@@ -110,6 +152,19 @@ fn set_restricted_dacl(path: &Path) -> WinResult<()> {
                 inherit,
                 FILE_ALL_ACCESS,
                 sid.as_ptr().cast_mut().cast(),
+            )
+        };
+        crate::error::check_bool("AddAccessAllowedAceEx", ok)?;
+    }
+    if let Some(users) = &users {
+        // SAFETY: 同上；Users 只给读+执行（没有写权限）。
+        let ok = unsafe {
+            AddAccessAllowedAceEx(
+                acl,
+                ACL_REVISION,
+                inherit,
+                FILE_GENERIC_READ_EXECUTE,
+                users.as_ptr().cast_mut().cast(),
             )
         };
         crate::error::check_bool("AddAccessAllowedAceEx", ok)?;
@@ -135,8 +190,9 @@ fn set_restricted_dacl(path: &Path) -> WinResult<()> {
     Ok(())
 }
 
-/// 读回 `path` 的 DACL，确认它恰好是「SYSTEM 与 Administrators 两条允许 ACE」。
-fn verify_restricted_dacl(path: &Path) -> WinResult<()> {
+/// 读回 `path` 的 DACL，确认它恰好是「SYSTEM 与 Administrators 两条允许 ACE」；
+/// `allow_users_rx` 时再要求恰好还有一条 `Users` 只读执行 ACE。
+fn verify_restricted_dacl(path: &Path, allow_users_rx: bool) -> WinResult<()> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
@@ -160,7 +216,7 @@ fn verify_restricted_dacl(path: &Path) -> WinResult<()> {
     if code != 0 {
         return Err(WinError::new("GetNamedSecurityInfoW", code));
     }
-    let checked = inspect_dacl(dacl);
+    let checked = inspect_dacl(dacl, allow_users_rx);
     // sd 由 GetNamedSecurityInfoW 经 LocalAlloc 分配，按文档必须用 LocalFree 释放；
     // dacl 指向 sd 内部，故必须在释放**之前**读完（inspect_dacl 已经读完）。
     // SAFETY: sd 是上面那个调用给出的、本函数独占的缓冲。
@@ -170,11 +226,15 @@ fn verify_restricted_dacl(path: &Path) -> WinResult<()> {
     checked
 }
 
-/// 检查 DACL 的内容（恰好两条 ACCESS_ALLOWED，SID 分别为 SYSTEM 与 Administrators）。
-fn inspect_dacl(dacl: *mut windows_sys::Win32::Security::ACL) -> WinResult<()> {
+/// 检查 DACL 的内容（恰好两条或三条 ACCESS_ALLOWED：SYSTEM、Administrators，可选 Users）。
+fn inspect_dacl(
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    allow_users_rx: bool,
+) -> WinResult<()> {
     use windows_sys::Win32::Security::{
         AclSizeInformation, EqualSid, GetAce, GetAclInformation, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION,
+        WinBuiltinUsersSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL_SIZE_INFORMATION,
     };
 
     if dacl.is_null() {
@@ -193,19 +253,34 @@ fn inspect_dacl(dacl: *mut windows_sys::Win32::Security::ACL) -> WinResult<()> {
     };
     crate::error::check_bool("GetAclInformation", ok)?;
 
-    if size.AceCount != EXPECTED_ACE_COUNT {
-        // 多于两条 = 父目录的可继承 ACE 被合并进来了（继承没切断）；
-        // 少于两条 = 我们写下去的那条 DACL 没生效。两种都不能放行。
+    let expected = if allow_users_rx {
+        EXE_DIR_ACE_COUNT
+    } else {
+        EXPECTED_ACE_COUNT
+    };
+    if size.AceCount != expected {
+        // 多于预期 = 父目录的可继承 ACE 被合并进来了（继承没切断）或多出了别的授权；
+        // 少于预期 = 我们写下去的那条 DACL 没生效。都不能放行。
         return Err(WinError::new(
-            "harden_directory(DACL 的 ACE 数不是 2)",
+            if allow_users_rx {
+                "harden_exe_directory(DACL 的 ACE 数不是 3)"
+            } else {
+                "harden_directory(DACL 的 ACE 数不是 2)"
+            },
             size.AceCount,
         ));
     }
 
     let system = well_known_sid(WinLocalSystemSid)?;
     let admins = well_known_sid(WinBuiltinAdministratorsSid)?;
+    let users = if allow_users_rx {
+        Some(well_known_sid(WinBuiltinUsersSid)?)
+    } else {
+        None
+    };
     let mut seen_system = false;
     let mut seen_admins = false;
+    let mut seen_users = false;
 
     for index in 0..size.AceCount {
         let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -237,9 +312,24 @@ fn inspect_dacl(dacl: *mut windows_sys::Win32::Security::ACL) -> WinResult<()> {
         if unsafe { EqualSid(sid, admins.as_ptr().cast_mut().cast()) } != 0 {
             seen_admins = true;
         }
+        if let Some(users) = &users {
+            // SAFETY: 同上。
+            if unsafe { EqualSid(sid, users.as_ptr().cast_mut().cast()) } != 0 {
+                // Users 那条 ACE 的权限掩码必须**恰好**是读+执行：写权限（哪怕只是追加数据）
+                // 都会让普通用户有机会改写 exe，那正是 exe 目录加固要挡的。
+                let mask = unsafe { (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask };
+                if mask != FILE_GENERIC_READ_EXECUTE {
+                    return Err(WinError::new(
+                        "harden_exe_directory(Users 的权限不是只读执行)",
+                        mask,
+                    ));
+                }
+                seen_users = true;
+            }
+        }
     }
 
-    if seen_system && seen_admins {
+    if seen_system && seen_admins && (users.is_none() || seen_users) {
         Ok(())
     } else {
         Err(WinError::new(
