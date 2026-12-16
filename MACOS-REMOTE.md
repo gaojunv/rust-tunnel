@@ -155,7 +155,7 @@ aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法�
   交叉构建。两者都有绕法（见 3.1），绕过后 `client-gui` 也能完整类型检查。
 - **CI**：`.github/workflows/ci.yml` 的 `macos-check` 在 `macos-latest` 上编译全部 macOS
   crate（含 `client-gui` 与带 Opus 的完整 `mac-audio`），并运行三个 crate 的纯逻辑单测。
-- **部署目标**：CI 与 `release-client-gui.yml` 的 macOS job 都设了
+- **部署目标**：CI 与 `release-client-gui-macos.yml` 的 `build-gui-macos` job 都设了
   `MACOSX_DEPLOYMENT_TARGET=14.0`。本地 Mac 构建也应显式设置，否则默认 11.0 与
   ScreenCaptureKit（12.3+）链接会冲突。
 
@@ -221,12 +221,12 @@ TCC.db 受 SIP 保护，PPPC 不能预授 Screen Recording，见 `MACOS-UNATTEND
 
 - 数据面协议不变（v12），0.27.x 与新版本可互控。
 - 功能完成时把 `crates/client` / `client-gui` / `win-platform` / `win-service` 同步抬到
-  0.28.0，并让 `v0.28.0` 与 `gui-v0.28.0` 指向同一版本。
+  0.28.0，并让 `v0.28.0` 与 `gui-v0.28.0`（或 `gui-win-v0.28.0` / `gui-mac-v0.28.0`）指向同一版本。
 - 服务端 `MIN_REMOTE_CLIENT_VERSION` 无需变动（macOS 能力不影响控制面门控）。
 
 ### GitHub CI 签名（自签 + Secrets）
 
-`release-client-gui.yml` 的 `build-gui-macos` 支持用本机自签证书签名发布产物：
+`release-client-gui-macos.yml` 的 `build-gui-macos` 支持用本机自签证书签名发布产物：
 
 - 需要的 3 个仓库 secrets：`MACOS_SIGN_P12_BASE64`（p12 的 base64）、
   `MACOS_SIGN_P12_PASSWORD`（p12 密码）、`MACOS_SIGN_IDENTITY`（身份名，本项目是

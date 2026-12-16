@@ -311,7 +311,8 @@ GitHub Actions（见 [`.github/workflows/`](.github/workflows/)）：
 - `codeql.yml` — CodeQL 静态分析
 - `release-server.yml`（手动）：前端构建 → `x86_64-unknown-linux-musl` 静态编译（`--features rag,embed-frontend`）→ 渲染并校验配置模板 → SCP 二进制 + systemd 服务 + 配置 → SSH 重启
 - `release-client.yml`（tag `v*` / 手动）：**仅 CLI**，四平台矩阵（Linux musl、macOS x86_64/aarch64、Windows MSVC），SCP 到 `${DEPLOY_PATH}/client/<version>/`，`finalize-client` 合并 `SHA256SUMS` 并更新 `latest` 软链
-- `release-client-gui.yml`（tag `gui-v*` / 手动）：**仅 GUI**，Windows（GNU）GUI exe + macOS arm64 `.dmg` + Windows（MSVC）无人值守服务 exe + Windows 单包 zip，落到与 CLI 相同的 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-` 前缀），`finalize-gui` 合并校验和且不更新 `latest`
+- `release-client-gui-windows.yml`（tag `gui-win-v*` / `gui-v*` / 手动）：**仅 GUI 的 Windows 平台**，Windows（GNU）GUI exe + Windows（MSVC）无人值守服务 exe + Windows 单包 zip，`finalize-windows` 只合并 Windows 条目的校验和且不更新 `latest`
+- `release-client-gui-macos.yml`（tag `gui-mac-v*` / `gui-v*` / 手动）：**仅 GUI 的 macOS 平台**，arm64 `.dmg` + 裸二进制（供自更新），`finalize-macos` 只合并 macOS 条目的校验和且不更新 `latest`。两个 GUI workflow 互相独立、可单独触发/重跑，产物都落到与 CLI 相同的 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-win-` / `gui-mac-` / `gui-` 前缀）；推 `gui-v*` 兼容旧约定，两个平台同时触发但互不阻塞
 - `release-wiki-client.yml`（tag `wiki-v*` / 手动）：Tauri 2 安装包（macOS aarch64/x86_64 `.dmg` + Windows `.msi`/NSIS `.exe`），重命名为 `wiki-desktop-<os>-<arch>[-setup].<ext>` 后 SCP 到 `${DEPLOY_PATH}/wiki/<version>/`，`finalize-wiki` 生成校验和与 `latest` 软链
 
 客户端发布版本由 `scripts/resolve-release-version.sh` 从清单自动解析，tag 与 `Cargo.toml` 版本不一致时发布失败。部署为 systemd（[`contrib/rust-tunnel-server.service`](contrib/rust-tunnel-server.service)），两类归档经 `client_dist_dir` / `wiki_dist_dir` 以绝对路径只读暴露给 Web 下载页与客户端自更新。

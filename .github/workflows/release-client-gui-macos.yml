@@ -1,0 +1,231 @@
+name: Release Client GUI (macOS)
+
+# 客户端 **GUI** 发布 —— macOS 平台（与 Windows 的 release-client-gui-windows.yml 拆分独立）：
+#   - macOS arm64 裸二进制（GUI 自更新用，签名与 .app 同一证书）
+#   - macOS arm64 .dmg（自签可选的 .app 打包）
+# CLI 客户端在独立的 release-client.yml（tag `v*`）里构建；三个 workflow 各自独立触发、互不阻塞。
+#
+# 触发：
+#   - tag `gui-mac-v*`：只发 macOS（推荐；版本 = 去掉 `gui-mac-` 前缀，如 gui-mac-v0.18.6 → v0.18.6）
+#   - tag `gui-v*`：兼容旧约定，同时触发 Windows workflow（两个 workflow 各自独立运行、互不阻塞）
+#   - workflow_dispatch：手动触发，可单独发 macOS（版本默认取 crates/client-gui/Cargo.toml）
+#
+# runner 直接 SCP 到 ${DEPLOY_PATH}/client/<version>/（版本隔离），不走 Artifact 中转；
+# 上传完成后由 finalize-macos 在服务端**合并**校验和（只改 macOS 条目，保留 Windows/CLI
+# 条目；远端 flock 与其它 workflow 互斥，避免并发写坏 SHA256SUMS）。
+# `latest` 软链刻意不由本流程维护 —— 见 finalize-macos 的注释。
+on:
+  push:
+    tags:
+      - 'gui-mac-v*'
+      - 'gui-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '归档目录名（留空 = 取 crates/client-gui/Cargo.toml 的版本，如 v0.18.6）'
+        required: false
+        default: ''
+
+# 最小权限：仅需 checkout 拉代码；缓存用 runtime token，上传走 SCP/SSH 密钥，均不依赖 GITHUB_TOKEN
+permissions:
+  contents: read
+
+jobs:
+  # 版本目录名只算一次，build 与 finalize 共用 —— 各 job 各算一遍迟早会算出不一样的结果。
+  # 规则见 scripts/resolve-release-version.sh：
+  #   - tag `gui-mac-v0.18.6` / `gui-v0.18.6` → 去前缀得 v0.18.6（并校验等于清单版本）
+  #   - 手动触发 → 取 crates/client-gui/Cargo.toml 的 version 拼 `v<version>`
+  #
+  # **必须去掉前缀**：CLI 与 GUI workflow 把产物发进同一个 ${DEPLOY_PATH}/client/<version>/，
+  # 下载页按版本目录聚合文件；若目录名保留 `gui-v0.13.2`，服务端 semver_key 解析失败，
+  # 该版本会作为「怪版本」排在列表末尾，而不是与同一个 v0.13.2 的 CLI 产物合并展示。
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      dir: ${{ steps.resolve.outputs.dir }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve archive version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          prefix="gui-"
+          case "${REF_NAME}" in
+            gui-mac-*) prefix="gui-mac-" ;;
+          esac
+          bash scripts/resolve-release-version.sh \
+            --manifest crates/client-gui/Cargo.toml \
+            --tag-prefix "${prefix}" \
+            --input "${INPUT_VERSION}"
+
+  build-gui-macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      # 远程控制最低支持 macOS 14（ScreenCaptureKit 音频 + H.265/VideoToolbox）。
+      # 显式抬高部署目标，避免链接 12.3+ 的 ScreenCaptureKit 时与 rustc 默认 11.0 冲突。
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      # 自签证书 p12（base64）。为空时签名步骤全部跳过，bundle 自动回退 ad-hoc。
+      MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          # 只发 arm64：shiguredo_libvpx 没有 macos_x86_64 预编译，其 build.rs 对该
+          # target 直接 panic（`unsupported target: os=macos, arch=x86_64`），
+          # 用户已决定放弃 macOS x86_64（不再 lipo 出 universal2）。
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+          cache-on-failure: true
+      - name: Build arm64 binary
+        run: |
+          cargo build --release -p rust-tunnel-client-gui --target aarch64-apple-darwin
+      # 自签证书从 Secrets 导入临时钥匙串；没有 secret 的仓库直接跳过（下面回退 ad-hoc）。
+      - name: Import signing identity (optional)
+        if: env.MACOS_SIGN_P12_BASE64 != ''
+        env:
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KP="$(uuidgen)"
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          echo "$MACOS_SIGN_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KP" "$KC"
+          # 自签证书要在信任设置里登记，codesign 才会把它当有效身份。
+          openssl pkcs12 -in "$RUNNER_TEMP/signing.p12" -clcerts -nokeys \
+            -passin pass:"$P12_PASSWORD" -out "$RUNNER_TEMP/signing.crt"
+          security add-trusted-cert -r trustRoot -k "$KC" "$RUNNER_TEMP/signing.crt"
+          security list-keychains -d user -s "$KC" "$HOME/Library/Keychains/login.keychain-db"
+          security find-identity -v -p codesigning
+      # 自更新下载的是裸二进制（被 rename 进 .app/Contents/MacOS/），它必须带同一证书
+      # 签名，否则更新后 TCC 授权会丢失。
+      - name: Sign raw binary for self-update (optional)
+        if: env.MACOS_SIGN_P12_BASE64 != ''
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          RAW=target/aarch64-apple-darwin/release/rust-tunnel-client-gui
+          # 必须显式指定 identifier：codesign 默认用文件名当 identifier，而 TCC 给 .app
+          # 存的 DR 是 `identifier "com.rust-tunnel.client"`；不带它，自更新替换裸二进制
+          # 后 DR 对不上，授权照样失效。
+          codesign --force --sign "$MACOS_SIGN_IDENTITY" \
+            --identifier com.rust-tunnel.client "$RAW"
+          codesign --verify --strict --verbose=2 "$RAW"
+          codesign -dv --verbose=4 "$RAW" 2>&1 | grep 'Identifier=com.rust-tunnel.client'
+          codesign -d -r- "$RAW" 2>&1 | tail -2
+      # VERSION 必须传**去前缀后的版本**（v0.13.2，而不是 gui-v0.13.2），否则 dmg 会叫
+      # `RustTunnel-gui-v0.13.2-...dmg`，既与下载页的版本聚合不一致，也会把 gui- 前缀
+      # 泄漏进文件名。
+      - name: Bundle .app and dmg
+        env:
+          VERSION: ${{ needs.version.outputs.dir }}
+          GUI_BIN: target/aarch64-apple-darwin/release/rust-tunnel-client-gui
+          # 为空时 scripts/bundle-macos.sh 自动回退 ad-hoc。
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          bash scripts/bundle-macos.sh
+          ls -lh dist/
+      - name: Verify .app signature (optional)
+        if: env.MACOS_SIGN_P12_BASE64 != ''
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/RustTunnel.app
+          codesign -d -r- dist/RustTunnel.app
+      - name: Upload dmg and raw binary
+        shell: bash
+        env:
+          VER: ${{ needs.version.outputs.dir }}
+          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SSH_HOST: ${{ secrets.SERVER_HOST }}
+          SSH_USER: ${{ secrets.SERVER_USER }}
+          SSH_PORT: ${{ secrets.SERVER_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.ssh"
+          KEY="${HOME}/.ssh/rt_deploy_key"
+          printf '%s\n' "${SSH_KEY}" > "${KEY}"
+          chmod 600 "${KEY}"
+          PORT="${SSH_PORT:-22}"
+          DEST="${DEPLOY_PATH}/client/${VER}"
+          DMG="dist/RustTunnel-${VER}-macos-aarch64.dmg"
+          # 原始可执行文件：GUI 自更新要在本机就地替换程序，dmg 无法直接解包，
+          # 故额外发布一份裸二进制（下载页按 `rust-tunnel-client-gui-` 前缀 + 无扩展名
+          # 识别为可自动安装的产物）。
+          RAW="target/aarch64-apple-darwin/release/rust-tunnel-client-gui"
+          ASSET="rust-tunnel-client-gui-macos-aarch64"
+          SSH_OPTS=(-i "${KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+          ssh "${SSH_OPTS[@]}" -p "${PORT}" "${SSH_USER}@${SSH_HOST}" "mkdir -p '${DEST}'"
+          scp "${SSH_OPTS[@]}" -P "${PORT}" "$DMG" "${SSH_USER}@${SSH_HOST}:${DEST}/"
+          scp "${SSH_OPTS[@]}" -P "${PORT}" "$RAW" "${SSH_USER}@${SSH_HOST}:${DEST}/${ASSET}"
+          rm -f "${KEY}"
+
+  finalize-macos:
+    needs: [version, build-gui-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge macOS checksums (latest untouched)
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          script: |
+            set -e
+            BASE="${{ secrets.DEPLOY_PATH }}/client"
+            VER="${{ needs.version.outputs.dir }}"
+            mkdir -p "${BASE}/${VER}"
+            cd "${BASE}/${VER}"
+
+            # 目录级互斥：Windows workflow（release-client-gui-windows.yml）与 CLI workflow
+            # 可能同时发布同一个版本目录。各自只改自己负责的条目，flock 保证读-改-写
+            # SHA256SUMS 不互相覆盖。锁文件放 /tmp，不在发布目录里留垃圾。
+            LOCK="/tmp/rt-checksums-$(printf '%s' "${BASE}/${VER}" | sha256sum | cut -c1-16).lock"
+            exec 9>"${LOCK}"
+            flock 9
+
+            # 合并式清单：保留「不归本流程管」的旧行（Windows 的 gui/service、CLI 的
+            # linux/macos/windows-x86_64.exe），再追加本次 macOS 产物的新行，最后按
+            # 文件名（第二列）排序。
+            # 本流程负责：rust-tunnel-client-gui-macos-* / RustTunnel-*.dmg。
+            #
+            # 注意：未匹配的 glob 在 set -e 下会让 sha256sum 报错，必须逐项 `-f` 判断，
+            # 绝不能把字面量写进清单。
+            TMP="$(mktemp)"
+            if [ -f SHA256SUMS ]; then
+              grep -Ev '[ *](rust-tunnel-client-gui-macos-[^ ]*|RustTunnel-[^ ]*\.dmg)$' \
+                SHA256SUMS > "${TMP}" || true
+            else
+              : > "${TMP}"
+            fi
+            for f in rust-tunnel-client-gui-macos-* RustTunnel-*.dmg; do
+              [ -f "$f" ] || continue
+              if [ "${f##*.}" = "dmg" ]; then
+                chmod 644 "$f"
+              else
+                chmod +x "$f"
+              fi
+              sha256sum "$f" >> "${TMP}"
+            done
+            sort -k2 "${TMP}" > SHA256SUMS
+            rm -f "${TMP}"
+
+            echo "--- ${BASE}/${VER} ---"
+            ls -lh
+            echo "--- SHA256SUMS ---"
+            cat SHA256SUMS
+
+            # 刻意**不**更新 latest：latest 代表「包含完整 CLI 产物的最新版本」，
+            # 由 release-client.yml 的 finalize-client 维护。GUI-only 版本仍会作为
+            # 独立版本目录出现在下载页的版本列表里，只是不会成为 latest。
+            echo "Client GUI (macOS) ${VER} deployed successfully to ${BASE}/${VER}/ (latest untouched)"

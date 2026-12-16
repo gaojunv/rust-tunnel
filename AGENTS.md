@@ -335,7 +335,8 @@ GitHub Actions（`.github/workflows/`）：
 - `codeql.yml` — CodeQL 静态分析。
 - `release-server.yml`（手动）：Node 构建前端 → `x86_64-unknown-linux-musl` 静态编译 `rust-tunnel-server --features rag,embed-frontend` → 渲染并校验 `contrib/config.toml.template` → SCP 二进制 + systemd 单元 + 配置 → SSH 重启。
 - `release-client.yml`（tag `v*` / 手动）：**仅 CLI**，Linux musl / macOS x86_64+aarch64 / Windows MSVC，落到 `${DEPLOY_PATH}/client/<version>/`，合并 `SHA256SUMS` 并更新 `latest`。
-- `release-client-gui.yml`（tag `gui-v*` / 手动）：**仅 GUI**，Windows（GNU）GUI exe + macOS arm64 dmg（含裸二进制供自更新）+ Windows（MSVC）服务 exe + 单包 zip，落到同一 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-`）；不更新 `latest`。
+- `release-client-gui-windows.yml`（tag `gui-win-v*` / `gui-v*` / 手动）：**仅 GUI 的 Windows 平台**，Windows（GNU）GUI exe + Windows（MSVC）服务 exe + 单包 zip，落到 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-win-` 前缀）；不更新 `latest`。
+- `release-client-gui-macos.yml`（tag `gui-mac-v*` / `gui-v*` / 手动）：**仅 GUI 的 macOS 平台**，arm64 dmg + 裸二进制（供自更新），落到同一 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-mac-` 前缀）；不更新 `latest`。Windows 与 macOS 两个 workflow 互相独立、可分开部署/重跑；推 `gui-v*` 兼容旧约定，两个平台同时触发但互不阻塞。
 - `release-wiki-client.yml`（tag `wiki-v*` / 手动）：Tauri 2 安装包（macOS dmg + Windows msi/NSIS exe）落到 `${DEPLOY_PATH}/wiki/<version>/`。
 
 部署使用 systemd（`contrib/rust-tunnel-server.service`，工作目录 `/opt/rust-tunnel`，配置 `/etc/rust-tunnel/config.toml`）。

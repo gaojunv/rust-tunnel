@@ -2,13 +2,14 @@ name: Release Client (CLI)
 
 # 客户端 **CLI** 二进制发布（Linux musl / macOS x86_64 / macOS aarch64 / Windows MSVC）。
 # GUI 客户端（Windows GNU + macOS arm64 dmg + 无人值守服务 exe + Windows 单包 zip）
-# 在独立的 release-client-gui.yml（tag `gui-v*`）里构建，两个 workflow 各自独立触发。
+# 在独立的 release-client-gui-windows.yml / release-client-gui-macos.yml（tag `gui-v*` 或
+# `gui-win-v*` / `gui-mac-v*`）里构建，三个 workflow 各自独立触发。
 #
 # 当推送 `v*` tag 时触发，也可以手动触发：各 runner 直接 SCP 到服务器的
 # ${DEPLOY_PATH}/client/<version>/ 目录（版本隔离），不使用 Artifact 中转，避免存储配额问题。
 # 全部平台上传完成后由 finalize-client 在服务端**合并**校验和并更新 latest 软链接。
 # `latest` 只由本 workflow 维护（它代表「包含完整 CLI 产物的最新版本」），
-# GUI 流程刻意不碰它——见 release-client-gui.yml。
+# GUI 流程刻意不碰它——见 release-client-gui-windows.yml / release-client-gui-macos.yml。
 # 行为对齐 release-server.yml（SCP 直传，不依赖 Releases/Artifacts 分发）
 #
 # 版本目录名不需要任何人手填（见 scripts/resolve-release-version.sh）：tag 触发时取 tag，
