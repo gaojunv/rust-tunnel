@@ -963,7 +963,7 @@ impl EncodeOptions {
     }
 }
 
-/// 画质档位：UI 只暴露这三档，映射到具体的 [`EncodeOptions`]。
+/// 画质档位：UI 暴露四档，映射到具体的 [`EncodeOptions`]。
 ///
 /// 档位经 `SessionMessage::SetQuality` 下发给被控端，**由被控端生效**（编码在它那边）。
 ///
@@ -978,6 +978,10 @@ pub enum QualityPreset {
     Balanced,
     /// 高清：原始分辨率（≤ 封顶宽度）+ 10 Mbps + 60 fps（上限）。同内网直连场景。
     Hd,
+    /// 原生：原生分辨率（硬件 H.264/H.265 下不受 1920 封顶，放宽到
+    /// [`crate::video::NATIVE_MAX_ENCODE_WIDTH`]）+ 最高码率上限（[`NATIVE_MAX_BITRATE_KBPS`]）
+    /// + 60 fps。用户显式选择时即使被控端未开「原生分辨率」偏好也按原生宽度编码。
+    Native,
 }
 
 impl QualityPreset {
@@ -1000,6 +1004,11 @@ impl QualityPreset {
                 scale: 1.0,
                 max_fps: 60,
             },
+            Self::Native => EncodeOptions {
+                target_bitrate_kbps: NATIVE_MAX_BITRATE_KBPS,
+                scale: 1.0,
+                max_fps: 60,
+            },
         }
     }
 
@@ -1010,13 +1019,14 @@ impl QualityPreset {
             Self::Smooth => "流畅",
             Self::Balanced => "均衡",
             Self::Hd => "高清",
+            Self::Native => "原生",
         }
     }
 
     /// 全部档位（UI 选择器用）。
     #[must_use]
-    pub fn all() -> [Self; 3] {
-        [Self::Smooth, Self::Balanced, Self::Hd]
+    pub fn all() -> [Self; 4] {
+        [Self::Smooth, Self::Balanced, Self::Hd, Self::Native]
     }
 }
 
@@ -1073,13 +1083,14 @@ mod tests {
         assert_eq!(scale_bitrate(6000, 1000), 6000);
         assert_eq!(scale_bitrate(6000, 1777), 10_662);
         assert_eq!(scale_bitrate(u32::MAX, 4000), NATIVE_MAX_BITRATE_KBPS);
-        // 帧率与分辨率无关：档位原样给出（这里用现有档位钉住「只放大码率」）。
+        // 帧率与分辨率无关：档位原样给出（这里用现有档位钉住「只放大码率」；封顶 60 Mbps）。
         for preset in QualityPreset::all() {
             let scaled = native_bitrate_ceiling(preset.options().target_bitrate_kbps);
             assert_eq!(
                 scaled,
-                preset.options().target_bitrate_kbps * NATIVE_BITRATE_FACTOR,
-                "{} 档应按像素数放大",
+                (preset.options().target_bitrate_kbps * NATIVE_BITRATE_FACTOR)
+                    .min(NATIVE_MAX_BITRATE_KBPS),
+                "{} 档应按像素数放大后封顶",
                 preset.label()
             );
         }
@@ -1134,18 +1145,26 @@ mod tests {
         let smooth = QualityPreset::Smooth.options();
         let balanced = QualityPreset::Balanced.options();
         let hd = QualityPreset::Hd.options();
-        // 码率、帧率单调递增；流畅档降分辨率。
+        let native = QualityPreset::Native.options();
+        // 码率、帧率单调递增；流畅档降分辨率，原生档拿最高码率上限。
         assert!(
             smooth.target_bitrate_kbps < balanced.target_bitrate_kbps
                 && balanced.target_bitrate_kbps < hd.target_bitrate_kbps
+                && hd.target_bitrate_kbps < native.target_bitrate_kbps
         );
-        assert!(smooth.max_fps < balanced.max_fps && balanced.max_fps < hd.max_fps);
+        assert!(
+            smooth.max_fps < balanced.max_fps
+                && balanced.max_fps < hd.max_fps
+                && hd.max_fps <= native.max_fps
+        );
         assert!(smooth.scale < 1.0, "流畅档应降分辨率以省带宽");
         assert!((balanced.scale - 1.0).abs() < f32::EPSILON);
         assert!((hd.scale - 1.0).abs() < f32::EPSILON);
+        assert!((native.scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(QualityPreset::Native.label(), "原生");
         // 默认档即均衡档（避免两处默认值漂移）。
         assert_eq!(EncodeOptions::default(), balanced);
-        assert_eq!(QualityPreset::all().len(), 3);
+        assert_eq!(QualityPreset::all().len(), 4);
     }
 
     /// 一个只用于测试的类型擦除载体。

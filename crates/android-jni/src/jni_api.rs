@@ -529,7 +529,7 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSendTex
     }));
 }
 
-/// 画质档位；`preset`：0=Balanced、1=Smooth、2=Hd。
+/// 画质档位；`preset`：0=Balanced、1=Smooth、2=Hd、3=Native。
 ///
 /// # Safety
 ///
@@ -548,6 +548,7 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetQual
         0 => QualityPreset::Balanced,
         1 => QualityPreset::Smooth,
         2 => QualityPreset::Hd,
+        3 => QualityPreset::Native,
         other => {
             slot.bridge
                 .error(&format!("nativeSetQuality 收到未知 preset={other}"));

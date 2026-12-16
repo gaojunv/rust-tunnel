@@ -869,6 +869,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
                     (QualityPreset::Smooth, "流畅"),
                     (QualityPreset::Balanced, "均衡"),
                     (QualityPreset::Hd, "高清"),
+                    (QualityPreset::Native, "原生"),
                 ],
             );
             if let Some(preset) = picked {

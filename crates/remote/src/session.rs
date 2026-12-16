@@ -141,9 +141,15 @@ use tokio_util::codec::{Decoder, Encoder};
 /// 硬件编码协商（[`SessionMessage::CodecOffer`] / [`SessionMessage::CodecSelect`] 与
 /// [`CodecId::H264`]）。
 ///
+/// # 版本 13
+///
+/// [`QualityPreset::Native`]（画质档位新增「原生」变体）会经
+/// [`SessionMessage::SetQuality`] 上线：bincode 枚举新判别式会让旧端解码失败，故抬版本
+/// 让混合版本在握手阶段被硬相等校验干净拒绝。
+///
 /// **配套的第二道门控在服务端**（`crates/agent/src/runner/version_gate.rs` 的
 /// `MIN_REMOTE_CLIENT_VERSION`）。故此处刻意只动本常量。
-pub const SESSION_PROTO_VERSION: u16 = 12;
+pub const SESSION_PROTO_VERSION: u16 = 13;
 
 /// 单帧载荷上限（16 MiB）。
 pub const MAX_SESSION_FRAME: usize = 16 * 1024 * 1024;

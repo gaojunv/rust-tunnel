@@ -45,7 +45,7 @@ object HostController {
         val target: String,
         /** 帧率上限（0 = 不改）。 */
         val fps: Int = 0,
-        /** 画质档位（0 流畅 / 1 均衡 / 2 高清；-1 = 不改）。 */
+        /** 画质档位（0 均衡 / 1 流畅 / 2 高清 / 3 原生；-1 = 不改）。 */
         val quality: Int = -1,
         /** 目标显示器 id（-1 = 不改）。 */
         val display: Int = -1,
@@ -314,7 +314,7 @@ object HostController {
     fun setQuality(preset: Int) {
         val handle = _handle.value
         if (handle == 0L) return
-        val clamped = preset.coerceIn(0, 2)
+        val clamped = preset.coerceIn(0, 3)
         _quality.value = clamped
         Native.setQuality(handle, clamped)
     }
@@ -439,7 +439,7 @@ object HostController {
             debugStage = 2
         }
         if (plan.fps in 15..120) setFrameRate(plan.fps)
-        if (plan.quality in 0..2) setQuality(plan.quality)
+        if (plan.quality in 0..3) setQuality(plan.quality)
         if (plan.display >= 0) selectDisplay(plan.display)
         if (plan.record) startDebugRecording()
         if (plan.seconds > 0) scheduleDebugStop(plan.seconds)
@@ -515,6 +515,7 @@ object HostController {
             "smooth" -> 1
             "balanced" -> 0
             "hd" -> 2
+            "native" -> 3
             else -> null
         }
         if (qualityPreset != null && _quality.value != qualityPreset) {

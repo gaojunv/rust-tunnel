@@ -136,8 +136,8 @@ use crate::migrate::{
 use crate::qos::{Feedback, QosAction, RateController};
 use crate::screen::{
     bitrate_permille_for_pixels, scale_bitrate, CaptureInfo, CapturedPatches, Clipboard,
-    CursorShape, DisplayInfo, EncodeOptions, EncodeRates, EncoderInfo, InputSink, RawFrame,
-    ScreenPatch, ScreenSource, NATIVE_BITRATE_FACTOR,
+    CursorShape, DisplayInfo, EncodeOptions, EncodeRates, EncoderInfo, InputSink, QualityPreset,
+    RawFrame, ScreenPatch, ScreenSource, NATIVE_BITRATE_FACTOR,
 };
 use crate::session::{
     trusted_rtt, CodecId, HostActivity, HostStats, RegionRect, SessionCodec, SessionEnd,
@@ -160,6 +160,19 @@ use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+
+/// 是否启用脏矩形补丁模式。**当前关闭**：远程桌面始终走整帧视频，不再进入补丁模式。
+///
+/// 保留状态机与相关代码只为可回退/单测；生产路径在能力判定处直接短路。
+const PATCH_MODE_ENABLED: bool = false;
+
+/// 是否启用远程控制画面的网络流量限制。
+///
+/// **当前关闭**：不跑 QoS 闭环（AIMD 不降码率/帧率/分辨率）、不启用内容面积上限、
+/// 不做大帧分块 pacing、不启用出码链路预算令牌桶——始终按档位上限编码与发送。
+/// 保留 `RateController` / `pacing_plan` / `EncodeBudget` 是实现与单测的既有资产，
+/// 生产路径统一在此开关处短路。
+const NETWORK_LIMITS_ENABLED: bool = false;
 
 /// 等待 `Hello` 的超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1745,7 +1758,9 @@ fn refresh_activity(
     mode: ScreenMode,
     changed_permille: u16,
 ) {
-    rate.promote_activity(changed_permille);
+    if NETWORK_LIMITS_ENABLED {
+        rate.promote_activity(changed_permille);
+    }
     let next = rate.current();
     if next.fps != encode.fps {
         schedule_capture(
@@ -1762,7 +1777,14 @@ fn refresh_activity(
 
 /// 把生效码率同步给发送侧的两层限速：大帧分块 pacing（[`pacing_plan`]）与出码链路预算
 /// （[`EncodeBudget`]）。两处都是「一个原子数字」，在主循环更新 QoS 生效值后统一写。
+///
+/// [`NETWORK_LIMITS_ENABLED`] 关闭时两层限速一律置 0（禁用）。
 fn apply_rate_budget(queues: &OutboundQueues, rate: &RateController) {
+    if !NETWORK_LIMITS_ENABLED {
+        queues.set_screen_pacing_kbps(0);
+        queues.set_link_budget_kbps(0);
+        return;
+    }
     queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
     queues.set_link_budget_kbps(rate.link_budget_kbps());
 }
@@ -2926,6 +2948,9 @@ pub(crate) async fn run_controlled_inner(
     let mut max_encode_width = effective_max_encode_width(codec, config.native_resolution);
     let mut native_active = max_encode_width > MAX_ENCODE_WIDTH;
     screen.set_max_encode_width(max_encode_width);
+    // 画质档位（`SetQuality`）可在会话中切到「原生」/切回，编码宽度上限随之变化。
+    // 编码任务与采集侧必须用同一个值，故共享一个原子槽由主循环写入、编码任务每帧读取。
+    let max_encode_width_shared = Arc::new(AtomicU32::new(max_encode_width));
     info!("编码宽度上限（被控端） max_width={max_encode_width} native={native_active}");
 
     // 编码任务：独占编码器，从有界队列取原始帧、去重、编码，再把 `VideoPacket` 投给出站队列。
@@ -2995,7 +3020,7 @@ pub(crate) async fn run_controlled_inner(
         Arc::clone(&base_frame_sent),
         Arc::clone(&last_keyframe_us),
         Arc::clone(&encoder_reset),
-        max_encode_width,
+        Arc::clone(&max_encode_width_shared),
         Arc::clone(&encode_snapshot),
         Arc::clone(&latency_window),
         Arc::clone(&idr_tracker),
@@ -3019,8 +3044,9 @@ pub(crate) async fn run_controlled_inner(
     // 需要另一套持久帧缓冲（见 [`ScreenSource::supports_patches`]）。
     // **压缩在采集任务的 `spawn_blocking` 里做**（见 `run_capture` / `build_patch_batch`），
     // 不再占用会话循环——补丁模式下 zstd 曾同步阻塞循环 10–40 ms，直接拖慢采集节拍。
-    let mut patch_capable =
-        matches!(codec, CodecId::H264 | CodecId::H265) && screen.supports_patches();
+    let mut patch_capable = PATCH_MODE_ENABLED
+        && matches!(codec, CodecId::H264 | CodecId::H265)
+        && screen.supports_patches();
     // 编码参数自阶段 3 起分两层：`config.encode` 是档位**上限**，`encode` 是闭环**当前生效值**
     // （起步 = 上限）。`SetQuality` 换上限，`QosFeedback` 动生效值。
     //
@@ -3040,8 +3066,8 @@ pub(crate) async fn run_controlled_inner(
     ));
     // 内容面积上限按**编码器类型**开关：VP9 是 CBR（静止画面也会把目标码率灌满，需要这层
     // 省带宽）；H.264/H.265 是峰值受限 VBR（没有残差时只发几 KB），上限只会压低 VBV 单帧
-    // 预算，让画面一变就被量化糊——画质优先，关闭。
-    rate.set_content_caps_enabled(codec == CodecId::Vp9);
+    // 预算，让画面一变就被量化糊——画质优先，关闭。网络流量限制整体关闭时一律不启用。
+    rate.set_content_caps_enabled(NETWORK_LIMITS_ENABLED && codec == CodecId::Vp9);
     let mut encode = rate.current();
     // pacing 按**链路**码率（AIMD）摊开：内容上限压的是「这一帧值多少比特」，不是链路速率
     // （见 [`RateController::keyframe_bitrate_kbps`]）。
@@ -3193,9 +3219,10 @@ pub(crate) async fn run_controlled_inner(
                 patch_capable = false;
                 screen.set_max_encode_width(MAX_ENCODE_WIDTH);
                 max_encode_width = MAX_ENCODE_WIDTH;
+                max_encode_width_shared.store(MAX_ENCODE_WIDTH, Ordering::Relaxed);
                 native_active = false;
-                // VP9 走 CBR（静止画面也会把目标码率灌满），内容面积上限必须重新打开。
-                rate.set_content_caps_enabled(true);
+                // VP9 走 CBR（静止画面也会把目标码率灌满），内容面积上限按总开关决定是否打开。
+                rate.set_content_caps_enabled(NETWORK_LIMITS_ENABLED);
                 apply_rate_budget(&queues, &rate);
             }
         }
@@ -3324,7 +3351,7 @@ pub(crate) async fn run_controlled_inner(
                 {
                     gpu_capture = true;
                     // GPU 采集可用后补丁模式的前提（GPU 纹理 + 变化网格）才成立。
-                    if !patch_capable {
+                    if PATCH_MODE_ENABLED && !patch_capable {
                         patch_capable = screen.supports_patches();
                     }
                     // 升级前建的编码器可能绑着 `None`/旧会话的采集设备（NVENC 恒报
@@ -4276,6 +4303,23 @@ pub(crate) async fn run_controlled_inner(
                         }
                         SessionMessage::SetQuality { preset } => {
                             // 档位是**上限**：换上限并把闭环重置到新上限（用户显式意图，不带降级历史）。
+                            // 「原生」档由控制端显式选择时无视被控端本机偏好，直接把编码宽度上限
+                            // 放宽到原生（仅硬件 H.264/H.265；VP9 仍 1920）。切回其它档位则恢复到
+                            // 本机 `native_resolution` 偏好对应的上限。
+                            let native_requested =
+                                config.native_resolution || preset == QualityPreset::Native;
+                            let want_width = effective_max_encode_width(codec, native_requested);
+                            if want_width != max_encode_width {
+                                max_encode_width = want_width;
+                                native_active = max_encode_width > MAX_ENCODE_WIDTH;
+                                screen.set_max_encode_width(max_encode_width);
+                                max_encode_width_shared
+                                    .store(max_encode_width, Ordering::Relaxed);
+                                info!(
+                                    "编码宽度上限（被控端） max_width={} native={}",
+                                    max_encode_width, native_active
+                                );
+                            }
                             // 原生分辨率会话按**当前显示器面积**放大（见 `session_encode_options`）。
                             rate.set_ceiling(session_encode_options(
                                 preset.options(),
@@ -4337,6 +4381,20 @@ pub(crate) async fn run_controlled_inner(
                                 decode_ms,
                                 backlog,
                                 "补丁模式下忽略 QoS 反馈（控制器未解码视频）"
+                            );
+                        }
+                        SessionMessage::QosFeedback { rtt_ms, recv_kbps, decode_ms, backlog }
+                            if !NETWORK_LIMITS_ENABLED =>
+                        {
+                            // 网络流量限制已关闭：只推进出码窗口（保持统计口径连续），不参与任何
+                            // 码率/帧率/分辨率调整——始终按档位上限编码。
+                            let _ = advance_meter(&screen_send_meter);
+                            debug!(
+                                rtt_ms,
+                                recv_kbps,
+                                decode_ms,
+                                backlog,
+                                "网络流量限制已关闭，忽略 QoS 反馈"
                             );
                         }
                         SessionMessage::QosFeedback { rtt_ms, recv_kbps, decode_ms, backlog } => {
@@ -5860,9 +5918,9 @@ async fn encode_loop(
     // 只在 GPU 帧上消费一次，见循环体开头的说明。
     encoder_reset: Arc<AtomicBool>,
     // 本会话的编码宽度上限（1920 或原生 3840，见 [`effective_max_encode_width`]）。
-    // 与平台采集侧用的是**同一个值**，否则补丁尺寸与全帧尺寸会对不上。回退到 VP9 后
-    // 这里会被本循环就地压回 [`MAX_ENCODE_WIDTH`]（主循环随后也会同步）。
-    mut max_encode_width: u32,
+    // 与平台采集侧用的是**同一个值**，否则补丁尺寸与全帧尺寸会对不上。`SetQuality`
+    // 切「原生」/切回时主循环会更新它；回退到 VP9 后也会就地压回 [`MAX_ENCODE_WIDTH`]。
+    max_encode_width_shared: Arc<AtomicU32>,
     // 每秒写一次的完整快照槽（主循环组装 `HostStats` 用）。
     encode_snapshot: Arc<std::sync::Mutex<Option<EncodeSnapshot>>>,
     // 诊断：与主循环/写任务共享的延迟窗口（见 [`crate::latency`]）。
@@ -5974,6 +6032,8 @@ async fn encode_loop(
         } else {
             prev_rgba.as_deref() == Some(frame.rgba.as_slice())
         };
+        // 每帧读共享上限：`SetQuality` 切「原生」/切回时由主循环更新。
+        let max_encode_width = max_encode_width_shared.load(Ordering::Relaxed).max(2);
         let (width, height) =
             encode_dimensions(frame.width, frame.height, rates.scale, max_encode_width);
         // 当前几何（供 `HostStats.encode_width/height`）。
@@ -6083,7 +6143,7 @@ async fn encode_loop(
                         if codec == CodecId::Vp9 {
                             // 纯软件路径：4K 原生分辨率不可用，宽度上限就地回落到 1920，
                             // 这样紧接着的 CPU 帧不会先按旧上限编出一张 4K VP9。
-                            max_encode_width = MAX_ENCODE_WIDTH;
+                            max_encode_width_shared.store(MAX_ENCODE_WIDTH, Ordering::Relaxed);
                         }
                         // 先让主循环看到新 codec（下一拍切换采集/补丁/宽度），再把
                         // `CodecSelect` 走**画面车道**（`send_video`）：它因此排在旧 codec 的
@@ -6837,7 +6897,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -7547,7 +7607,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -7639,7 +7699,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -7699,8 +7759,8 @@ mod tests {
             .expect("编码任务应结束");
     }
 
-    /// 假的编码记录：每次 `encode` 压入 `(当时的编码码率, 是否关键帧)`。
-    type EncodeLog = Arc<std::sync::Mutex<Vec<(u32, bool)>>>;
+    /// 假的编码记录：每次 `encode` 压入 `(当时的编码码率, 当时的帧率, 是否关键帧)`。
+    type EncodeLog = Arc<std::sync::Mutex<Vec<(u32, u32, bool)>>>;
 
     /// 假 H.264 编码器工厂：不产出真码流，只用于锁定「按协商 codec 建编码器」的接线。
     #[derive(Debug, Default)]
@@ -7768,7 +7828,7 @@ mod tests {
             if let Some(log) = &self.log {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((self.bitrate, force_keyframe));
+                    .push((self.bitrate, self.fps, force_keyframe));
             }
             Ok(EncodedVideo {
                 data: vec![0, 0, 0, 1, 0x42],
@@ -7805,7 +7865,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -7844,12 +7904,16 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(
-                recorded.first().copied(),
+                recorded
+                    .first()
+                    .map(|&(bitrate, _, keyframe)| (bitrate, keyframe)),
                 Some((6000, true)),
                 "关键帧必须用 AIMD 码率编码（不是内容上限的 1200）"
             );
             assert_eq!(
-                recorded.get(1).copied(),
+                recorded
+                    .get(1)
+                    .map(|&(bitrate, _, keyframe)| (bitrate, keyframe)),
                 Some((1200, false)),
                 "P 帧仍用内容上限收紧后的生效码率"
             );
@@ -7882,7 +7946,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -8378,7 +8442,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -8485,7 +8549,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -8588,7 +8652,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -8678,7 +8742,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
             Arc::new(AtomicBool::new(false)),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -8796,7 +8860,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&reset),
-            MAX_ENCODE_WIDTH,
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
             IdrTracker::new(),
@@ -10002,7 +10066,8 @@ mod tests {
             let scaled = session_encode_options(preset.options(), 4000);
             assert_eq!(
                 scaled.target_bitrate_kbps,
-                preset.options().target_bitrate_kbps * crate::screen::NATIVE_BITRATE_FACTOR
+                (preset.options().target_bitrate_kbps * crate::screen::NATIVE_BITRATE_FACTOR)
+                    .min(crate::screen::NATIVE_MAX_BITRATE_KBPS)
             );
             assert!(scaled.target_bitrate_kbps <= crate::screen::NATIVE_MAX_BITRATE_KBPS);
         }
@@ -10544,10 +10609,10 @@ mod tests {
             .message
     }
 
-    /// 端到端：低活跃 + H.264 + 采集源支持补丁 → 先发基准帧，再发 `RegionUpdate`；
-    /// 控制器 `RequestKeyframe` 后**仍在补丁模式**：发一张 IDR 当新基准，然后补丁继续。
+    /// 补丁模式已关闭：低活跃 + H.264 + 采集源声明支持补丁，也必须一直发整帧视频
+    /// （不调用补丁采集、不发 `RegionUpdate`）；`RequestKeyframe` 仍补发全帧 IDR。
     #[tokio::test]
-    async fn patch_mode_rebases_on_request_and_keeps_sending_region_updates() {
+    async fn patch_mode_disabled_always_sends_full_frames() {
         let (a, b) = tokio::io::duplex(256 * 1024);
         let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
         let screen = Arc::new(PatchyScreen::quiet());
@@ -10566,50 +10631,44 @@ mod tests {
             transfer_hub().0,
             cancel.clone(),
         ));
-        // 声明支持 H.264，协商结果才会是 H.264（补丁模式的前提）。
+        // 声明支持 H.264（旧行为下这是补丁模式的前提）。
         let (mut peer_reader, mut peer_writer) =
             controller_peer_handshake_with(Box::new(a), &plan, "TOK", "sess-1", Some((true, true)))
                 .await;
 
-        // 读到第一块补丁为止，沿途统计关键帧：补丁之前必须已经有两个 IDR（会话首帧 + 进入基准）。
+        // 收满 3 个视频包：会话首帧 IDR 后应持续整帧保活，绝不应出现 RegionUpdate。
         let mut keyframes = 0u32;
-        let (width, height, rects) = tokio::time::timeout(WAIT, async {
+        let mut frames = 0u32;
+        tokio::time::timeout(WAIT, async {
             loop {
                 match next_message(&mut peer_reader).await {
                     SessionMessage::VideoPacket { flags, .. } => {
                         if flags & VIDEO_FLAG_KEYFRAME != 0 {
                             keyframes += 1;
                         }
+                        frames += 1;
+                        if frames >= 3 {
+                            return;
+                        }
                     }
-                    SessionMessage::RegionUpdate {
-                        width,
-                        height,
-                        rects,
-                        ..
-                    } => return (width, height, rects),
+                    SessionMessage::RegionUpdate { .. } => {
+                        panic!("补丁模式已关闭，不应发送 RegionUpdate");
+                    }
                     _ => {}
                 }
             }
         })
         .await
-        .expect("低活跃画面应进入补丁模式并发出 RegionUpdate");
-
-        assert_eq!((width, height), (32, 24), "补丁坐标系是编码尺寸");
-        assert!(!rects.is_empty(), "本拍有脏矩形");
-        assert!(
-            keyframes >= 1,
-            "补丁之前至少已发出会话首帧；进入基准帧是 P 帧（补丁不碰参考链），不再额外插 IDR（实得 {keyframes}）"
-        );
-        assert!(
-            screen.patch_calls.load(Ordering::SeqCst) >= 1,
-            "应真的走补丁采集，而不是退回全帧"
+        .expect("补丁模式关闭后应持续收到整帧视频");
+        assert!(keyframes >= 1, "会话首帧应为全帧 IDR");
+        assert_eq!(
+            screen.patch_calls.load(Ordering::SeqCst),
+            0,
+            "补丁模式已关闭，不应调用补丁采集"
         );
 
-        // 控制器请求关键帧（参考丢失/队列溢出）→ 被控端发一张 IDR 当**新基准**，然后留在
-        // 补丁模式继续发补丁（旧行为是退出 + 10–20 s 冷却，见 [`PatchMode::begin_rebase`]）。
-        //
-        // 先等过**去重窗口**：刚进补丁模式时基准 IDR 是刚刚写出的，窗口内到达的请求会被吸收
-        // （真机上控制器的连发间隔 421–800 ms，必然有一张落在窗口之外被满足）。
+        // 控制器请求关键帧（参考丢失/队列溢出）→ 被控端补发一张全帧 IDR。
+        // 先等过去重窗口，避免请求正好落在刚写出 IDR 的吸收窗内。
         tokio::time::sleep(KEYFRAME_DEDUP_WINDOW + Duration::from_millis(50)).await;
         peer_writer
             .send(SessionFrame::control(SessionMessage::RequestKeyframe {
@@ -10617,7 +10676,6 @@ mod tests {
             }))
             .await
             .expect("发送关键帧请求应成功");
-        // ① 必须出现一张新的 IDR（它就是控制器要的基准）。
         let recovered = tokio::time::timeout(WAIT, async {
             loop {
                 match next_message(&mut peer_reader).await {
@@ -10626,32 +10684,15 @@ mod tests {
                     {
                         return;
                     }
+                    SessionMessage::RegionUpdate { .. } => {
+                        panic!("补丁模式已关闭，不应发送 RegionUpdate");
+                    }
                     _ => {}
                 }
             }
         })
         .await;
-        assert!(
-            recovered.is_ok(),
-            "RequestKeyframe 后必须重发一张全帧 IDR（新基准）"
-        );
-        // ② 之后必须**继续**收到补丁：证明没有退出补丁模式（退出后会一直出全帧 P 帧）。
-        let patches_after = tokio::time::timeout(WAIT, async {
-            loop {
-                if let SessionMessage::RegionUpdate { rects, .. } =
-                    next_message(&mut peer_reader).await
-                {
-                    return rects;
-                }
-            }
-        })
-        .await;
-        assert!(
-            !patches_after
-                .expect("重设基准后应继续发补丁（不退出补丁模式）")
-                .is_empty(),
-            "重设后的补丁仍应带脏矩形"
-        );
+        assert!(recovered.is_ok(), "RequestKeyframe 后必须重发一张全帧 IDR");
 
         cancel.cancel();
         let _ = tokio::time::timeout(WAIT, ctld)
@@ -10659,14 +10700,10 @@ mod tests {
             .expect("被控端应结束");
     }
 
-    /// 补丁模式的**基准帧必须是 IDR**，而「活跃度回升」退出后的**第一帧仍是 P 帧**。
-    ///
-    /// 基准帧不碰参考链，但它会成为补丁模式下静态区域的**长期基底**：若它继承了一张糊的
-    /// 参考（切浏览器标签 → 整页重绘那帧被单帧预算压过），整页就再也不会自愈——补丁模式里
-    /// 编码器不跑、intra refresh 也停了。所以进模式时付一个关键帧（RDP 换桌面时同样这么做），
-    /// 退出时仍用 P 帧（参考链没断，插 IDR 只是白加一个带宽尖峰）。
+    /// 补丁模式关闭后，静止桌面仍走整帧视频：首帧为 IDR、后续稳态为整帧 P 帧，
+    /// 且全程不触碰补丁采集/`RegionUpdate`。
     #[tokio::test]
-    async fn patch_mode_base_is_an_idr_and_activity_exit_uses_a_p_frame() {
+    async fn disabled_patch_mode_keeps_a_full_frame_stream() {
         let (a, b) = tokio::io::duplex(256 * 1024);
         let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
         let screen = Arc::new(PatchyScreen::quiet());
@@ -10685,52 +10722,165 @@ mod tests {
             transfer_hub().0,
             cancel.clone(),
         ));
-        // 声明支持 H.264：补丁模式的前提（VP9 的解码输出不维护持久 NV12 帧缓冲）。
         let (mut peer_reader, _peer_writer) =
             controller_peer_handshake_with(Box::new(a), &plan, "TOK", "sess-1", Some((true, true)))
                 .await;
 
-        // 读到第一块补丁为止：会话首帧一个 IDR + 进入基准帧一个 IDR（共 2 个）。
-        let keyframes = tokio::time::timeout(WAIT, async {
-            let mut keyframes = 0u32;
+        // 首帧应为 IDR。
+        let first_flags = tokio::time::timeout(WAIT, async {
             loop {
                 match next_message(&mut peer_reader).await {
-                    SessionMessage::VideoPacket { flags, .. } => {
-                        if flags & VIDEO_FLAG_KEYFRAME != 0 {
-                            keyframes += 1;
-                        }
+                    SessionMessage::VideoPacket { flags, .. } => return flags,
+                    SessionMessage::RegionUpdate { .. } => {
+                        panic!("补丁模式已关闭，不应发送 RegionUpdate");
                     }
-                    SessionMessage::RegionUpdate { .. } => return keyframes,
                     _ => {}
                 }
             }
         })
         .await
-        .expect("低活跃画面应进入补丁模式并发出 RegionUpdate");
-        assert_eq!(
-            keyframes, 2,
-            "补丁之前应有会话首帧 + 进入基准帧两个 IDR（实得 {keyframes}）"
+        .expect("会话首帧应为全帧视频");
+        assert_ne!(
+            first_flags & VIDEO_FLAG_KEYFRAME,
+            0,
+            "会话首帧必须是全帧 IDR"
         );
 
-        // 模拟用户开始拖窗：下一次补丁采集报高活跃 → 退出补丁模式并立刻抓一帧全帧。
-        screen.patch_permille.store(1000, Ordering::SeqCst);
-        screen.video_permille.store(1000, Ordering::SeqCst);
-        let exit_flags = tokio::time::timeout(WAIT, async {
+        // 静止桌面稳态下一帧应是普通 P 帧（整帧保活，不插 IDR）。
+        let next_flags = tokio::time::timeout(WAIT, async {
             loop {
-                if let SessionMessage::VideoPacket { flags, .. } =
-                    next_message(&mut peer_reader).await
-                {
-                    return flags;
+                match next_message(&mut peer_reader).await {
+                    SessionMessage::VideoPacket { flags, .. } => return flags,
+                    SessionMessage::RegionUpdate { .. } => {
+                        panic!("补丁模式已关闭，不应发送 RegionUpdate");
+                    }
+                    _ => {}
                 }
             }
         })
         .await
-        .expect("退出补丁模式后应发出全帧视频包");
+        .expect("静止画面应持续收到整帧保活视频包");
         assert_eq!(
-            exit_flags & VIDEO_FLAG_KEYFRAME,
+            next_flags & VIDEO_FLAG_KEYFRAME,
             0,
-            "活跃度回升退出补丁模式后的第一帧必须是 P 帧（参考链没断，不该插 IDR）"
+            "静止桌面稳态应为普通 P 帧，不应插 IDR"
         );
+        assert_eq!(
+            screen.patch_calls.load(Ordering::SeqCst),
+            0,
+            "补丁模式已关闭，不应调用补丁采集"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, ctld)
+            .await
+            .expect("被控端应结束");
+    }
+
+    /// 「原生」档把上限切到最高码率 + 60 fps；且网络流量限制关闭时，QoS 反馈不得把
+    /// 生效码率/帧率压下来（始终按档位上限编码）。
+    #[tokio::test]
+    async fn native_quality_and_disabled_network_limits_hold_the_ceiling() {
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
+        let screen = Arc::new(PatchyScreen::quiet());
+        let run_screen: Arc<dyn ScreenSource> = screen.clone();
+        let (input, _input_rx) = RecordingInput::with_notify();
+        let cancel = CancellationToken::new();
+        let log: EncodeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mut cfg = config(pending_with("TOK"), RemoteMode::Control);
+        cfg.h264_encoder_factory = Some(Arc::new(FakeH264EncoderFactory {
+            log: Some(Arc::clone(&log)),
+        }));
+        let ctld = tokio::spawn(run_controlled(
+            Box::new(b),
+            cfg,
+            run_screen,
+            input,
+            None,
+            transfer_hub().0,
+            cancel.clone(),
+        ));
+        let (mut peer_reader, mut peer_writer) =
+            controller_peer_handshake_with(Box::new(a), &plan, "TOK", "sess-1", Some((true, true)))
+                .await;
+
+        // 先收一帧，确认会话进入编码。
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let SessionMessage::VideoPacket { .. } = next_message(&mut peer_reader).await {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("应收到首帧全帧视频");
+
+        // 切到「原生」档：上限应为 60 Mbps / 60 fps。
+        peer_writer
+            .send(SessionFrame::control(SessionMessage::SetQuality {
+                preset: QualityPreset::Native,
+            }))
+            .await
+            .expect("下发原生档应成功");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let SessionMessage::VideoPacket { .. } = next_message(&mut peer_reader).await {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("切档后应收到新帧");
+        {
+            let recorded = log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let &(bitrate, fps, _) = recorded.last().expect("应已有编码记录");
+            assert_eq!(
+                bitrate,
+                crate::screen::NATIVE_MAX_BITRATE_KBPS,
+                "原生档应使用最高码率上限"
+            );
+            assert_eq!(fps, 60, "原生档帧率上限应为 60");
+        }
+
+        // 喂连续三条「严重拥塞 / 解码饱和」反馈：关闭流量限制时全部忽略，不得降档。
+        for _ in 0..3 {
+            peer_writer
+                .send(SessionFrame::control(SessionMessage::QosFeedback {
+                    rtt_ms: 5000,
+                    recv_kbps: 1,
+                    decode_ms: 500,
+                    backlog: 64,
+                }))
+                .await
+                .expect("发送 QoS 反馈应成功");
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    if let SessionMessage::VideoPacket { .. } = next_message(&mut peer_reader).await
+                    {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("应继续收到视频帧");
+        }
+        {
+            let recorded = log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let recent = recorded.iter().rev().take(3);
+            for &(bitrate, fps, _) in recent {
+                assert_eq!(
+                    (bitrate, fps),
+                    (crate::screen::NATIVE_MAX_BITRATE_KBPS, 60),
+                    "关闭流量限制后 QoS 反馈不得压低码率/帧率"
+                );
+            }
+        }
 
         cancel.cancel();
         let _ = tokio::time::timeout(WAIT, ctld)
