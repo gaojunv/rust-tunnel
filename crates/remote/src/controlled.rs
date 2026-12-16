@@ -299,6 +299,102 @@ pub(crate) fn outbound_class(msg: &SessionMessage) -> OutboundClass {
     }
 }
 
+/// 画面出码的**链路预算令牌桶**（编码前出口）。
+///
+/// 为什么需要它：编码器的目标码率 / VBV 管不住**单帧大小**——4K 下 QP 地板（20）优先，
+/// 一次整屏重绘（切窗口、最小化回桌面）会连出 5–10 帧 80–120 KB 的 P 帧，60 fps 就是
+/// **44–48 Mbps 的瞬时突发**。链路只能排 ~20–25 Mbps，于是中继 / Wi-Fi 缓冲堆 150–500 ms，
+/// 平板解码队列（8 帧 = 133 ms）整队溢出 → 断链等 IDR（2026-12-16 真机 A/B：每次切窗口
+/// 都丢 9–100 帧）。
+///
+/// 机制：按 [`RateController::link_budget_kbps`]（上次活跃交付峰值 × 1.25，钳在 4–24 Mbps）
+/// 补充字节额度；编码产出 `bytes` 后扣账（可为负）。额度为负时编码任务**跳过可选帧**
+/// （不编码、不发送；下一拍采集的新帧自然替换），参考链不受影响——与「出站队列满 → 编码前
+/// 跳过」同一原则，只是把触发条件从队列深度换成了字节速率。关键帧 / 强制编码帧**不受限**
+/// （恢复优先）。
+///
+/// `rate_kbps == 0` 表示关闭（控制器侧永远如此；单测默认为 0）。
+pub(crate) struct EncodeBudget {
+    rate_kbps: AtomicU32,
+    state: Mutex<BudgetState>,
+}
+
+/// 令牌桶状态：`tokens` 以字节计（可为负 = 欠账），`last` 为上次结算时刻。
+struct BudgetState {
+    tokens: f64,
+    last: std::time::Instant,
+    primed: bool,
+}
+
+/// 令牌桶容量 = 预算速率 × 该秒数（50 ms 的突发额度；4K60 预算 20 Mbps 时 ≈ 125 KB，
+/// 刚好容纳「一张整屏帧 + 少量小帧」，再多的可选帧被跳过）。
+const BUDGET_BURST_SECS: f64 = 0.05;
+
+impl EncodeBudget {
+    fn new() -> Self {
+        Self {
+            rate_kbps: AtomicU32::new(0),
+            state: Mutex::new(BudgetState {
+                tokens: 0.0,
+                last: std::time::Instant::now(),
+                primed: false,
+            }),
+        }
+    }
+
+    /// 设置预算速率（kbps；0 = 关闭）。
+    fn set_rate_kbps(&self, kbps: u32) {
+        self.rate_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    /// 按经过的时间补充额度，返回 `(每秒钟字节数, 容量字节数)`；`None` = 关闭。
+    fn refill(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<(f64, f64, std::sync::MutexGuard<'_, BudgetState>)> {
+        let kbps = self.rate_kbps.load(Ordering::Relaxed);
+        if kbps == 0 {
+            return None;
+        }
+        // kbps → 字节/秒；预算数值有界（≤10^5 kbps），f64 精度足够。
+        let rate = f64::from(kbps) * 1000.0 / 8.0;
+        let capacity = rate * BUDGET_BURST_SECS;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !st.primed {
+            st.tokens = capacity;
+            st.primed = true;
+        }
+        let dt = now.saturating_duration_since(st.last).as_secs_f64();
+        st.last = now;
+        st.tokens = (st.tokens + dt * rate).min(capacity);
+        Some((rate, capacity, st))
+    }
+
+    /// 预算允许这一帧编码吗？`false` = 额度为负（欠账），调用方应跳过本帧（不编码）。
+    fn admit(&self, now: std::time::Instant) -> bool {
+        match self.refill(now) {
+            None => true,
+            Some((_, _, st)) => st.tokens >= 0.0,
+        }
+    }
+
+    /// 编码产出 `bytes` 后扣账。
+    fn charge(&self, bytes: usize, now: std::time::Instant) {
+        if let Some((_, _, mut st)) = self.refill(now) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "单帧字节数 ≤ 数 MB，远小于 2^53，f64 精确"
+            )]
+            {
+                st.tokens -= bytes as f64;
+            }
+        }
+    }
+}
+
 /// 出站写侧的四个发送端（会话主循环持有）。
 ///
 /// `file_staging` 是文件类消息的**暂存区**：file 队列满时消息留在这里、下一拍重试，主循环
@@ -316,6 +412,8 @@ pub(crate) struct OutboundQueues {
     close: mpsc::UnboundedSender<SessionFrame>,
     file_staging: VecDeque<SessionMessage>,
     screen_pacing_kbps: Arc<AtomicU32>,
+    /// 编码任务与主循环共享：主循环写预算速率，编码任务做准入与扣账。
+    encode_budget: Arc<EncodeBudget>,
 }
 
 /// [`OutboundQueues`] 的另一半：四个接收端，整体移交给 [`writer_loop`]。
@@ -349,6 +447,7 @@ impl OutboundQueues {
                 close: close_tx,
                 file_staging: VecDeque::new(),
                 screen_pacing_kbps: Arc::clone(&screen_pacing_kbps),
+                encode_budget: Arc::new(EncodeBudget::new()),
             },
             OutboundReceivers {
                 ctrl: ctrl_rx,
@@ -373,6 +472,16 @@ impl OutboundQueues {
     #[cfg(test)]
     pub(crate) fn screen_pacing_kbps(&self) -> u32 {
         self.screen_pacing_kbps.load(Ordering::Relaxed)
+    }
+
+    /// 设置画面出码的链路预算速率（kbps；0 = 关闭；见 [`EncodeBudget`]）。
+    pub(crate) fn set_link_budget_kbps(&self, kbps: u32) {
+        self.encode_budget.set_rate_kbps(kbps);
+    }
+
+    /// 编码任务持有的令牌桶（与主循环共享同一个 `Arc`）。
+    pub(crate) fn encode_budget(&self) -> Arc<EncodeBudget> {
+        Arc::clone(&self.encode_budget)
     }
 
     /// 画面发送端的克隆（编码任务需要独立持有）。
@@ -1630,7 +1739,14 @@ fn refresh_activity(
     *encode = next;
     // pacing 描述的是**链路速率**，取 AIMD 值而不是内容上限钳制后的生效码率：小面积变化的
     // P 帧本来就只有几 KB，按 1.2 Mbps 摊开没有任何带宽收益，只会给大帧（关键帧）白加延迟。
+    apply_rate_budget(queues, rate);
+}
+
+/// 把生效码率同步给发送侧的两层限速：大帧分块 pacing（[`pacing_plan`]）与出码链路预算
+/// （[`EncodeBudget`]）。两处都是「一个原子数字」，在主循环更新 QoS 生效值后统一写。
+fn apply_rate_budget(queues: &OutboundQueues, rate: &RateController) {
     queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+    queues.set_link_budget_kbps(rate.link_budget_kbps());
 }
 
 /// 退出补丁模式：回到全帧视频，并让采集节拍**立刻**到期（先把用户操作的那一帧抓上来）。
@@ -1706,36 +1822,24 @@ fn rebase_patch_base(
     true
 }
 
-/// 关键帧请求的**去重窗口**（1.2 秒）。
+/// 关键帧请求的**去重窗口**（200 ms）。
 ///
-/// 历史：旧值 350 ms，取「严格小于控制器的 400 ms 重发周期」——它的前提是「控制器的重发
-/// 就是有效恢复路径」。真机日志（`lt3/att2.log`，91 s）推翻了那个前提：关键帧请求是**成簇**
-/// 的，控制器侧一次丢帧事件会连发 2–4 次，实测间隔 **421–800 ms（均值 ≈660 ms）**：
+/// 只吸收「与刚写出的那张 IDR 抢跑」的重复请求：在途 IDR 由 `in_flight` 精确覆盖，这里
+/// 兜的是「IDR 刚写完、控制器对同一事件的请求才到」的几十毫秒竞态。
 ///
-/// ```text
-/// 11:18:01.382 → 02.045 → 02.723   （663 ms / 678 ms）
-/// 11:18:08.005 → 08.732 → 09.436   （726 ms / 704 ms）
-/// 11:18:40.911 → 41.711 → 42.258 → 42.916
-/// ```
-///
-/// 一次事件因此换回 **3 张 IDR**（91 s 里 27 张 / 5.75 MB / 39% 带宽，其中 25 张的
-/// `changed_permille=0`——画面根本没变，纯粹为恢复参考链重编）。350 ms 的窗口挡不住 660 ms
-/// 的连发，每张 IDR 又各自引发一次控制器解码停顿（§2.1：DXVA 回读 445 ms），形成闭环。
-///
-/// **1.2 秒**的依据是把「一张 IDR 真正生效」的时间加起来（同一份日志）：
-/// - 写完到链路上：`write_us` 峰值 **281 ms**（392 KB 的 IDR）；
-/// - 单向 RTT：**8–40 ms**；
-/// - 控制器解码：`dec` 均值 61 ms、峰值 **516 ms**；
-///
-/// 最坏 ≈ 837 ms。1.2 s 覆盖它并留 ~43% 余量，同时 **< 2 × 660 ms**：一簇 3 张里最多吸收
-/// 2 张，下一张（≈1.3 s）必然被满足。**这不等于「抑制恢复」**：恢复的真正兜底在控制器侧
-/// （`awaiting_keyframe` 的清除时机），被控端只负责别为同一幅画面反复重编。
+/// 历史：旧值 350 ms → 1.2 s（为了压住控制器 660 ms 间隔的成簇重发，避免一次事件 3 张 IDR）
+/// → **200 ms**。1.2 s 的依据是「一张 IDR 真正生效要 ~837 ms」，但它把**丢帧事件发生前**
+/// 写出的 IDR 也算成了「在途」：2026-12-16 真机（4K60 反复切窗口）里，平板队列溢出后
+/// 立刻发出的请求被以 `since_written_ms=Some(345/416/818)` 连续吸收，IDR 直到 1.4–1.6 s 后
+/// 才到，用户看到的就是每次切窗口冻结 1.4–1.6 s。控制器侧现在已有指数退避的重试闸门
+/// （`KeyframeGate`：400 → 800 → 1600 → 2400 ms），IDR 风暴由它兜住；被控端只该吸收
+/// 真正「同一瞬间」的重复请求，不该压住丢帧后的第一次恢复请求。
 ///
 /// 用户手动请求（控制器侧的 `Manual`）与这条路径共用 `SessionMessage::RequestKeyframe`，
 /// 线上没有区分字段：做不到「手动立刻生效」而「恢复请求去重」，只能在控制器侧绕开本窗口
 /// （例如手动请求先清掉它自己的 `awaiting_keyframe` 再发）。这条限制写在
 /// `rt-perf/agent-c.md` 里，改协议不在本次范围。
-const KEYFRAME_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
+const KEYFRAME_DEDUP_WINDOW: Duration = Duration::from_millis(200);
 
 /// IDR 在途/刚写出的共享观测点（进程内，**不上线**）。
 ///
@@ -2869,6 +2973,7 @@ pub(crate) async fn run_controlled_inner(
         encoder_factory,
         config.unchanged_resend,
         Arc::clone(&screen_send_meter),
+        queues.encode_budget(),
         Arc::clone(&base_frame_sent),
         Arc::clone(&last_keyframe_us),
         Arc::clone(&encoder_reset),
@@ -2922,7 +3027,7 @@ pub(crate) async fn run_controlled_inner(
     let mut encode = rate.current();
     // pacing 按**链路**码率（AIMD）摊开：内容上限压的是「这一帧值多少比特」，不是链路速率
     // （见 [`RateController::keyframe_bitrate_kbps`]）。
-    queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+    apply_rate_budget(&queues, &rate);
     let mut display_id = initial_display.map_or(0, |d| d.id);
 
     // 3) 主循环。
@@ -3073,7 +3178,7 @@ pub(crate) async fn run_controlled_inner(
                 native_active = false;
                 // VP9 走 CBR（静止画面也会把目标码率灌满），内容面积上限必须重新打开。
                 rate.set_content_caps_enabled(true);
-                queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+                apply_rate_budget(&queues, &rate);
             }
         }
         // 采集节拍**到期就同步处理**：不依赖 tokio 定时器把已过期的 sleep 叫醒。
@@ -4170,7 +4275,7 @@ pub(crate) async fn run_controlled_inner(
                             }
                             encode = rate.current();
                             // pacing 跟随 AIMD 链路码率（大帧摊开的时间按它算）。
-                            queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+                            apply_rate_budget(&queues, &rate);
                             // 档位可能改缩放 → 几何可能变化：补丁模式的持久缓冲尺寸随之作废，
                             // 必须退出（并靠下面的 `force_keyframe` 重发基准）。
                             screen_mode.exit(
@@ -4187,7 +4292,7 @@ pub(crate) async fn run_controlled_inner(
                             selected_fps = Some(fps);
                             rate.set_frame_rate_ceiling(fps);
                             encode = rate.current();
-                            queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+                            apply_rate_budget(&queues, &rate);
                             // 补丁模式可以留着（帧率只影响空补丁的保活节拍），但节拍要按新值重排。
                             let at = Instant::now() + capture_tick_period(screen_mode.mode, &encode);
                             schedule_capture(&mut capture_tick, &mut next_capture_at, at);
@@ -4250,7 +4355,7 @@ pub(crate) async fn run_controlled_inner(
                                 schedule_capture(&mut capture_tick, &mut next_capture_at, at);
                             }
                             encode = decision.rates;
-                            queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
+                            apply_rate_budget(&queues, &rate);
                             if decision.force_keyframe {
                                 force_keyframe = true;
                             }
@@ -5712,6 +5817,8 @@ async fn encode_loop(
     mut encoder_factory: Arc<dyn VideoEncoderFactory>,
     unchanged_resend: Duration,
     send_meter: Arc<ScreenSendMeter>,
+    // 画面出码的链路预算令牌桶（见 [`EncodeBudget`]）：预算为负时跳过本帧（不编码）。
+    encode_budget: Arc<EncodeBudget>,
     base_frame_sent: Arc<AtomicBool>,
     // 最近一次真正编码出关键帧的时刻（微秒；0 = 还没有）。主循环据此做周期 IDR 兜底。
     last_keyframe_us: Arc<AtomicU64>,
@@ -5890,6 +5997,14 @@ async fn encode_loop(
             debug!("出站队列已满，跳过本轮编码（编码前丢帧，不破坏参考链）");
             continue;
         }
+        // 链路预算（令牌桶，见 [`EncodeBudget`]）：整屏重绘的突发帧在 QP 地板下每帧
+        // 80–120 KB，60 fps 就是 44–48 Mbps——远超链路排水能力。额度为负时跳过**可选帧**
+        // （不是关键帧/强制帧），把突发摊到预算速率上；参考链不受影响。
+        if !encode_now && !encode_budget.admit(std::time::Instant::now()) {
+            window.record_skip();
+            debug!("链路预算不足，跳过本轮可选帧（编码前丢帧，不破坏参考链）");
+            continue;
+        }
         // 本帧真正的编码码率：关键帧用 AIMD 值（不被内容面积上限钳制），P 帧用生效值。
         //
         // 关键帧是**整幅画面**，用 1.2 Mbps 编 1080p 只有几 KB，文本必然糊；
@@ -6018,6 +6133,8 @@ async fn encode_loop(
                     window.forced_idrs = window.forced_idrs.saturating_add(1);
                 }
                 let payload_bytes = packet.data.len();
+                // 出码扣账（关键帧/强制帧也计费：它们消耗的是同一条链路）。
+                encode_budget.charge(payload_bytes, std::time::Instant::now());
                 window.record(
                     payload_bytes,
                     encode_ms,
@@ -6681,6 +6798,7 @@ mod tests {
             factory,
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -7390,6 +7508,7 @@ mod tests {
             vp9_encoder_factory(),
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -7481,6 +7600,7 @@ mod tests {
             vp9_encoder_factory(),
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -7646,6 +7766,7 @@ mod tests {
             Arc::new(factory),
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -7722,6 +7843,7 @@ mod tests {
             Arc::new(FakeH264EncoderFactory::default()),
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -8217,6 +8339,7 @@ mod tests {
             vp9_encoder_factory(),
             UNCHANGED_RESEND_INTERVAL,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -8323,6 +8446,7 @@ mod tests {
             // 语义锁：间隔足够大时「无变化就跳过」必须保持原语义（本用例不断言保活）。
             Duration::from_secs(3600),
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -8425,6 +8549,7 @@ mod tests {
             // 保活间隔足够大：本用例只验证 `force_encode` 单独绕过无变化闸门。
             Duration::from_secs(3600),
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -8514,6 +8639,7 @@ mod tests {
             Arc::new(FakeH264EncoderFactory::default()),
             Duration::ZERO,
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             // 升级信号：测试里默认不置位（需要时各自构造并传入）。
@@ -8632,6 +8758,7 @@ mod tests {
             }),
             Duration::from_secs(3600),
             Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&reset),
@@ -10184,18 +10311,18 @@ mod tests {
         // 从没写过 IDR、也没有在途：必须放行，否则会话早期的请求会被饿死。
         assert!(!keyframe_request_is_redundant(false, 0, 0, now));
 
-        // 窗口取值的两条边界（数字全部来自 `lt3/att2.log` 的 IDR 到达间隔与 §2 的耗时拆分）：
-        // ① 必须覆盖「一张 IDR 真正生效」的时间 = 写完（281 ms 峰值）+ RTT（≤40 ms）+
-        //    控制器解码（516 ms 峰值）≈ 837 ms，否则一簇请求里必然漏放一张；
+        // 窗口只兜「IDR 刚写完、控制器对同一事件的请求才到」的竞态：必须短于控制器
+        // `KeyframeGate` 的重试间隔（`KEYFRAME_REQUEST_INTERVAL` = 400 ms）——否则丢帧事件
+        // 之后的第一或第二次请求会被误吸收，恢复被拖到 0.4–1.6 s 后（2026-12-16 真机复现）。
         assert!(
-            KEYFRAME_DEDUP_WINDOW >= Duration::from_millis(850),
-            "窗口小于「IDR 生效时间」就挡不住同一次丢帧事件的连发"
+            KEYFRAME_DEDUP_WINDOW <= Duration::from_millis(300),
+            "窗口过长会把丢帧后的合法恢复请求当成重复吸收"
         );
-        // ② 必须 < 2 × 实测请求间隔（≈660 ms → 1320 ms），否则一簇 3 张里的最后一张也会被
-        //    吞掉，控制器就要多等一个周期才恢复（真机 IDR 间隔 421–800 ms，均值 ≈660 ms）。
+        // 但也不能为 0：IDR 写完与「对同一事件、已在路上的请求」之间需要一个几十毫秒的
+        // 吸收窗，否则每次都会为同一幅画面多编一张 IDR。
         assert!(
-            KEYFRAME_DEDUP_WINDOW < Duration::from_millis(1320),
-            "窗口不小于两个重发周期就不再是去重，而是抑制恢复"
+            KEYFRAME_DEDUP_WINDOW >= Duration::from_millis(100),
+            "窗口过短就挡不住与刚写出的 IDR 抢跑的重复请求"
         );
     }
 
@@ -10807,6 +10934,35 @@ mod tests {
     /// **一个字节都不会变**。真正的闸门只能是「整帧最多等多少」——那就是
     /// [`PACING_MAX_TOTAL_WAIT`]（20 ms）；其余收益在「少发 IDR」
     /// （见 [`PatchMode::begin_rebase`] 与 [`KEYFRAME_DEDUP_WINDOW`]）。
+    /// 出码链路预算令牌桶：rate=0 关闭恒放行；开预算后先有 50 ms 突发额度，超出即欠账
+    /// 拒绝可选帧，欠账随时间按预算速率补回。
+    #[test]
+    fn encode_budget_paces_burst_and_recovers() {
+        let budget = EncodeBudget::new();
+        let t0 = Instant::now();
+        assert!(budget.admit(t0), "rate=0（关闭）恒放行");
+        budget.charge(500_000, t0);
+        assert!(budget.admit(t0), "关闭时扣账无效");
+
+        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 50 ms × 3 MB/s = 150 KB
+        assert!(budget.admit(t0), "刚开始满额度");
+        budget.charge(100_000, t0);
+        assert!(budget.admit(t0), "还剩 50 KB 额度，允许继续");
+        budget.charge(120_000, t0);
+        assert!(!budget.admit(t0), "欠账 70 KB：可选帧应被跳过");
+        assert!(
+            !budget.admit(t0 + Duration::from_millis(10)),
+            "10 ms 只补 30 KB，仍欠账"
+        );
+        assert!(
+            budget.admit(t0 + Duration::from_millis(25)),
+            "25 ms 补 75 KB 后回正，恢复放行"
+        );
+        // 再次关闭：恒放行。
+        budget.set_rate_kbps(0);
+        assert!(budget.admit(t0));
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "字节数与码率都远小于 2^53，转 f64 只用于算时长，不损精度"

@@ -197,6 +197,26 @@ const INITIAL_DELIVERED_PEAK_KBPS: u32 = 8_000;
 /// 只有几百 kbps，会把目标码率永久钉在它的 1.5 倍，画质再也上不去。
 const ACTIVE_RESUME_QUIET: Duration = Duration::from_millis(250);
 
+/// 「重新开始操作」后突发封顶的**保持时长**。
+///
+/// 旧实现只封顶「第一帧」：切窗口时真正撑爆链路的是头 10–20 帧（整页重绘、动画首帧、
+/// 编码器在场景切换后连续几帧都按完整预算出码）。只压第一帧等于没压——2026-12-16 真机
+/// A/B（4K60，反复最大化/最小化浏览器）：切换后 80–100 KB/帧、60 fps ≈ 45 Mbps，持续
+/// ~150 ms，链路排水 ~25 Mbps → 中继/无线里堆 150–500 ms → 平板解码队列（8 帧）整队溢出
+/// → 断链等 IDR，一次切换冻结 1.4–1.6 s。
+///
+/// 700 ms 覆盖「切换后的整段突发」（切换动画 + 首屏重绘 + 1–2 次关键帧往返），之后码率
+/// 回到 AIMD 值——持续运动（视频、拖窗）在 0.7 s 后仍能拿到档位上限的码率。
+const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(700);
+
+/// 发送侧链路预算（[`RateController::link_budget_kbps`]）的下限 / 上限（kbps）。
+///
+/// 上限 24 Mbps：4K60 在 Wi-Fi 中继链路上实测可稳定排水 ~20–25 Mbps；单帧 80–120 KB 的整屏
+/// 突发若不加预算，会连出 5–10 帧把解码队列（133 ms）打穿。下限 4 Mbps：很小的实测峰值
+/// （打字桌面）不应把后续内容突发压到几百 kbps。
+const LINK_BUDGET_MIN_KBPS: u32 = 4_000;
+const LINK_BUDGET_MAX_KBPS: u32 = 24_000;
+
 /// 控制器回报的 QoS 观测量（[`crate::session::SessionMessage::QosFeedback`] 的引擎内表示）。
 ///
 /// 与线上变体字段一一对应，但**不依赖 `SessionMessage`**：本模块是纯状态机，可被单测直接
@@ -467,8 +487,9 @@ pub struct RateController {
     delivered_peak_kbps: Option<u32>,
     /// 上一张整屏级变化帧的时刻（见 [`ACTIVE_RESUME_QUIET`]）。
     last_active_at: Option<Instant>,
-    /// 突发封顶前保存的 AIMD 码率；下一帧开始时恢复（封顶只作用于「重新开始操作」的第一帧）。
-    burst_restore_kbps: Option<u32>,
+    /// 突发封顶：`(码率上限 kbps, 截止时刻)`。只改生效码率（[`Self::effective_bitrate_kbps`] /
+    /// [`Self::keyframe_bitrate_kbps`]），不动 AIMD 的 `bitrate_kbps`，到期自动失效。
+    burst_cap: Option<(u32, Instant)>,
     /// [`Self::delivered_peak_kbps`] 是否已经来自真实活跃流量（而不是初始估计）。
     ///
     /// 初始估计用更紧的 1.25 倍封顶（首帧只是探针）；实测峰值用 1.5 倍，给 AIMD 留出向上
@@ -514,7 +535,7 @@ impl RateController {
             content_cap_fps: None,
             delivered_peak_kbps: Some(INITIAL_DELIVERED_PEAK_KBPS),
             last_active_at: None,
-            burst_restore_kbps: None,
+            burst_cap: None,
             delivered_peak_measured: false,
             content_area_permille: 1000,
         }
@@ -629,10 +650,6 @@ impl RateController {
     /// **只升不降**：降档仍由 `observe_activity` 按 [`QosParams::cap_hold_ticks`] 迟滞处理，
     /// 所以单个 Active 帧不会被立刻收回，单个静止帧也不会把上限压死。
     pub fn promote_activity(&mut self, changed_permille: u16) {
-        // 上一帧的突发封顶只作用于那一帧：先恢复 AIMD 码率（见下方 `burst_restore_kbps`）。
-        if let Some(saved) = self.burst_restore_kbps.take() {
-            self.bitrate_kbps = saved;
-        }
         let observed = self.activity_of(changed_permille);
         if observed > self.activity {
             self.activity = observed;
@@ -640,8 +657,9 @@ impl RateController {
             self.recompute_content_caps();
         }
         // **重新开始操作时的突发保护**：距上一张整屏级变化帧超过 [`ACTIVE_RESUME_QUIET`]
-        // （补丁模式/静止桌面后切窗口、开文件夹）时，把**这一帧**的目标码率压到「上次活跃期间
-        // 实测交付速率 × 1.5（初始估计 × 1.25）」以内；下一帧立即恢复 AIMD 值。
+        // （补丁模式/静止桌面后切窗口、开文件夹）时，把接下来 [`ACTIVE_BURST_WINDOW`] 内的
+        // 生效码率压到「上次活跃期间实测交付速率 × 1.5（初始估计 × 1.25）」以内。
+        // 只改生效值、不动 AIMD 状态；窗口内再次 Active 帧不会续期（窗口从切换那一刻起算）。
         // 持续运动/连续切换不触发——否则低复杂度内容的实测交付速率会把目标码率永久钉住
         // （滚动文字实测 1–3 Mbps）。
         if observed == Activity::Active {
@@ -657,11 +675,40 @@ impl RateController {
                     let cap =
                         (peak.saturating_mul(factor) / divisor).max(self.params.min_bitrate_kbps);
                     if cap < self.bitrate_kbps {
-                        self.burst_restore_kbps = Some(self.bitrate_kbps);
-                        self.bitrate_kbps = cap;
+                        self.burst_cap = Some((cap, now + ACTIVE_BURST_WINDOW));
                     }
                 }
             }
+        }
+    }
+
+    /// 当前生效的突发封顶（kbps）；窗口过期时为 `None`。仅用于日志/断言。
+    #[must_use]
+    pub fn burst_cap_kbps(&self) -> Option<u32> {
+        self.burst_cap
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(cap, _)| cap)
+    }
+
+    /// 发送侧**链路预算**（kbps）：出码令牌桶的速率上限（见 `controlled.rs` 的 `EncodeBudget`）。
+    ///
+    /// 取「上次活跃期间实测交付峰值 × 1.25」，钳在 [`LINK_BUDGET_MIN_KBPS`]..=[`LINK_BUDGET_MAX_KBPS`]。
+    /// 尚未有实测样本时用保守初始峰值（[`INITIAL_DELIVERED_PEAK_KBPS`]）。峰值只在活跃流量下
+    /// 采样、补丁/静止期间保留，所以它记住的正是「上一次活跃时这条链路跑出过多少」。
+    #[must_use]
+    pub fn link_budget_kbps(&self) -> u32 {
+        let peak = self
+            .delivered_peak_kbps
+            .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
+        peak.saturating_add(peak / 4)
+            .clamp(LINK_BUDGET_MIN_KBPS, LINK_BUDGET_MAX_KBPS)
+    }
+
+    /// 把 AIMD 码率再按（仍有效的）突发封顶钳一次。
+    fn burst_capped(&self, kbps: u32) -> u32 {
+        match self.burst_cap_kbps() {
+            Some(cap) => kbps.min(cap),
+            None => kbps,
         }
     }
 
@@ -708,7 +755,9 @@ impl RateController {
     /// 速率**，按 1.2 Mbps 摊开一个关键帧只会白加延迟。
     #[must_use]
     pub fn keyframe_bitrate_kbps(&self) -> u32 {
-        self.bitrate_kbps
+        // 关键帧是切换瞬间最大的一笔突发：突发封顶对 IDR 同样生效（否则 4K 40 Mbps 档一张
+        // IDR 可到 200–400 KB，链路要 100+ ms 才写得完）。封顶过期即回到 AIMD 码率。
+        self.burst_capped(self.bitrate_kbps)
     }
 
     /// 当前生效的内容活跃等级（[`Self::observe_activity`] 的结果，含迟滞）。
@@ -753,6 +802,7 @@ impl RateController {
         self.decode_bound_streak = 0;
         self.delivery_bad_streak = 0;
         self.rtt_congested_streak = 0;
+        self.burst_cap = None;
         self.last_action = QosAction::Hold;
     }
 
@@ -1122,7 +1172,7 @@ impl RateController {
             .content_cap_kbps
             .unwrap_or(ceiling_kbps)
             .clamp(self.params.min_bitrate_kbps, ceiling_kbps);
-        self.bitrate_kbps.min(cap)
+        self.burst_capped(self.bitrate_kbps.min(cap))
     }
 
     /// AIMD 帧率再按内容上限钳制，并夹到 `[min_fps, ceiling.max_fps]`。
@@ -1140,6 +1190,12 @@ impl RateController {
     #[cfg(test)]
     fn set_last_active_ago(&mut self, ago: Duration) {
         self.last_active_at = Some(Instant::now().checked_sub(ago).unwrap_or_else(Instant::now));
+    }
+
+    /// 测试专用：让突发封顶立刻过期（模拟 [`ACTIVE_BURST_WINDOW`] 结束）。
+    #[cfg(test)]
+    fn expire_burst_cap(&mut self) {
+        self.burst_cap = None;
     }
 
     /// 组装决策结果。
@@ -1321,9 +1377,10 @@ mod tests {
         assert_eq!(d.action, QosAction::Hold);
     }
 
-    /// **安静 → 活跃的第一帧按上次实测交付速率封顶**：补丁模式/静止桌面期间 AIMD 停在上限，
-    /// 一切窗口就按上限编出整屏帧，链路若只有 10 Mbps 就会被堵几百毫秒。封顶只作用于这一帧的
-    /// 起点，之后 AIMD 照常向上探。
+    /// **安静 → 活跃的一段窗口按上次实测交付速率封顶**：补丁模式/静止桌面期间 AIMD 停在上限，
+    /// 一切窗口就按上限编出整屏帧，链路若只有 10 Mbps 就会被堵几百毫秒；而且切换后的头十几帧
+    /// 都在按整帧预算出码，只封顶一帧挡不住突发。封顶在 [`ACTIVE_BURST_WINDOW`] 内对生效码率
+    /// （含关键帧码率）持续生效，不续期、不动 AIMD 状态，到期自动恢复。
     #[test]
     fn activity_burst_is_capped_by_last_delivered_rate() {
         let mut c = RateController::new(EncodeOptions {
@@ -1345,12 +1402,25 @@ mod tests {
         );
         assert_eq!(c.current().bitrate_kbps, 24_000, "健康时保持在上限");
         // 补丁模式里 `observe_activity` 不跑、活跃档会停在 Active；这里**不依赖跳变**：
-        // 距上一张整屏帧超过 `ACTIVE_RESUME_QUIET` 就按上次交付峰值封顶这一帧。
+        // 距上一张整屏帧超过 `ACTIVE_RESUME_QUIET` 就按上次交付峰值封顶。
         c.promote_activity(1000);
         assert_eq!(c.current().bitrate_kbps, 15_000, "10 Mbps × 1.5");
-        // 下一帧立即恢复 AIMD 值：封顶只作用于「重新开始操作」的第一帧。
-        c.promote_activity(1000);
+        assert_eq!(c.burst_cap_kbps(), Some(15_000));
+        // 封顶窗口内后续帧不恢复上限（突发有十几帧），且不续期。
+        for _ in 0..8 {
+            c.promote_activity(1000);
+            assert_eq!(c.current().bitrate_kbps, 15_000, "窗口内持续封顶");
+            assert_eq!(
+                c.keyframe_bitrate_kbps(),
+                15_000,
+                "关键帧是最大的一笔突发，同样封顶"
+            );
+        }
+        // 窗口过期：回到 AIMD 值（封顶从未改动 AIMD 状态）。
+        c.expire_burst_cap();
+        assert_eq!(c.burst_cap_kbps(), None);
         assert_eq!(c.current().bitrate_kbps, 24_000);
+        assert_eq!(c.keyframe_bitrate_kbps(), 24_000);
         // 安静一段时间后再次操作：重新封顶。
         c.set_last_active_ago(ACTIVE_RESUME_QUIET * 2);
         c.promote_activity(1000);
@@ -1367,6 +1437,44 @@ mod tests {
         fresh.observe_activity(0);
         fresh.promote_activity(1000);
         assert_eq!(fresh.current().bitrate_kbps, 10_000);
+    }
+
+    /// 发送侧链路预算 = 实测交付峰值 × 1.25，钳在 [4, 24] Mbps；无样本时用保守初始峰值
+    /// （8 Mbps → 10 Mbps）。它只读峰值、不改 AIMD 状态。
+    #[test]
+    fn link_budget_follows_measured_peak_with_bounds() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        assert_eq!(c.link_budget_kbps(), 10_000, "无样本：8 Mbps × 1.25");
+        // 活跃交付 16 Mbps（健康）→ 峰值 16 Mbps → 预算 20 Mbps。
+        c.on_feedback(
+            Feedback {
+                rtt_ms: 8,
+                recv_kbps: 16_000,
+                decode_ms: 8,
+                backlog: 0,
+                fps: 60,
+            },
+            0,
+            Some(16_000),
+        );
+        assert_eq!(c.link_budget_kbps(), 20_000);
+        // 极高交付峰值被 24 Mbps 封顶（预算不是码率上限，只是发送节奏）。
+        c.on_feedback(
+            Feedback {
+                rtt_ms: 8,
+                recv_kbps: 30_000,
+                decode_ms: 8,
+                backlog: 0,
+                fps: 60,
+            },
+            0,
+            Some(30_000),
+        );
+        assert_eq!(c.link_budget_kbps(), LINK_BUDGET_MAX_KBPS);
     }
 
     #[test]

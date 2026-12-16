@@ -431,9 +431,11 @@ mod bench {
             }
         }
         // 停顿必须「有间隔、且间隔大于停顿本身」，否则链路永远醒不过来。
-        if args.stall_ms > 0 && (args.stall_every_ms == 0 || args.stall_every_ms <= args.stall_ms) {
-            panic!("--stall-ms 需要 --stall-every-ms 且周期必须大于停顿长度");
-        }
+        assert!(
+            !(args.stall_ms > 0
+                && (args.stall_every_ms == 0 || args.stall_every_ms <= args.stall_ms)),
+            "--stall-ms 需要 --stall-every-ms 且周期必须大于停顿长度"
+        );
         args
     }
 
