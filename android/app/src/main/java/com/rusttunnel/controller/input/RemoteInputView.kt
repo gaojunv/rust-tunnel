@@ -528,8 +528,12 @@ class RemoteInputView(context: Context) : View(context) {
     }
 
     /**
-     * 滚轮：把 `AXIS_VSCROLL` / `AXIS_HSCROLL`（一格 = 1.0）累积成整格发出。
+     * 实体鼠标滚轮：把 `AXIS_VSCROLL` / `AXIS_HSCROLL`（一格 = 1.0）累积成整格发出。
      * `requireInside` 为 `true` 时指针落在黑边直接丢弃。
+     *
+     * 方向：Android 的 `AXIS_VSCROLL` 正值 = 滚轮向前（向上滚），而协议 `InputEvent::Wheel`
+     * 的 `dy` 正值在注入端是 `-dy * WHEEL_DELTA`（滚轮向后 = 向下滚），故纵向取反；
+     * 横向 `AXIS_HSCROLL` 正值（向右倾）与协议 `dx` 正值的物理方向一致，不取反。
      */
     private fun handleMouseWheel(event: MotionEvent, requireInside: Boolean) {
         if (requireInside && toRemoteInside(event.x, event.y) == null) return
@@ -537,7 +541,7 @@ class RemoteInputView(context: Context) : View(context) {
         val horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
         if (vertical == 0f && horizontal == 0f) return
         mouseWheelAccumX += horizontal
-        mouseWheelAccumY += vertical
+        mouseWheelAccumY -= vertical
         val dx = mouseWheelAccumX.toInt()
         val dy = mouseWheelAccumY.toInt()
         if (dx != 0) mouseWheelAccumX -= dx

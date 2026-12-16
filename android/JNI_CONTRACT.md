@@ -30,7 +30,7 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeSendKey(handle, code: Int, pressed: Boolean, modifiers: Int)` | `code` 是协议 v5 键位码；`modifiers` 位图见 §4 |
 | `nativeMapKey(androidKeyCode: Int): Int` | 把 Android `KeyEvent.getKeyCode()` 转成协议键位码；不支持返回 `-1`（**纯函数，不需要 handle**） |
 | `nativeModifiers(androidMetaState: Int): Int` | 把 Android `KeyEvent.getMetaState()` 转成协议 modifiers 位图 |
-| `nativeSendText(handle, text: String)` | 走 `keycode::TEXT` 遗留通路（被控端 `KEYEVENTF_UNICODE`），用于软键盘/中文输入 |
+| `nativeSendText(handle, text: String)` | 走 `keycode::TEXT` 遗留通路（被控端 `KEYEVENTF_UNICODE`），软键盘只对非 ASCII 文本兜底用（正常 ASCII 走 `nativeSendKey` 原始按键，由被控端输入法上屏） |
 | `nativeSetQuality(handle, preset: Int)` | 0=Balanced，1=Smooth，2=Hd |
 | `nativeSetFrameRate(handle, fps: Int)` | 15..=60 |
 | `nativeSelectDisplay(handle, display: Int)` | 切换显示器 |

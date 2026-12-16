@@ -14,6 +14,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** 协议键位码 / 修饰键位（与 `crates/android-jni/src/keycode.rs` 逐值一致）。 */
+private const val PROTO_KEY_SHIFT = 41
+private const val PROTO_MOD_SHIFT = 1 shl 2
+
 /**
  * 进程级控制器宿主门面。
  *
@@ -302,6 +306,26 @@ object HostController {
         val modifiers = Native.modifiers(0)
         Native.sendKey(handle, code, true, modifiers)
         Native.sendKey(handle, code, false, modifiers)
+    }
+
+    /**
+     * 按**协议键位码**点按一次原始按键（软键盘「被控端输入法」模式用）。
+     *
+     * `shift = true` 时合成「Shift 按下 → 键点按 → Shift 抬起」，与桌面控制器转发修饰键的
+     * 方式一致：被控端收到的是真实的上档按键（`!` 即 Shift+1），由它自己的布局与输入法决定字符。
+     */
+    fun sendRawKeyTap(code: Int, shift: Boolean = false) {
+        val handle = _handle.value
+        if (handle == 0L) return
+        if (!shift) {
+            Native.sendKey(handle, code, true, 0)
+            Native.sendKey(handle, code, false, 0)
+            return
+        }
+        Native.sendKey(handle, PROTO_KEY_SHIFT, true, PROTO_MOD_SHIFT)
+        Native.sendKey(handle, code, true, PROTO_MOD_SHIFT)
+        Native.sendKey(handle, code, false, PROTO_MOD_SHIFT)
+        Native.sendKey(handle, PROTO_KEY_SHIFT, false, 0)
     }
 
     fun sendText(text: String) {
