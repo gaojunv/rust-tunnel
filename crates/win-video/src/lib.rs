@@ -100,6 +100,17 @@ pub(crate) fn parse_max_qp(raw: Option<&str>) -> u32 {
         .unwrap_or(MAX_QP)
 }
 
+/// NVENC 两遍编码（四分之一分辨率）开关的环境变量名：设 `0`/`off` 关闭，做延迟 A/B 用。
+pub(crate) const NVENC_MULTIPASS_ENV: &str = "RUST_TUNNEL_NVENC_MULTIPASS";
+
+/// 本次进程是否启用 NVENC 四分之一分辨率两遍编码（默认启用；见 [`NVENC_MULTIPASS_ENV`]）。
+pub(crate) fn nvenc_multipass_enabled() -> bool {
+    std::env::var(NVENC_MULTIPASS_ENV).map_or(true, |raw| {
+        let value = raw.trim();
+        !(value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// 本 crate 的错误类型。
 #[cfg(windows)]
 #[derive(Debug, thiserror::Error)]

@@ -32,7 +32,7 @@ mod gl;
 pub(crate) mod surface_tex;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -45,6 +45,18 @@ use crate::bridge::JniBridge;
 use crate::geometry::contain_rect;
 use crate::queue::{BoundedQueue, MsgKind, PushOutcome, QueuedMsg};
 use surface_tex::JniSurfaceTexture;
+
+/// 最近一帧「解码完成（投递给 sink）→ `eglSwapBuffers` 返回」的耗时（微秒；0 = 尚无样本）。
+///
+/// 现有 `e2e_ms` 只到「解码完成」；从解码完成到真正上屏还有 updateTexImage + 绘制 + swap
+/// （60 Hz 下可能再跨 1–2 个 vsync = 17–33 ms）。这个读数由渲染线程在 swap 后写入，经
+/// 状态 JSON 的 `present_ms` 暴露，用来确认剩余延迟到底在显示管线还是链路。
+static LAST_PRESENT_US: AtomicU32 = AtomicU32::new(0);
+
+/// 最近一次上屏耗时（微秒；见 [`LAST_PRESENT_US`]）。
+pub(crate) fn last_present_us() -> u32 {
+    LAST_PRESENT_US.load(Ordering::Relaxed)
+}
 
 /// 整帧队列上限（契约 §6）。
 ///
@@ -71,6 +83,10 @@ pub(crate) enum RenderMsg {
         height: u32,
         /// 帧代数：`push_frame` 取号时分配的单调递增整数（从 1 开始）。
         gen: u64,
+        /// 是否呈现：`false` = 迟到帧，只 `updateTexImage` + 归还渲染信用，不 draw/swap。
+        fresh: bool,
+        /// 引擎投递该帧的时刻（本进程单调时钟微秒）：swap 后据此算上屏耗时 `present_us`。
+        decode_done_us: u64,
     },
     /// 一帧已解码的 RGBA 整帧（VP9）。
     FullRgba(Box<DecodedFrame>),
@@ -169,7 +185,9 @@ fn log_evicted(msg: &RenderMsg) {
                 frame.height
             );
         }
-        RenderMsg::SurfaceFrame { width, height, gen } => {
+        RenderMsg::SurfaceFrame {
+            width, height, gen, ..
+        } => {
             tracing::trace!("渲染队列已满，丢弃旧 Surface 整帧 gen={gen}（{width}x{height}）");
         }
         RenderMsg::Patch { patch, .. } => {
@@ -215,6 +233,8 @@ impl RenderHandle {
                 width: frame.width,
                 height: frame.height,
                 gen,
+                fresh: true,
+                decode_done_us: rust_tunnel_remote::clock::now_us(),
             }
         } else if frame.nv12.is_some() {
             RenderMsg::FullNv12(Box::new(frame))
@@ -222,6 +242,26 @@ impl RenderHandle {
             RenderMsg::FullRgba(Box::new(frame))
         };
         self.queue.push(msg);
+    }
+
+    /// 投递一帧**迟到**整帧（已被更新载荷取代；见 `FrameSink::on_frame_stale`）。
+    ///
+    /// - Surface 占位帧：入队一条 `fresh: false` 的 [`RenderMsg::SurfaceFrame`]，渲染线程只
+    ///   `updateTexImage` 取走解码输出并归还渲染信用，不 draw/swap（不推进 `current_gen`，
+    ///   后续补丁的基底校验自然失配丢弃，不会把旧补丁盖到新画面上）；
+    /// - CPU 整帧（NV12/RGBA 回退）：解码结果只存在这一帧消息里，不呈现即直接丢弃，
+    ///   省掉上传/合成。
+    pub(crate) fn push_frame_stale(&self, frame: DecodedFrame) {
+        if frame.is_surface_frame() {
+            let gen = self.frame_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.queue.push(RenderMsg::SurfaceFrame {
+                width: frame.width,
+                height: frame.height,
+                gen,
+                fresh: false,
+                decode_done_us: rust_tunnel_remote::clock::now_us(),
+            });
+        }
     }
 
     /// 投递一批补丁（与整帧同一条 FIFO，保持引擎侧的顺序；不阻塞）。
@@ -288,8 +328,14 @@ fn run(queue: &RenderQueue, slot: Arc<DecoderSurface>, bridge: Arc<JniBridge>) {
         renderer.poll_decoder_housekeeping();
         match msg {
             RenderMsg::SetSurface(window) => renderer.set_surface(window),
-            RenderMsg::SurfaceFrame { width, height, gen } => {
-                renderer.draw_surface_frame(width, height, gen);
+            RenderMsg::SurfaceFrame {
+                width,
+                height,
+                gen,
+                fresh,
+                decode_done_us,
+            } => {
+                renderer.draw_surface_frame(width, height, gen, fresh, decode_done_us);
             }
             RenderMsg::FullRgba(frame) | RenderMsg::FullNv12(frame) => {
                 renderer.draw_frame(&frame);
@@ -542,7 +588,14 @@ impl Renderer {
     }
 
     /// 处理一帧 Surface 整帧（像素已在 OES 纹理里，消息只带几何与代数）。
-    fn draw_surface_frame(&mut self, width: u32, height: u32, gen: u64) {
+    fn draw_surface_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        gen: u64,
+        fresh: bool,
+        decode_done_us: u64,
+    ) {
         self.surface_pipeline = true;
         // 1) 先 updateTexImage 取帧，再**立刻**归还渲染信用（I3：不等 draw/swap；
         //    即使 update 失败也归还，否则解码端的信用永久卡在 0）。
@@ -568,6 +621,9 @@ impl Renderer {
         self.decoder.slot.release_credit();
         if !updated {
             tracing::warn!("SurfaceTexture.updateTexImage 失败，跳过本帧（gen={gen}）");
+            return;
+        }
+        if !fresh {
             return;
         }
 
@@ -610,6 +666,13 @@ impl Renderer {
         if let Err(err) = egl.swap_buffers() {
             // 退后台/切 Surface 时 swap 失败是正常的，降级为 debug。
             tracing::debug!("交换缓冲失败：{err}");
+        } else {
+            // 上屏耗时：投递 → swap 返回（含 updateTexImage、绘制与等待 vsync）。
+            let present_us = rust_tunnel_remote::clock::now_us().saturating_sub(decode_done_us);
+            LAST_PRESENT_US.store(
+                u32::try_from(present_us).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
         }
     }
 

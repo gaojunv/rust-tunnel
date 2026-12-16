@@ -23,7 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode,
  * decode_ms,e2e_ms,jitter_ms,decode_dropped,decode_packets,decode_patches,decode_backlog,
  * decode_hw,decode_backend,encode_ms,capture_us,encode_fps,encode_kbps,keyframes,idr_bytes,
- * changed_permille,encode_w,encode_h,transport_rto,transport_fast_retransmit,transport_ooo
+ * changed_permille,encode_w,encode_h,transport_rto,transport_fast_retransmit,transport_ooo,
+ * ...,present_ms
  * ```
  *
  * 前 8 列保持契约原样（既有分析脚本不受影响）；后面是压测用的分阶段读数：
@@ -179,7 +180,8 @@ class StatsRecorder {
             append(state.hostOutQueueDepth ?: "").append(',')
             append(state.hostOutQueueSkips ?: "").append(',')
             append(state.hostDisplayWidth).append(',')
-            append(state.hostDisplayHeight)
+            append(state.hostDisplayHeight).append(',')
+            append(state.presentMs ?: "")
         }
         writer.write(line)
         writer.newLine()
@@ -215,7 +217,7 @@ class StatsRecorder {
                 "host_capture,host_encoder,host_gpu_cap,host_gpu_enc,host_native," +
                 "host_capture_us,host_encode_ms,host_fps,host_sent_kbps,host_bitrate_kbps," +
                 "host_skipped,host_keyframes,host_idr_bytes,host_changed_permille,host_patch," +
-                "host_out_q,host_out_skips,host_display_w,host_display_h"
+                "host_out_q,host_out_skips,host_display_w,host_display_h,present_ms"
 
         private val fileNameFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
         private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {

@@ -356,6 +356,113 @@ fn intra_refresh_frames(fps: u32) -> u32 {
     fps.max(1).saturating_mul(INTRA_REFRESH_SECONDS)
 }
 
+/// 自适应 QP 上限：**用质量换帧率**的闭环（纯逻辑，便于单测）。
+///
+/// 固定 QP 地板（默认 20）在 4K60 高熵内容（全屏视频、复杂动画）上需要 ~45–50 Mbps，
+/// 链路只有 20–30 Mbps 时编码器被地板顶住、出码远超目标码率，发送侧编码预算只能跳帧——
+/// 实测帧率掉到 19 fps。这里按窗口统计「每帧实际字节数 vs 目标均值码率的每帧预算」：
+/// - 持续超预算（> 1.25×）→ QP 上限 +3（编码器可以量化得更狠，帧变小、帧率保住）；
+/// - 持续远低于预算（< 0.6×）→ QP 上限 -2，回到 [`Self::base_qp`] 为止（静止/低熵内容恢复画质）；
+/// - 中间地带不动。
+///
+/// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR），静止桌面很快回落到
+/// 画质地板，所以「看视频时清晰度让步换 60 fps、停下来文字重新锐利」。
+#[derive(Debug, Clone)]
+struct AdaptiveQp {
+    /// 画质地板（`crate::max_qp()`，即静止/文本场景使用的 QP 上限）。
+    base_qp: u32,
+    /// 放宽上限（再高画质不可接受）。
+    hard_cap: u32,
+    /// 当前生效的 QP 上限。
+    current_qp: u32,
+    /// 编码器当前峰值码率（bps），用于算每帧均值预算（VBR 均值 = 峰值的 70%）。
+    peak_bps: u32,
+    /// 当前目标帧率。
+    fps: u32,
+    /// 本窗口累计的编码帧数与字节数。
+    window: u32,
+    bytes: u64,
+}
+
+/// 自适应 QP 的上限（HEVC/H.264 8-bit QP 范围到 51；40 以上运动画面已明显有块效应）。
+const ADAPTIVE_QP_CAP: u32 = 40;
+
+/// 自适应调整的窗口长度（约 250 ms：`fps / 4` 帧）。
+const ADAPTIVE_QP_WINDOW_SECS_DIVISOR: u32 = 4;
+
+impl AdaptiveQp {
+    fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32) -> Self {
+        let hard_cap = hard_cap.max(base_qp);
+        Self {
+            base_qp,
+            hard_cap,
+            current_qp: base_qp.min(hard_cap),
+            peak_bps: peak_bps.max(1),
+            fps: fps.max(1),
+            window: 0,
+            bytes: 0,
+        }
+    }
+
+    fn window_frames(&self) -> u32 {
+        (self.fps / ADAPTIVE_QP_WINDOW_SECS_DIVISOR).max(1)
+    }
+
+    /// 当前生效的 QP 上限（仅单测断言用）。
+    #[cfg(test)]
+    fn current_qp(&self) -> u32 {
+        self.current_qp
+    }
+
+    fn reset_window(&mut self) {
+        self.window = 0;
+        self.bytes = 0;
+    }
+
+    fn set_peak_bps(&mut self, peak_bps: u32) {
+        self.peak_bps = peak_bps.max(1);
+        self.reset_window();
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        self.fps = fps.max(1);
+        self.reset_window();
+    }
+
+    /// 记一帧实际编码字节数；窗口满时返回需要应用的新 QP 上限（`None` = 不调整）。
+    fn on_frame(&mut self, bytes: usize) -> Option<u32> {
+        self.window = self.window.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if self.window < self.window_frames() {
+            return None;
+        }
+        // 窗口预算（字节）= 均值码率 / 8 / fps × 帧数 = vbr_average(peak) × n / (8 × fps)。
+        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.6 判欠。
+        let total = u128::from(self.bytes);
+        let frames = u128::from(self.window);
+        let fps = u128::from(self.fps);
+        let avg_bps = u128::from(vbr_average(self.peak_bps));
+        let over = total * 8 * fps * 4 > avg_bps * frames * 5;
+        let under = total * 40 * fps < avg_bps * frames * 3;
+        self.reset_window();
+        let next = if over {
+            self.current_qp.saturating_add(3).min(self.hard_cap)
+        } else if under {
+            self.current_qp.saturating_sub(2).max(self.base_qp)
+        } else {
+            self.current_qp
+        };
+        if next == self.current_qp {
+            None
+        } else {
+            self.current_qp = next;
+            Some(next)
+        }
+    }
+}
+
 /// 峰值受限 VBR 的均值码率（峰值的 70%，与 MFT 路径保持一致）。
 fn vbr_average(peak_bps: u32) -> u32 {
     (peak_bps.saturating_mul(70) / 100).max(1)
@@ -691,7 +798,11 @@ fn build_encode_config(
     // 分配比特。桌面文本的比特分配极不均匀（大片纯色 + 少量高频笔画），单遍 VBR 会把
     // 笔画一起量化掉。四分之一分辨率是延迟/画质的最佳折衷（增益接近全分辨率两遍，
     // 开销小一个量级）。
-    config.rcParams.multiPass = sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    config.rcParams.multiPass = if crate::nvenc_multipass_enabled() {
+        sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+    } else {
+        sys::_NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
+    };
     // **空间自适应量化**：把比特从平坦背景挪到文字/控件边缘。旧实现完全依赖预设，
     // 而 LOW_LATENCY 预设默认不开 AQ——这正是「同码率下字发糊」的编码器侧主因之一。
     // 强度取 8（0..15 的中上档）：再高会在纯色背景上产生可见的块状纹理。
@@ -838,6 +949,8 @@ pub struct NvencEncoder<'a> {
     fps: u32,
     bitrate_bps: u32,
     frame_idx: u32,
+    /// 自适应 QP 上限状态（按实测帧大小相对目标码率在线放宽/回落，见 [`AdaptiveQp`]）。
+    adaptive_qp: AdaptiveQp,
     /// 本会话的编码标准（决定 `encodeGUID` 与码流语法）。
     codec: CodecKind,
 }
@@ -1004,6 +1117,10 @@ impl<'a> NvencEncoder<'a> {
             fps: config.fps,
             bitrate_bps,
             frame_idx: 0,
+            adaptive_qp: {
+                let qp_floor = crate::max_qp();
+                AdaptiveQp::new(bitrate_bps, config.fps, qp_floor, ADAPTIVE_QP_CAP)
+            },
             codec: config.codec,
         })
     }
@@ -1275,7 +1392,39 @@ impl<'a> NvencEncoder<'a> {
         check(status, "nvEncEncodePicture")?;
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
-        self.lock_bitstream()
+        let packet = self.lock_bitstream()?;
+        // 只有真正编出来的帧计入闭环：编码预算跳过的帧不会走到这里。
+        if let Some(qp) = self.adaptive_qp.on_frame(packet.data.len()) {
+            if let Err(err) = self.apply_max_qp(qp) {
+                // 驱动拒绝重配置（少见）：回滚配置并继续用旧上限，下一个窗口再试。
+                tracing::debug!(qp, error = %err, "自适应 QP 重配置失败，保留旧上限");
+            }
+        }
+        Ok(packet)
+    }
+
+    /// 在线调整 QP 上限（不重建编码器、不插 IDR）。
+    fn apply_max_qp(&mut self, qp: u32) -> Result<(), WinVideoError> {
+        let previous = self.config.rcParams.maxQP;
+        self.config.rcParams.maxQP = sys::NV_ENC_QP {
+            qpInterP: qp,
+            qpInterB: qp,
+            qpIntra: qp.saturating_sub(2).max(1),
+        };
+        match self.reconfigure() {
+            Ok(()) => {
+                tracing::info!(
+                    from = previous.qpInterP,
+                    to = qp,
+                    "自适应 QP 上限调整（高熵内容保帧率 / 静止回落画质）"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                self.config.rcParams.maxQP = previous;
+                Err(err)
+            }
+        }
     }
 
     /// 上传像素并编码一帧（便捷组合，字节顺序由 `input_format` 决定）。
@@ -1397,6 +1546,7 @@ impl<'a> NvencEncoder<'a> {
         self.config.rcParams.vbvInitialDelay = self.config.rcParams.vbvBufferSize;
         self.reconfigure()?;
         self.bitrate_bps = bps;
+        self.adaptive_qp.set_peak_bps(bps);
         Ok(())
     }
 
@@ -1416,6 +1566,7 @@ impl<'a> NvencEncoder<'a> {
         self.config.rcParams.vbvInitialDelay = self.config.rcParams.vbvBufferSize;
         self.reconfigure()?;
         self.fps = fps;
+        self.adaptive_qp.set_fps(fps);
         Ok(())
     }
 
@@ -1472,8 +1623,8 @@ fn pic_flag(flag: sys::_NV_ENC_PIC_FLAGS) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        intra_refresh_frames, vbr_average, vbv_size, LruCache, INTRA_REFRESH_SECONDS,
-        VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
+        intra_refresh_frames, vbr_average, vbv_size, AdaptiveQp, LruCache, ADAPTIVE_QP_CAP,
+        INTRA_REFRESH_SECONDS, VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
     };
 
     /// Intra refresh 的周期按「秒 × fps」算；刷新跨度的帧数必须 ≥1 且不除零。
@@ -1618,5 +1769,69 @@ mod tests {
         drained.sort_unstable();
         assert_eq!(drained, vec!["a", "c"]);
         assert!(cache.get_mut(1).is_none(), "drain 之后表必须为空");
+    }
+
+    /// 高熵内容持续超预算：QP 上限按 +3 阶梯放宽，封顶 `ADAPTIVE_QP_CAP`。
+    #[test]
+    fn adaptive_qp_raises_when_frames_exceed_budget() {
+        // 24 Mbps 峰值、60 fps：均值预算 = 24M × 0.7 / 8 / 60 ≈ 35 KB/帧。
+        // 4K60 全屏视频在 QP 20 下实测 ~162 KB/帧 → 远超 1.25×，连续放宽。
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        assert_eq!(aqp.current_qp(), 20);
+        let mut raises = Vec::new();
+        for _ in 0..(10 * 15) {
+            if let Some(qp) = aqp.on_frame(162_000) {
+                raises.push(qp);
+            }
+        }
+        assert_eq!(raises[..3], [23, 26, 29], "每 250 ms 窗口 +3");
+        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在 40");
+    }
+
+    /// 低熵内容（静止/打字）：CF 远低于预算时逐窗回落，但绝不跌破画质地板。
+    #[test]
+    fn adaptive_qp_recovers_toward_floor_but_never_below() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        // 先推到上限。
+        for _ in 0..(10 * 15) {
+            aqp.on_frame(162_000);
+        }
+        assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
+        // 静止画面每帧 2 KB（远低于 35 KB × 0.6）：每窗 -2，最终停在地板 20。
+        let mut lowers = Vec::new();
+        for _ in 0..(15 * 15) {
+            if let Some(qp) = aqp.on_frame(2_000) {
+                lowers.push(qp);
+            }
+        }
+        assert_eq!(lowers.first(), Some(&(ADAPTIVE_QP_CAP - 2)));
+        assert_eq!(lowers.last().copied(), Some(20), "回落到画质地板为止");
+        // 已在地板时继续低熵不再产出调整。
+        for _ in 0..(2 * 15) {
+            assert_eq!(aqp.on_frame(2_000), None);
+        }
+    }
+
+    /// 中间地带（预算 0.6–1.25×）保持不动；窗口内未满不调整；码率/帧率变更重置窗口预算。
+    #[test]
+    fn adaptive_qp_holds_when_within_band_and_tracks_rate() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        // 预算 ~35 KB/帧，取 35 KB（落在中间带）。
+        for _ in 0..(4 * 15) {
+            assert_eq!(aqp.on_frame(35_000), None);
+        }
+        assert_eq!(aqp.current_qp(), 20);
+        // 码率降到 8 Mbps（预算 ~11.7 KB/帧）：35 KB 超过 1.25× → 放宽。
+        aqp.set_peak_bps(8_000_000);
+        let mut adjusted = None;
+        for _ in 0..15 {
+            adjusted = aqp.on_frame(35_000);
+        }
+        assert_eq!(adjusted, Some(23));
+        // 未满一个窗口（fps=60 → 15 帧）不调整。
+        aqp.set_fps(60);
+        for _ in 0..14 {
+            assert_eq!(aqp.on_frame(10), None);
+        }
     }
 }

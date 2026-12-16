@@ -211,11 +211,13 @@ const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(700);
 
 /// 发送侧链路预算（[`RateController::link_budget_kbps`]）的下限 / 上限（kbps）。
 ///
-/// 上限 24 Mbps：4K60 在 Wi-Fi 中继链路上实测可稳定排水 ~20–25 Mbps；单帧 80–120 KB 的整屏
-/// 突发若不加预算，会连出 5–10 帧把解码队列（133 ms）打穿。下限 4 Mbps：很小的实测峰值
-/// （打字桌面）不应把后续内容突发压到几百 kbps。
+/// 预算 = 上次活跃实测交付峰值 × 1.25：慢链路（实测 ~20–25 Mbps 的 Wi-Fi 中继）自然被压在
+/// ~25–31 Mbps，不会把 80–120 KB/帧的整屏突发灌进解码队列；快链路（有线 / 5G Wi-Fi 6 实测
+/// 30 Mbps 以上）允许用到 40 Mbps，让 4K60 高熵内容在充足链路下保住质量与 60 fps，而不是
+/// 被一个固定 24 Mbps 天花板锁在十几帧。下限 4 Mbps：很小的实测峰值（打字桌面）不应把后续
+/// 内容突发压到几百 kbps。
 const LINK_BUDGET_MIN_KBPS: u32 = 4_000;
-const LINK_BUDGET_MAX_KBPS: u32 = 24_000;
+const LINK_BUDGET_MAX_KBPS: u32 = 40_000;
 
 /// 控制器回报的 QoS 观测量（[`crate::session::SessionMessage::QosFeedback`] 的引擎内表示）。
 ///
@@ -1462,17 +1464,17 @@ mod tests {
             Some(16_000),
         );
         assert_eq!(c.link_budget_kbps(), 20_000);
-        // 极高交付峰值被 24 Mbps 封顶（预算不是码率上限，只是发送节奏）。
+        // 极高交付峰值被 40 Mbps 封顶（预算不是码率上限，只是发送节奏）。
         c.on_feedback(
             Feedback {
                 rtt_ms: 8,
-                recv_kbps: 30_000,
+                recv_kbps: 40_000,
                 decode_ms: 8,
                 backlog: 0,
                 fps: 60,
             },
             0,
-            Some(30_000),
+            Some(40_000),
         );
         assert_eq!(c.link_budget_kbps(), LINK_BUDGET_MAX_KBPS);
     }

@@ -490,3 +490,74 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
   不属于本次切窗口问题；要 60 fps 需放宽 QP 或提高预算上限（当前封顶 24 Mbps）。
 - 已知未改：补丁模式在动画静默期进入、窗口还原时以 `no_patches` 退出并把重入冷却翻到
   20 s（静止桌面在冷却期内退回 15 fps 整帧保活，约 1–2 Mbps）；不影响流畅度，留作后续。
+
+## 9. 2026-12-16 第二轮：P0/P1 优化（迟到帧跳过呈现、自适应 QP、即时 QoS 反馈、上屏埋点）
+
+同 §8 场景（4K60 H.265 / NVENC，平板 M367FC，路径 Relay，无头被控实例 `--instance`）。
+
+### 9.1 改动
+
+**P0-1 解码队列积压只解码不上屏**
+- `DECODE_QUEUE` 8 → **24**（60 fps 下 400 ms 传输突发吸收；`controller.rs`）。
+- 新增 `FrameSink::on_frame_stale`（`screen.rs`，默认退化为 `on_frame`）：解码队列积压 ≥2 帧
+  （`STALE_SKIP_BACKLOG`）时，迟到帧仍**照常解码**（H.264/H.265 线性参考链不能跳过解码），
+  但不再上屏；有补丁排队时仍照常呈现。
+- 安卓 `AndroidFrameSink::on_frame_stale` → `RenderHandle::push_frame_stale`：Surface 帧以
+  `RenderMsg::SurfaceFrame { fresh: false }` 投递，渲染线程 `updateTexImage` 后归还渲染信用
+  但不 draw/swap（不推进 `current_gen`，后续补丁基底校验自然失配丢弃）；CPU 整帧直接丢弃。
+
+**P0-2 写任务音频积压裁剪**
+- 写任务 `writer_loop` 的 audio 分支在队列积压 ≥4 包（`AUDIO_STALE_BACKLOG`，≥80 ms）时只写
+  最新一包、丢弃更旧的包（播放侧 Opus PLC 抹平）；≤3 包时照常按序写。单条字节流分帧不能
+  真正插队（整帧字节必须连续），这一步把大画面帧占住写任务后的音频延迟上界从 160 ms 降到
+  ≤20 ms + 单帧写时间，且不累积陈旧语音。
+
+**P0-3 高熵 4K60 自适应 QP + 链路预算上调**
+- NVENC `AdaptiveQp`（`win-video/src/nvenc/encoder.rs`）：每 `fps/4` 帧窗口比较「实际帧均字节
+  vs 目标均值码率每帧预算（`vbr_average(peak)/8/fps`）」：>1.25× 则 QP 上限 +3（封顶 40），
+  <0.6× 则 -2（回到 `crate::max_qp()` 地板 20），中间带不动；经 `nvEncReconfigureEncoder`
+  在线生效（不重建、不插 IDR），失败回滚旧配置。
+- `LINK_BUDGET_MAX_KBPS` 24 → **40 Mbps**（仍为 `实测交付峰值 × 1.25`，慢链路自然被压在
+  25–31 Mbps，快链路不被固定 24 Mbps 天花板锁死）。
+
+**P1-4 即时 QoS 反馈**
+- 控制器主循环在视频入队前/后积压达到 4 帧（`URGENT_BACKLOG_FRAMES`）时，不等 1 s 节拍额外
+  发一条 `QosFeedback`（自带当前 `backlog` 与短窗 `recv_kbps`，间隔 ≥150 ms）。被控端按每条
+  反馈推进 streak，连续两条压力反馈即可在数百毫秒内触发拥塞降码率；1 s 统计/上报口径不变。
+
+**P1-5 上屏延迟埋点**
+- 安卓渲染线程在 `eglSwapBuffers` 返回后记录「投递 sink → swap 返回」耗时，
+  `state_json.present_ms` → `ControllerState.presentMs` → CSV 新列 `present_ms`。
+
+**P1-6 补丁模式冷却**
+- `PatchExitReason::NoPatches` 不再参与指数退避（不改 `holdoff_backoff`），冷却固定为
+  基础值 5 s（既不是旧的可翻到 20 s，也不是 0 —— 无冷却时 60 fps 下 8 个安静拍仅 ~133 ms，
+  实测出现 3 秒内进入/退出 10 次、每秒 3 张 IDR 的抖动循环，见 §9.3）。
+
+**P1-7 编码/采集 A/B**
+- 新增 `RUST_TUNNEL_NVENC_MULTIPASS=0|off` 关闭 NVENC 两遍（四分之一分辨率）编码；A/B 实测
+  编码耗时 6.6–6.7 ms → 5.1 ms（−1.5 ms），画质未做主观对比，默认仍保持两遍。
+- 采集阶段实测 `cap_us` p50 1.5 ms / `cap_wait_us` p50 0.02 ms，不是瓶颈，未改采集节拍。
+
+### 9.2 复测结果（30 s，除注明）
+
+| 场景 | 指标 | 改前（§8 it2） | 本轮 |
+|---|---|---|---|
+| toggle 4K60（最大化/最小化浏览器） | 丢帧 | 0–1 | **0**（两次运行均 0） |
+| | e2e 最大 | 113–161 ms | **74–81 ms** |
+| | jitter 最大 | 59 ms | **23–52 ms** |
+| 稳态动画 4K60 | fps / 丢帧 | 55–59 / 1 次 212 ms 事件 | **56.3 / 0，e2e 中位 24 最大 34 ms** |
+| 4K60 高熵视频 | fps | **19**（24 Mbps 封顶跳帧） | **58–59**（25–28 Mbps，QP 20→23→26） |
+| | e2e 中位/最大 | 56–170 ms | **15–20 / 60–72 ms** |
+| present_ms（应用侧） | 中位/最大 | 未测 | 1–2 / 13 ms（swap 非阻塞，不含 SurfaceFlinger 合成） |
+
+### 9.3 现场记录与遗留
+
+- toggle 中即时反馈实际触发：日志可见 `backlog=4` 的 `QoS 调整 Hold/Decrease`，随后 1 s 内
+  出现 `Decrease`（旧版只能等 1 s tick）。
+- `NoPatches` 若完全不设冷却会产生百毫秒级「进入→next tick 判不适合→退出」抖动循环并
+  每秒白付 3 张 IDR（首版实测），故最终为固定 5 s 冷却。
+- 自适应 QP 在切窗口动画期会升到 32–40（每次 +3，回落每次 -2）：换窗口后的静止期约 1–2 s
+  内回到 20；若希望桌面文字始终锐利可把 `ADAPTIVE_QP_CAP` 降到 30 左右（会牺牲高熵视频帧率）。
+- 单字节流上音频/控制帧无法插进大画面帧内部（协议分帧约束），P0-2 是裁剪陈旧包而非真正
+  抢占；彻底解决需要独立数据面连接或分片协议。
