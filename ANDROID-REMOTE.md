@@ -208,8 +208,15 @@ DPI / 未开原生分辨率），此时触摸坐标仍按显示器尺寸换算�
 **物理鼠标 / 触控板**（三种模式下都可用）：
 
 - 悬停移动（`onHoverEvent`）
-- 左 / 右 / 中键（`onGenericMotionEvent` + `onTouchEvent` 的 `SOURCE_MOUSE`）
-- 竖向与横向滚轮
+- 左 / 右 / 中键：按 `event.buttonState` 逐键同步（AOSP 触控板对任意键先发
+  `ACTION_DOWN`（键在 `buttonState`、`actionButton=0`）再发 `ACTION_BUTTON_PRESS`，不能把
+  `ACTION_DOWN` 一律当左键，否则右键会多出一次左键）
+- 竖向与横向滚轮：`onGenericMotionEvent` 的 `ACTION_SCROLL`（`AXIS_VSCROLL`/`AXIS_HSCROLL`），
+  触控板来源不做黑边丢弃
+- 触控板双指滑动：AOSP `TouchpadInputMapper` / `GestureConverter` 会发带
+  `classification = TWO_FINGER_SWIPE` 的单指假手势（`ACTION_DOWN/MOVE/UP`，值在
+  `AXIS_GESTURE_SCROLL_X/Y_DISTANCE`，显示像素、增量、已按系统自然滚动取好方向），
+  在鼠标/触摸分支之前拦截并折算成整格滚轮
 
 > 坐标按渲染画面的 contain 矩形先算**画面内比例**，再乘**所选显示器的物理像素尺寸**
 > （`onDisplays` 的 width/height，即注入端使用的坐标系）。编码帧尺寸（`onFrameInfo`）只用于
@@ -285,7 +292,7 @@ bash scripts/android-adb-test.sh all                 # install + launch + screen
 | 类别 | 用例 |
 |---|---|
 | 输入 · 键盘 | 字母/数字/标点、Shift 组合、Ctrl/Cmd 组合、方向/Home/End、F1–F12、长按重复、中文输入法上屏 |
-| 输入 · 鼠标 | 左/右/中键、左键拖动、竖向/横向滚轮、悬停移动、光标形状跟随（I 型/手型/缩放） |
+| 输入 · 鼠标 | 左/右/中键、触控板右键不夹杂左键、左键拖动、竖向/横向滚轮、触控板双指滑动滚动、悬停移动、光标形状跟随（I 型/手型/缩放） |
 | 输入 · 坐标 | 在**非 1080p 显示器**（2K/4K）上：触摸/悬停的落点与画面内容对齐，画面四角都能点到；统计卡片「画面」≠「显示器尺寸」时仍对齐 |
 | 输入 · 触控 | 单指点按/拖动、长按右键、双指滚动、双指轻点右键、双指捏合本机缩放 |
 | 输入 · 触控板 | 单指移动、点按左键、长按/双指点按右键、双指拖动滚轮、三指点按中键、灵敏度 0.5/1.0/2.5 |
