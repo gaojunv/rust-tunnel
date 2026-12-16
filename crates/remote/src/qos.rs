@@ -127,9 +127,14 @@
 //! **0 是「尚无样本」的哨兵**（控制器在首个心跳 ack 前用 `last_rtt_ms.unwrap_or(0)` 填 0）：
 //! 它不参与基线学习，也不算健康。尚未建立基线时判据退回绝对阈值。
 //!
-//! - [`QosParams::rtt_margin_ms`] = 120：相对基线的排队时延容限。
-//! - [`QosParams::delay_threshold_ms`] = 150：**绝对地板**。基线很低（同内网）时仍不允许
+//! - [`QosParams::rtt_margin_ms`] = 80：相对基线的排队时延容限。旧值 120 加上 2 tick
+//!   确认，在 20 Mbps 限速链路上允许链路里先堆 600–800 ms 才刹车。
+//! - [`QosParams::delay_threshold_ms`] = 100：**绝对地板**。基线很低（同内网）时仍不允许
 //!   RTT 越过它。实际判据是 `rtt > max(baseline + rtt_margin_ms, delay_threshold_ms)`。
+//! - 拥塞判据用**瞬时样本连续 2 tick**（不用 0.3 的上升 EWMA）：RTT 缓升时 EWMA 会再晚
+//!   1–2 秒才越过阈值；平滑值仅用于日志 / 排空队列估计，下降侧由 0.6 的非对称衰减加速恢复。
+//! - 严重拥塞 / 网络拥塞的降档按「实测容量 × 排空折扣」一次收低，避免只降 20% 追不上
+//!   远超容量的目标码率；发送侧若已低于按队列深度算出的排空门槛，则不再继续降档。
 //! - [`QosParams::fast_margin_ms`] = 30：健康 = `rtt <= baseline + 30ms` **且**两侧队列为空。
 //! - [`QosParams::decode_ms_threshold`] = 37：**控制器侧 4K 解码实测 37–58 ms**——这是
 //!   「解码成为瓶颈」的判据下限。分辨率下调的**唯一**依据是它，**不是**编码耗时（1080p 编码
@@ -150,12 +155,19 @@ use std::time::{Duration, Instant};
 /// 一律相对基线。保留它是为了在无基线时仍不把 0（未知哨兵）当成健康。
 const ABSOLUTE_FAST_THRESHOLD_MS: u32 = 80;
 
-/// RTT 平滑系数（EWMA）。
+/// RTT 上升时的平滑系数（EWMA）。
 ///
 /// 0.3 ≈ 3 个样本的时间常数。控制器每秒发一条心跳，单条样本会被事件循环抖动、中继排队
 /// 尖峰抬高几十到几百毫秒；拿瞬时值比基线等于把**抖动**当**拥塞**。平滑后单条尖峰只看得到
 /// 三成幅度，连续两 tick 才越过判据（见 [`QosParams::rtt_congestion_ticks`]）。
 const RTT_EWMA_ALPHA: f64 = 0.3;
+
+/// RTT 下降时的平滑系数（EWMA）：比上升快得多（0.6）。
+///
+/// 调低拥塞阈值（排队时延容限 80 ms）后，原来 0.3 的对称 EWMA 在 RTT 回落后要 3–4 个
+/// tick 才衰减到阈值以下——期间闭环会继续降档/不回升，相当于「余温多砍一刀」。上升慢
+/// 保抖动免疫，下降快让恢复和放开立即跟上。
+const RTT_EWMA_ALPHA_DOWN: f64 = 0.6;
 
 /// 触发「严重拥塞」的 RTT 绝对下限（毫秒）：一条心跳样本达到它，说明链路里此刻至少排了
 /// 这么多视频。再要求它是会话基线（地理/路径固定开销）的 3 倍以上，避免高延迟中继上的
@@ -208,6 +220,24 @@ const ACTIVE_RESUME_QUIET: Duration = Duration::from_millis(250);
 /// 700 ms 覆盖「切换后的整段突发」（切换动画 + 首屏重绘 + 1–2 次关键帧往返），之后码率
 /// 回到 AIMD 值——持续运动（视频、拖窗）在 0.7 s 后仍能拿到档位上限的码率。
 const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(700);
+
+/// 会话起步的链路探测码率（kbps）。
+///
+/// 4K 原生档位的码率上限是 24–60 Mbps，而会话开始时对端上行可能是 10–20 Mbps。若一上来
+/// 就按上限编码（高熵画面 30–40 Mbps），头 1–1.5 秒链路里会堆 1–2 秒的视频再被 QoS 砍回来
+/// （10 Mbps 限速实测 e2e 稳定 2.6 秒）。起点统一压到 12 Mbps 探路：1080p 档位上限本来
+/// ≤ 10 Mbps，不受影响；4K 在「还没观测到拥塞」的探测期按 [`RateController`] 的 ×2 快升，
+/// 充足链路 2 秒内回到档位上限，慢链路则只堆几十到几百毫秒队列就收敛。
+pub const STARTUP_PROBE_KBPS: u32 = 12_000;
+
+/// 已接近上次实测交付峰值（`bitrate ≥ 峰值 × 本比例 / 100`）时的慢探因子。
+///
+/// 在瓶颈带宽附近还按 +10%/秒爬升，每次过冲都会把链路队列堆到几百毫秒（1 秒反馈 +
+/// 平滑 + 连续 tick 确认，等闭环反应过来已经排了 1–2 秒的视频），然后被迫砍码率，
+/// 形成 3–4 秒周期的锯齿与延迟尖峰。接近实测容量后改为每次只探 +3%，小幅过冲只堆
+/// 几十毫秒队列、很快就能测得新容量；链路真实变快时交付峰值随之抬升，3%/秒仍能爬上去。
+const NEAR_CAPACITY_RATIO_PERCENT: u32 = 90;
+const NEAR_CAPACITY_INCREASE_FACTOR: f32 = 1.05;
 
 /// 两次码率/帧率**决策**之间的最小间隔。
 ///
@@ -361,8 +391,8 @@ pub struct QosParams {
 impl Default for QosParams {
     fn default() -> Self {
         Self {
-            delay_threshold_ms: 150,
-            rtt_margin_ms: 120,
+            delay_threshold_ms: 100,
+            rtt_margin_ms: 80,
             fast_margin_ms: 30,
             decode_ms_threshold: 37,
             decode_budget_ratio: 0.8,
@@ -371,7 +401,7 @@ impl Default for QosParams {
             local_backlog_frames: 2,
             rtt_congestion_ticks: 2,
             delivery_ratio_threshold: 0.7,
-            delivery_ratio_ticks: 3,
+            delivery_ratio_ticks: 2,
             decrease_factor: 0.8,
             increase_factor: 1.1,
             increase_factor_far: 1.5,
@@ -514,6 +544,15 @@ pub struct RateController {
     next_decision_at: Option<Instant>,
     /// 上一次 `on_feedback_at` 的时刻（识别短窗即时反馈，见 [`SHORT_FEEDBACK_GAP`]）。
     last_feedback_at: Option<Instant>,
+    /// 最近一次反馈的心跳 RTT（毫秒；0 = 无样本）。
+    last_rtt_ms: Option<u32>,
+    /// 是否已经观测过**链路容量证据**（RTT 抬升 / 投递率差 / 严重拥塞）。
+    ///
+    /// 观测到之前，码率爬升是在「探路」：按 ×2 快升（[`Self::start_capacity_probe`] 起步
+    /// 12 Mbps → 24 → 档位上限），不能在 90% 实测峰值处就慢探——此时的「峰值」只是自己
+    /// 刚发出去的速率（`recv ≤ sent`），慢探会把自己永久钉在探测起点。
+    /// 观测到之后才启用「接近实测峰值只 +5%」的防过冲逻辑。
+    capacity_known: bool,
     /// 最近一次反馈时链路是否处于「网络压力」状态（RTT 抬升/投递率差/写侧积压）。
     ///
     /// 用于发送侧链路预算（[`crate::controlled`] 的 `apply_rate_budget`）：健康链路上
@@ -566,6 +605,8 @@ impl RateController {
             delivered_peak_measured: false,
             next_decision_at: None,
             last_feedback_at: None,
+            last_rtt_ms: None,
+            capacity_known: false,
             network_pressure: false,
             sim_clock: Instant::now(),
             content_area_permille: 1000,
@@ -586,6 +627,26 @@ impl RateController {
             fps: self.effective_fps(),
             scale: self.effective_scale(),
         }
+    }
+
+    /// 会话起步用保守码率探路（见 [`STARTUP_PROBE_KBPS`]）。
+    ///
+    /// 只压低 AIMD 起始值，不改档位上限；链路充足时探测期（[`Self::capacity_known`] 为假）
+    /// 按 ×2 快升，2 秒内回到档位上限；慢链路上第一秒就只按 12 Mbps 编码，不会先灌满队列。
+    pub fn start_capacity_probe(&mut self, probe_kbps: u32) {
+        let probe = probe_kbps
+            .max(self.params.min_bitrate_kbps)
+            .min(self.ceiling.target_bitrate_kbps);
+        if probe < self.bitrate_kbps {
+            self.bitrate_kbps = probe;
+        }
+        self.capacity_known = false;
+    }
+
+    /// 是否已观测到链路容量证据（仅日志/断言用）。
+    #[must_use]
+    pub fn capacity_known(&self) -> bool {
+        self.capacity_known
     }
 
     /// 观测一帧的**变化面积**（千分比），据此收紧/放开内容驱动的码率/帧率上限。
@@ -917,6 +978,9 @@ impl RateController {
             .last_feedback_at
             .is_some_and(|at| now.saturating_duration_since(at) < SHORT_FEEDBACK_GAP);
         self.last_feedback_at = Some(now);
+        if fb.rtt_ms > 0 {
+            self.last_rtt_ms = Some(fb.rtt_ms);
+        }
         // 会话内最小 RTT = 地理/路径基线（只降不升）。RTT 为 0 是控制器「尚无样本」的哨兵，
         // 不能让它把基线永久钉在 0（否则真实链路再也判不成健康、也永远相对基线上涨）。
         if fb.rtt_ms > 0 {
@@ -927,7 +991,14 @@ impl RateController {
             // 平滑 RTT：单条样本的抖动不该被当成排队时延（见 [`RTT_EWMA_ALPHA`]）。
             let sample = f64::from(fb.rtt_ms);
             self.rtt_smooth_ms = Some(match self.rtt_smooth_ms {
-                Some(prev) => prev * (1.0 - RTT_EWMA_ALPHA) + sample * RTT_EWMA_ALPHA,
+                Some(prev) => {
+                    let alpha = if sample > prev {
+                        RTT_EWMA_ALPHA
+                    } else {
+                        RTT_EWMA_ALPHA_DOWN
+                    };
+                    prev * (1.0 - alpha) + sample * alpha
+                }
                 None => sample,
             });
         }
@@ -987,9 +1058,16 @@ impl RateController {
         if let Some(sent) = sent_kbps {
             if sent >= 500 && fb.recv_kbps > 0 {
                 let sample = fb.recv_kbps.min(sent);
-                let decayed = self
-                    .delivered_peak_kbps
-                    .map_or(0, |peak| peak.saturating_mul(19) / 20);
+                let previous = self.delivered_peak_kbps.unwrap_or(0);
+                // 只有本次确实在往峰值附近发（≥ 峰值 80%）却收得少，才认为容量下降了并衰减；
+                // 发送远低于峰值（QoS 刚降过档/正在慢探）时峰值只是没被检验，不是被推翻——
+                // 若照旧 5%/tick 衰减，峰值会追着当前码率往下掉，闭环永远爬不回真实容量
+                // （20 Mbps 链路实测会在 ~10 Mbps 停住）。
+                let decayed = if sent.saturating_mul(100) >= previous.saturating_mul(80) {
+                    previous.saturating_mul(19) / 20
+                } else {
+                    previous
+                };
                 self.delivered_peak_kbps = Some(decayed.max(sample));
                 self.delivered_peak_measured = true;
             }
@@ -1004,12 +1082,15 @@ impl RateController {
                         .saturating_add(self.params.rtt_margin_ms)
                         .max(self.params.delay_threshold_ms)
                 });
-        // 用**平滑值**比阈值，并要求连续 `rtt_congestion_ticks` 个 tick：单条心跳样本的抖动
-        // （事件循环调度、中继排队尖峰）不该触发降码率。
-        if self
-            .rtt_smooth_ms
-            .is_some_and(|rtt| rtt > f64::from(congestion_threshold))
-        {
+        // 用**瞬时样本**比阈值，并要求连续 `rtt_congestion_ticks` 个 tick。
+        //
+        // 旧实现用 EWMA（上升 α=0.3）：限速链路上队列从 120→200→350→520 ms 缓慢爬升时，
+        // 平滑值要到第 3–4 秒才越过阈值（120 ms 样本把 4ms 基线只拉到 39 ms），等闭环
+        // 刹车时链路已堆 600 ms（10 Mbps 限速实测）。瞬时样本 + 连续 2 tick 已能滤掉单条
+        // 抖动尖峰（实测抖动链路 100/260 交替永远凑不出连续 2 次），却能在第二个明显
+        // 抬升的样本就刹车。单条异常尖峰仍不会被当成拥塞（第 1 条只攒 streak）。
+        let rtt_over = fb.rtt_ms > 0 && fb.rtt_ms > congestion_threshold;
+        if rtt_over {
             self.rtt_congested_streak = self.rtt_congested_streak.saturating_add(1);
         } else {
             self.rtt_congested_streak = 0;
@@ -1036,11 +1117,35 @@ impl RateController {
                     && fb.recv_kbps > 0
                     && (sent >= 3_000
                         && fb.recv_kbps >= 1_000
-                        && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.5
+                        && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.3
                         || (local_backlog >= self.params.local_backlog_frames
                             && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
             });
         let severe = severe_rtt || queue_overrun;
+        // 发送侧**已经在排空旧队列**：本窗口实测交给链路（`sent_kbps`，上一整秒窗口）已低于
+        // 控制器实测收到（`recv_kbps`）的 98%。
+        //
+        // 严重拥塞/RTT 抬升代表的是**过去**一段时间的排队，反馈要 1 秒才到；若收到它时
+        // 发送已经低于交付容量，队列正在缩短，再砍一刀只会把码率腰斩（20 Mbps 链路实测：
+        // 40M→18M 后每秒继续对半砍，5 秒掉到 1.4 Mbps，画面糊且帧率恢复要十几秒）。
+        // 窗口口径不可比（短窗即时反馈）或任一侧无样本时不判。
+        // 「排空」必须足够快才压制降档：队列 `queue_ms` 越长，发送侧就得比容量低越多。
+        // 只要求 `sent < recv` 是错的——5 Mbps 链路实测 `sent=4.1M / recv=5.0M` 仅比容量
+        // 低 18%，1–2 秒的队列要排十几秒；这里要求发送速率 ≤ 容量 × (1 - 0.4×queue/1600ms)，
+        // 例如队列 1.7 s 时需 ≤ 60% 容量才算「正在快速排空」。
+        let queue_ms_est = u64::from(
+            fb.rtt_ms
+                .saturating_sub(self.baseline_rtt_ms.unwrap_or(fb.rtt_ms)),
+        );
+        let need_ratio_percent = 100_u64
+            .saturating_sub(queue_ms_est.min(1_600) * 40 / 1_600)
+            .max(60);
+        let draining = matches!(
+                (sent_kbps, fb.recv_kbps),
+                (Some(sent), recv) if sent >= 100
+                    && recv >= 100
+                    && u64::from(sent) * 100 <= u64::from(recv) * need_ratio_percent
+            );
         // 健康 = RTT 贴着基线（无基线时按绝对阈值）**且**两侧队列都没到积压门槛，**且**解码
         // 未饱和、投递率未恶化。
         // `rtt_ms == 0` 是未知哨兵：既不算拥塞，也绝不能算健康（否则会一边「无样本」一边升码率）。
@@ -1058,14 +1163,18 @@ impl RateController {
         let healthy = healthy_rtt && !backed_up && !saturated && !delivery_bad;
         // 网络压力（只描述链路/发送侧，不含解码饱和）：用于发送侧预算是否允许按「生效码率
         // × 1.25」下限放量。RTT 平滑值一旦越过拥塞阈值即视为有压力（不等连续 tick）。
-        self.network_pressure = self
-            .rtt_smooth_ms
-            .is_some_and(|rtt| rtt > f64::from(congestion_threshold))
+        let rtt_over_threshold = rtt_over;
+        self.network_pressure = rtt_over_threshold
             || congested
             || delivery_bad
             || severe_rtt
             || queue_overrun
             || local_backlog >= self.params.local_backlog_frames;
+        // 只要出现过链路侧的压力证据（RTT 抬升 / 投递率差 / 严重拥塞），就说明这条链路
+        // 容量有限，之后按实测峰值做保守慢探，不再盲目 ×2。
+        if rtt_over_threshold || delivery_bad || severe_rtt || queue_overrun || local_backlog >= self.params.local_backlog_frames {
+            self.capacity_known = true;
+        }
 
         // 决策节流：距上一次码率/帧率决策不足 [`QOS_DECISION_MIN_INTERVAL`] 时只更新
         // streak、不动作（即时反馈用于提前触发**第一次**降档，不允许 150 ms 连砍）。
@@ -1077,23 +1186,45 @@ impl RateController {
             return self.decision(false);
         }
         // 顺序：解码饱和优先。它说明瓶颈在控制器解码器，降码率只会让画面更糊而不减轻解码负担。
+        // 排空期（`draining`）只禁止继续降档，不阻止健康回升：发送略低于交付容量是
+        // 正常运行点，RTT 回落后该升就升（否则会在容量附近卡死）。
         let decision = if self.decode_bound_streak >= self.params.decode_bound_ticks {
             self.decide_decrease_decode()
-        } else if severe {
-            self.decide_decrease_severe(fb.recv_kbps, fb.decode_ms)
-        } else if congested {
-            self.decide_decrease_network(fb.decode_ms)
+        } else if severe && !draining {
+            // 排队时延估计：心跳 RTT 相对基线的抬升 ≈ 当前链路里排着的字节要排空的时间。
+            let queue_ms = fb
+                .rtt_ms
+                .saturating_sub(self.baseline_rtt_ms.unwrap_or(fb.rtt_ms));
+            self.decide_decrease_severe(fb.recv_kbps, fb.decode_ms, queue_ms)
+        } else if congested && !draining {
+            // 平滑 RTT 相对基线的抬升 ≈ 链路里排着的字节需要排空的时间。
+            let smoothed_queue_ms = self.rtt_smooth_ms.map_or(0.0, |rtt| {
+                (rtt - f64::from(self.baseline_rtt_ms.unwrap_or(0))).max(0.0)
+            });
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "排队时延为有界非负值，取整后落在 u32 内"
+            )]
+            let smoothed_queue_ms = smoothed_queue_ms.min(f64::from(u32::MAX)) as u32;
+            self.decide_decrease_network(
+                fb.decode_ms,
+                fb.recv_kbps,
+                smoothed_queue_ms,
+                rtt_congested,
+            )
         } else if healthy {
             self.decide_increase()
         } else {
-            // 中间地带：既不降也不升。
+            // 中间地带（含排空等 RTT 回落）：既不降也不升。
             self.last_action = QosAction::Hold;
             self.decision(false)
         };
-        if decision.action != QosAction::Hold {
-            // 进入冷却：下一次动作至少间隔 [`QOS_DECISION_MIN_INTERVAL`]。streak 不在这里
-            // 清零——旧 1 Hz 节拍下持续拥塞本来就每个节拍降一档；保持 streak 让冷却到期时
-            // 若拥塞仍在就照常继续降，行为与旧版一致。
+        if decision.action == QosAction::Decrease {
+            // 只在**降档**后进入冷却：下一次降档至少间隔 [`QOS_DECISION_MIN_INTERVAL`]，
+            // 防即时反馈连砍。升档（只可能来自 1 Hz 节拍的健康反馈，即时反馈必然带积压）
+            // 不设冷却——否则下一秒真正出现拥塞时会被「距上次升档不足 1 秒」的节拍抖动
+            // 挡成 Hold，白等 1–2 秒（20 Mbps 限速实测即如此，队列一路堆到 1.3 秒）。
             self.next_decision_at = Some(now + QOS_DECISION_MIN_INTERVAL);
         }
         decision
@@ -1147,7 +1278,12 @@ impl RateController {
     /// 只动码率，不动帧率/分辨率：这条路径的病因是「字节太多」，降帧率不减少总字节
     /// （VBR 会把预算摊到更少的帧上），改几何更要重建编码器 + 强制 IDR。**码率已经在地板**
     /// 时退回正常网络阶梯（继续降帧率），否则 200 kbps × 60 fps 的画面比 15 fps 更没法看。
-    fn decide_decrease_severe(&mut self, recv_kbps: u32, decode_ms: u32) -> QosDecision {
+    fn decide_decrease_severe(
+        &mut self,
+        recv_kbps: u32,
+        decode_ms: u32,
+        queue_ms: u32,
+    ) -> QosDecision {
         let current = self.bitrate_kbps;
         let mut target = self.scaled_bitrate(0.5);
         if recv_kbps >= self.params.min_bitrate_kbps {
@@ -1157,11 +1293,27 @@ impl RateController {
                 reason = "收码率是有界正数，折扣后取整仍落在 u32 内"
             )]
             let measured = (f64::from(recv_kbps) * SEVERE_CAPACITY_MARGIN).round() as u32;
-            target = target.min(measured.max(self.params.min_bitrate_kbps));
+            // **排空加速**：心跳 RTT 相对基线抬升的 `queue_ms` ≈ 链路里已排着的字节排空
+            // 所需时间。只把目标定在容量 × 0.9 时，链路里已经堆的 1–2 s 队列只能靠
+            // 10% 的余量慢慢排（20 Mbps 限速链路实测要 5–6 秒，画面像慢放）；这里按队列
+            // 深度额外压低发送速率，最低压到实测容量的 50%（留半幅余量给画面可用），
+            // 让积压 1–2 秒内排空，随后健康反馈会按 ×1.5 快升回到容量附近。
+            let drain = (f64::from(queue_ms.min(1_600)) / 1_600.0 * 0.6).clamp(0.0, 0.6);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "容量为有界正数，折扣后取整仍落在 u32 内"
+            )]
+            let drain_capacity = (f64::from(measured) * (1.0 - drain)).round() as u32;
+            target = target.min(
+                drain_capacity
+                    .max(self.params.min_bitrate_kbps)
+                    .max(measured / 2),
+            );
         }
         if target >= current {
             // 码率已经降不下去：交给正常阶梯（帧率 → 分辨率）。
-            return self.decide_decrease_network(decode_ms);
+            return self.decide_decrease_network(decode_ms, recv_kbps, queue_ms, true);
         }
         self.bitrate_kbps = target;
         self.last_action = QosAction::Decrease;
@@ -1173,10 +1325,38 @@ impl RateController {
     /// 网络拥塞**绝不**因为「码率相对像素显得不够」就改几何：分辨率是用户第一眼的观感，
     /// 而且改几何要重建编码器 + 强制 IDR、恢复极慢（见模块文档「分辨率只由解码瓶颈下调」）。
     /// 只有在码率、帧率都到地板**且**对端解码耗时确实越过实测阈值时，才用分辨率当最后的兜底。
-    fn decide_decrease_network(&mut self, decode_ms: u32) -> QosDecision {
+    fn decide_decrease_network(
+        &mut self,
+        decode_ms: u32,
+        recv_kbps: u32,
+        queue_ms: u32,
+        capacity_limited: bool,
+    ) -> QosDecision {
         let mut force_keyframe = false;
         // 1) 码率降 20%，地板 `min_bitrate_kbps`。
-        let target = self.scaled_bitrate(self.params.decrease_factor);
+        let mut target = self.scaled_bitrate(self.params.decrease_factor);
+        // RTT 拥塞（队列在涨）且控制器给了收码率样本：按「实测容量 × 排空折扣」收一步，
+        // 而不是只降 20%——20 Mbps 链路上从 24 Mbps 每秒 ×0.8 要 4–5 秒才追到容量，
+        // 这段时间链路里的 1–2 秒队列一直排不空（10 Mbps 限速实测 e2e 卡在 0.9–2.5 秒）。
+        if capacity_limited && recv_kbps >= self.params.min_bitrate_kbps {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "收码率是有界正数，折扣后取整仍落在 u32 内"
+            )]
+            let measured = (f64::from(recv_kbps) * SEVERE_CAPACITY_MARGIN).round() as u32;
+            let drain = (f64::from(queue_ms.min(1_600)) / 1_600.0 * 0.6).clamp(0.0, 0.6);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "容量为有界正数，折扣后取整仍落在 u32 内"
+            )]
+            let drained = (f64::from(measured) * (1.0 - drain)).round() as u32;
+            let cap = drained
+                .max(self.params.min_bitrate_kbps)
+                .max(measured / 2);
+            target = target.min(cap);
+        }
         if target < self.bitrate_kbps {
             self.bitrate_kbps = target;
             self.last_action = QosAction::Decrease;
@@ -1207,12 +1387,56 @@ impl RateController {
     fn decide_increase(&mut self) -> QosDecision {
         let mut force_keyframe = false;
         if self.bitrate_kbps < self.ceiling.target_bitrate_kbps {
-            let factor = if self.bitrate_kbps.saturating_mul(4) < self.ceiling.target_bitrate_kbps {
+            let peak = self
+                .delivered_peak_kbps
+                .filter(|peak| *peak > 0)
+                .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
+            let ratio_percent = (u64::from(self.bitrate_kbps) * 100 / u64::from(peak))
+                .min(1000);
+            // 队列已经开始形成（RTT 比基线高 15 ms 以上、但还没到拥塞阈值）：不再按
+            // 探测期的 ×1.5 猛冲，改用接近容量的 +5% 慢探。20 Mbps 链路上 12→18→27
+            // 之后若再 ×1.5→40，编码器平均码率会冲到 28 Mbps，一秒钟就堆 400–600 ms
+            // 队列（实测 p95 497 ms）；看到 RTT 抬到 26 ms 就收油，只探到 28 Mbps。
+            let probe_queueing = self
+                .last_rtt_ms
+                .zip(self.baseline_rtt_ms)
+                .is_some_and(|(rtt, base)| rtt.saturating_sub(base) > 15);
+            let factor = if probe_queueing {
+                NEAR_CAPACITY_INCREASE_FACTOR
+            } else if !self.capacity_known {
+                // 探测期（还没见过拥塞证据）：低于档位一半按 ×1.5 快升（12→18→27）；
+                // 越过一半后收小到 ×1.25（→33.75→40）——档位 40 Mbps 时 27→40 会让
+                // 编码器均值码率从 18.9 冲到 28 Mbps，20 Mbps 链路一秒就堆 400–500 ms
+                // 队列；33.75 的均值 23.6 Mbps 只超 18%，一个反馈周期之内就能刹住。
+                if self
+                    .bitrate_kbps
+                    .saturating_mul(2)
+                    >= self.ceiling.target_bitrate_kbps
+                {
+                    1.25
+                } else {
+                    1.5
+                }
+            } else if self.bitrate_kbps.saturating_mul(4) < self.ceiling.target_bitrate_kbps
+                || ratio_percent < 50
+            {
                 self.params.increase_factor_far
-            } else {
+            } else if ratio_percent < 80 {
+                1.2
+            } else if ratio_percent < u64::from(NEAR_CAPACITY_RATIO_PERCENT) {
                 self.params.increase_factor
+            } else {
+                NEAR_CAPACITY_INCREASE_FACTOR
             };
-            self.bitrate_kbps = self.scaled_bitrate(factor);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "码率为有界正数，乘后取整仍落在 u32 内"
+            )]
+            let next = (f64::from(self.bitrate_kbps) * f64::from(factor)).round() as u32;
+            self.bitrate_kbps = next
+                .max(self.params.min_bitrate_kbps)
+                .min(self.ceiling.target_bitrate_kbps);
             self.last_action = QosAction::Increase;
         } else if self.fps < self.ceiling.max_fps {
             // 与解码瓶颈的 ×3/4 下降**对称**：每秒 ×5/4（至少 +1，封顶档位上限）。
@@ -1389,13 +1613,10 @@ mod tests {
     #[test]
     fn congestion_decreases_bitrate_by_20_percent() {
         let mut c = balanced();
-        prime(&mut c); // 基线 50，平滑值 50
-                       // 单条 300ms 样本只把平滑值抬到 50×0.7 + 300×0.3 = 125（阈值 170），不该立刻降；
-                       // 第二条到 177.5（越过阈值，但还没攒够 2 个 tick）；第三条才判拥塞。
+        prime(&mut c); // 基线 50，阈值 = max(50+80, 100) = 130
+                       // 单条 300ms 样本只攒 1 个 streak（Hold）；连续第 2 条才判拥塞。
         let d = c.on_feedback(fb(300, 10, 0), 0, None);
         assert_eq!(d.action, QosAction::Hold, "单条 RTT 尖峰是噪声，不是拥塞");
-        let d = c.on_feedback(fb(300, 10, 0), 0, None);
-        assert_eq!(d.action, QosAction::Hold, "越过阈值还需连续 2 个 tick");
         let d = c.on_feedback(fb(300, 10, 0), 0, None);
         assert_eq!(d.action, QosAction::Decrease);
         assert_eq!(d.rates.bitrate_kbps, 4800, "6000 × 0.8 = 4800");
@@ -1458,6 +1679,172 @@ mod tests {
         assert_eq!(last.rates.bitrate_kbps, 40_000, "解码瓶颈路径不动码率");
     }
 
+    /// 会话起步探测：从 12 Mbps 按 ×1.5 快升；一旦 RTT 显示队列开始形成（高于基线 15 ms
+    /// 以上）就收油成 +5%，不再猛冲到档位上限把限速链路灌满。
+    #[test]
+    fn startup_probe_grows_fast_until_queue_forms() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        c.start_capacity_probe(STARTUP_PROBE_KBPS);
+        assert_eq!(c.current().bitrate_kbps, 12_000);
+        assert!(!c.capacity_known());
+        let t0 = Instant::now();
+        // 健康（RTT=5、队列空）→ ×1.5 = 18 Mbps。
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 5,
+                recv_kbps: 12_000,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 60,
+            },
+            0,
+            Some(12_000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(d.action, QosAction::Increase);
+        assert_eq!(d.rates.bitrate_kbps, 18_000);
+        // RTT 抬到基线 +20 ms（仍在健康容限内，但已无拥塞）→ 只 +5% = 18 900。
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 25,
+                recv_kbps: 12_000,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 60,
+            },
+            0,
+            Some(12_000),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(d.action, QosAction::Increase);
+        assert_eq!(d.rates.bitrate_kbps, 18_900);
+    }
+
+    /// 回归（2026-12-16 限速链路）：严重拥塞把码率降到实测容量后，后续反馈虽然 RTT 还高
+    /// （旧队列仍在排空），但实际发送已经低于交付容量时**不得继续砍码率**。
+    ///
+    /// 20 Mbps 限速链路实测：40M→18M 之后每秒继续对半砍到 1.4 Mbps，画面糊且要十几秒才
+    /// 恢复。这里断言：`sent < recv` 期间一直 Hold；队列排空后健康回升。
+    #[test]
+    fn severe_drop_does_not_keep_halving_while_link_is_draining() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        let t0 = Instant::now();
+        let d = c.on_feedback_at(fb(3, 10, 0), 0, None, t0);
+        assert_eq!(d.action, QosAction::Hold);
+        // 第 1 秒：发 23M、收 20M、RTT 1 s → 严重拥塞，降到 20M × 0.9 = 18M。
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 1000,
+                recv_kbps: 20_000,
+                decode_ms: 12,
+                backlog: 0,
+                fps: 53,
+            },
+            0,
+            Some(23_000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        // 队列 ~997 ms → 排空加速到实测容量 18M × (1 - 0.6×997/1600) ≈ 11.27M。
+        let drained = d.rates.bitrate_kbps;
+        assert!(drained < 18_000 && drained > 9_000, "实际 {drained}");
+        // 第 2–5 秒：旧队列在排空（RTT 仍高），发 12M 足够低于 19.7M 的排空门槛 → Hold，不再对半砍。
+        for step in 2_u32..=5 {
+            let d = c.on_feedback_at(
+                Feedback {
+                    rtt_ms: 900 - step * 100,
+                    recv_kbps: 19_700,
+                    decode_ms: 12,
+                    backlog: 0,
+                    fps: 53,
+                },
+                0,
+                Some(12_000),
+                t0 + Duration::from_secs(u64::from(step)),
+            );
+            assert_eq!(d.action, QosAction::Hold, "step {step} 排空中不应再降");
+            assert_eq!(d.rates.bitrate_kbps, drained, "step {step} 码率应保持");
+        }
+        // 队列排空、RTT 回到基线：非对称 EWMA 一 tick 内衰减回健康区（至多等 1 个余温 tick）。
+        let mut increased = false;
+        for step in 6_u32..=7 {
+            let d = c.on_feedback_at(
+                Feedback {
+                    rtt_ms: 3,
+                    recv_kbps: 18_000,
+                    decode_ms: 12,
+                    backlog: 0,
+                    fps: 53,
+                },
+                0,
+                Some(17_500),
+                t0 + Duration::from_secs(u64::from(step)),
+            );
+            if d.action == QosAction::Increase {
+                assert!(d.rates.bitrate_kbps > drained);
+                increased = true;
+                break;
+            }
+        }
+        assert!(increased, "队列排空后应恢复回升");
+    }
+
+    /// **接近实测容量后只慢探（+3%）**：避免在瓶颈附近还按 +10%/秒 爬升导致周期性过冲、
+    /// 队列堆到几百毫秒再挨一刀的锯齿。
+    #[test]
+    fn near_measured_capacity_grows_gently() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        let t0 = Instant::now();
+        let _ = c.on_feedback_at(fb(3, 10, 0), 0, None, t0);
+        // 模拟已测得活跃交付峰值 20 Mbps、当前码率 18 Mbps（实测峰值的 90%）。
+        c.delivered_peak_kbps = Some(20_000);
+        c.delivered_peak_measured = true;
+        c.capacity_known = true;
+        c.bitrate_kbps = 18_000;
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 3,
+                recv_kbps: 18_000,
+                decode_ms: 12,
+                backlog: 0,
+                fps: 53,
+            },
+            0,
+            Some(17_500),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(d.action, QosAction::Increase);
+        assert_eq!(d.rates.bitrate_kbps, 18_900, "18M × 1.05，而不是 ×1.10");
+        // 明显低于实测峰值（18M 相对于 30M 峰值 = 60%）时仍按 +10% 正常爬升。
+        c.delivered_peak_kbps = Some(30_000);
+        c.bitrate_kbps = 18_000;
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 3,
+                recv_kbps: 18_000,
+                decode_ms: 12,
+                backlog: 0,
+                fps: 53,
+            },
+            0,
+            Some(17_500),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(d.rates.bitrate_kbps, 21_600, "60% 峰值 → ×1.2");
+    }
+
     /// **严重拥塞（RTT 以秒计）一步降到实测容量**：4K 原生档位起步 60 Mbps、链路只有 12 Mbps
     /// 时，正常 ×0.8 阶梯要 5–8 秒才追上，链路里会堆 1–2 秒视频。这里要求一个 tick 内降到位。
     #[test]
@@ -1480,9 +1867,9 @@ mod tests {
             Some(30_000),
         );
         assert_eq!(d.action, QosAction::Decrease);
-        // 瞬时 2000 ms ≥ 800 且 ≥ 基线 50 的 3 倍 → 严重；
-        // min(60000/2, 12000×0.9) = 10800。
-        assert_eq!(d.rates.bitrate_kbps, 10_800);
+        // 瞬时 2000 ms ≥ 800 且 ≥ 基线 50 的 3 倍 → 严重；队列 ~1950 ms → 排空加速，
+        // 但下限钳在实测容量 10800 的一半 = 5400（避免一刀砍死画质），随后健康反馈 ×1.5 快升。
+        assert_eq!(d.rates.bitrate_kbps, 5_400);
         assert_eq!(d.rates.fps, 30, "严重拥塞只动码率");
         assert!((d.rates.scale - 1.0).abs() < f32::EPSILON, "不降分辨率");
         assert!(!d.force_keyframe, "普通码率步进绝不插 IDR");
@@ -1516,7 +1903,8 @@ mod tests {
     fn severe_path_needs_full_local_queue_or_second_scale_rtt() {
         let mut c = balanced();
         prime(&mut c);
-        // 出/收码率比 1.4，但写队列只有 1 帧（未满）：不严重，按正常判据走（Hold）。
+        // 出/收码率比 1.25（低于 1.3 的严重门槛），但写队列只有 1 帧（未满）：
+        // 不严重，按正常判据走（Hold）。
         let d = c.on_feedback(
             Feedback {
                 rtt_ms: 50,
@@ -1526,7 +1914,7 @@ mod tests {
                 fps: 0,
             },
             1,
-            Some(14_000),
+            Some(12_500),
         );
         assert_eq!(d.action, QosAction::Hold);
         assert_eq!(d.rates.bitrate_kbps, 6000);
@@ -2466,7 +2854,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_ratio_below_threshold_needs_three_ticks() {
+    fn delivery_ratio_below_threshold_needs_consecutive_ticks() {
         let mut c = balanced();
         prime(&mut c);
         // RTT 健康、无积压，但出 1000 kbps 只收到 500 kbps（0.5 < 0.7）。
@@ -2479,13 +2867,12 @@ mod tests {
         };
         let d = c.on_feedback(bad(), 0, Some(1000));
         assert_eq!(d.action, QosAction::Hold, "1 tick 投递率差是噪声");
-        let d = c.on_feedback(bad(), 0, Some(1000));
-        assert_eq!(d.action, QosAction::Hold, "2 tick 仍未到阈值");
+        // 统一定长窗口后投递率是同一段窗口的收发比，2 tick 即可确认（旧实现 3 tick）。
         let d = c.on_feedback(bad(), 0, Some(1000));
         assert_eq!(
             d.action,
             QosAction::Decrease,
-            "连续 3 tick 投递率 <0.7 判网络拥塞"
+            "连续 2 tick 投递率 <0.7 判网络拥塞"
         );
         assert_eq!(d.rates.bitrate_kbps, 4800);
     }

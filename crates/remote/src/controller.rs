@@ -49,11 +49,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 永不投递；`Bye` 只是尽力通知，超时丢弃即可。
 const BYE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 解码队列积压达到该帧数时，迟到帧只解码不上屏（见 `decode_loop` 的 `on_frame_stale`）。
-///
-/// 2 帧 @60fps ≈ 33 ms：低于它只是相位抖动（晚了半拍，照常呈现），达到它才是「积压回放」。
-const STALE_SKIP_BACKLOG: u32 = 2;
-
 /// 待解码载荷队列深度。
 ///
 /// 解码在独立任务里串行进行（4K 硬件解码实测 9 ms/帧 ≈ 110 fps）。队列的职责是
@@ -62,15 +57,17 @@ const STALE_SKIP_BACKLOG: u32 = 2;
 /// 一路爬到 82 ms，队列满 → 按参考链截断 → 丢 9 帧旧帧 + 4 帧 `awaiting`，再等一张
 /// 379 KB 的 IDR（约 250 ms 后才重新出画）。
 ///
-/// 现值 24 帧（60 fps 下 400 ms）：这类停顿里**所有帧都照常解码**（参考链不断、不请 IDR），
-/// 解码以 110 fps 的余量追 60 fps 的到达，约 2–3 个停顿长度就能追平；期间帧已过期则
-/// 只解码不上屏（[`FrameSink::on_frame_stale`]），用户直接看到最新画面而不是慢放旧帧。
-/// 24 帧 × 每帧典型 20–40 KB 只占 <1 MB，内存可忽略。真正的「解码持续跟不上」仍由满队列
-/// 的按参考链截断兜底（那是唯一安全的丢帧切点）。
+/// 现值 40 帧（60 fps 下 660 ms）：这类停顿/限速链路的突发里**所有帧都照常解码**
+/// （参考链不断、不请 IDR），解码以 80–110 fps 的余量追 60 fps 的到达，约 1–3 个停顿
+/// 长度就能追平。**每解出一帧都交给 sink 呈现**（不按积压隐藏）：隐藏只是「照常解码
+/// 却不上屏」，屏幕会在积压追平前整段冻结（2026-12-16 限速链路实测 0.6–1 s 画面不动
+/// 再跳变），而实际呈现侧的渲染按自身节拍取最新帧，本来就不会慢放旧帧。
+/// 40 帧 × 每帧典型 20–150 KB 只占 <6 MB，内存可忽略。真正的「解码持续跟不上」仍由满
+/// 队列的按参考链截断兜底（那是唯一安全的丢帧切点）。
 ///
 /// 队列满时的策略见 [`DecodeQueue`]：**按参考链截断**（保留最新关键帧之后那段），让新的包
 /// 一定有机会进队（旧实现用 `mpsc::try_send`，满了丢的是刚到的包，队列里继续解更旧的帧）。
-const DECODE_QUEUE: usize = 24;
+const DECODE_QUEUE: usize = 40;
 
 /// 关键帧请求的最小间隔（同时也是「等 IDR 期间的**重试周期**」）。
 ///
@@ -456,14 +453,6 @@ impl DecodeQueue {
         self.lock()
             .iter()
             .any(|job| job.kind() == JobKind::Keyframe)
-    }
-
-    /// 队列里是否有尚未处理的补丁批。
-    ///
-    /// 解码任务据此决定迟到帧能不能跳过上屏：补丁必须应用在「上一次呈现的整帧」之上，
-    /// 队列里有补丁在排队时要照常呈现当前帧，不能把它跳过。
-    fn has_patch(&self) -> bool {
-        self.lock().iter().any(|job| job.kind() == JobKind::Patch)
     }
 
     /// 关闭队列：等待中的 `pop` 立即醒来并返回 `None`。
@@ -941,11 +930,15 @@ pub(crate) async fn run_controller_inner(
     let mut last_rtt_ms: Option<u32> = None;
     // QoS 窗口内收到的画面字节数（算收码率）。
     let mut recv_bytes: u64 = 0;
-    // 累计收到的画面字节数（**不随 1 s 统计窗口清零**）：即时反馈的收码率用它与同一
-    // 1 s 窗口的起点/字节数求当前窗口速率（与 sent_kbps 口径接近，不另起 150 ms 短窗）。
+    // 累计收到的画面字节数（**不随 1 s 统计窗口清零**）：给每一条 `QosFeedback` 算收码率。
     let mut recv_bytes_total: u64 = 0;
-    // 上一个 1 s 节拍时刻的 `recv_bytes_total`（即时反馈的窗口起点）。
-    let mut recv_bytes_total_at_tick: u64 = 0;
+    // 上一条 `QosFeedback` 发出时刻与当时的 `recv_bytes_total`。
+    //
+    // 被控端的 `sent_kbps` 窗口是「上一条反馈 → 本条反馈」（见 controlled.rs 的
+    // `advance_meter`）。控制器这边的 `recv_kbps` 必须用**同一个窗口**才能比较，否则
+    // 即时反馈（150 ms 间隔）与 1 s 节拍的窗口口径不同，投递率/排空判据都会算错。
+    let mut feedback_sent_at = Instant::now();
+    let mut feedback_recv_bytes: u64 = 0;
     let mut last_urgent_feedback: Option<Instant> = None;
     // 本窗口收到的视频包数 / 丢弃数（含等待 IDR 时主动丢掉的 P 帧与队列满）。
     let mut window_packets: u32 = 0;
@@ -1105,7 +1098,23 @@ pub(crate) async fn run_controller_inner(
                     clippy::cast_sign_loss,
                     reason = "收码率为有界非负值，取整后落在 u32 内"
                 )]
-                let recv_kbps = (window_bytes * 8.0 / 1000.0 / elapsed).round() as u32;
+                let window_recv_kbps = (window_bytes * 8.0 / 1000.0 / elapsed).round() as u32;
+                // 反馈用的收码率按「上一条反馈 → 本条反馈」窗口算（与 sent_kbps 同口径）。
+                let feedback_elapsed = feedback_sent_at
+                    .elapsed()
+                    .as_secs_f64()
+                    .max(f64::EPSILON);
+                let feedback_bytes = recv_bytes_total.saturating_sub(feedback_recv_bytes);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss,
+                    reason = "窗口字节数/收码率为有界非负值，取整后落在 u32 内"
+                )]
+                let recv_kbps =
+                    (feedback_bytes as f64 * 8.0 / 1000.0 / feedback_elapsed).round() as u32;
+                feedback_sent_at = Instant::now();
+                feedback_recv_bytes = recv_bytes_total;
                 let decode_ms = decode_shared.decode_ms.load(Ordering::Relaxed);
                 let backlog = decode_queue.backlog();
                 let feedback = SessionMessage::QosFeedback {
@@ -1131,7 +1140,7 @@ pub(crate) async fn run_controller_inner(
                 };
                 config.stats.report(SessionStats::Decode {
                     decode_ms,
-                    recv_kbps,
+                    recv_kbps: window_recv_kbps,
                     packets: window_packets,
                     dropped: window_dropped,
                     patches: decode_shared.applied_patches.swap(0, Ordering::Relaxed),
@@ -1174,7 +1183,6 @@ pub(crate) async fn run_controller_inner(
                     last_transport = Some(now_snapshot);
                 }
                 recv_bytes = 0;
-                recv_bytes_total_at_tick = recv_bytes_total;
                 window_packets = 0;
                 window_dropped = 0;
                 window_drop_awaiting = 0;
@@ -1736,15 +1744,14 @@ pub(crate) async fn run_controller_inner(
                                 });
                                 if due {
                                     last_urgent_feedback = Some(now);
-                                    // 收码率按**当前 1 s 统计窗口**（自上次 1 s 节拍起）算，
-                                    // 而不是另起 150 ms 短窗：被控端会拿它和上一整秒的
-                                    // `sent_kbps` 比投递率，短窗与整秒窗口不可比。
-                                    let elapsed = qos_window_start
+                                    // 收码率按「上一条反馈 → 本条反馈」窗口算：被控端
+                                    // `sent_kbps` 的窗口也是同一段（`advance_meter` 在每条
+                                    // QosFeedback 上推进），两边口径一致才能比投递率/排空。
+                                    let elapsed = feedback_sent_at
                                         .elapsed()
                                         .as_secs_f64()
                                         .max(f64::EPSILON);
-                                    let bytes = recv_bytes_total
-                                        .saturating_sub(recv_bytes_total_at_tick);
+                                    let bytes = recv_bytes_total.saturating_sub(feedback_recv_bytes);
                                     #[expect(
                                         clippy::cast_possible_truncation,
                                         clippy::cast_sign_loss,
@@ -1753,6 +1760,8 @@ pub(crate) async fn run_controller_inner(
                                     )]
                                     let recv_kbps =
                                         (bytes as f64 * 8.0 / 1000.0 / elapsed).round() as u32;
+                                    feedback_sent_at = Instant::now();
+                                    feedback_recv_bytes = recv_bytes_total;
                                     let feedback = SessionMessage::QosFeedback {
                                         rtt_ms: last_rtt_ms.unwrap_or(0),
                                         recv_kbps,
@@ -2846,18 +2855,10 @@ async fn decode_loop(
                     nv12: frame.nv12,
                     capture_ts_us,
                 };
-                // 解码落后 ≥2 帧（队列里还有两张以上更新的载荷）：这一帧已经被明显取代，
-                // **照常解码、跳过上屏**。阈值取 2 而不是 1：正常 60 fps 下网络/调度相位差
-                // 偶尔会让 1 帧在解码期间到达队列（backlog=1），那只是晚了半拍、不该丢呈现；
-                // ≥2 帧（落后 ≥33 ms）才算「积压回放」。
-                // 不能跳过解码——H.264/H.265 的 P 帧线性参考，漏解一帧整条链就断；跳过的是
-                // GPU/合成侧呈现（Android Surface 仍 updateTexImage 归还解码缓冲与渲染信用，
-                // 只是不 draw/swap）。有补丁在排队时必须照常呈现：补丁叠在上一次呈现的帧上。
-                if queue.backlog() >= STALE_SKIP_BACKLOG && !queue.has_patch() {
-                    sink.on_frame_stale(out_frame);
-                } else {
-                    sink.on_frame(out_frame);
-                }
+                // 每解码一帧都交给 sink。H.264/H.265 的 P 帧线性参考不能跳解码，而
+                // 「解码了却隐藏」只会让屏幕冻结到积压追平（见 `DECODE_QUEUE` 注释）；
+                // 渲染侧按自身节拍取最新帧，天然合并过期帧。
+                sink.on_frame(out_frame);
             }
             // 本批无输出（理论路径；`lag_in_frames = 1` 下每次都有）。
             Ok((dec, Ok(None), _elapsed)) => {
@@ -4381,7 +4382,7 @@ mod tests {
     /// `[P×N] + P` → **整队清空且本包不入队**（它引用的链全被丢了，留下只会花屏）。
     #[test]
     fn queue_flush_discards_everything_when_no_keyframe_is_queued() {
-        assert_eq!(DECODE_QUEUE, 24, "24 帧 @60fps 约 400 ms 传输突发吸收容量");
+        assert_eq!(DECODE_QUEUE, 40, "40 帧 @60fps 约 660 ms 传输突发吸收容量");
         let depth = u64::try_from(DECODE_QUEUE).unwrap();
         let queue = DecodeQueue::new();
         for seq in 1..=depth {
