@@ -683,6 +683,15 @@ impl RemoteManager {
         self.ui_tx.borrow().clone()
     }
 
+    /// 截图评审 / 演示专用：把一份合成状态写入 UI 快照（不触发任何网络或会话逻辑）。
+    ///
+    /// 只有 `client-gui` 的演示模式（`RUST_TUNNEL_GUI_DEMO=1`）会调用；正常运行时没有调用方。
+    /// 不放在 `#[cfg(test)]` 下是因为 UI 评审跑的是 release 构建的演示模式。
+    #[doc(hidden)]
+    pub fn preview_seed_ui(&self, seed: impl FnOnce(&mut RemoteUiState)) {
+        self.update_ui(seed);
+    }
+
     /// 请求连接某个客户端（控制器）。
     pub fn request_connect(&self, target_client: &str, mode: RemoteMode) {
         if !self.ui_tx.borrow().capability {

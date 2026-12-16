@@ -99,32 +99,91 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     card_frame(ui.style()).show(ui, add).inner
 }
 
-/// 带标题的卡片。
-pub fn card_titled<R>(
+/// 带标题 + 图标砖的卡片（设置分组等「一张卡就是一个主题」的场景）。
+pub fn card_titled_icon<R>(
     ui: &mut Ui,
+    icon: Icon,
+    title: &str,
+    subtitle: Option<&str>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    card_titled_icon_opt(ui, Some(icon), title, subtitle, add)
+}
+
+fn card_titled_icon_opt<R>(
+    ui: &mut Ui,
+    icon: Option<Icon>,
     title: &str,
     subtitle: Option<&str>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     card(ui, |ui| {
-        card_header(ui, title, subtitle);
-        ui.add_space(8.0);
+        card_header_with_icon(ui, icon, title, subtitle);
+        ui.add_space(10.0);
         add(ui)
     })
 }
 
-/// 卡片标题行（`subtitle` 用弱色小字）。
-pub fn card_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
+/// 行内卡片标题：图标砖 + 标题，供需要自定义右侧动作的标题行（`ui.horizontal(...)`）调用。
+pub fn inline_title(ui: &mut Ui, icon: Icon, title: &str) {
     let p = palette(ui.style());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), p.accent_dim);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        icon,
+        p.accent,
+        1.6,
+    );
+    ui.add_space(2.0);
     ui.label(
         RichText::new(title)
             .font(icons::heading_font(16.0))
             .color(p.text),
     );
-    if let Some(subtitle) = subtitle {
+}
+
+/// 卡片标题行（可带左侧图标砖）。
+pub fn card_header_with_icon(ui: &mut Ui, icon: Option<Icon>, title: &str, subtitle: Option<&str>) {
+    let p = palette(ui.style());
+    let Some(icon) = icon else {
+        ui.label(
+            RichText::new(title)
+                .font(icons::heading_font(16.0))
+                .color(p.text),
+        );
+        if let Some(subtitle) = subtitle {
+            ui.add_space(2.0);
+            ui.label(RichText::new(subtitle).size(12.0).color(p.text_weak));
+        }
+        return;
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), p.accent_dim);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+            icon,
+            p.accent,
+            1.6,
+        );
         ui.add_space(2.0);
-        ui.label(RichText::new(subtitle).size(12.0).color(p.text_weak));
-    }
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(icons::heading_font(16.0))
+                    .color(p.text),
+            );
+            if let Some(subtitle) = subtitle {
+                ui.add_space(1.0);
+                ui.label(RichText::new(subtitle).size(12.0).color(p.text_weak));
+            }
+        });
+    });
 }
 
 /// 左侧导航项（图标 + 文字）；返回点击响应。
@@ -180,19 +239,30 @@ pub fn stat_tile(
     // 带趋势线的第一行与第二行就会互相挤开、左右边缘对不齐。
     let content_w = (width - 34.0).max(48.0);
     ui.allocate_ui_with_layout(
-        Vec2::new(width, 108.0),
+        Vec2::new(width, 118.0),
         Layout::top_down(Align::Min),
         |ui| {
             card_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(content_w);
+                // 标题行：强调色浅底图标砖 + 弱色标签，比裸图标更有层次。
                 ui.horizontal(|ui| {
-                    icons::icon(ui, icon, 15.0, p.text_weak);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), p.accent_dim);
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+                        icon,
+                        p.accent,
+                        1.6,
+                    );
+                    ui.add_space(2.0);
                     ui.label(RichText::new(label).size(12.0).color(p.text_weak));
                 });
-                ui.add_space(1.0);
+                ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    // 窄卡片（2×2 档）用小一号数字，避免 `2h 14m` 把卡片撑出可视区。
-                    let value_size = if width < 170.0 { 22.0 } else { 26.0 };
+                    // 窄卡片用小一号数字，避免 `2h 14m` 把卡片撑出可视区。
+                    let value_size = if width < 170.0 { 22.0 } else { 27.0 };
                     ui.label(
                         RichText::new(value)
                             .font(icons::heading_font(value_size))
@@ -210,7 +280,8 @@ pub fn stat_tile(
                         sparkline(ui, values, Vec2::new(content_w, 22.0), p.accent);
                     }
                     None => {
-                        ui.add_space(22.0);
+                        // 与 sparkline 内部分配同样大小（含布局步进），保证并排卡片的底边齐平。
+                        let _ = ui.allocate_exact_size(Vec2::new(content_w, 22.0), Sense::hover());
                     }
                 }
             });
@@ -218,27 +289,56 @@ pub fn stat_tile(
     );
 }
 
-/// 迷你趋势线：只画数值序列（`None` 表示断点），带一层淡淡的面填充。
+/// 迷你趋势线：只画数值序列（`None` 表示断点），折线 + 渐隐面色填充。
+///
+/// - 只有一个采样点时画一条居中的弱占位基线（不把单点画成贴底直线，避免被误读成进度条）；
+/// - 数值恒定时整条线放在垂直中央（不再贴底）；
+/// - 面色从线色向下渐隐到全透明，末端带圆点标出「当前值」。
 pub fn sparkline(ui: &mut Ui, values: &[Option<f32>], size: Vec2, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    if values.len() < 2 {
-        return;
-    }
+    paint_sparkline(ui.painter(), rect, values, color);
+}
+
+/// 在给定矩形里画趋势线（不分配空间；状态页主卡自己排版时直接调用）。
+pub fn paint_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    values: &[Option<f32>],
+    color: Color32,
+) {
+    let alpha = |a: u8| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
     let finite: Vec<f32> = values.iter().flatten().copied().collect();
     if finite.len() < 2 {
+        // 尚无趋势可画：一条居中的弱占位线，说明「这里会有曲线」而不制造数据假象。
+        let y = rect.center().y;
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, alpha(40)),
+        );
         return;
     }
     let min = finite.iter().copied().fold(f32::INFINITY, f32::min);
-    let mut max = finite.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if (max - min).abs() < 1e-3 {
-        max = min + 1.0;
-    }
+    let max = finite.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let spread = max - min;
     let last = (values.len() - 1) as f32;
     let x_at = |i: usize| rect.left() + rect.width() * (i as f32) / last;
-    let y_at = |v: f32| rect.bottom() - (v - min) / (max - min) * rect.height();
+    // 上下各留一点余量，避免极值贴边；恒定序列画在垂直中央。
+    let pad = if rect.height() > 16.0 {
+        rect.height() * 0.14
+    } else {
+        0.0
+    };
+    let mid = rect.center().y;
+    let y_at = |v: f32| {
+        if spread.abs() < 1e-3 {
+            mid
+        } else {
+            rect.bottom() - pad - (v - min) / spread * (rect.height() - pad * 2.0)
+        }
+    };
     let bottom = rect.bottom();
+    let top_alpha: u8 = if rect.height() > 40.0 { 56 } else { 44 };
 
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
     let mut mesh = egui::epaint::Mesh::default();
     for i in 0..values.len() - 1 {
         let (Some(a), Some(b)) = (values[i], values[i + 1]) else {
@@ -249,32 +349,36 @@ pub fn sparkline(ui: &mut Ui, values: &[Option<f32>], size: Vec2, color: Color32
         let Ok(base) = u32::try_from(mesh.vertices.len()) else {
             break;
         };
-        for pos in [
-            Pos2::new(x0, y0),
-            Pos2::new(x1, y1),
-            Pos2::new(x1, bottom),
-            Pos2::new(x0, bottom),
+        for (pos, vertex_color) in [
+            (Pos2::new(x0, y0), alpha(top_alpha)),
+            (Pos2::new(x1, y1), alpha(top_alpha)),
+            (Pos2::new(x1, bottom), alpha(0)),
+            (Pos2::new(x0, bottom), alpha(0)),
         ] {
             mesh.vertices.push(egui::epaint::Vertex {
                 pos,
                 uv: egui::epaint::WHITE_UV,
-                color: fill,
+                color: vertex_color,
             });
         }
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base, base + 2, base + 3);
     }
     if !mesh.vertices.is_empty() {
-        ui.painter().add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::mesh(mesh));
     }
     for i in 0..values.len() - 1 {
         let (Some(a), Some(b)) = (values[i], values[i + 1]) else {
             continue;
         };
-        ui.painter().line_segment(
+        painter.line_segment(
             [Pos2::new(x_at(i), y_at(a)), Pos2::new(x_at(i + 1), y_at(b))],
-            Stroke::new(1.4_f32, color),
+            Stroke::new(1.6_f32, color),
         );
+    }
+    // 末端圆点：给「当前值」一个视觉落点。
+    if let Some(last_value) = values.last().copied().flatten() {
+        painter.circle_filled(Pos2::new(rect.right() - 2.0, y_at(last_value)), 2.6, color);
     }
 }
 
@@ -493,12 +597,12 @@ pub fn icon_button_colored(ui: &mut Ui, icon: Icon, tip: &str, color: Option<Col
     resp.on_hover_text(tip)
 }
 
-/// 工具条图标按钮。
+/// 工具条图标按钮（28px 触控区，悬停浅底，圆角 7）。
 pub fn toolbar_icon(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     toolbar_icon_colored(ui, icon, tip, None)
 }
 
-/// 工具条图标按钮（可指定颜色）。
+/// 可指定颜色的工具条图标按钮（危险操作用错误色）。
 pub fn toolbar_icon_colored(
     ui: &mut Ui,
     icon: Icon,
@@ -506,12 +610,12 @@ pub fn toolbar_icon_colored(
     color: Option<Color32>,
 ) -> Response {
     let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.surface_alt);
+            .rect_filled(rect, CornerRadius::same(7), p.surface_alt);
     }
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
     icons::paint(
         ui.painter(),
         icon_rect,
@@ -522,24 +626,136 @@ pub fn toolbar_icon_colored(
     resp.on_hover_text(tip)
 }
 
-/// 工具条切换按钮（文件/全屏这类开关）。
+/// 工具条切换按钮（文件 / 全屏这类开关）。
 pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Response {
+    toolbar_toggle_enabled(ui, icon, active, true, tip)
+}
+
+/// 带禁用态的工具条切换按钮：`active` 时强调色浅底 + 强调色图标；禁用时图标降为弱色
+/// （仍保留悬停提示说明为什么不可用）。
+pub fn toolbar_toggle_enabled(
+    ui: &mut Ui,
+    icon: Icon,
+    active: bool,
+    enabled: bool,
+    tip: &str,
+) -> Response {
     let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-    if active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.accent_dim);
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.surface_alt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = resp.hovered() && enabled;
+    let radius = CornerRadius::same(7);
+    if enabled {
+        if active {
+            ui.painter().rect_filled(rect, radius, p.accent_dim);
+        } else if hovered {
+            ui.painter().rect_filled(rect, radius, p.surface_alt);
+        }
     }
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+    let color = if !enabled {
+        p.text_disabled
+    } else if active {
+        p.accent
+    } else if hovered {
+        p.text
+    } else {
+        p.text_weak
+    };
     icons::paint(
         ui.painter(),
-        icon_rect,
+        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
         icon,
-        if active { p.accent } else { p.text_weak },
+        color,
         1.6,
+    );
+    if enabled {
+        resp.on_hover_text(tip)
+    } else {
+        resp.on_disabled_hover_text(tip)
+    }
+}
+
+/// 工具条里的关闭会话按钮：错误色图标，悬停淡红底，和普通工具图标拉开权重。
+pub fn toolbar_close(ui: &mut Ui, tip: &str) -> Response {
+    let p = palette(ui.style());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(p.err.r(), p.err.g(), p.err.b(), 34),
+        );
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
+        Icon::Close,
+        p.err,
+        1.6,
+    );
+    resp.on_hover_text(tip)
+}
+
+/// 工具条分组竖线：1px 高 16px、左右留白（替代通高 `ui.separator()` 的长竖线）。
+pub fn toolbar_divider(ui: &mut Ui) {
+    let p = palette(ui.style());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(11.0, 20.0), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(x, rect.center().y - 8.0),
+            Pos2::new(x, rect.center().y + 8.0),
+        ],
+        Stroke::new(1.0_f32, p.divider),
+    );
+}
+
+/// 带图标的小芯片按钮（工具条上的档位摘要 + 设置入口）。
+///
+/// 比无框文字按钮多一圈浅底与描边：它既是「当前画质 / 帧率」读数，也是打开会话设置的入口。
+pub fn summary_chip(ui: &mut Ui, icon: Icon, text: &str, tip: &str) -> Response {
+    let p = palette(ui.style());
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, p.text);
+    let height = 26.0;
+    let icon_w = 15.0 + 5.0;
+    let pad = 8.0;
+    let size = Vec2::new(galley.size().x + icon_w + pad * 2.0, height);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let radius = CornerRadius::same(8);
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        if resp.hovered() {
+            p.surface_alt
+        } else {
+            p.surface_raised
+        },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                p.stroke_strong
+            } else {
+                p.stroke
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + pad, rect.center().y - 7.0),
+        Vec2::splat(14.0),
+    );
+    icons::paint(ui.painter(), icon_rect, icon, p.text_weak, 1.6);
+    ui.painter().galley(
+        Pos2::new(
+            rect.left() + pad + icon_w,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        p.text,
     );
     resp.on_hover_text(tip)
 }
@@ -714,8 +930,9 @@ pub fn info_bar_custom(ui: &mut Ui, tone: Tone, add: impl FnOnce(&mut Ui)) {
 /// 搜索框（左侧放大镜图标）。
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let p = palette(ui.style());
-    let height = 30.0;
-    let width = ui.available_width().clamp(120.0, 260.0);
+    let height = 32.0;
+    // 上限 280：日志页工具条里搜索框与「暂停」开关要排在同一行（760 窗口的卡片内宽约 450）。
+    let width = ui.available_width().clamp(120.0, 280.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(6), p.surface_raised);
@@ -800,15 +1017,6 @@ pub fn key_value(ui: &mut Ui, label: &str, value: &str, mono: bool) {
     });
 }
 
-/// 小节标题 + 内容 + 底部留白。
-pub fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
-    let p = palette(ui.style());
-    ui.label(RichText::new(title).size(12.0).color(p.text_weak));
-    ui.add_space(6.0);
-    body(ui);
-    ui.add_space(10.0);
-}
-
 /// 弹层标题行：左侧标题、右侧关闭图标；返回是否点了关闭。
 pub fn modal_title(ui: &mut Ui, title: &str) -> bool {
     ui.horizontal(|ui| {
@@ -836,27 +1044,32 @@ pub const PILL_HEIGHT: f32 = 20.0;
 /// 横向内边距 8），因为它长期盖在画面上。
 pub fn pill_button(ui: &mut Ui, text: &str, fg: Color32, tip: &str) -> Response {
     let p = palette(ui.style());
-    let font = egui::TextStyle::Small.resolve(ui.style());
+    let font = FontId::new(12.0, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
-    let pad_x = 8.0;
-    let caret = 10.0;
-    let size = Vec2::new(galley.size().x + pad_x * 2.0 + caret + 4.0, PILL_HEIGHT);
+    let pad_x = 10.0;
+    let caret = 11.0;
+    let size = Vec2::new(galley.size().x + pad_x * 2.0 + caret + 2.0, PILL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() {
         p.surface_raised
     } else {
-        p.surface
+        Color32::from_rgba_unmultiplied(p.surface.r(), p.surface.g(), p.surface.b(), 236)
     };
-    // 上缘贴齐窗口边沿：上角不圆，才不会露出两道缝。
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 7,
-            se: 7,
-        },
-        bg,
+    // 上缘贴齐窗口边沿：上角不圆，才不会露出两道缝；下角 10px 与展开态面板的圆角呼应。
+    let corner = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: 10,
+        se: 10,
+    };
+    ui.painter().rect_filled(rect, corner, bg);
+    // 底缘一根细线，让贴顶胶囊在黑色画面上有清晰的收口。
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left() + 8.0, rect.bottom() - 0.5),
+            Pos2::new(rect.right() - 8.0, rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, p.stroke_strong),
     );
     ui.painter().galley(
         Pos2::new(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0),

@@ -143,15 +143,23 @@ fn level_toolbar(ui: &mut Ui, state: &mut LogsState) {
         (LevelFilter::Debug, LevelFilter::Debug.label()),
     ];
     toolbar_frame(ui.style()).show(ui, |ui| {
-        // 用 `horizontal_wrapped`：默认 760 窗口里分段控件 + 搜索框 + 暂停开关刚好在
-        // 临界宽度，窄一点时让暂停开关自动换到下一行，而不是把右边挤出可视区。
-        ui.horizontal_wrapped(|ui| {
+        // 工具条卡片撑满页面宽度：两行布局（等级分段 / 搜索 + 暂停）在 760 窗口下
+        // 不缩成左对齐的小方块，窄窗时第二行由 `horizontal_wrapped` 自动折行。
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
             if let Some(picked) = widgets::segmented(ui, state.level, &options) {
                 state.level = picked;
             }
-            ui.add_space(6.0);
+            widgets::right_row(ui, |ui| {
+                if state.paused {
+                    widgets::badge(ui, "已暂停", Tone::Warn, None);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             widgets::search_field(ui, &mut state.query, "搜索日志内容");
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             widgets::toggle(ui, &mut state.paused);
             ui.label(RichText::new("暂停自动滚动").size(12.0).color(p.text_weak));
         });
@@ -180,11 +188,15 @@ fn log_card(ui: &mut Ui, recent: &[ClientLogEntry], filtered: &[&ClientLogEntry]
             .auto_shrink([false, false])
             .max_height(max_height)
             .show(ui, |ui| {
+                let total = filtered.len();
                 for (index, entry) in filtered.iter().copied().enumerate() {
-                    if index > 0 {
-                        ui.add_space(4.0);
-                    }
                     log_row(ui, entry);
+                    if index + 1 < total {
+                        // 细分割线 + 上下 5px 留白：两行式日志条目的边界一眼可见。
+                        ui.add_space(5.0);
+                        widgets::divider(ui);
+                        ui.add_space(5.0);
+                    }
                 }
             });
     });
@@ -225,7 +237,7 @@ fn log_row(ui: &mut Ui, entry: &ClientLogEntry) {
             ui.add(
                 egui::Label::new(
                     RichText::new(entry.message.as_str())
-                        .font(mono(12.0))
+                        .font(mono(12.5))
                         .color(p.text),
                 )
                 .wrap(),

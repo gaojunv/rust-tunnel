@@ -18,10 +18,11 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use egui::{RichText, Ui};
+use egui::{Align, Color32, Layout, RichText, Ui, Vec2};
 use rust_tunnel_common::protocol::{RemoteMode, RemotePeerInfo};
 use rust_tunnel_remote::{
     ActiveSessionInfo, ApprovalPolicy, RemoteManager, RemoteUiState, SessionRole, SessionState,
+    APPROVAL_TIMEOUT,
 };
 
 use crate::app::AppState;
@@ -47,6 +48,25 @@ fn state_tone(state: SessionState) -> Tone {
         SessionState::Active => Tone::Ok,
         SessionState::Connecting | SessionState::Negotiating => Tone::Warn,
         SessionState::Ended => Tone::Neutral,
+    }
+}
+
+/// 平台标识的展示名（`windows` → `Windows`；未知值原样返回）。
+fn platform_label(platform: &str) -> &str {
+    match platform {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "" => "—",
+        other => other,
+    }
+}
+
+/// `RemoteMode` 的徽标色调：完全控制风险最高，用警示色。
+fn mode_tone(mode: RemoteMode) -> Tone {
+    match mode {
+        RemoteMode::Control => Tone::Warn,
+        RemoteMode::ViewOnly | RemoteMode::FileTransfer => Tone::Accent,
     }
 }
 
@@ -242,6 +262,12 @@ fn show_permissions(ui: &mut Ui) {
 fn show_local_control(ui: &mut Ui, state: &RemoteUiState) -> RemoteTabActions {
     let mut actions = RemoteTabActions::default();
     widgets::card(ui, |ui| {
+        // 卡片标题：这一张卡是「本机被控」这条任务线的主开关区。
+        ui.horizontal(|ui| {
+            widgets::inline_title(ui, Icon::Shield, "本机被控");
+        });
+        ui.add_space(6.0);
+        widgets::divider(ui);
         // 被控总开关：整行可点。
         let mut enabled = state.enabled;
         if widgets::switch_row(
@@ -323,32 +349,72 @@ fn show_approval_policy(ui: &mut Ui, state: &RemoteUiState, actions: &mut Remote
     }
 }
 
-/// 本机元信息：控制通道 / 服务端能力 / 本机 ID（仅非空时显示）/ 平台 / 最近错误。
+/// 本机元信息：三枚状态胶囊（控制通道 / 服务端能力 / 平台）+ 本机 ID（可复制）+ 最近错误。
+///
+/// 原先四行 key-value 列表与页头徽标重复、且把「本机 ID」这种要紧信息埋在末尾；改成
+/// 胶囊 + 等宽 ID 一行后一屏扫完。
 fn show_local_meta(ui: &mut Ui, state: &RemoteUiState) {
-    widgets::key_value(
-        ui,
-        "控制通道",
-        if state.connected {
-            "已连接"
-        } else {
-            "未连接"
-        },
-        false,
-    );
-    widgets::key_value(
-        ui,
-        "服务端能力",
-        if state.capability {
-            "已启用远程控制"
-        } else {
-            "未启用（服务端未开启 RustDesk）"
-        },
-        false,
-    );
+    let p = palette(ui.style());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        widgets::badge(
+            ui,
+            if state.connected {
+                "控制通道已连接"
+            } else {
+                "控制通道未连接"
+            },
+            if state.connected {
+                Tone::Ok
+            } else {
+                Tone::Neutral
+            },
+            Some(if state.connected {
+                Icon::Check
+            } else {
+                Icon::Pulse
+            }),
+        );
+        widgets::badge(
+            ui,
+            if state.capability {
+                "服务端已启用远程控制"
+            } else {
+                "服务端未启用远程控制"
+            },
+            if state.capability {
+                Tone::Ok
+            } else {
+                Tone::Warn
+            },
+            Some(if state.capability {
+                Icon::Check
+            } else {
+                Icon::Warning
+            }),
+        );
+        widgets::badge(
+            ui,
+            &format!("平台 {}", platform_label(&state.self_platform)),
+            Tone::Neutral,
+            Some(Icon::Monitor),
+        );
+    });
     if !state.rd_id.is_empty() {
-        widgets::key_value(ui, "本机 ID", state.rd_id.as_str(), true);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("本机 ID").size(12.0).color(p.text_weak));
+            ui.label(
+                RichText::new(state.rd_id.as_str())
+                    .monospace()
+                    .size(13.5)
+                    .color(p.text),
+            );
+            if widgets::icon_button(ui, Icon::Copy, "复制本机 ID").clicked() {
+                ui.ctx().copy_text(state.rd_id.clone());
+            }
+        });
     }
-    widgets::key_value(ui, "平台", state.self_platform.as_str(), false);
     if let Some(err) = &state.last_error {
         ui.add_space(6.0);
         widgets::info_bar(ui, Tone::Err, None, &format!("最近错误：{err}"));
@@ -365,11 +431,7 @@ fn show_trusted_peers(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMa
     widgets::card(ui, |ui| {
         let p = palette(ui.style());
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("已信任的对端")
-                    .font(icons::heading_font(16.0))
-                    .color(p.text),
-            );
+            widgets::inline_title(ui, Icon::Shield, "已信任的对端");
             widgets::right_row(ui, |ui| {
                 if widgets::button(ui, "全部清除", None, ButtonKind::Secondary).clicked() {
                     manager.clear_trusted();
@@ -381,9 +443,15 @@ fn show_trusted_peers(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMa
                 .size(12.0)
                 .color(p.text_weak),
         );
-        ui.add_space(6.0);
-        for name in &state.trusted_peers {
+        ui.add_space(8.0);
+        for (index, name) in state.trusted_peers.iter().enumerate() {
+            if index > 0 {
+                widgets::divider(ui);
+            }
             ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                icons::icon(ui, Icon::Check, 14.0, p.ok);
+                ui.add_space(2.0);
                 ui.label(RichText::new(name.as_str()).size(13.5).color(p.text));
                 widgets::right_row_sized(ui, 24.0, |ui| {
                     let remove = widgets::icon_button_colored(ui, Icon::Trash, "移除", Some(p.err));
@@ -445,17 +513,28 @@ pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
     let p = palette(ui.style());
     widgets::info_bar_custom(ui, Tone::Err, |ui| {
         ui.horizontal(|ui| {
-            let title = if state.audio_enabled {
-                format!("正在被「{}」远程控制 · 画面与声音", active.peer_name)
-            } else {
-                format!("正在被「{}」远程控制", active.peer_name)
-            };
-            ui.label(
-                RichText::new(title)
-                    .font(icons::heading_font(13.5))
-                    .color(p.text),
+            let title = format!("正在被「{}」远程控制", active.peer_name);
+            // 标题限宽截断：按钮固定占右侧，窄窗口下标题不会压到按钮下面。
+            let title_w = (ui.available_width() - 212.0).max(120.0);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(title_w, 26.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(icons::heading_font(14.5))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                },
             );
+            // 右对齐布局里先加的在最右：危险的「立即中断」放最右（Windows 对话框惯例）。
             widgets::right_row(ui, |ui| {
+                if widgets::button(ui, "立即中断", None, ButtonKind::Danger).clicked() {
+                    manager.abort_active();
+                }
                 // 声音是独立于画面的权限：用户可以在**不中断会话**的前提下只停声音。
                 // 这同时写会话否决位（`audio_allowed`），被控端音频任务 20 ms 内停下。
                 if state.audio_enabled
@@ -463,11 +542,16 @@ pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
                 {
                     manager.set_audio_allowed(false);
                 }
-                if widgets::button(ui, "立即中断", None, ButtonKind::Danger).clicked() {
-                    manager.abort_active();
-                }
             });
         });
+        // 声音转发状态单独一行小字：标题里塞「· 画面与声音」在窄窗会被截断。
+        if state.audio_enabled {
+            ui.label(
+                RichText::new("系统声音与画面一起转发中")
+                    .size(12.0)
+                    .color(p.text_weak),
+            );
+        }
         // 延迟与数据面路径是被控方最关心的两项（卡不卡、走的直连还是中继）。
         // 关键帧请求速率是被控端**收到**的请求（控制方发起），这里的横幅不展示。
         show_latency(ui, &state, None);
@@ -541,10 +625,14 @@ fn session_body(
         SessionRole::Controlled => "被控中",
     };
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(role_label)
-                .font(icons::heading_font(16.0))
-                .color(p.text),
+        widgets::inline_title(
+            ui,
+            if active.role == SessionRole::Controller {
+                Icon::Monitor
+            } else {
+                Icon::Shield
+            },
+            role_label,
         );
         widgets::badge(
             ui,
@@ -683,12 +771,43 @@ fn mode_label(mode: RemoteMode) -> &'static str {
     }
 }
 
-/// 距自动拒绝还剩多少秒（`deadline_ms` 为 epoch 毫秒；已过点时为 0）。
-fn remaining_secs(deadline_ms: u64) -> u64 {
+/// 距自动拒绝还剩多少毫秒（`deadline_ms` 为 epoch 毫秒；已过点时为 0）。
+fn remaining_ms(deadline_ms: u64) -> u64 {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    deadline_ms.saturating_sub(now_ms) / 1000
+    deadline_ms.saturating_sub(now_ms)
+}
+
+/// 距自动拒绝还剩多少秒（`deadline_ms` 为 epoch 毫秒；已过点时为 0）。
+fn remaining_secs(deadline_ms: u64) -> u64 {
+    remaining_ms(deadline_ms) / 1000
+}
+
+/// 剩余时间占 [`APPROVAL_TIMEOUT`] 的比例（0.0–1.0），给倒计时进度条用。
+///
+/// 用千分比整数运算再转 `f32`，避免 `u64 → f32` 的精度损失告警。
+fn remaining_fraction(deadline_ms: u64) -> f32 {
+    let total = u64::try_from(APPROVAL_TIMEOUT.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let permille = remaining_ms(deadline_ms).min(total).saturating_mul(1000) / total;
+    f32::from(u16::try_from(permille).unwrap_or(1000).min(1000)) / 1000.0
+}
+
+/// 自动拒绝倒计时进度条：4px 圆角轨道 + 随剩余时间收缩的填充。
+fn countdown_bar(ui: &mut Ui, fraction: f32, color: Color32, track: Color32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width(), 4.0),
+        egui::Sense::hover(),
+    );
+    let radius = egui::CornerRadius::same(2);
+    ui.painter().rect_filled(rect, radius, track);
+    let width = rect.width() * fraction.clamp(0.0, 1.0);
+    if width > 0.5 {
+        let fill = egui::Rect::from_min_size(rect.min, egui::Vec2::new(width, rect.height()));
+        ui.painter().rect_filled(fill, radius, color);
+    }
 }
 
 /// 待确认的远程接入弹窗（安全提示，**必须在所有 Tab 之上**）。
@@ -701,6 +820,10 @@ fn remaining_secs(deadline_ms: u64) -> u64 {
 ///
 /// `remember` 是「本次运行内不再询问该对端」的勾选态，由 `GuiApp` 持有（独立窗口后视图不再适合
 /// 承载它——弹窗每帧都要可写，而视图已被共享给子窗口回调）。
+#[expect(
+    clippy::too_many_lines,
+    reason = "弹窗的请求卡、倒计时条、风险条与按钮组必须放在一起看，拆开只会把布局顺序打散"
+)]
 pub fn approval_modal(
     ctx: &egui::Context,
     remember: &mut bool,
@@ -717,26 +840,78 @@ pub fn approval_modal(
     };
 
     egui::Modal::new(egui::Id::new("remote_approval")).show(ctx, |ui| {
-        ui.set_width(380.0);
+        let p = palette(ui.style());
+        ui.set_width(400.0);
         // 右上角关闭与「拒绝」同义：安全提示弹窗的默认必须是**不放行**。
         if widgets::modal_title(ui, "远程接入请求") {
             manager.reject_pending(None);
             return;
         }
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(format!("「{}」请求接入本机", pending.from_name))
-                .font(icons::heading_font(15.0)),
-        );
         ui.add_space(6.0);
-        widgets::key_value(ui, "请求内容", mode_label(pending.mode), false);
-        widgets::key_value(
-            ui,
-            "剩余时间",
-            &format!("{} 秒后自动拒绝", remaining_secs(pending.deadline_ms)),
-            false,
-        );
-        ui.add_space(6.0);
+
+        // 请求方主卡：谁、要什么权限、还剩多久，三件事一屏可辨。
+        egui::Frame::new()
+            .fill(p.surface_raised)
+            .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(12), p.accent_dim);
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
+                        Icon::Monitor,
+                        p.accent,
+                        1.6,
+                    );
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("「{}」请求接入本机", pending.from_name))
+                                .font(icons::heading_font(16.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                        widgets::badge(
+                            ui,
+                            mode_label(pending.mode),
+                            mode_tone(pending.mode),
+                            Some(Icon::Shield),
+                        );
+                    });
+                });
+
+                ui.add_space(12.0);
+                let remaining = remaining_secs(pending.deadline_ms);
+                let urgent = remaining <= 10;
+                let accent = if urgent { p.err } else { p.warn };
+                ui.horizontal(|ui| {
+                    icons::icon(
+                        ui,
+                        Icon::Clock,
+                        13.0,
+                        if urgent { p.err } else { p.text_weak },
+                    );
+                    ui.label(
+                        RichText::new(format!("{remaining} 秒后自动拒绝"))
+                            .size(12.0)
+                            .color(if urgent { p.err } else { p.text_weak }),
+                    );
+                });
+                ui.add_space(5.0);
+                countdown_bar(
+                    ui,
+                    remaining_fraction(pending.deadline_ms),
+                    accent,
+                    p.surface_alt,
+                );
+            });
+
+        ui.add_space(10.0);
         // 三种模式的风险各不相同，都要写明白——「仅文件传输」听起来无害，实际是读共享目录
         // 全文并写入其中；「仅观看」也不等于没风险（对方能看到你的屏幕）。批准是知情同意，
         // 不能只显示一个英文枚举名让用户猜。
@@ -750,16 +925,18 @@ pub fn approval_modal(
         ui.label(
             RichText::new("信任仅在本次运行内有效，退出应用即清除。")
                 .size(12.0)
-                .color(palette(ui.style()).text_weak),
+                .color(p.text_weak),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
+        // 右对齐，主操作「允许」放最右（Windows 对话框惯例）；「拒绝」是默认安全出口。
         ui.horizontal(|ui| {
             widgets::right_row(ui, |ui| {
-                if widgets::button(ui, "拒绝", None, ButtonKind::Secondary).clicked() {
-                    manager.reject_pending(None);
-                }
-                if widgets::button(ui, "允许", None, ButtonKind::Primary).clicked() {
+                if widgets::button(ui, "允许", Some(Icon::Check), ButtonKind::Primary).clicked() {
                     manager.approve_pending(*remember);
+                }
+                if widgets::button(ui, "拒绝", Some(Icon::Close), ButtonKind::Secondary).clicked()
+                {
+                    manager.reject_pending(None);
                 }
             });
         });
@@ -774,13 +951,8 @@ fn show_peers(
     view: &Arc<Mutex<RemoteView>>,
 ) {
     widgets::card(ui, |ui| {
-        let p = palette(ui.style());
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("在线客户端")
-                    .font(icons::heading_font(16.0))
-                    .color(p.text),
-            );
+            widgets::inline_title(ui, Icon::Monitor, "在线客户端");
             let count = state.peers.len().to_string();
             widgets::badge(ui, count.as_str(), Tone::Neutral, None);
         });
@@ -830,7 +1002,7 @@ fn show_peers(
     ui.add_space(10.0);
 }
 
-/// 单个在线客户端行：Monitor 图标 + 显示名 + 平台/屏数徽标，右侧「仅观看 / 连接」。
+/// 单个在线客户端行：浅抬升面卡片（图标砖 + 显示名 + 平台/屏数/ID），右侧「仅观看 / 连接」。
 fn peer_row(
     ui: &mut Ui,
     peer: &RemotePeerInfo,
@@ -838,29 +1010,65 @@ fn peer_row(
     manager: &Arc<RemoteManager>,
 ) {
     let p = palette(ui.style());
-    ui.horizontal(|ui| {
-        icons::icon(ui, Icon::Monitor, 16.0, p.text_weak);
-        ui.label(
-            RichText::new(peer.display_name.as_str())
-                .font(icons::heading_font(14.0))
-                .color(p.text),
-        );
-        widgets::badge(
-            ui,
-            &format!("{} · {} 屏", peer.platform, peer.displays),
-            Tone::Neutral,
-            None,
-        );
-        widgets::right_row(ui, |ui| {
-            // 右对齐布局里先加的在最右：「连接」在右、「仅观看」在左。
-            if widgets::button(ui, "连接", None, ButtonKind::Primary).clicked() {
-                connect(view, manager, &peer.client_name, RemoteMode::Control);
-            }
-            if widgets::button(ui, "仅观看", None, ButtonKind::Secondary).clicked() {
-                connect(view, manager, &peer.client_name, RemoteMode::ViewOnly);
-            }
+    egui::Frame::new()
+        .fill(p.surface_raised)
+        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(34.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(9), p.accent_dim);
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(18.0)),
+                    Icon::Monitor,
+                    p.accent,
+                    1.6,
+                );
+                ui.add_space(4.0);
+
+                // 文本列给固定宽度：`ui.vertical` 在水平布局里会吃掉全部剩余宽度，
+                // 不先算好宽度右侧按钮会被挤出卡片。
+                let text_w = (ui.available_width() - 140.0).max(96.0);
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(text_w, 36.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(text_w);
+                        ui.label(
+                            RichText::new(peer.display_name.as_str())
+                                .font(icons::heading_font(14.5))
+                                .color(p.text),
+                        );
+                        ui.add_space(1.0);
+                        ui.label(RichText::new(peer_meta(peer)).size(11.5).color(p.text_weak));
+                    },
+                );
+
+                widgets::right_row(ui, |ui| {
+                    // 右对齐布局里先加的在最右：「连接」在右、「仅观看」在左。
+                    if widgets::button(ui, "连接", None, ButtonKind::Primary).clicked() {
+                        connect(view, manager, &peer.client_name, RemoteMode::Control);
+                    }
+                    if widgets::button(ui, "仅观看", None, ButtonKind::Secondary).clicked() {
+                        connect(view, manager, &peer.client_name, RemoteMode::ViewOnly);
+                    }
+                });
+            });
         });
-    });
+}
+
+/// 客户端副信息行：平台 · 显示器数 · 远程 ID（空字段省略）。
+fn peer_meta(peer: &RemotePeerInfo) -> String {
+    let mut parts = vec![format!("平台 {}", platform_label(&peer.platform))];
+    parts.push(format!("{} 个显示器", peer.displays));
+    if !peer.rd_id.is_empty() {
+        parts.push(format!("ID {}", peer.rd_id));
+    }
+    parts.join(" · ")
 }
 
 /// 发起连接，并记下重连目标（断线时据此自动重连到同一个对端与模式）。

@@ -366,7 +366,7 @@ pub fn card_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::new()
         .fill(p.surface)
         .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(16, 14))
         .shadow(egui::Shadow {
             offset: [0, 1],
@@ -376,6 +376,33 @@ pub fn card_frame(style: &egui::Style) -> egui::Frame {
                 egui::Color32::from_black_alpha(60)
             } else {
                 egui::Color32::from_black_alpha(12)
+            },
+        })
+}
+
+/// 主视觉卡（状态页顶部的连接概览）：与普通卡片同底色，但用强调色细描边与更宽松的
+/// 留白把它抬成「这一页的主卡」。描边是强调色的低透明度染色，深浅主题都读得出来。
+pub fn hero_frame(style: &egui::Style) -> egui::Frame {
+    let p = palette(style);
+    let edge = egui::Color32::from_rgba_unmultiplied(
+        p.accent.r(),
+        p.accent.g(),
+        p.accent.b(),
+        if p.dark { 72 } else { 56 },
+    );
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, edge))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(18, 16))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: if p.dark {
+                egui::Color32::from_black_alpha(70)
+            } else {
+                egui::Color32::from_black_alpha(14)
             },
         })
 }
@@ -399,17 +426,27 @@ pub fn page_frame(style: &egui::Style) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(22, 18))
 }
 
-/// 工具栏：与卡片同底色，但用 `stroke_strong` 描边、更薄的留白与更轻的投影。
+/// 浮动工具条的「玻璃」底色：比卡片略透明（能透出一点画面），深色 235 / 浅色 242 alpha。
+fn glass_fill(p: &Palette) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        p.surface.r(),
+        p.surface.g(),
+        p.surface.b(),
+        if p.dark { 235 } else { 242 },
+    )
+}
+
+/// 工具栏：与卡片同底色但略透明的玻璃面，`stroke_strong` 描边，12px 圆角与轻投影。
 pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.surface)
+        .fill(glass_fill(&p))
         .stroke(egui::Stroke::new(1.0_f32, p.stroke_strong))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 7))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 16,
+            offset: [0, 5],
+            blur: 18,
             spread: 0,
             color: p.shadow,
         })
@@ -421,18 +458,18 @@ pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
 pub fn toolbar_frame_top(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.surface)
+        .fill(glass_fill(&p))
         .stroke(egui::Stroke::new(1.0_f32, p.stroke_strong))
         .corner_radius(egui::CornerRadius {
             nw: 0,
             ne: 0,
-            sw: 10,
-            se: 10,
+            sw: 14,
+            se: 14,
         })
-        .inner_margin(egui::Margin::symmetric(12, 6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 16,
+            offset: [0, 5],
+            blur: 20,
             spread: 0,
             color: p.shadow,
         })

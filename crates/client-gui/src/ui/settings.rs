@@ -195,8 +195,9 @@ pub fn show(
 )]
 fn connection_page(ui: &mut Ui, state: &mut SettingsState, app_state: &Arc<AppState>) {
     let p = palette(ui.style());
-    widgets::card_titled(
+    widgets::card_titled_icon(
         ui,
+        Icon::Server,
         "服务器连接",
         Some("服务器地址、客户端身份与传输安全"),
         |ui| {
@@ -355,27 +356,36 @@ fn status_tone(message: &str) -> Tone {
     }
 }
 
-/// 「远程」组：被控端编码选项。返回偏好是否变化（调用方负责落盘）。
+/// 「远程」组：被控端编码、连接路径、声音与诊断选项。返回偏好是否变化（调用方负责落盘）。
+///
+/// 每个子主题一张卡（图标头 + 开关行 + 细分割线）：原先一列长表单里六段大段说明文字
+/// 把主开关埋到了屏幕外；拆卡 + 把说明压进副标题后，一屏能扫完「有什么可调」。
 ///
 /// 原生分辨率的语义有意保守：**只对硬件 H.264/H.265 生效**（VP9 软件解码 4K 在控制器侧
 /// 37–58 ms/帧），且只影响**下一次**会话（运行中的会话不重建编码器、不插 IDR）。
 #[expect(
     clippy::too_many_lines,
-    reason = "一个设置卡片按顺序平铺所有远程开关；拆开只会让「哪些项在这里」更难找"
+    reason = "四组开关共用同一个 changed 标志与 tracing 风格；拆成四个函数只会把参数列表拉长"
 )]
 fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteManager>>) -> bool {
     let p = palette(ui.style());
     let mut changed = false;
-    widgets::card_titled(
+
+    // ── 画面与编码 ────────────────────────────────────────────────────────
+    widgets::card_titled_icon(
         ui,
-        "远程控制 · 编码、声音与诊断",
+        Icon::Monitor,
+        "画面与编码",
         Some("本机作为被控端时生效；运行中修改在下次会话生效"),
         |ui| {
             let mut on = prefs.remote_native_resolution;
             if widgets::switch_row(
                 ui,
-                "原生分辨率（不缩放到 1080p，仅硬件 H.264/H.265）",
-                None,
+                "原生分辨率（4K 不缩放到 1080p）",
+                Some(
+                    "仅硬件 H.264/H.265 生效：显示宽度 >1920 时按原生像素编码，码率上限翻倍\
+                     （封顶 30 Mbps）；对端只支持 VP9 时仍按 1080p。",
+                ),
                 &mut on,
             ) {
                 prefs.remote_native_resolution = on;
@@ -385,25 +395,19 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 tracing::info!("原生分辨率（4K）：{}", if on { "开" } else { "关" });
                 changed = true;
             }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "本机作为被控端时生效：显示宽度 >1920 时按原生像素编码（≤1920 无变化），\
-                     码率上限翻倍（封顶 30 Mbps）。关掉会把 4K/2K 桌面缩到 1920——文字细节在\
-                     编码前就丢了，之后再高的码率也补不回来。对端只支持 VP9 时仍按 1080p。\
-                     运行中修改在下次会话生效。",
-                )
-                .size(12.0)
-                .color(p.text_weak),
-            );
+            ui.add_space(2.0);
+            widgets::divider(ui);
+            ui.add_space(2.0);
 
-            ui.add_space(10.0);
             // 优先 H.265/HEVC：双方都支持时省 25–50% 码率；任一侧缺能力则自动回退。
             let mut h265_on = prefs.remote_prefer_h265;
             if widgets::switch_row(
                 ui,
-                "优先 H.265/HEVC（双方都支持时）",
-                Some("自动回退 H.264/VP9；运行中修改下次会话生效；RUST_TUNNEL_DISABLE_H265=1 可强制关闭"),
+                "优先 H.265/HEVC",
+                Some(
+                    "双方硬件都支持时省 25–50% 码率；缺能力自动回退 H.264 → VP9。\
+                     RUST_TUNNEL_DISABLE_H265=1 强制关闭，优先于本开关。",
+                ),
                 &mut h265_on,
             ) {
                 prefs.remote_prefer_h265 = h265_on;
@@ -413,23 +417,19 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 tracing::info!("优先 H.265/HEVC：{}", if h265_on { "开" } else { "关" });
                 changed = true;
             }
-            ui.label(
-                RichText::new(
-                    "只在双方硬件/系统都支持 H.265 时生效（被控端 NVENC/硬件 MFT 编码，\
-                     控制器 HEVC Video Extensions 解码）。任一侧缺能力自动回退 H.264，再不行回退 VP9。\
-                     环境变量 RUST_TUNNEL_DISABLE_H265=1 会强制关闭，优先于本开关。",
-                )
-                .size(12.0)
-                .color(p.text_weak),
-            );
+            ui.add_space(2.0);
+            widgets::divider(ui);
+            ui.add_space(2.0);
 
-            ui.add_space(10.0);
             // 文字优先（4:4:4）：优先级高于 H.265，用 VP9 profile 1 压过 H.264/H.265。
             let mut prefer_444 = prefs.remote_prefer_444;
             if widgets::switch_row(
                 ui,
-                "文字优先（4:4:4，VP9）",
-                Some("色度不子采样，文字彩边最少；VP9 是软件编码，CPU 占用更高，4K 不建议"),
+                "文字优先（4:4:4 · VP9）",
+                Some(
+                    "色度不子采样，ClearType 文字彩边最少；VP9 为软件编码、CPU 占用更高，\
+                     4K 不建议。优先级高于 H.265，控制器不支持 VP9 时回落 H.264/H.265。",
+                ),
                 &mut prefer_444,
             ) {
                 prefs.remote_prefer_444 = prefer_444;
@@ -439,24 +439,25 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 tracing::info!("文字优先（4:4:4）:{}", if prefer_444 { "开" } else { "关" });
                 changed = true;
             }
-            ui.label(
-                RichText::new(
-                    "色度不子采样，ClearType 文字的彩边最少（H.264/H.265 都是 4:2:0）。\
-                     优先级高于 H.265：开启后即使双方都支持 H.264/H.265 也优先协商 VP9。\
-                     代价是 VP9 为软件编码、CPU 占用更高，4K 分辨率不建议开启。\
-                     控制器不支持 VP9 时按原规则回落 H.264/H.265；运行中修改下次会话生效。",
-                )
-                .size(12.0)
-                .color(p.text_weak),
-            );
+        },
+    );
+    ui.add_space(10.0);
 
-            ui.add_space(10.0);
-            // 中继 → P2P 自动升级（协议 v12 会话内路径迁移）。
+    // ── 连接 ──────────────────────────────────────────────────────────────
+    widgets::card_titled_icon(
+        ui,
+        Icon::Route,
+        "连接路径",
+        Some("中继与 P2P 打洞策略（协议 v12 会话内迁移）"),
+        |ui| {
             let mut p2p_upgrade = prefs.remote_p2p_upgrade;
             if widgets::switch_row(
                 ui,
                 "中继会话自动升级到 P2P",
-                Some("会话在中继上时后台尝试打洞，成功后无缝换流（不中断画面）；可随时关闭"),
+                Some(
+                    "中继会话每 30 秒尝试一次 UDP 打洞，成功后无缝换流，画面 / 文件 / 音频\
+                     不中断；失败继续留在中继。强制中继或对称 NAT 时不尝试。",
+                ),
                 &mut p2p_upgrade,
             ) {
                 prefs.remote_p2p_upgrade = p2p_upgrade;
@@ -469,26 +470,27 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 );
                 changed = true;
             }
-            ui.label(
-                RichText::new(
-                    "会话跑在 hbbr 中继上时，每 30 秒尝试一次 UDP 打洞；成功后把数据面无缝换到 \
-                     P2P，画面/文件/音频都不中断。尝试失败只会让会话继续留在中继，不产生任何影响。\
-                     强制中继（always_use_relay）或对称 NAT 时不会尝试。两端都要升到支持该协议的版本。",
-                )
-                .size(12.0)
-                .color(p.text_weak),
-            );
+        },
+    );
+    ui.add_space(10.0);
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            // 被控端声音转发总开关。控制端的「本次会话是否开声/音量」在会话工具条上，
-            // 由 `RemoteView` 镜像并自动落盘（设置页与它共享同一字段会互相覆盖）。
+    // ── 音频 ──────────────────────────────────────────────────────────────
+    widgets::card_titled_icon(
+        ui,
+        Icon::Speaker,
+        "音频",
+        Some("被控时向对端转发本机系统声音"),
+        |ui| {
+            // 控制端的「本次会话是否开声 / 音量」在会话工具条上，由 `RemoteView` 镜像并
+            // 自动落盘（设置页与它共享同一字段会互相覆盖）。
             let mut audio_allowed = prefs.remote_audio_allowed;
             if widgets::switch_row(
                 ui,
-                "允许向对端转发本机系统声音",
-                Some("被控端；关闭后不会打开 loopback 设备，对端会看到「本机已停止转发声音」"),
+                "允许向对端转发系统声音",
+                Some(
+                    "只采集默认回放设备（不含麦克风）；接入被批准后才开始采集，控制端可\
+                     随时静音。声音与画面共用同一条加密会话流。",
+                ),
                 &mut audio_allowed,
             ) {
                 prefs.remote_audio_allowed = audio_allowed;
@@ -501,18 +503,17 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 );
                 changed = true;
             }
-            ui.label(
-                RichText::new(
-                    "只采集默认回放设备的系统声音（不含麦克风）。会话被批准后才可能开始采集，\
-                     控制端可随时静音；声音与画面共用同一条加密会话流。",
-                )
-                .size(12.0)
-                .color(p.text_weak),
-            );
+        },
+    );
+    ui.add_space(10.0);
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+    // ── 诊断 ──────────────────────────────────────────────────────────────
+    widgets::card_titled_icon(
+        ui,
+        Icon::Gauge,
+        "诊断",
+        Some("排查卡顿 / 延迟时的分阶段耗时日志"),
+        |ui| {
             // 延迟诊断日志：进程内可变，勾选立即生效（见 `rust_tunnel_remote::latency`）。
             let mut latency_on = prefs.remote_latency_log;
             let mut latency_frames = prefs.remote_latency_log_frames;
@@ -528,7 +529,7 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
             });
             ui.label(
                 RichText::new(
-                    "日志级别需 ≥ info。GUI 模式写入 %LOCALAPPDATA%\\rust-tunnel\\latency.log，\
+                    "日志级别需 ≥ info。GUI 写入 %LOCALAPPDATA%\\rust-tunnel\\latency.log，\
                      无人值守实例写入 %ProgramData%\\rust-tunnel\\instance.log。",
                 )
                 .size(12.0)
@@ -603,22 +604,29 @@ fn service_page(
     let p = palette(ui.style());
     if !SERVICE_SUPPORTED {
         // 非 Windows 上这一整套都不成立：没有 Windows 服务、没有安全桌面、没有 UAC。
-        widgets::card_titled(ui, "无人值守被控端（Windows 服务）", None, |ui| {
-            ui.label(
-                RichText::new(
-                    "此功能仅在 Windows 上可用：它靠一个以 LocalSystem 运行的 Windows 服务，\
+        widgets::card_titled_icon(
+            ui,
+            Icon::Shield,
+            "无人值守被控端（Windows 服务）",
+            None,
+            |ui| {
+                ui.label(
+                    RichText::new(
+                        "此功能仅在 Windows 上可用：它靠一个以 LocalSystem 运行的 Windows 服务，\
                          把被控实例拉进控制台会话，从而覆盖登录界面与提权窗口（如任务管理器）。",
-                )
-                .size(13.0)
-                .color(p.text_weak),
-            );
-        });
+                    )
+                    .size(13.0)
+                    .color(p.text_weak),
+                );
+            },
+        );
         return;
     }
 
     let presence = service.presence();
-    widgets::card_titled(
+    widgets::card_titled_icon(
         ui,
+        Icon::Shield,
         "无人值守被控端（Windows 服务）",
         Some("以 LocalSystem 运行，覆盖登录界面与提权窗口"),
         |ui| {

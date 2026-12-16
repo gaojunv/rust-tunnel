@@ -30,7 +30,10 @@ use rust_tunnel_remote::{
     TransportPath,
 };
 
-use super::{icons::Icon, theme, widgets};
+use super::{
+    icons::{self, Icon},
+    theme, widgets,
+};
 use crate::remote::nv12_renderer::Nv12Callback;
 use crate::remote::{display_size, FramePaint, RemoteView, ViewScale, WindowSize, MIN_INNER};
 use crate::ui::remote::state_label;
@@ -367,14 +370,17 @@ fn render(
             .id(egui::Id::new("session_window_embedded"))
             .default_size([900.0, 620.0])
             .show(ctx, |ui| {
-                if v.toolbar_collapsed {
-                    collapsed_pill(ui, v, state);
-                } else if v.toolbar_visible {
-                    let bar = theme::toolbar_frame(ui.style()).show(ui, |ui| {
-                        toolbar_contents(ui, v, manager, state, active);
-                    });
-                    // 实测矩形供**下一帧**的热区判据用（见 `update_toolbar_visibility`）。
-                    v.toolbar_rect = Some(bar.response.rect);
+                // 设置弹层打开时不画顶部浮层：它属于前景层，会与 Modal 叠在一起互相遮挡。
+                if !v.settings_open {
+                    if v.toolbar_collapsed {
+                        collapsed_pill(ui, v, state);
+                    } else if v.toolbar_visible {
+                        let bar = theme::toolbar_frame(ui.style()).show(ui, |ui| {
+                            toolbar_contents(ui, v, manager, state, active);
+                        });
+                        // 实测矩形供**下一帧**的热区判据用（见 `update_toolbar_visibility`）。
+                        v.toolbar_rect = Some(bar.response.rect);
+                    }
                 }
                 if v.reconnect_note.is_some() {
                     theme::card_frame(ui.style()).show(ui, |ui| {
@@ -399,7 +405,10 @@ fn render(
     // - 收起 / 自动隐藏 → 一枚同样贴顶的小胶囊，它既是唯一读数，也是重新展开的入口。
     // 两截同时出现既重复显示延迟，又会变成「小胶囊 + 大面板」的怪形状。
     let panel_open = !v.toolbar_collapsed && v.toolbar_visible;
-    let rect = if panel_open {
+    let rect = if v.settings_open {
+        // 设置弹层打开：本帧不画顶部浮层（原因见嵌入分支注释），沿用上一帧的实测矩形。
+        v.toolbar_rect.unwrap_or_else(toolbar_fallback_rect)
+    } else if panel_open {
         let bar = egui::Area::new(egui::Id::new("session_toolbar"))
             .order(egui::Order::Foreground)
             // 贴顶：锚点 y = 0，上缘不留缝（面板上角是直角，见 `toolbar_frame_top`）。
@@ -418,8 +427,10 @@ fn render(
             .show(ctx, |ui| collapsed_pill(ui, v, state));
         pill.response.rect
     };
-    // 热区 = 当前那一个浮层的实测矩形（面板或胶囊）。
-    v.toolbar_rect = Some(rect);
+    // 热区 = 当前那一个浮层的实测矩形（面板或胶囊）；设置弹层打开时不更新（本帧没画）。
+    if !v.settings_open {
+        v.toolbar_rect = Some(rect);
+    }
 
     // 重连提示浮在工具条下方（同为浮层：它出现/消失也不该挪动画面）。
     if v.reconnect_note.is_some() {
@@ -445,14 +456,16 @@ fn render(
             .frame(theme::card_frame(&ctx.style()))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("文件与剪贴板").strong());
-                    widgets::right_row_sized(ui, 26.0, |ui| {
-                        if ui.button("关闭").clicked() {
+                    widgets::inline_title(ui, Icon::Download, "文件与剪贴板");
+                    widgets::right_row_sized(ui, 28.0, |ui| {
+                        if widgets::icon_button(ui, Icon::Close, "关闭侧栏").clicked() {
                             v.side_panel_open = false;
                         }
                     });
                 });
-                ui.separator();
+                ui.add_space(6.0);
+                widgets::divider(ui);
+                ui.add_space(6.0);
                 side_contents(ui, v, manager, state);
             });
     }
@@ -468,15 +481,17 @@ fn render(
         v.poll_keyframe_rate(total, Instant::now());
     }
 
-    if v.stats_overlay {
+    // 设置弹层打开时不画统计角标：模态层要独占视线，读数在弹层底部已有摘要。
+    if v.stats_overlay && !v.settings_open {
         stats_overlay(ctx, v, active, state);
     }
 }
 
-/// 浮动工具条的内容（`ui` 位于 `theme::toolbar_frame` 之内）。
+/// 浮动工具条的内容（`ui` 位于 `theme::toolbar_frame*` 之内）。
 ///
-/// 只放**一眼要看**的东西与七个动作；所有「进去改一次」的设置都搬到 [`settings_modal`]——
-/// 工具条曾经塞满选择器，窄窗口下折行成三排，把画面压掉一大块。
+/// 分组（从左到右）：状态组（状态点 + 延迟胶囊 + 路径）｜档位摘要芯片（同时是设置入口）｜
+/// 工具组（声音 / 文件 / 全屏 / 锁屏，中继会话另有升级 P2P）｜窗口组（收起 / 隐藏 / 结束）。
+/// 组间用 16px 细竖线分隔，不再用通高 `ui.separator()` 把工具条切成格子。
 fn toolbar_contents(
     ui: &mut Ui,
     v: &mut RemoteView,
@@ -486,43 +501,41 @@ fn toolbar_contents(
 ) {
     let p = theme::palette(ui.style());
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
         // 状态点：延迟已知时按延迟上色（一眼看出链路好坏），否则用弱色。
         let dot = state.latency_ms.map_or(p.text_weak, latency_color);
         widgets::status_dot(ui, dot, state_label(active.state));
-
         match state.latency_ms {
             Some(ms) => widgets::pill(ui, &format!("{ms} ms"), latency_color(ms), p.accent_dim),
             None => {
-                ui.label(RichText::new("延迟 —").color(p.text_weak).small());
+                ui.label(RichText::new("延迟 —").color(p.text_weak).size(12.0));
             }
         }
         if let Some(path) = state.transport {
             ui.label(
                 RichText::new(transport_label(path))
                     .color(p.text_weak)
-                    .small(),
+                    .size(11.5),
             );
         }
 
-        ui.separator();
+        widgets::toolbar_divider(ui);
 
-        // 当前档位摘要，同时是设置入口（点它和点「设置」等价）。
-        // 用无框按钮：它读起来像一行标签，但整条都可点。
+        // 当前档位摘要 = 设置入口：带齿轮的芯片按钮比裸文字更像可点的控件。
         let summary = format!("{} · {} fps", v.quality.label(), v.frame_rate());
-        if ui
-            .add(
-                egui::Button::new(RichText::new(summary).color(p.text_weak).size(12.5))
-                    .frame(false),
-            )
-            .on_hover_text("打开会话设置")
-            .clicked()
+        if widgets::summary_chip(
+            ui,
+            Icon::Settings,
+            &summary,
+            "打开会话设置（画质 / 帧率 / 显示器 / 缩放 / 交互）",
+        )
+        .clicked()
         {
             v.settings_open = true;
         }
 
-        ui.separator();
-        audio_controls(ui, v, manager, state, &p);
-
+        widgets::toolbar_divider(ui);
+        audio_controls(ui, v, manager, state);
         toolbar_actions(ui, v, manager, active, state.transport, &p);
     });
 }
@@ -530,15 +543,14 @@ fn toolbar_contents(
 /// 工具条上的声音开关。
 ///
 /// - 开关**同时**是本端静音与「让对端停止采集」：停止采集省 ~100 kbps，也少一份隐私暴露；
-/// - 播放音量是「进去改一次」的东西，放在[会话设置](settings_sections)里——工具条每多一个
-///   常驻控件，窄窗口下就多一次折行，声音只占一个图标；
-/// - 对端不可用/被本地否决时按钮置灰，悬停显示原因。
+/// - 开启态用强调色浅底标示（和文件 / 全屏开关同一套激活语言）；
+/// - 播放音量是「进去改一次」的东西，放在[会话设置](settings_sections)里；
+/// - 对端不可用时整枚禁用，悬停显示原因。
 fn audio_controls(
     ui: &mut Ui,
     v: &mut RemoteView,
     manager: &Arc<RemoteManager>,
     state: &RemoteUiState,
-    p: &theme::Palette,
 ) {
     let available = state.audio_available;
     // 图标跟**本地意图**走，而不是对端回报的 `state.audio_enabled`：后者要等一个来回去
@@ -549,7 +561,6 @@ fn audio_controls(
     } else {
         Icon::SpeakerMuted
     };
-    let color = (!available).then_some(p.text_disabled);
     let tip = if !available {
         state
             .audio_reason
@@ -566,23 +577,18 @@ fn audio_controls(
     } else {
         "已请求转发，等待对端开始发送".to_owned()
     };
-    let response = ui
-        .add_enabled_ui(available, |ui| {
-            widgets::toolbar_icon_colored(ui, icon, &tip, color)
-        })
-        .inner;
-    if response.clicked() {
+    let response = widgets::toolbar_toggle_enabled(ui, icon, v.audio_enabled, available, &tip);
+    if available && response.clicked() {
         v.audio_enabled = !v.audio_enabled;
         manager.set_audio_enabled(v.audio_enabled);
     }
 }
 
-/// 工具条右侧的动作区：一律用图标按钮（文字按钮在窄窗口下会把工具条撑成两三行）。
+/// 工具条的动作区：一律用图标按钮（文字按钮在窄窗口下会把工具条撑成两三行）。
 ///
 /// 仍按**从左到右**排：`egui::Area` 按内容自适应宽度，`right_to_left` 会把第一个控件推到
 /// 「可用宽度」的右缘（Area 的可用宽度是整个视口），整张卡片会被撑到全屏宽。
-/// 收起放最前（误触的后果只是缩成一枚延迟胶囊，点一下就能回来），「断开」留在末尾
-/// （破坏性操作不该和常用按钮做邻居）。
+/// 工具组在前（文件、全屏、锁屏），窗口组在后（收起、隐藏窗口、红色结束）。
 fn toolbar_actions(
     ui: &mut Ui,
     v: &mut RemoteView,
@@ -591,34 +597,21 @@ fn toolbar_actions(
     transport: Option<TransportPath>,
     p: &theme::Palette,
 ) {
-    ui.add_space(4.0);
-    // 只在中继会话上出现：再点一次也只是「再试一次打洞」，不会打断会话。
-    if transport == Some(TransportPath::Relay)
-        && widgets::toolbar_icon(
-            ui,
-            Icon::Route,
-            "立即尝试把会话升级到 P2P（当前走中继；失败不影响会话）",
-        )
-        .clicked()
-    {
-        manager.trigger_migration();
-    }
-    if widgets::toolbar_icon(ui, Icon::ChevronUp, "收起成顶部延迟胶囊（点胶囊展开下拉）").clicked()
-    {
-        v.collapse_toolbar();
-    }
-    if widgets::toolbar_icon(
-        ui,
-        Icon::Settings,
-        "画质 / 帧率 / 显示器 / 缩放 / 窗口尺寸 / 交互",
-    )
-    .clicked()
-    {
-        v.settings_open = true;
-    }
     if widgets::toolbar_toggle(ui, Icon::Download, v.side_panel_open, "文件传输与剪贴板").clicked()
     {
         v.side_panel_open = !v.side_panel_open;
+    }
+    if widgets::toolbar_toggle(
+        ui,
+        Icon::Monitor,
+        v.fullscreen,
+        "切换全屏（F11；全屏时 Esc 退出）",
+    )
+    .clicked()
+    {
+        v.fullscreen = !v.fullscreen;
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
     }
     // 锁屏只在「完全控制」模式可用：仅观看/仅文件传输不该改变远端机器状态。
     let can_lock = active.mode == RemoteMode::Control;
@@ -641,17 +634,24 @@ fn toolbar_actions(
     if lock.clicked() {
         manager.lock_screen();
     }
-    if widgets::toolbar_toggle(
-        ui,
-        Icon::Monitor,
-        v.fullscreen,
-        "切换全屏（F11；全屏时 Esc 退出）",
-    )
-    .clicked()
+    // 只在中继会话上出现：再点一次也只是「再试一次打洞」，不会打断会话。
+    if transport == Some(TransportPath::Relay)
+        && widgets::toolbar_icon_colored(
+            ui,
+            Icon::Route,
+            "立即尝试把会话升级到 P2P（当前走中继；失败不影响会话）",
+            Some(p.accent),
+        )
+        .clicked()
     {
-        v.fullscreen = !v.fullscreen;
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
+        manager.trigger_migration();
+    }
+
+    widgets::toolbar_divider(ui);
+
+    if widgets::toolbar_icon(ui, Icon::ChevronUp, "收起成顶部延迟胶囊（点胶囊展开）").clicked()
+    {
+        v.collapse_toolbar();
     }
     if widgets::toolbar_icon(
         ui,
@@ -665,8 +665,10 @@ fn toolbar_actions(
         v.release_input(manager);
         v.window_open = false;
     }
-    if widgets::toolbar_icon_colored(ui, Icon::Close, "结束本次远程会话", Some(p.err)).clicked()
-    {
+
+    widgets::toolbar_divider(ui);
+
+    if widgets::toolbar_close(ui, "结束本次远程会话").clicked() {
         manager.abort_active();
     }
 }
@@ -705,37 +707,90 @@ fn settings_modal(
         return;
     }
     let resp = egui::Modal::new(egui::Id::new("session_settings")).show(ctx, |ui| {
-        ui.set_width(460.0);
-        let mut close = widgets::modal_title(ui, "会话设置");
-        ui.separator();
-        // 限高滚动：小窗口里也不会把底部的「关闭」挤出屏幕。
-        egui::ScrollArea::vertical()
-            .max_height(420.0)
-            .show(ui, |ui| settings_sections(ui, v, manager));
-        ui.separator();
+        ui.set_width(520.0);
+        let p = theme::palette(ui.style());
+        let mut close = false;
 
-        // 底部摘要：当前链路的几项读数，带单位，省得用户为了看一眼延迟去开统计角标。
-        let mut parts = Vec::new();
-        if let Some(ms) = state.latency_ms {
-            parts.push(format!("延迟 {ms} ms"));
-        }
-        if let Some(path) = state.transport {
-            parts.push(transport_label(path).to_owned());
-        }
-        let (width, height) = v.frame_dims();
-        if width > 0 && height > 0 {
-            parts.push(format!("{width}×{height}"));
-        }
-        if let Some(ms) = state.decode_ms {
-            parts.push(format!("解码 {ms} ms"));
-        }
-        if let Some(kbps) = state.recv_kbps {
-            parts.push(format!("收码率 {}", format_kbps(kbps)));
-        }
-        ui.label(RichText::new(parts.join(" · ")).weak().small());
-        ui.add_space(4.0);
+        // 头部：图标砖 + 标题 + 一句说明 + 右上关闭。
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(9), p.accent_dim);
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(18.0)),
+                Icon::Settings,
+                p.accent,
+                1.6,
+            );
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("会话设置")
+                        .font(icons::heading_font(18.0))
+                        .color(p.text),
+                );
+                ui.add_space(1.0);
+                ui.label(
+                    RichText::new("改动立即生效并自动记忆")
+                        .size(11.5)
+                        .color(p.text_weak),
+                );
+            });
+            widgets::right_row(ui, |ui| {
+                if widgets::icon_button(ui, Icon::Close, "关闭设置").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        // 限高滚动：按视口高度动态留出头部与底部摘要/按钮的位置。写死 430 时，默认
+        // 750×520 的会话窗口里弹层会比视口还高、被垂直居中顶出上沿（标题与头部看不到）。
+        let scroll_max = (ctx.screen_rect().height() - 214.0).max(150.0);
+        egui::ScrollArea::vertical()
+            .id_salt("session_settings_scroll")
+            .max_height(scroll_max)
+            .auto_shrink([false, true])
+            .show(ui, |ui| settings_sections(ui, v, manager));
+
+        ui.add_space(8.0);
+        widgets::divider(ui);
+        ui.add_space(8.0);
+
+        // 底部摘要：当前链路的关键读数（带色调的小徽标），省得为看一眼延迟去开统计角标。
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            if let Some(ms) = state.latency_ms {
+                widgets::badge(ui, &format!("延迟 {ms} ms"), latency_tone(ms), None);
+            }
+            if let Some(path) = state.transport {
+                widgets::badge(ui, transport_label(path), widgets::Tone::Neutral, None);
+            }
+            let (width, height) = v.frame_dims();
+            if width > 0 && height > 0 {
+                widgets::badge(
+                    ui,
+                    &format!("{width}×{height}"),
+                    widgets::Tone::Neutral,
+                    None,
+                );
+            }
+            if let Some(ms) = state.decode_ms {
+                widgets::badge(ui, &format!("解码 {ms} ms"), widgets::Tone::Neutral, None);
+            }
+            if let Some(kbps) = state.recv_kbps {
+                widgets::badge(
+                    ui,
+                    &format!("收码率 {}", format_kbps(kbps)),
+                    widgets::Tone::Neutral,
+                    None,
+                );
+            }
+        });
+        ui.add_space(6.0);
         widgets::right_row(ui, |ui| {
-            if widgets::primary_button(ui, "关闭").clicked() {
+            if widgets::primary_button(ui, "完成").clicked() {
                 close = true;
             }
             if widgets::secondary_button(ui, "测延迟")
@@ -755,6 +810,46 @@ fn settings_modal(
     }
 }
 
+/// 延迟分档 → 徽标色调（阈值与 [`latency_color`] 一致：<60 绿、<150 黄、其余红）。
+fn latency_tone(ms: u32) -> widgets::Tone {
+    if ms < 60 {
+        widgets::Tone::Ok
+    } else if ms < 150 {
+        widgets::Tone::Warn
+    } else {
+        widgets::Tone::Err
+    }
+}
+
+/// 设置分组卡：浅抬升面 + 细描边 + 左侧强调色小竖条标题。
+///
+/// 四张卡把「画面 / 交互 / 声音 / 界面」分开，比裸小字标题更容易一眼找到目标项。
+fn settings_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    let p = theme::palette(ui.style());
+    egui::Frame::new()
+        .fill(p.surface_raised)
+        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title)
+                        .font(icons::heading_font(13.5))
+                        .color(p.text),
+                );
+            });
+            ui.add_space(2.0);
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
 /// 设置弹层的四个小节（画面 / 交互 / 声音 / 界面）。
 ///
 /// 从 [`settings_modal`] 拆出来只为控制函数长度；内容与「逐项改一次」的语义完全对应
@@ -765,7 +860,7 @@ fn settings_modal(
     reason = "四个设置小节顺序展开；再拆分只会把共享的 v/manager 反复传递"
 )]
 fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
-    widgets::section(ui, "画面", |ui| {
+    settings_group(ui, "画面", |ui| {
         widgets::labeled_row(ui, "画质", |ui| {
             let picked = widgets::segmented(
                 ui,
@@ -794,6 +889,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
             // 固定档忽略可用区域、溢出交给滚动区（见 `ViewScale`）。比例是**远端像素 :
             // 物理像素**：「100%」在任何 DPI 下都不会被放大（其余档位同理）。
             egui::ComboBox::from_id_salt("session_scale")
+                .width(168.0)
                 .selected_text(v.scale.label())
                 .show_ui(ui, |ui| {
                     for scale in ViewScale::ALL {
@@ -817,6 +913,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
         );
         widgets::labeled_row(ui, "放大算法", |ui| {
             egui::ComboBox::from_id_salt("session_upscale_mode")
+                .width(168.0)
                 .selected_text(v.upscale_mode.label())
                 .show_ui(ui, |ui| {
                     for mode in crate::prefs::UpscaleMode::ALL {
@@ -835,6 +932,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
         widgets::labeled_row(ui, "窗口尺寸", |ui| {
             let mut picked = v.window_size;
             egui::ComboBox::from_id_salt("session_window_size")
+                .width(168.0)
                 .selected_text(picked.label())
                 .show_ui(ui, |ui| {
                     for size in WindowSize::ALL {
@@ -851,7 +949,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
         });
     });
 
-    widgets::section(ui, "交互", |ui| {
+    settings_group(ui, "交互", |ui| {
         // 关同步就丢弃去重基线：下次开启会以当时的剪贴板重新开始，而不是补发
         // 关闭期间积压的变化。
         if widgets::switch_row(ui, "剪贴板自动同步", None, &mut v.clipboard_sync_enabled)
@@ -869,7 +967,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
 
     audio_section(ui, v, manager);
 
-    widgets::section(ui, "界面", |ui| {
+    settings_group(ui, "界面", |ui| {
         // 收起 = 画面之上只留一枚延迟胶囊。它是**持久化**的显式选择（工具条上的「收起」也改它），
         // 这里是同一状态的第二个入口：收起后工具条虽然不见了，设置里仍看得到、也改得回来。
         // 走一对方法而不是裸改字段：展开时还要置可见并重置自动隐藏计时，否则开启自动隐藏的
@@ -911,7 +1009,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
 /// 工具条上只留扬声器开关（每多一个常驻控件，窄窗口就多一次折行）；音量是「想起来才调
 /// 一次」的东西，放这里。它是本地增益、不上线，对端仍在发流。
 fn audio_section(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
-    widgets::section(ui, "声音", |ui| {
+    settings_group(ui, "声音", |ui| {
         widgets::labeled_row(ui, "播放音量", |ui| {
             let mut volume = v.audio_volume;
             if ui
@@ -935,6 +1033,7 @@ fn display_selector(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager
             .or_else(|| displays.first().map(|d| d.id));
         let mut picked = current;
         egui::ComboBox::from_id_salt("session_display")
+            .width(168.0)
             .selected_text(
                 current
                     .and_then(|id| displays.iter().find(|d| d.id == id))
@@ -989,11 +1088,30 @@ fn scene(
     active: &ActiveSessionInfo,
 ) {
     let Some(paint) = v.upload(ui.ctx()) else {
-        ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("等待画面…").weak());
-            ui.spinner();
-        });
+        // 首帧未到：在整块画面区居中显示「接收中」提示（原先从左上角往下排，像漏画）。
+        let p = theme::palette(ui.style());
+        let size = ui.available_size();
+        ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Spinner::new().size(26.0).color(p.accent));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("正在接收远端画面")
+                            .size(14.0)
+                            .color(p.text_weak),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("首帧到达后自动开始显示")
+                            .size(11.5)
+                            .color(p.text_disabled),
+                    );
+                });
+            },
+        );
         return;
     };
     let (width, height) = paint.size();
@@ -1207,14 +1325,20 @@ fn stats_overlay(
             u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
         });
     let secs = now_ms.saturating_sub(active.started_at_ms) / 1000;
+    // 让到顶部浮层（工具条面板或延迟胶囊）下方：两层都属于前景层，贴顶会互相盖住。
+    let top = stats_top_offset(v);
     egui::Area::new(egui::Id::new("session_stats_overlay"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, top))
+        // 不参与「贴边约束」：内容比视口高时默认约束会把顶边整体上推，盖到工具条上。
+        .constrain(false)
         .interactable(false)
         .show(ctx, |ui| {
             theme::stats_frame(ui.style()).show(ui, |ui| {
                 if v.stats_detail {
-                    stats_detail(ui, v, active, state, secs);
+                    // 宽屏（≥ 940 逻辑点）一行放三对指标，高度减半；标准窗口一行两对。
+                    let wide = ctx.screen_rect().width() >= 940.0;
+                    stats_detail(ui, v, active, state, secs, wide);
                 } else {
                     stats_compact(ui, state, secs);
                 }
@@ -1222,177 +1346,385 @@ fn stats_overlay(
         });
 }
 
-/// 简洁档：一眼要看的十行。未知项一律 `—`。
-fn stats_compact(ui: &mut Ui, state: &RemoteUiState, secs: u64) {
-    let host = state.host.as_ref();
-    egui::Grid::new("session_stats_compact")
-        .num_columns(2)
-        .spacing([14.0, 4.0])
-        .show(ui, |ui| {
-            stat_label(ui, "延迟");
-            latency_cell(ui, state.latency_ms);
-            ui.end_row();
-
-            stat_label(ui, "路径");
-            ui.label(state.transport.map_or(UNKNOWN, transport_label));
-            ui.end_row();
-
-            // 编码器 / 采集：后端 + GPU/CPU。被控端上报（B1/B6/B7）。
-            stat_label(ui, "编码器");
-            ui.label(host_field(host, |h| {
-                format!("{} · {}", dash(&h.encoder_backend), gpu_cpu(h.gpu_encode))
-            }));
-            ui.end_row();
-
-            stat_label(ui, "采集");
-            ui.label(host_field(host, |h| {
-                format!("{} · {}", dash(&h.capture_backend), gpu_cpu(h.gpu_capture))
-            }));
-            ui.end_row();
-
-            stat_label(ui, "采集耗时");
-            ui.label(host_field(host, |h| format_us(h.capture_us)));
-            ui.end_row();
-
-            stat_label(ui, "编码耗时");
-            ui.label(host_field(host, |h| format!("{} ms", h.encode_ms)));
-            ui.end_row();
-
-            stat_label(ui, "实测 fps");
-            ui.label(host_field(host, |h| format!("{} fps", h.fps)));
-            ui.end_row();
-
-            // 「实际出码」= 真正发出去的字节速率（`sent_kbps`），不是 QoS 的目标值。
-            stat_label(ui, "码率");
-            ui.label(host_field(host, |h| format_kbps(h.sent_kbps)));
-            ui.end_row();
-
-            // 端到端：被控端采集完成 → 本端解码完成（`SessionStats::Decode.e2e_ms`）。
-            stat_label(ui, "端到端");
-            ui.label(e2e_cell(state.e2e_ms));
-            ui.end_row();
-
-            stat_label(ui, "时长");
-            ui.label(format_duration(secs));
-            ui.end_row();
-        });
+/// 统计角标距视口顶部的偏移：上一帧实测的工具条 / 胶囊底边 + 8px 间距。
+fn stats_top_offset(v: &RemoteView) -> f32 {
+    v.toolbar_rect.map_or(32.0, |rect| rect.bottom() + 12.0)
 }
 
-/// 详细档：链路 / 被控端 / 画面三组。第一行横排两组，第二行单独放「画面」，
-/// 这样窄窗口下也不会把三张表挤成不可读的一列。
+/// 简洁档：现代 HUD —— 三块核心指标砖（延迟 / 实测 fps / 码率）+ 左右对齐的明细行。
+fn stats_compact(ui: &mut Ui, state: &RemoteUiState, secs: u64) {
+    let p = theme::palette(ui.style());
+    let host = state.host.as_ref();
+    let width = 252.0;
+    ui.set_width(width);
+
+    ui.horizontal(|ui| {
+        icons::icon(ui, Icon::Pulse, 13.0, p.accent);
+        ui.add_space(1.0);
+        ui.label(
+            RichText::new("会话统计")
+                .font(icons::heading_font(13.0))
+                .color(p.text),
+        );
+        widgets::right_row_sized(ui, 18.0, |ui| {
+            ui.label(
+                RichText::new(format_duration(secs))
+                    .size(11.0)
+                    .color(p.text_weak),
+            );
+        });
+    });
+    ui.add_space(6.0);
+
+    let (latency_text, latency_col) = match state.latency_ms {
+        Some(ms) => (ms.to_string(), latency_color(ms)),
+        None => (UNKNOWN.to_owned(), p.text_disabled),
+    };
+    let (fps_text, fps_unit) = match host {
+        Some(h) => (h.fps.to_string(), "fps"),
+        None => (UNKNOWN.to_owned(), ""),
+    };
+    let (kbps_text, kbps_unit) = bitrate_parts(host.map(|h| h.sent_kbps));
+
+    let gap = 6.0;
+    let tile_w = (width - gap * 2.0) / 3.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        metric_tile(ui, tile_w, "延迟", &latency_text, "ms", latency_col, true);
+        metric_tile(ui, tile_w, "实测 fps", &fps_text, fps_unit, p.text, false);
+        metric_tile(ui, tile_w, "码率", &kbps_text, kbps_unit, p.text, false);
+    });
+
+    ui.add_space(8.0);
+    widgets::divider(ui);
+    ui.add_space(5.0);
+
+    let encoder = host.map_or_else(
+        || UNKNOWN.to_owned(),
+        |h| format!("{} · {}", dash(&h.encoder_backend), gpu_cpu(h.gpu_encode)),
+    );
+    let capture = host.map_or_else(
+        || UNKNOWN.to_owned(),
+        |h| format!("{} · {}", dash(&h.capture_backend), gpu_cpu(h.gpu_capture)),
+    );
+    let capture_us = host.map_or_else(|| UNKNOWN.to_owned(), |h| format_us(h.capture_us));
+    let encode_ms = host.map_or_else(|| UNKNOWN.to_owned(), |h| format!("{} ms", h.encode_ms));
+    let path = state.transport.map_or(UNKNOWN, transport_label).to_owned();
+
+    let rows = [
+        ("路径", path, false),
+        ("编码器", encoder, false),
+        ("采集", capture, false),
+        ("采集耗时", capture_us, true),
+        ("编码耗时", encode_ms, true),
+        ("端到端", e2e_cell(state.e2e_ms), true),
+    ];
+    for (label, value, mono) in &rows {
+        stat_reading_row(ui, width, label, value, p.text, *mono);
+    }
+}
+
+/// 核心指标砖：小标签 + 大数字 + 单位（延迟用话题色）。
+fn metric_tile(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    unit: &str,
+    value_color: Color32,
+    hero: bool,
+) {
+    let p = theme::palette(ui.style());
+    let height = 46.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let bg = Color32::from_rgba_unmultiplied(
+        p.surface_alt.r(),
+        p.surface_alt.g(),
+        p.surface_alt.b(),
+        if p.dark { 140 } else { 150 },
+    );
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(8), bg);
+    let label_g = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::new(10.5, egui::FontFamily::Proportional),
+        p.text_weak,
+    );
+    ui.painter().galley(
+        egui::Pos2::new(rect.left() + 7.0, rect.top() + 5.0),
+        label_g,
+        p.text_weak,
+    );
+    let size = if hero { 21.0 } else { 16.0 };
+    let value_g =
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), icons::heading_font(size), value_color);
+    let value_w = value_g.size().x;
+    ui.painter().galley(
+        egui::Pos2::new(rect.left() + 7.0, rect.bottom() - 6.0 - value_g.size().y),
+        value_g,
+        value_color,
+    );
+    if !unit.is_empty() {
+        let unit_size = if hero { 11.5 } else { 10.5 };
+        let unit_g = ui.painter().layout_no_wrap(
+            unit.to_owned(),
+            egui::FontId::new(unit_size, egui::FontFamily::Proportional),
+            p.text_weak,
+        );
+        ui.painter().galley(
+            egui::Pos2::new(
+                rect.left() + 7.0 + value_w + 3.0,
+                rect.bottom() - 8.0 - unit_g.size().y,
+            ),
+            unit_g,
+            p.text_weak,
+        );
+    }
+}
+
+/// 一行读数：标签靠左（弱色），值靠右（等宽 / 比例体可选）。
+fn stat_reading_row(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    mono: bool,
+) {
+    let p = theme::palette(ui.style());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 19.0), egui::Sense::hover());
+    let label_g = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        p.text_weak,
+    );
+    let value_font = if mono {
+        egui::FontId::new(11.5, egui::FontFamily::Monospace)
+    } else {
+        egui::FontId::new(12.0, egui::FontFamily::Proportional)
+    };
+    let value_g = ui
+        .painter()
+        .layout_no_wrap(value.to_owned(), value_font, value_color);
+    let center_y = rect.center().y;
+    ui.painter().galley(
+        egui::Pos2::new(rect.left() + 2.0, center_y - label_g.size().y / 2.0),
+        label_g,
+        p.text_weak,
+    );
+    ui.painter().galley(
+        egui::Pos2::new(
+            rect.right() - 2.0 - value_g.size().x,
+            center_y - value_g.size().y / 2.0,
+        ),
+        value_g,
+        value_color,
+    );
+}
+
+/// 码率拆成「数值 + 单位」两个部分（整数拆分，避免浮点精度告警）；未知返回 `—`。
+fn bitrate_parts(kbps: Option<u32>) -> (String, &'static str) {
+    match kbps {
+        None => (UNKNOWN.to_owned(), ""),
+        Some(kbps) if kbps >= 1000 => (format!("{}.{}", kbps / 1000, (kbps % 1000) / 100), "Mbps"),
+        Some(kbps) => (kbps.to_string(), "kbps"),
+    }
+}
+
+/// 详细档：链路 / 被控端 / 画面三组面板；每组一行两对「标签 + 值」，高度比原双列网格少一半。
 fn stats_detail(
     ui: &mut Ui,
     v: &RemoteView,
     active: &ActiveSessionInfo,
     state: &RemoteUiState,
     secs: u64,
+    wide: bool,
 ) {
+    let p = theme::palette(ui.style());
     let host = state.host.as_ref();
-    ui.horizontal_top(|ui| {
-        stats_group(ui, "链路", |ui| link_grid(ui, v, state, secs));
-        ui.add_space(18.0);
-        stats_group(ui, "被控端", |ui| host_grid(ui, host));
+    let width = if wide { 900.0 } else { 640.0 };
+    let pairs = if wide { 3 } else { 2 };
+    ui.set_width(width);
+    ui.horizontal(|ui| {
+        icons::icon(ui, Icon::Pulse, 13.0, p.accent);
+        ui.add_space(1.0);
+        ui.label(
+            RichText::new("会话统计")
+                .font(icons::heading_font(13.0))
+                .color(p.text),
+        );
+        ui.add_space(4.0);
+        widgets::badge(ui, "详细", widgets::Tone::Neutral, None);
+        widgets::right_row_sized(ui, 18.0, |ui| {
+            ui.label(
+                RichText::new(format_duration(secs))
+                    .size(11.0)
+                    .color(p.text_weak),
+            );
+        });
     });
     ui.add_space(6.0);
-    stats_group(ui, "画面", |ui| local_grid(ui, v, active, state));
-}
-
-/// 一组指标：小标题 + 一张两列 Grid。
-fn stats_group(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
-    let p = theme::palette(ui.style());
-    ui.vertical(|ui| {
-        ui.label(RichText::new(title).strong().small().color(p.text));
-        contents(ui);
+    detail_panel(ui, "链路", width, |ui| {
+        kv_grid(
+            ui,
+            "session_stats_link",
+            &link_rows(v, state, &p, secs),
+            pairs,
+        );
+    });
+    detail_panel(ui, "被控端", width, |ui| {
+        kv_grid(ui, "session_stats_host", &host_rows(host, &p), pairs);
+    });
+    detail_panel(ui, "画面", width, |ui| {
+        kv_grid(
+            ui,
+            "session_stats_local",
+            &local_rows(v, active, state, &p),
+            pairs,
+        );
     });
 }
 
-/// 「链路」组：延迟 / 抖动 / 路径 / 可靠层重传与乱序 / 端到端 / 接收侧读数。
-fn link_grid(ui: &mut Ui, v: &RemoteView, state: &RemoteUiState, secs: u64) {
-    let ts = state.transport_stats.as_ref();
-    egui::Grid::new("session_stats_link")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
+/// 详细档的一组面板：半透明浅底 + 细描边 + 左侧强调色竖条标题。
+fn detail_panel(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mut Ui)) {
+    let p = theme::palette(ui.style());
+    let inner_w = width - 22.0;
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            p.surface_alt.r(),
+            p.surface_alt.g(),
+            p.surface_alt.b(),
+            if p.dark { 110 } else { 120 },
+        ))
+        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            stat_label(ui, "延迟");
-            latency_cell(ui, state.latency_ms);
-            ui.end_row();
-
-            stat_label(ui, "抖动");
-            ui.label(opt_or_dash(state.jitter_ms.map(|ms| format!("{ms} ms"))));
-            ui.end_row();
-
-            stat_label(ui, "路径");
-            ui.label(state.transport.map_or(UNKNOWN, transport_label));
-            ui.end_row();
-
-            // 可靠层（只有 UDP 打洞路径有；直连/中继恒为 —）。
-            stat_label(ui, "重传");
-            ui.label(transport_field(ts, |t| {
-                format!("RTO {} · 快速 {}", t.rto, t.fast_retransmit)
-            }));
-            ui.end_row();
-
-            stat_label(ui, "乱序");
-            ui.label(transport_field(ts, |t| t.out_of_order.to_string()));
-            ui.end_row();
-
-            stat_label(ui, "重复 / 窗口外");
-            ui.label(transport_field(ts, |t| {
-                format!("{} / {}", t.duplicate, t.out_of_window)
-            }));
-            ui.end_row();
-
-            stat_label(ui, "端到端（到达）");
-            ui.label(e2e_cell(state.e2e_ms));
-            ui.end_row();
-
-            stat_label(ui, "端到端（上屏）");
-            ui.label(opt_or_dash(
-                screen_e2e_ms(v, state).map(|ms| format!("{ms} ms")),
-            ));
-            ui.end_row();
-
-            stat_label(ui, "收码率");
-            ui.label(opt_or_dash(state.recv_kbps.map(format_kbps)));
-            ui.end_row();
-
-            stat_label(ui, "收包");
-            ui.label(opt_or_dash(state.decode_packets.map(|n| format!("{n}/s"))));
-            ui.end_row();
-
-            stat_label(ui, "丢包");
-            ui.label(opt_or_dash(state.decode_dropped.map(|n| format!("{n}/s"))));
-            ui.end_row();
-
-            stat_label(ui, "补丁");
-            ui.label(opt_or_dash(state.decode_patches.map(|n| format!("{n}/s"))));
-            ui.end_row();
-
-            stat_label(ui, "关键帧请求");
-            ui.label(format!("{}/s", v.keyframe_rate));
-            ui.end_row();
-
-            // C3 的「原因」：控制器侧按原因累计（会话内），只列出非零项；全零时显示 —。
-            stat_label(ui, "关键帧原因");
-            ui.label(keyframe_reason_summary(&state.keyframe_requests));
-            ui.end_row();
-
-            stat_label(ui, "输入");
-            ui.label(format!("{}/s", v.input_rate));
-            ui.end_row();
-
-            stat_label(ui, "解码积压");
-            ui.label(opt_or_dash(state.decode_backlog.map(|n| format!("{n} 帧"))));
-            ui.end_row();
-
-            stat_label(ui, "音频");
-            ui.label(audio_summary(state));
-            ui.end_row();
-
-            stat_label(ui, "时长");
-            ui.label(format_duration(secs));
-            ui.end_row();
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 11.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title)
+                        .font(icons::heading_font(12.5))
+                        .color(p.text),
+                );
+            });
+            ui.add_space(2.0);
+            add(ui);
         });
+    ui.add_space(6.0);
+}
+
+type MetricRow = (&'static str, String, Color32);
+
+/// 明细网格：每行 `pairs` 对「标签 + 值」（`pairs * 2` 列），比原来的单列网格矮一个量级。
+fn kv_grid(ui: &mut Ui, id: &str, rows: &[MetricRow], pairs: usize) {
+    let p = theme::palette(ui.style());
+    egui::Grid::new(id)
+        .num_columns(pairs * 2)
+        .spacing([10.0, 1.5])
+        .show(ui, |ui| {
+            for chunk in rows.chunks(pairs) {
+                for (label, value, color) in chunk {
+                    ui.label(RichText::new(*label).size(11.0).color(p.text_weak));
+                    ui.label(RichText::new(value.as_str()).size(11.5).color(*color));
+                }
+                for _ in chunk.len()..pairs {
+                    ui.label("");
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// 「链路」组数据：延迟 / 抖动 / 路径 / 可靠层重传与乱序 / 端到端 / 接收侧读数。
+fn link_rows(
+    v: &RemoteView,
+    state: &RemoteUiState,
+    p: &theme::Palette,
+    secs: u64,
+) -> Vec<MetricRow> {
+    let ts = state.transport_stats.as_ref();
+    let latency_color_value = state.latency_ms.map_or(p.text_disabled, latency_color);
+    vec![
+        (
+            "延迟",
+            opt_or_dash(state.latency_ms.map(|ms| format!("{ms} ms"))),
+            latency_color_value,
+        ),
+        (
+            "抖动",
+            opt_or_dash(state.jitter_ms.map(|ms| format!("{ms} ms"))),
+            p.text,
+        ),
+        (
+            "路径",
+            state.transport.map_or(UNKNOWN, transport_label).to_owned(),
+            p.text,
+        ),
+        (
+            "重传",
+            transport_field(ts, |t| {
+                format!("RTO {} · 快速 {}", t.rto, t.fast_retransmit)
+            }),
+            p.text,
+        ),
+        (
+            "乱序",
+            transport_field(ts, |t| t.out_of_order.to_string()),
+            p.text,
+        ),
+        (
+            "重复 / 窗口外",
+            transport_field(ts, |t| format!("{} / {}", t.duplicate, t.out_of_window)),
+            p.text,
+        ),
+        ("端到端（到达）", e2e_cell(state.e2e_ms), p.text),
+        (
+            "端到端（上屏）",
+            opt_or_dash(screen_e2e_ms(v, state).map(|ms| format!("{ms} ms"))),
+            p.text,
+        ),
+        (
+            "收码率",
+            opt_or_dash(state.recv_kbps.map(format_kbps)),
+            p.text,
+        ),
+        (
+            "收包",
+            opt_or_dash(state.decode_packets.map(|n| format!("{n}/s"))),
+            p.text,
+        ),
+        (
+            "丢包",
+            opt_or_dash(state.decode_dropped.map(|n| format!("{n}/s"))),
+            p.text,
+        ),
+        (
+            "补丁",
+            opt_or_dash(state.decode_patches.map(|n| format!("{n}/s"))),
+            p.text,
+        ),
+        ("关键帧请求", format!("{}/s", v.keyframe_rate), p.text),
+        (
+            "关键帧原因",
+            keyframe_reason_summary(&state.keyframe_requests),
+            p.text,
+        ),
+        ("输入", format!("{}/s", v.input_rate), p.text),
+        (
+            "解码积压",
+            opt_or_dash(state.decode_backlog.map(|n| format!("{n} 帧"))),
+            p.text,
+        ),
+        ("音频", audio_summary(state), p.text),
+        ("时长", format_duration(secs), p.text),
+    ]
 }
 
 /// 统计角标的音频摘要：可用性/启停/播放读数。
@@ -1418,255 +1750,257 @@ fn audio_summary(state: &RemoteUiState) -> String {
     )
 }
 
-/// 「被控端」组：身份、编码器/采集方式、每秒遥测与 C2/C3/C5 增量。
+/// 「被控端」组数据：身份、编码器 / 采集方式、每秒遥测与 C2/C3/C5 增量。
 #[expect(
     clippy::too_many_lines,
     reason = "一张平铺的遥测表：按字段拆函数只会让「漏了一项」更难发现"
 )]
-fn host_grid(ui: &mut Ui, host: Option<&HostStats>) {
-    egui::Grid::new("session_stats_host")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            stat_label(ui, "平台");
-            ui.label(host_field(host, |h| dash(&h.platform).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "编码器");
-            ui.label(host_field(host, |h| dash(&h.encoder_backend).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "编码器名称");
-            ui.label(host_field(host, |h| dash(&h.encoder_name).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "编码器适配器");
-            ui.label(host_field(host, |h| dash(&h.encoder_adapter).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "编码 GPU 输入");
-            ui.label(host_field(host, |h| gpu_cpu(h.gpu_encode).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "采集方式");
-            ui.label(host_field(host, |h| dash(&h.capture_backend).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "采集适配器");
-            ui.label(host_field(host, |h| dash(&h.capture_adapter).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "GPU 零拷贝（采集）");
-            ui.label(host_field(host, |h| gpu_cpu(h.gpu_capture).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "GPU 禁用");
-            ui.label(host_field(host, |h| {
+fn host_rows(host: Option<&HostStats>, p: &theme::Palette) -> Vec<MetricRow> {
+    let text = p.text;
+    vec![
+        (
+            "平台",
+            host_field(host, |h| dash(&h.platform).to_owned()),
+            text,
+        ),
+        (
+            "编码器",
+            host_field(host, |h| dash(&h.encoder_backend).to_owned()),
+            text,
+        ),
+        (
+            "编码器名称",
+            host_field(host, |h| dash(&h.encoder_name).to_owned()),
+            text,
+        ),
+        (
+            "编码器适配器",
+            host_field(host, |h| dash(&h.encoder_adapter).to_owned()),
+            text,
+        ),
+        (
+            "编码 GPU 输入",
+            host_field(host, |h| gpu_cpu(h.gpu_encode).to_owned()),
+            text,
+        ),
+        (
+            "采集方式",
+            host_field(host, |h| dash(&h.capture_backend).to_owned()),
+            text,
+        ),
+        (
+            "采集适配器",
+            host_field(host, |h| dash(&h.capture_adapter).to_owned()),
+            text,
+        ),
+        (
+            "GPU 零拷贝（采集）",
+            host_field(host, |h| gpu_cpu(h.gpu_capture).to_owned()),
+            text,
+        ),
+        (
+            "GPU 禁用",
+            host_field(host, |h| {
                 if h.gpu_disabled {
                     dash(&h.gpu_disabled_reason).to_owned()
                 } else {
                     "否".to_owned()
                 }
-            }));
-            ui.end_row();
-
-            stat_label(ui, "原生分辨率");
-            ui.label(host_field(host, |h| yes_no(h.native_resolution).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "采集耗时");
-            ui.label(host_field(host, |h| format_us(h.capture_us)));
-            ui.end_row();
-
-            stat_label(ui, "编码耗时");
-            ui.label(host_field(host, |h| format!("{} ms", h.encode_ms)));
-            ui.end_row();
-
-            stat_label(ui, "实测 fps");
-            ui.label(host_field(host, |h| format!("{} fps", h.fps)));
-            ui.end_row();
-
-            stat_label(ui, "目标 / 实际码率");
-            ui.label(host_field(host, |h| {
+            }),
+            text,
+        ),
+        (
+            "原生分辨率",
+            host_field(host, |h| yes_no(h.native_resolution).to_owned()),
+            text,
+        ),
+        (
+            "采集耗时",
+            host_field(host, |h| format_us(h.capture_us)),
+            text,
+        ),
+        (
+            "编码耗时",
+            host_field(host, |h| format!("{} ms", h.encode_ms)),
+            text,
+        ),
+        (
+            "实测 fps",
+            host_field(host, |h| format!("{} fps", h.fps)),
+            text,
+        ),
+        (
+            "目标 / 实际码率",
+            host_field(host, |h| {
                 format!(
                     "{} / {}",
                     format_kbps(h.bitrate_kbps),
                     format_kbps(h.sent_kbps)
                 )
-            }));
-            ui.end_row();
-
-            stat_label(ui, "变化面积");
-            ui.label(host_field(host, |h| format_permille(h.changed_permille)));
-            ui.end_row();
-
-            stat_label(ui, "活跃档");
-            ui.label(host_field(host, |h| h.activity.label().to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "缩放");
-            ui.label(host_field(host, |h| {
-                format_permille(u32::from(h.scale_permille))
-            }));
-            ui.end_row();
-
-            stat_label(ui, "补丁模式");
-            ui.label(host_field(host, |h| yes_no(h.patch_mode).to_owned()));
-            ui.end_row();
-
-            stat_label(ui, "关键帧");
-            ui.label(host_field(host, |h| format!("{}/s", h.keyframes)));
-            ui.end_row();
-
-            stat_label(ui, "关键帧码率");
-            ui.label(host_field(host, |h| format_kbps(h.idr_kbps)));
-            ui.end_row();
-
-            stat_label(ui, "关键帧平均");
-            ui.label(host_field(host, |h| {
-                format_avg_keyframe(h.idr_bytes, h.keyframes)
-            }));
-            ui.end_row();
-
-            stat_label(ui, "普通帧码率");
-            ui.label(host_field(host, |h| format_kbps(h.p_kbps)));
-            ui.end_row();
-
-            stat_label(ui, "跳过");
-            ui.label(host_field(host, |h| format!("{}/s", h.skipped)));
-            ui.end_row();
-
-            stat_label(ui, "队列深度");
-            ui.label(host_field(host, |h| format!("{} 帧", h.out_queue_depth)));
-            ui.end_row();
-
-            stat_label(ui, "背压跳过");
-            ui.label(host_field(host, |h| format!("{}/s", h.out_queue_skips)));
-            ui.end_row();
-
-            stat_label(ui, "编码器重建");
-            ui.label(host_field(host, |h| format!("{}/s", h.encoder_rebuilds)));
-            ui.end_row();
-
-            stat_label(ui, "强制 IDR");
-            ui.label(host_field(host, |h| format!("{}/s", h.forced_idrs)));
-            ui.end_row();
-
-            stat_label(ui, "采集失败");
-            ui.label(host_field(host, |h| format!("{}/s", h.capture_failures)));
-            ui.end_row();
-
-            stat_label(ui, "采集回退");
-            ui.label(host_field(host, |h| format!("{}/s", h.capture_fallbacks)));
-            ui.end_row();
-
-            stat_label(ui, "打开回退（WGC→DXGI）");
-            ui.label(host_field(host, |h| {
-                format!("{}/s", h.capture_open_fallbacks)
-            }));
-            ui.end_row();
-
-            stat_label(ui, "无新帧");
-            ui.label(host_field(host, |h| format!("{}/s", h.no_new_frame)));
-            ui.end_row();
-        });
+            }),
+            text,
+        ),
+        (
+            "变化面积",
+            host_field(host, |h| format_permille(h.changed_permille)),
+            text,
+        ),
+        (
+            "活跃档",
+            host_field(host, |h| h.activity.label().to_owned()),
+            text,
+        ),
+        (
+            "缩放",
+            host_field(host, |h| format_permille(u32::from(h.scale_permille))),
+            text,
+        ),
+        (
+            "补丁模式",
+            host_field(host, |h| yes_no(h.patch_mode).to_owned()),
+            text,
+        ),
+        (
+            "关键帧",
+            host_field(host, |h| format!("{}/s", h.keyframes)),
+            text,
+        ),
+        (
+            "关键帧码率",
+            host_field(host, |h| format_kbps(h.idr_kbps)),
+            text,
+        ),
+        (
+            "关键帧平均",
+            host_field(host, |h| format_avg_keyframe(h.idr_bytes, h.keyframes)),
+            text,
+        ),
+        (
+            "普通帧码率",
+            host_field(host, |h| format_kbps(h.p_kbps)),
+            text,
+        ),
+        (
+            "跳过",
+            host_field(host, |h| format!("{}/s", h.skipped)),
+            text,
+        ),
+        (
+            "队列深度",
+            host_field(host, |h| format!("{} 帧", h.out_queue_depth)),
+            text,
+        ),
+        (
+            "背压跳过",
+            host_field(host, |h| format!("{}/s", h.out_queue_skips)),
+            text,
+        ),
+        (
+            "编码器重建",
+            host_field(host, |h| format!("{}/s", h.encoder_rebuilds)),
+            text,
+        ),
+        (
+            "强制 IDR",
+            host_field(host, |h| format!("{}/s", h.forced_idrs)),
+            text,
+        ),
+        (
+            "采集失败",
+            host_field(host, |h| format!("{}/s", h.capture_failures)),
+            text,
+        ),
+        (
+            "采集回退",
+            host_field(host, |h| format!("{}/s", h.capture_fallbacks)),
+            text,
+        ),
+        (
+            "打开回退（WGC→DXGI）",
+            host_field(host, |h| format!("{}/s", h.capture_open_fallbacks)),
+            text,
+        ),
+        (
+            "无新帧",
+            host_field(host, |h| format!("{}/s", h.no_new_frame)),
+            text,
+        ),
+    ]
 }
 
-/// 「画面 / 本端」组：codec、尺寸、本端解码与渲染、显示帧率、模式与显示器。
-fn local_grid(ui: &mut Ui, v: &RemoteView, active: &ActiveSessionInfo, state: &RemoteUiState) {
+/// 「画面 / 本端」组数据：对端信息、codec、尺寸、绘制比例、显示器、本端解码与渲染。
+fn local_rows(
+    v: &RemoteView,
+    active: &ActiveSessionInfo,
+    state: &RemoteUiState,
+    p: &theme::Palette,
+) -> Vec<MetricRow> {
+    let text = p.text;
     let display = selected_display_info(v);
     let display_count = v.displays().len();
-    egui::Grid::new("session_stats_local")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            stat_label(ui, "对端");
-            ui.label(dash(&active.peer_name));
-            ui.end_row();
-
-            stat_label(ui, "对端平台");
-            ui.label(dash(&active.peer_platform));
-            ui.end_row();
-
-            stat_label(ui, "对端 ID");
-            ui.label(dash(&active.peer_rd_id));
-            ui.end_row();
-
-            stat_label(ui, "模式");
-            ui.label(mode_short(active.mode));
-            ui.end_row();
-
-            stat_label(ui, "codec");
-            ui.label(codec_label(state.codec));
-            ui.end_row();
-
-            stat_label(ui, "编码尺寸");
-            ui.label(opt_or_dash(
-                state.encode_dims.map(|(w, h)| format!("{w}×{h}")),
-            ));
-            ui.end_row();
-
-            stat_label(ui, "显示尺寸");
-            ui.label(
-                display
-                    .as_ref()
-                    .map_or(UNKNOWN.to_owned(), |(w, h, _)| format!("{w}×{h}")),
-            );
-            ui.end_row();
-
-            // 画面绘制比例：1:1 时是「编码糊」还是「显示缩放糊」一眼可分（见 `view_scale`）。
-            stat_label(ui, "显示缩放");
-            ui.label(match v.view_scale_permille {
-                0 => UNKNOWN.to_owned(),
-                1000 => "100%（1:1 物理像素）".to_owned(),
-                permille if permille > 1000 => {
-                    format!("{:.0}%（放大，双线性会发虚）", f64::from(permille) / 10.0)
-                }
-                permille => format!("{:.0}%（缩小）", f64::from(permille) / 10.0),
-            });
-            ui.end_row();
-
-            stat_label(ui, "显示器");
-            ui.label(display.as_ref().map_or_else(
+    let scale_text = match v.view_scale_permille {
+        0 => UNKNOWN.to_owned(),
+        1000 => "100%（1:1 物理像素）".to_owned(),
+        permille if permille > 1000 => {
+            format!("{:.0}%（放大，双线性会发虚）", f64::from(permille) / 10.0)
+        }
+        permille => format!("{:.0}%（缩小）", f64::from(permille) / 10.0),
+    };
+    vec![
+        ("对端", dash(&active.peer_name).to_owned(), text),
+        ("对端平台", dash(&active.peer_platform).to_owned(), text),
+        ("对端 ID", dash(&active.peer_rd_id).to_owned(), text),
+        ("模式", mode_short(active.mode).to_owned(), text),
+        ("codec", codec_label(state.codec).to_owned(), text),
+        (
+            "编码尺寸",
+            opt_or_dash(state.encode_dims.map(|(w, h)| format!("{w}×{h}"))),
+            text,
+        ),
+        (
+            "显示尺寸",
+            display
+                .as_ref()
+                .map_or(UNKNOWN.to_owned(), |(w, h, _)| format!("{w}×{h}")),
+            text,
+        ),
+        ("显示缩放", scale_text, text),
+        (
+            "显示器",
+            display.as_ref().map_or_else(
                 || UNKNOWN.to_owned(),
                 |(_, _, name)| format!("{} · 共 {display_count} 台", dash(name)),
-            ));
-            ui.end_row();
-
-            stat_label(ui, "显示 fps / 上限");
-            ui.label(format!("{} fps / {} fps", v.fps, v.frame_rate()));
-            ui.end_row();
-
-            stat_label(ui, "本端解码");
-            ui.label(dash_opt(state.decode_backend.as_deref()));
-            ui.end_row();
-
-            stat_label(ui, "解码适配器");
-            ui.label(dash_opt(state.decode_adapter.as_deref()));
-            ui.end_row();
-
-            stat_label(ui, "解码硬件");
-            ui.label(opt_yes_no(state.decode_hardware));
-            ui.end_row();
-
-            stat_label(ui, "解码耗时");
-            ui.label(opt_or_dash(state.decode_ms.map(|ms| format!("{ms} ms"))));
-            ui.end_row();
-
-            stat_label(ui, "渲染后端");
-            ui.label(v.render_backend());
-            ui.end_row();
-
-            stat_label(ui, "缩放档位");
-            ui.label(v.scale.label());
-            ui.end_row();
-        });
-}
-
-/// 角标行标签（弱化小字）。
-fn stat_label(ui: &mut Ui, text: &str) {
-    let p = theme::palette(ui.style());
-    ui.label(RichText::new(text).small().color(p.text_weak));
+            ),
+            text,
+        ),
+        (
+            "显示 fps / 上限",
+            format!("{} fps / {} fps", v.fps, v.frame_rate()),
+            text,
+        ),
+        (
+            "本端解码",
+            dash_opt(state.decode_backend.as_deref()).to_owned(),
+            text,
+        ),
+        (
+            "解码适配器",
+            dash_opt(state.decode_adapter.as_deref()).to_owned(),
+            text,
+        ),
+        (
+            "解码硬件",
+            opt_yes_no(state.decode_hardware).to_owned(),
+            text,
+        ),
+        (
+            "解码耗时",
+            opt_or_dash(state.decode_ms.map(|ms| format!("{ms} ms"))),
+            text,
+        ),
+        ("渲染后端", v.render_backend().to_owned(), text),
+        ("缩放档位", v.scale.label().to_owned(), text),
+    ]
 }
 
 /// 未知项占位符。
@@ -1714,18 +2048,6 @@ fn transport_field(
     f: impl FnOnce(&TransportStats) -> String,
 ) -> String {
     ts.map_or_else(|| UNKNOWN.to_owned(), f)
-}
-
-/// 延迟单元格：已知时按档位着色，未知显示 `—`。
-fn latency_cell(ui: &mut Ui, latency: Option<u32>) {
-    match latency {
-        Some(ms) => {
-            ui.colored_label(latency_color(ms), format!("{ms} ms"));
-        }
-        None => {
-            ui.label(UNKNOWN);
-        }
-    }
 }
 
 /// 编码器 / 采集的 GPU/CPU 标记。

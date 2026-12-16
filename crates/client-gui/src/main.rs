@@ -648,6 +648,8 @@ impl eframe::App for GuiApp {
             view.ensure_sink(ctx, manager);
             if let Some(state) = remote_state.as_ref() {
                 view.reconcile(manager, state, self.prefs.remote_auto_reconnect, now);
+                // 演示模式下的会话窗口界面预设（正常启动为空操作）。
+                preview::apply_view_flags(&mut view);
                 let active_controller = state
                     .active
                     .as_ref()

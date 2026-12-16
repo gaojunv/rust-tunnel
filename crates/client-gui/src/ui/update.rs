@@ -5,8 +5,9 @@
 
 use egui::{RichText, Ui};
 
+use super::icons::{self, Icon};
 use super::theme::palette;
-use super::widgets::{self, Tone};
+use super::widgets::{self, ButtonKind, Tone};
 use crate::prefs::GuiPrefs;
 use crate::update::UpdateBridge;
 
@@ -110,12 +111,18 @@ pub fn modal(
         if let Some(err) = snap.error.as_ref() {
             widgets::info_bar(ui, Tone::Err, None, err);
             ui.horizontal(|ui| {
-                if snap.available.is_some() && widgets::primary_button(ui, "重试").clicked() {
-                    action = Some(UpdateAction::Download);
-                }
-                if widgets::secondary_button(ui, "关闭").clicked() {
-                    action = Some(UpdateAction::ClearError);
-                }
+                // 右对齐、主操作最右（Windows 对话框惯例）。
+                widgets::right_row(ui, |ui| {
+                    if snap.available.is_some()
+                        && widgets::button(ui, "重试", Some(Icon::Refresh), ButtonKind::Primary)
+                            .clicked()
+                    {
+                        action = Some(UpdateAction::Download);
+                    }
+                    if widgets::button(ui, "关闭", None, ButtonKind::Secondary).clicked() {
+                        action = Some(UpdateAction::ClearError);
+                    }
+                });
             });
             if close {
                 action = Some(UpdateAction::ClearError);
@@ -126,15 +133,42 @@ pub fn modal(
         let Some(available) = snap.available.as_ref() else {
             return;
         };
-        ui.label(
-            RichText::new(format!(
-                "发现新版本 {}（当前 {}）",
-                available.version,
-                env!("CARGO_PKG_VERSION")
-            ))
-            .strong(),
-        );
-        ui.add_space(4.0);
+        // 版本摘要卡：新版本 / 当前版本，一眼看出跨度。
+        egui::Frame::new()
+            .fill(p.surface_raised)
+            .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(38.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(10), p.accent_dim);
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0)),
+                        Icon::Download,
+                        p.accent,
+                        1.6,
+                    );
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("发现新版本 {}", available.version))
+                                .font(icons::heading_font(16.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!("当前版本 {}", env!("CARGO_PKG_VERSION")))
+                                .size(12.0)
+                                .color(p.text_weak),
+                        );
+                    });
+                });
+            });
+        ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
                 "安装包 {} · {}。下载并校验后应用会自动重启。",
@@ -155,17 +189,22 @@ pub fn modal(
                 .color(p.text_weak),
             );
         }
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if widgets::primary_button(ui, "立即更新").clicked() {
-                action = Some(UpdateAction::Download);
-            }
-            if widgets::secondary_button(ui, "稍后").clicked() {
-                action = Some(UpdateAction::Dismiss);
-            }
-            if widgets::secondary_button(ui, "跳过此版本").clicked() {
-                action = Some(UpdateAction::Skip(available.version.clone()));
-            }
+            // 右对齐：主操作「立即更新」最右，低权重的「跳过此版本」放最左。
+            widgets::right_row(ui, |ui| {
+                if widgets::button(ui, "立即更新", Some(Icon::Download), ButtonKind::Primary)
+                    .clicked()
+                {
+                    action = Some(UpdateAction::Download);
+                }
+                if widgets::button(ui, "稍后", None, ButtonKind::Secondary).clicked() {
+                    action = Some(UpdateAction::Dismiss);
+                }
+                if widgets::button(ui, "跳过此版本", None, ButtonKind::Subtle).clicked() {
+                    action = Some(UpdateAction::Skip(available.version.clone()));
+                }
+            });
         });
         ui.add_space(4.0);
         ui.label(
@@ -198,8 +237,9 @@ pub fn settings_section(
     let snap = update.snapshot();
     let p = palette(ui.style());
 
-    widgets::card_titled(
+    widgets::card_titled_icon(
         ui,
+        Icon::Refresh,
         "软件更新",
         Some("通过已加密的控制通道下载，并校验 SHA-256 后替换本机程序"),
         |ui| {

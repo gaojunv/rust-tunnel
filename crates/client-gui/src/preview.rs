@@ -49,6 +49,188 @@ pub fn seed(app_state: &AppState) {
     for entry in demo_logs() {
         app_state.log_buffer.push(entry);
     }
+
+    // 远程页 / 远程弹窗的演示状态（`RUST_TUNNEL_GUI_DEMO_REMOTE=local|other|approval|controlled`）。
+    // 只有显式设置时才构造引擎，未设置时远程页维持「引擎尚未就绪」的原有空状态。
+    if let Some(mode) = demo_remote_mode() {
+        seed_remote(app_state, &mode);
+    }
+}
+
+/// 演示模式下的会话窗口界面状态（`RUST_TUNNEL_GUI_DEMO_SESSION=settings|collapsed|stats|detail`）。
+///
+/// 仅 `RUST_TUNNEL_GUI_DEMO=1` 时生效；用来在无真实画面时直接截到设置弹层 / 收起胶囊 / 统计角标。
+/// 演示的合成会话在 `RemoteView::reconcile` 里走「开始会话」，会把设置弹层复位，所以由
+/// `GuiApp::update` **每帧收敛后**调用一次（仅演示模式；正常启动直接返回）。
+pub fn apply_view_flags(view: &mut crate::remote::RemoteView) {
+    static FLAGS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let flag = FLAGS
+        .get_or_init(|| {
+            if !enabled() {
+                return None;
+            }
+            std::env::var("RUST_TUNNEL_GUI_DEMO_SESSION").ok()
+        })
+        .as_deref();
+    match flag {
+        Some("settings") => {
+            view.settings_open = true;
+            view.stats_overlay = false;
+        }
+        Some("stats") => view.stats_overlay = true,
+        Some("detail") => {
+            view.stats_overlay = true;
+            view.stats_detail = true;
+        }
+        Some("collapsed") => {
+            view.collapse_toolbar();
+        }
+        _ => {}
+    }
+}
+
+/// 演示用的远程状态预设名。
+fn demo_remote_mode() -> Option<String> {
+    std::env::var("RUST_TUNNEL_GUI_DEMO_REMOTE")
+        .ok()
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .filter(|mode| !mode.is_empty())
+}
+
+/// 演示用建立器：不建立任何连接（演示模式不会真的发起会话）。
+struct PreviewEstablisher;
+
+#[async_trait::async_trait]
+impl rust_tunnel_remote::TransportEstablisher for PreviewEstablisher {
+    async fn establish(
+        &self,
+        _request: rust_tunnel_remote::EstablishRequest,
+        _role: rust_tunnel_remote::Role,
+    ) -> rust_tunnel_remote::RemoteResult<rust_tunnel_remote::EstablishedStream> {
+        Err(rust_tunnel_remote::RemoteError::Unavailable(
+            "演示模式不建立传输".to_owned(),
+        ))
+    }
+}
+
+/// 构造一份**不联网**的远程引擎并把合成状态写进 UI 快照，供远程页 / 弹窗截图评审。
+///
+/// 引擎不挂控制通道、不安装平台实现、不打开任何套接字；只有 UI 读取的快照里有数据。
+fn seed_remote(app_state: &AppState, mode: &str) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use rust_tunnel_common::protocol::RemoteMode;
+    use rust_tunnel_remote::{
+        ActiveSessionInfo, ApprovalPolicy, EncodeOptions, PendingApproval, RemoteManager,
+        RemoteManagerConfig, SessionRole, SessionState, TransportPath,
+    };
+
+    let manager = RemoteManager::new(RemoteManagerConfig {
+        server_host: "tunnel.example.com:3000".to_owned(),
+        self_client_name: "home-pc".to_owned(),
+        platform: "windows".to_owned(),
+        displays: 2,
+        enabled: true,
+        establisher: Arc::new(PreviewEstablisher),
+        native_resolution: true,
+        encode: EncodeOptions::default(),
+        share_dir: Some(std::path::PathBuf::from(r"D:\rust-tunnel-share")),
+        download_dir: std::env::temp_dir().join("rust-tunnel-preview"),
+        approval_policy: ApprovalPolicy::Confirm,
+        h264_encoder_factory: None,
+        h264_decoder_factory: None,
+        h265_encoder_factory: None,
+        h265_decoder_factory: None,
+        prefer_h265: true,
+        prefer_444: false,
+        audio_source: None,
+        audio_sink: None,
+        audio_enabled: true,
+        audio_allowed: Arc::new(AtomicBool::new(true)),
+        punch_migration: true,
+    });
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    manager.preview_seed_ui(|s| {
+        s.connected = true;
+        s.capability = true;
+        s.enabled = true;
+        "193 064 595".clone_into(&mut s.rd_id);
+        "windows".clone_into(&mut s.self_platform);
+        s.approval_policy = ApprovalPolicy::Confirm;
+        s.auto_lock_on_disconnect = true;
+        match mode {
+            "approval" => {
+                s.trusted_peers = vec!["home-tablet".to_owned()];
+                s.pending_approval = Some(PendingApproval {
+                    session_id: "preview-approval".to_owned(),
+                    from_name: "office-laptop".to_owned(),
+                    mode: RemoteMode::Control,
+                    deadline_ms: now_ms + 32_000,
+                });
+            }
+            "controlled" => {
+                s.active = Some(ActiveSessionInfo {
+                    session_id: "preview-controlled".to_owned(),
+                    role: SessionRole::Controlled,
+                    peer_name: "office-pc".to_owned(),
+                    peer_platform: "windows".to_owned(),
+                    peer_rd_id: "572 918 304".to_owned(),
+                    mode: RemoteMode::Control,
+                    state: SessionState::Active,
+                    started_at_ms: now_ms.saturating_sub(420_000),
+                });
+                s.latency_ms = Some(8);
+                s.transport = Some(TransportPath::Direct);
+                s.audio_available = true;
+                s.audio_enabled = true;
+            }
+            "other" => {
+                s.peers = demo_peers();
+                s.active = Some(ActiveSessionInfo {
+                    session_id: "preview-controller".to_owned(),
+                    role: SessionRole::Controller,
+                    peer_name: "HOME-NAS".to_owned(),
+                    peer_platform: "windows".to_owned(),
+                    peer_rd_id: "123 456 789".to_owned(),
+                    mode: RemoteMode::Control,
+                    state: SessionState::Active,
+                    started_at_ms: now_ms.saturating_sub(95_000),
+                });
+                s.latency_ms = Some(18);
+                s.transport = Some(TransportPath::Punch);
+                s.audio_available = true;
+                s.audio_enabled = false;
+            }
+            _ => {
+                s.trusted_peers = vec!["office-laptop".to_owned(), "mac-mini".to_owned()];
+            }
+        }
+    });
+    app_state.set_remote(manager);
+}
+
+/// 演示用的在线客户端列表（与 `demo_mappings` 里的 `home-nas` 同一套命名）。
+fn demo_peers() -> Vec<rust_tunnel_common::protocol::RemotePeerInfo> {
+    use rust_tunnel_common::protocol::RemotePeerInfo;
+    vec![
+        RemotePeerInfo {
+            client_name: "home-nas".to_owned(),
+            display_name: "HOME-NAS".to_owned(),
+            platform: "windows".to_owned(),
+            displays: 2,
+            rd_id: "123 456 789".to_owned(),
+        },
+        RemotePeerInfo {
+            client_name: "mac-mini".to_owned(),
+            display_name: "Mac mini".to_owned(),
+            platform: "macos".to_owned(),
+            displays: 1,
+            rd_id: "987 654 321".to_owned(),
+        },
+    ]
 }
 
 fn demo_mappings() -> MappingSummary {

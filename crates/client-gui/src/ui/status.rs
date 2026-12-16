@@ -20,14 +20,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Align, Color32, Layout, RichText, Sense, Ui, Vec2};
+use egui::{Align, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use rust_tunnel_client::ClientStatus;
 
 use crate::service_watch::{passive_notice, IdentityOwner};
 use crate::tray::TrayState;
 
 use super::icons::{self, Icon};
-use super::theme::{palette, Palette};
+use super::theme::{hero_frame, palette, Palette};
 use super::widgets::{self, badge, info_bar, page_header, stat_tile, Tone};
 
 /// 趋势线容量：与页面上「近 60 秒」的文案一致（约 1 Hz × 60）。
@@ -136,9 +136,8 @@ pub fn show(ui: &mut Ui, status: &ClientStatus, owner: IdentityOwner, history: &
         .id_salt("status_page")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            page_header(ui, "状态", "连接与隧道概览", |ui| {
-                badge(ui, state_label(state), state_tone(state), state_icon(state));
-            });
+            // 页头不再放状态徽标：主卡里已有醒目的状态圆点 + 状态大字，同一屏只说一次。
+            page_header(ui, "状态", "连接与隧道概览", |_ui| {});
             if owner.is_service() {
                 info_bar(
                     ui,
@@ -168,25 +167,6 @@ const fn state_label(state: TrayState) -> &'static str {
     }
 }
 
-/// 托盘态 → 语义色调：服务接管用警示色（原因由横幅解释）。
-const fn state_tone(state: TrayState) -> Tone {
-    match state {
-        TrayState::Connected => Tone::Ok,
-        TrayState::Reconnecting | TrayState::ServiceOwned => Tone::Warn,
-        TrayState::Offline => Tone::Neutral,
-    }
-}
-
-/// 托盘态 → 徽标图标。
-const fn state_icon(state: TrayState) -> Option<Icon> {
-    match state {
-        TrayState::Connected => Some(Icon::Check),
-        TrayState::Reconnecting => Some(Icon::Refresh),
-        TrayState::Offline => None,
-        TrayState::ServiceOwned => Some(Icon::Shield),
-    }
-}
-
 /// 托盘态 → 状态圆点颜色。
 fn state_color(p: &Palette, state: TrayState) -> Color32 {
     match state {
@@ -196,46 +176,62 @@ fn state_color(p: &Palette, state: TrayState) -> Color32 {
     }
 }
 
-/// 主卡片：左侧大号连接状态 + 服务器/客户端信息，右侧大号延迟与 60 秒趋势线。
+/// 主卡片：左侧大号连接状态 + 服务器 / 本机身份胶囊，右侧大号延迟 + 近 60 秒 RTT 趋势线。
+///
+/// 延迟只在主卡出现一次（下方统计块不再重复「延迟」）。右侧读数用 `Painter` 直接落字：
+/// 数字在前、单位贴在数字右下角，嵌套右对齐布局里单位会被排到数字左边的问题不再出现。
 fn hero_card(ui: &mut Ui, status: &ClientStatus, state: TrayState, history: &StatusHistory) {
-    widgets::card(ui, |ui| {
+    let p = palette(ui.style());
+    hero_frame(ui.style()).show(ui, |ui| {
         let avail = ui.available_width();
-        let spacing = ui.spacing().item_spacing.x;
-        // 延迟列给足趋势线宽度：120 只够放下「12 ms」，线段会缩成一枚点。
-        let right_w = (avail * 0.36).clamp(160.0, 240.0);
+        let spacing = 16.0;
+        // 窄窗口（最小 480 宽）放不下左右并排：上下堆叠，避免左侧文字被右侧读数列挤没。
+        if avail < 360.0 {
+            hero_identity(ui, status, state, &p, avail);
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, 96.0), Sense::hover());
+            paint_latency(ui.painter(), rect, status, history, &p);
+            return;
+        }
+        let right_w = (avail * 0.38).clamp(150.0, 220.0);
         let left_w = (avail - right_w - spacing).max(120.0);
+        let height = 104.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, 96.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(left_w);
-                    hero_status(ui, state);
-                    ui.add_space(8.0);
-                    hero_server(ui, status);
-                    ui.add_space(2.0);
-                    hero_meta(ui, status);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, 96.0),
-                Layout::top_down(Align::Max),
-                |ui| {
-                    ui.set_width(right_w);
-                    hero_latency(ui, status, history, right_w);
-                },
-            );
+            ui.spacing_mut().item_spacing.x = spacing;
+            hero_identity(ui, status, state, &p, left_w);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(right_w, height), Sense::hover());
+            paint_latency(ui.painter(), rect, status, history, &p);
         });
     });
 }
 
-/// 主卡片左侧第一行：14px 圆点 + 22px 状态文字。
-fn hero_status(ui: &mut Ui, state: TrayState) {
-    let p = palette(ui.style());
+/// 主卡左侧的身份区：状态大字 + 服务器地址 + 身份胶囊（固定宽 `width`、高 104）。
+fn hero_identity(ui: &mut Ui, status: &ClientStatus, state: TrayState, p: &Palette, width: f32) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 104.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(width);
+            hero_status(ui, state, p);
+            ui.add_space(8.0);
+            hero_server(ui, status, p);
+            ui.add_space(6.0);
+            hero_meta_pills(ui, status, p);
+        },
+    );
+}
+
+/// 主卡片左侧第一行：带柔光环的状态圆点 + 22px 状态文字。
+fn hero_status(ui: &mut Ui, state: TrayState, p: &Palette) {
+    let color = state_color(p, state);
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        ui.painter()
-            .circle_filled(rect.center(), 6.0, state_color(&p, state));
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        ui.painter().circle_filled(
+            rect.center(),
+            8.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
+        );
+        ui.painter().circle_filled(rect.center(), 5.0, color);
         ui.label(
             RichText::new(state_label(state))
                 .font(icons::heading_font(22.0))
@@ -245,8 +241,7 @@ fn hero_status(ui: &mut Ui, state: TrayState) {
 }
 
 /// 主卡片左侧第二行：服务器地址（等宽弱色）。
-fn hero_server(ui: &mut Ui, status: &ClientStatus) {
-    let p = palette(ui.style());
+fn hero_server(ui: &mut Ui, status: &ClientStatus, p: &Palette) {
     ui.horizontal(|ui| {
         icons::icon(ui, Icon::Server, 13.0, p.text_weak);
         let server = if status.server.is_empty() {
@@ -263,120 +258,161 @@ fn hero_server(ui: &mut Ui, status: &ClientStatus) {
     });
 }
 
-/// 主卡片左侧第三行：客户端名 / 版本 / 映射规则条数（拿不到的部分直接省略）。
-fn hero_meta(ui: &mut Ui, status: &ClientStatus) {
-    let p = palette(ui.style());
-    let mut meta = String::new();
-    if !status.client_name.is_empty() {
-        meta.push_str(&status.client_name);
-    }
-    if !status.version.is_empty() {
-        if !meta.is_empty() {
-            meta.push_str(" · ");
+/// 主卡片左侧第三行：客户端名 / 版本 / 映射规则条数，各自一枚中性胶囊（拿不到的部分省略）。
+fn hero_meta_pills(ui: &mut Ui, status: &ClientStatus, p: &Palette) {
+    // 胶囊底色用 `surface_alt`：深色下是一枚清晰的灰片，浅色下也不会淡到看不见边。
+    let fg = p.text_weak;
+    let bg = p.surface_alt;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        if !status.client_name.is_empty() {
+            widgets::pill(ui, &status.client_name, fg, bg);
         }
-        let version = status.version.trim_start_matches('v');
-        meta.push('v');
-        meta.push_str(version);
-    }
-    if let Some(summary) = status.mapping_summary.as_ref() {
-        if !meta.is_empty() {
-            meta.push_str(" · ");
+        if !status.version.is_empty() {
+            let version = status.version.trim_start_matches('v');
+            widgets::pill(ui, &format!("v{version}"), fg, bg);
         }
-        meta.push_str("映射规则 ");
-        meta.push_str(&summary.rules.len().to_string());
-        meta.push_str(" 条");
-    }
-    if meta.is_empty() {
-        return;
-    }
-    ui.label(RichText::new(meta).size(12.0).color(p.text_weak));
-}
-
-/// 主卡片右侧：32px 延迟数字 + 近 60 秒 RTT 趋势线；未知时显示「—」。
-fn hero_latency(ui: &mut Ui, status: &ClientStatus, history: &StatusHistory, width: f32) {
-    let p = palette(ui.style());
-    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-        ui.set_width(width);
-        ui.label(RichText::new("延迟").size(12.0).color(p.text_weak));
-        ui.horizontal(|ui| {
-            let (text, color) = match status.rtt_ms {
-                Some(ms) => (format!("{ms:.0}"), p.text),
-                None => ("—".to_owned(), p.text_disabled),
-            };
-            ui.label(
-                RichText::new(text)
-                    .font(icons::heading_font(32.0))
-                    .color(color),
-            );
-            if status.rtt_ms.is_some() {
-                ui.label(RichText::new("ms").size(13.0).color(p.text_weak));
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(RichText::new("近 60 秒 RTT").size(11.5).color(p.text_weak));
-        let spark_w = width.max(80.0);
-        widgets::sparkline(ui, history.rtt(), Vec2::new(spark_w, 34.0), p.accent);
+        if let Some(summary) = status.mapping_summary.as_ref() {
+            widgets::pill(ui, &format!("映射规则 {} 条", summary.rules.len()), fg, bg);
+        }
     });
 }
 
-/// 四个统计块：固定 2×2 布局——第一行实时指标（延迟、活跃隧道），第二行计数指标
-/// （等待拨号、在线时长）。
+/// 主卡片右侧：小标签 + 34px 延迟数字（单位贴右下）+ 近 60 秒 RTT 趋势线；未知时显示「—」。
+fn paint_latency(
+    painter: &egui::Painter,
+    rect: Rect,
+    status: &ClientStatus,
+    history: &StatusHistory,
+    p: &Palette,
+) {
+    icons::paint(
+        painter,
+        Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 1.5), Vec2::splat(13.0)),
+        Icon::Gauge,
+        p.text_weak,
+        1.4,
+    );
+    let label = painter.layout_no_wrap(
+        "延迟 · 近 60 秒".to_owned(),
+        FontId::new(11.5, FontFamily::Proportional),
+        p.text_weak,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 18.0, rect.top()),
+        label,
+        p.text_weak,
+    );
+
+    let (text, color) = match status.rtt_ms {
+        Some(ms) => (format!("{ms:.0}"), p.text),
+        None => ("—".to_owned(), p.text_disabled),
+    };
+    let number = painter.layout_no_wrap(text, icons::heading_font(34.0), color);
+    let number_pos = Pos2::new(rect.left(), rect.top() + 15.0);
+    let number_bottom = number_pos.y + number.size().y;
+    let number_width = number.size().x;
+    painter.galley(number_pos, number, color);
+    if status.rtt_ms.is_some() {
+        let unit = painter.layout_no_wrap(
+            "ms".to_owned(),
+            FontId::new(13.0, FontFamily::Proportional),
+            p.text_weak,
+        );
+        let unit_pos = Pos2::new(
+            number_pos.x + number_width + 5.0,
+            number_bottom - unit.size().y - 5.0,
+        );
+        painter.galley(unit_pos, unit, p.text_weak);
+    }
+
+    let spark_top = (rect.bottom() - 38.0).max(rect.top() + 58.0);
+    let spark_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), spark_top),
+        Pos2::new(rect.right(), rect.bottom()),
+    );
+    widgets::paint_sparkline(painter, spark_rect, history.rtt(), p.accent);
+}
+
+/// 统计块行：活跃隧道（带 60 秒趋势线）、等待拨号、在线时长。
 ///
-/// 两块等宽平分可用宽度：窗口最窄（480）时也不拆分、不缩列，只让 `stat_tile` 内部
-/// 按宽度自适应字号，避免宽度算出来的换行在不同窗口尺寸下不可控。
+/// 宽度足够（≥ 420）时三块并排；窄窗口退化为 2 列两行（第三块单独一行左对齐），
+/// 避免三列在 480 宽的最小窗口里被压成一条细缝。
 fn stat_row(ui: &mut Ui, status: &ClientStatus, history: &StatusHistory) {
     let gap = ui.spacing().item_spacing.x;
-    let width = ((ui.available_width() - gap) / 2.0).max(0.0);
-    let (rtt_value, rtt_unit) = match status.rtt_ms {
-        Some(ms) => (format!("{ms:.0}"), "ms"),
-        None => ("—".to_owned(), ""),
-    };
+    let avail = ui.available_width();
     let uptime = status
         .connected_at
         .and_then(|at| at.elapsed().ok())
         .map_or_else(|| "—".to_owned(), format_uptime);
-    // 两行都用 `columns(2)`：列宽由布局一次性平分（不依赖上一帧测量的内容宽度），
-    // 因此两行的左右边缘必然重合；内容差异（有无趋势线）不会把某一列撑宽。
-    ui.columns(2, |columns| {
-        stat_tile(
-            &mut columns[0],
-            width,
-            Icon::Gauge,
-            "延迟",
-            &rtt_value,
-            rtt_unit,
-            Some(history.rtt()),
-        );
-        stat_tile(
-            &mut columns[1],
-            width,
-            Icon::Route,
-            "活跃隧道",
-            &status.active_tunnels.to_string(),
-            "条",
-            Some(history.tunnels()),
-        );
-    });
-    ui.columns(2, |columns| {
-        stat_tile(
-            &mut columns[0],
-            width,
-            Icon::Refresh,
-            "等待拨号",
-            &status.pending_tunnels.to_string(),
-            "条",
-            None,
-        );
-        stat_tile(
-            &mut columns[1],
-            width,
-            Icon::Clock,
-            "在线时长",
-            &uptime,
-            "",
-            None,
-        );
-    });
+    let active = status.active_tunnels.to_string();
+    let pending = status.pending_tunnels.to_string();
+    if avail >= 420.0 {
+        let width = ((avail - gap * 2.0) / 3.0).max(0.0);
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
+                width,
+                Icon::Route,
+                "活跃隧道",
+                &active,
+                "条",
+                Some(history.tunnels()),
+            );
+            stat_tile(
+                &mut columns[1],
+                width,
+                Icon::Refresh,
+                "等待拨号",
+                &pending,
+                "条",
+                None,
+            );
+            stat_tile(
+                &mut columns[2],
+                width,
+                Icon::Clock,
+                "在线时长",
+                &uptime,
+                "",
+                None,
+            );
+        });
+    } else {
+        let width = ((avail - gap) / 2.0).max(0.0);
+        ui.columns(2, |columns| {
+            stat_tile(
+                &mut columns[0],
+                width,
+                Icon::Route,
+                "活跃隧道",
+                &active,
+                "条",
+                Some(history.tunnels()),
+            );
+            stat_tile(
+                &mut columns[1],
+                width,
+                Icon::Refresh,
+                "等待拨号",
+                &pending,
+                "条",
+                None,
+            );
+        });
+        ui.add_space(gap);
+        ui.columns(2, |columns| {
+            stat_tile(
+                &mut columns[0],
+                width,
+                Icon::Clock,
+                "在线时长",
+                &uptime,
+                "",
+                None,
+            );
+        });
+    }
 }
 
 /// 在线时长：`42s` / `5m 12s` / `1h 2m` / `2d 3h`。
@@ -398,14 +434,9 @@ fn format_uptime(duration: Duration) -> String {
 
 /// 最近隧道卡片：标题 + 条数，逐行展示 id / 目标地址 / 相对时间。
 fn tunnels_card(ui: &mut Ui, status: &ClientStatus) {
-    let p = palette(ui.style());
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("最近隧道")
-                    .font(icons::heading_font(16.0))
-                    .color(p.text),
-            );
+            widgets::inline_title(ui, Icon::Route, "最近隧道");
             widgets::right_row(ui, |ui| {
                 let count = format!("{} 条", status.recent_tunnels.len());
                 badge(ui, &count, Tone::Neutral, None);
