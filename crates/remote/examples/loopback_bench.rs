@@ -138,12 +138,16 @@ mod bench {
         CodecId, DecodedNv12, DecodedVideoFrame, EncodedVideo, RemoteError, RemoteResult,
     };
     use rust_tunnel_win_video::capture::{self, CaptureSource};
+    use rust_tunnel_win_video::codec::CodecKind as WinCodecKind;
     use rust_tunnel_win_video::d3d11;
     use rust_tunnel_win_video::decode::{
-        DecodePhaseTimings, H264DecodePath, H264Decoder, H264HardwarePreference, H264OutputMode,
+        DecodePhaseTimings, H264DecodePath, H264HardwarePreference, H264OutputMode,
+        MfVideoDecoder,
     };
     use rust_tunnel_win_video::mft_encoder::MftH264Encoder;
-    use rust_tunnel_win_video::nvenc::EncodedPacket;
+    use rust_tunnel_win_video::nvenc::{
+        EncodedPacket, EncoderConfig, InputFormat, NvencApi, NvencEncoder,
+    };
     use rust_tunnel_win_video::pixels::{bgra_to_rgba, scale_bgra_to_rgba, scale_rgba_box};
     use rust_tunnel_win_video::WinVideoError;
 
@@ -206,6 +210,8 @@ mod bench {
         Dxgi,
         /// Windows.Graphics.Capture（退路：CPU 回读路径，没有 GPU 零拷贝/补丁）。
         Wgc,
+        /// Windows.Graphics.Capture **GPU 纹理**路径（与桌面客户端一致：零拷贝/补丁）。
+        WgcGpu,
     }
 
     /// 负载场景（窗口线程按它决定每帧画什么）。
@@ -310,7 +316,11 @@ mod bench {
         }
     }
 
-    /// 命令行参数。
+    /// 命令行参数（布尔项就是开关本身，不做位图打包）。
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "命令行开关（native/fullscreen/no-window/log）自然是布尔字段"
+    )]
     struct Args {
         /// 会话持续秒数。
         seconds: u64,
@@ -342,6 +352,12 @@ mod bench {
         display: Option<u32>,
         /// `burst` 场景的整屏切换周期（毫秒；0 = 缺省 2 秒）。
         switch_ms: u64,
+        /// 视频编码标准（h264 / h265）。
+        codec: String,
+        /// 编码器后端（mft / nvenc）。
+        encoder: String,
+        /// 不创建压测负载窗口（由外部程序提供画面，例如 Edge 里的 4K 动画/视频）。
+        no_window: bool,
         /// 是否安装 tracing 订阅器（默认关；排查丢帧原因时配合
         /// `RUST_TUNNEL_LATENCY_LOG=1` 打开，引擎会打 `controller_drop reason=...`）。
         log: bool,
@@ -365,6 +381,9 @@ mod bench {
                 capture: CaptureMode::Dxgi,
                 display: None,
                 switch_ms: 0,
+                codec: "h264".to_owned(),
+                encoder: "mft".to_owned(),
+                no_window: false,
                 log: false,
             }
         }
@@ -406,12 +425,29 @@ mod bench {
                     args.display = Some(u32::try_from(next_number()).unwrap_or(0));
                 }
                 "--log" => args.log = true,
+                "--no-window" => args.no_window = true,
+                "--codec" => {
+                    let value = rest.next().unwrap_or_else(|| panic!("{flag} 缺少取值"));
+                    match value.as_str() {
+                        "h264" | "h.264" => "h264".clone_into(&mut args.codec),
+                        "h265" | "h.265" | "hevc" => "h265".clone_into(&mut args.codec),
+                        other => panic!("--codec 只接受 h264 / h265，实得 {other}"),
+                    }
+                }
+                "--encoder" => {
+                    let value = rest.next().unwrap_or_else(|| panic!("{flag} 缺少取值"));
+                    match value.as_str() {
+                        "mft" | "nvenc" => args.encoder = value,
+                        other => panic!("--encoder 只接受 mft / nvenc，实得 {other}"),
+                    }
+                }
                 "--capture" => {
                     let value = rest.next().unwrap_or_else(|| panic!("{flag} 缺少取值"));
                     args.capture = match value.as_str() {
                         "dxgi" => CaptureMode::Dxgi,
                         "wgc" => CaptureMode::Wgc,
-                        other => panic!("--capture 只接受 dxgi / wgc，实得 {other}"),
+                        "wgc-gpu" => CaptureMode::WgcGpu,
+                        other => panic!("--capture 只接受 dxgi / wgc / wgc-gpu，实得 {other}"),
                     };
                 }
                 "--help" | "-h" => {
@@ -420,7 +456,8 @@ mod bench {
                          [--stall-ms N --stall-every-ms N] [--bandwidth-kbps N] \
                          [--scenario steady|idle|burst|mixed] [--switch-ms N] [--bitrate-kbps N] [--fps N] \
                          [--hz N] [--native] [--fullscreen] \
-                         [--capture dxgi|wgc] [--display N] [--log]"
+                         [--capture dxgi|wgc|wgc-gpu] [--codec h264|h265] [--encoder mft|nvenc] \
+                         [--no-window] [--display N] [--log]"
                     );
                     std::process::exit(0);
                 }
@@ -446,6 +483,9 @@ mod bench {
         // `controller_drop reason=awaiting|stale|...` 与 `controller seq=...` 明细）。
         if args.log {
             rust_tunnel_common::logging::init_logging_with_level("info");
+        }
+        if std::env::var("RT_DECODE_BREAKDOWN").ok().as_deref() == Some("1") {
+            rust_tunnel_remote::controller::set_slow_decode_threshold_us(1);
         }
         print_build_banner(&args);
         // 分阶段延迟：打开汇总模式（`enabled()` 为真，引擎才会采阶段样本），并安装观察者把
@@ -534,6 +574,7 @@ mod bench {
             match args.capture {
                 CaptureMode::Dxgi => "DXGI Desktop Duplication",
                 CaptureMode::Wgc => "WGC（显式退路）",
+                CaptureMode::WgcGpu => "WGC GPU（零拷贝）",
             },
             if args.capture == CaptureMode::Wgc {
                 "  ⚠ 与真机日志的 DXGI 不同：CPU 回读、无 GPU 纹理输入、补丁模式关闭"
@@ -543,17 +584,28 @@ mod bench {
         );
 
         // 硬编/硬解先探测：缺失就直接失败——不能悄悄换成 VP9/软件编码，那会丢掉「模式一致」。
-        probe_codecs();
+        probe_codecs(&args);
 
-        let mut window = spawn_window(window_area, args.fullscreen)
-            .unwrap_or_else(|err| panic!("创建负载窗口失败: {err}"));
-        // 让动画先真的跑起来：DXGI Desktop Duplication 的首帧依赖桌面发生过更新，
-        // 静止桌面下 `AcquireNextFrame` 会一直超时（本机实测）。
-        std::thread::sleep(WINDOW_SETTLE);
-        println!(
-            "负载窗口已运行 {WINDOW_SETTLE:?}，动画 tick={}",
-            ANIMATION_TICKS.load(Ordering::Relaxed)
-        );
+        let mut window = if args.no_window {
+            None
+        } else {
+            Some(
+                spawn_window(window_area, args.fullscreen)
+                    .unwrap_or_else(|err| panic!("创建负载窗口失败: {err}")),
+            )
+        };
+        if args.no_window {
+            std::thread::sleep(WINDOW_SETTLE);
+            println!("--no-window：负载由外部程序提供（采集整个显示器）");
+        } else {
+            // 让动画先真的跑起来：DXGI Desktop Duplication 的首帧依赖桌面发生过更新，
+            // 静止桌面下 `AcquireNextFrame` 会一直超时（本机实测）。
+            std::thread::sleep(WINDOW_SETTLE);
+            println!(
+                "负载窗口已运行 {WINDOW_SETTLE:?}，动画 tick={}",
+                ANIMATION_TICKS.load(Ordering::Relaxed)
+            );
+        }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
@@ -566,7 +618,9 @@ mod bench {
         let ticks_after = ANIMATION_TICKS.load(Ordering::Relaxed);
         latency::set_observer(None);
 
-        window.stop();
+        if let Some(window) = window.as_mut() {
+            window.stop();
+        }
         unsafe {
             let _ = windows_sys::Win32::Media::timeEndPeriod(1);
         }
@@ -644,19 +698,41 @@ mod bench {
         clippy::match_wild_err_arm,
         reason = "线程 panic 的载荷是 Box<dyn Any>，没有可实现 Debug/Display 的错误可读"
     )]
-    fn probe_codecs() {
-        let encoder = std::thread::spawn(|| MftH264Encoder::new(1280, 720, 30, 2000).map(|_| ()));
-        match encoder.join() {
-            Ok(Ok(())) => println!("硬件 H.264 编码 MFT: 可用"),
-            Ok(Err(err)) => {
-                panic!("没有可用的硬件 H.264 编码 MFT（需要 Intel QSV/AMD VCE）: {err}");
+    fn probe_codecs(args: &Args) {
+        if args.encoder == "nvenc" {
+            match nvenc_api() {
+                Some(_) => println!("NVENC 编码器: API 已加载（{}）", args.codec),
+                None => panic!("NVENC 不可用（需要 NVIDIA 驱动）"),
             }
-            Err(_) => panic!("编码器探测线程 panic"),
+        } else {
+            let encoder =
+                std::thread::spawn(|| MftH264Encoder::new(1280, 720, 30, 2000).map(|_| ()));
+            match encoder.join() {
+                Ok(Ok(())) => println!("硬件 H.264 编码 MFT: 可用"),
+                Ok(Err(err)) => {
+                    panic!("没有可用的硬件 H.264 编码 MFT（需要 Intel QSV/AMD VCE）: {err}");
+                }
+                Err(_) => panic!("编码器探测线程 panic"),
+            }
         }
-        let decoder = std::thread::spawn(|| H264Decoder::new_nv12(64, 64).map(|_| ()));
+        let kind = if args.codec == "h265" {
+            WinCodecKind::H265
+        } else {
+            WinCodecKind::H264
+        };
+        let decoder = std::thread::spawn(move || {
+            MfVideoDecoder::new_with_codec_preference_and_output(
+                1280,
+                720,
+                kind,
+                H264HardwarePreference::Auto,
+                H264OutputMode::Nv12,
+            )
+            .map(|_| ())
+        });
         match decoder.join() {
-            Ok(Ok(())) => println!("Media Foundation H.264 解码器: 可用"),
-            Ok(Err(err)) => panic!("MSH264DecoderMFT 不可用: {err}"),
+            Ok(Ok(())) => println!("Media Foundation {} 解码器: 可用", kind.label()),
+            Ok(Err(err)) => panic!("{} 解码器不可用: {err}", kind.label()),
             Err(_) => panic!("解码器探测线程 panic"),
         }
     }
@@ -935,6 +1011,26 @@ mod bench {
     /// 进程级编码器设备句柄：采集成功后写入，MFT 工厂据此复用同一块 D3D11 设备（零拷贝）。
     static GPU_DEVICE: Mutex<Option<Arc<d3d11::D3d11>>> = Mutex::new(None);
 
+    /// 进程级 NVENC 函数表（只读、进程生命周期内有效）。
+    static NVENC_API: std::sync::OnceLock<Option<SharedNvencApi>> = std::sync::OnceLock::new();
+
+    /// `NvencApi` 含裸指针函数表，不自动 Send/Sync；只读共享是安全的。
+    #[derive(Debug, Clone, Copy)]
+    struct SharedNvencApi(&'static NvencApi);
+    unsafe impl Send for SharedNvencApi {}
+    unsafe impl Sync for SharedNvencApi {}
+
+    /// 懒加载 NVENC 函数表。
+    fn nvenc_api() -> Option<SharedNvencApi> {
+        *NVENC_API.get_or_init(|| match NvencApi::load() {
+            Ok(api) => Some(SharedNvencApi(Box::leak(Box::new(api)))),
+            Err(err) => {
+                println!("NVENC 不可用: {err}");
+                None
+            }
+        })
+    }
+
     /// [`GpuFrame`] 的压测载体（一张采集纹理）。
     struct BenchGpuFrame {
         /// 采集纹理（持有池槽位租约）。纹理自带的宽高就是物理尺寸。
@@ -990,6 +1086,7 @@ mod bench {
             let backend = match self.mode {
                 CaptureMode::Dxgi => "DXGI",
                 CaptureMode::Wgc => "WGC",
+                CaptureMode::WgcGpu => "WGC-GPU",
             };
             let mut source = open_source(display, self.mode).map_err(|err| err.to_string())?;
             let adapter = source
@@ -1087,7 +1184,7 @@ mod bench {
             .ok_or_else(|| WinVideoError::Config("没有可用的显示器".to_owned()))?;
         match mode {
             CaptureMode::Dxgi => capture::open_dxgi(monitor),
-            CaptureMode::Wgc => capture::open_wgc(monitor),
+            CaptureMode::Wgc | CaptureMode::WgcGpu => capture::open_wgc(monitor),
         }
     }
 
@@ -1143,9 +1240,7 @@ mod bench {
         }
 
         fn supports_gpu_capture(&self) -> bool {
-            // WGC 的 GPU 纹理路径在本机实测拿不到首帧（10 ms 内没有新帧），且 `--capture wgc`
-            // 本来就是「CPU 回读」退路：明确只走 CPU 采集，避免每拍失败后反复重开采集源。
-            self.mode == CaptureMode::Dxgi
+            matches!(self.mode, CaptureMode::Dxgi | CaptureMode::WgcGpu)
         }
 
         fn capture_gpu(&self, display: u32) -> RemoteResult<RawFrame> {
@@ -1170,7 +1265,7 @@ mod bench {
 
         fn supports_patches(&self) -> bool {
             // 补丁模式建立在 GPU 纹理 + 变化网格上，CPU 回读路径不启用。
-            self.mode == CaptureMode::Dxgi
+            matches!(self.mode, CaptureMode::Dxgi | CaptureMode::WgcGpu)
         }
 
         fn capture_patches(
@@ -1498,22 +1593,224 @@ mod bench {
         }
     }
 
+    // ─────────────────────────── 编码器（NVENC，客户端同款） ───────────────────────────
+
+    /// NVENC 编码工厂（H.264 / H.265）。GPU 帧走纹理直通（零拷贝），CPU 帧走 BGRA 上传。
+    #[derive(Debug)]
+    struct NvencBenchFactory {
+        codec: CodecId,
+        metrics: Arc<CtldMetrics>,
+    }
+
+    impl VideoEncoderFactory for NvencBenchFactory {
+        fn codec(&self) -> CodecId {
+            self.codec
+        }
+
+        fn create(
+            &self,
+            width: u32,
+            height: u32,
+            target_bitrate_kbps: u32,
+            max_fps: u8,
+        ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+            let api = nvenc_api()
+                .ok_or_else(|| RemoteError::Encode("NVENC 不可用".to_owned()))?;
+            let kind = match self.codec {
+                CodecId::H265 => WinCodecKind::H265,
+                _ => WinCodecKind::H264,
+            };
+            let device = {
+                let guard = GPU_DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.clone()
+            };
+            let device = match device {
+                Some(device) if device.adapter.is_nvidia() => device,
+                _ => Arc::new(
+                    d3d11::create_nvidia()
+                        .map_err(|err| RemoteError::Encode(format!("创建 NVIDIA 设备失败: {err}")))?,
+                ),
+            };
+            let config = EncoderConfig::new(width, height, u32::from(max_fps.max(1)), target_bitrate_kbps)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 参数非法: {err}")))?
+                .with_codec(kind)
+                .with_input_format(InputFormat::Bgra);
+            let encoder = NvencEncoder::new(api.0, device, config)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 创建失败: {err}")))?;
+            println!(
+                "编码器已就绪: NVENC {} adapter={} 尺寸={width}x{height} gpu_input=true",
+                kind.label(),
+                encoder.device().adapter.name,
+            );
+            Ok(Box::new(NvencBenchAdapter {
+                encoder,
+                fps: u32::from(max_fps.max(1)),
+                metrics: Arc::clone(&self.metrics),
+            }))
+        }
+    }
+
+    /// [`NvencEncoder`] 的 remote 适配器。
+    struct NvencBenchAdapter {
+        encoder: NvencEncoder<'static>,
+        fps: u32,
+        metrics: Arc<CtldMetrics>,
+    }
+
+    impl NvencBenchAdapter {
+        fn record(&self, started: Instant, packet: &EncodedPacket) {
+            self.metrics.record(
+                u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+                packet.keyframe,
+                packet.data.len(),
+            );
+        }
+    }
+
+    impl VideoEncoderApi for NvencBenchAdapter {
+        fn dimensions(&self) -> (u32, u32) {
+            self.encoder.size()
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            self.encoder.bitrate_bps() / 1000
+        }
+
+        fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        fn set_bitrate(&mut self, kbps: u32) -> RemoteResult<()> {
+            self.encoder
+                .set_bitrate(kbps)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 在线改码率失败: {err}")))
+        }
+
+        fn set_fps(&mut self, fps: u8) -> RemoteResult<()> {
+            let fps = u32::from(fps.max(1));
+            self.encoder
+                .set_fps(fps)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 在线改帧率失败: {err}")))?;
+            self.fps = fps;
+            Ok(())
+        }
+
+        fn info(&self) -> EncoderInfo {
+            EncoderInfo {
+                backend: "NVENC".to_owned(),
+                name: format!("NVIDIA NVENC {}", self.encoder.codec().label()),
+                adapter: self.encoder.device().adapter.name.clone(),
+                gpu_input: true,
+            }
+        }
+
+        fn encode(
+            &mut self,
+            rgba: &[u8],
+            src_width: u32,
+            src_height: u32,
+            force_keyframe: bool,
+        ) -> RemoteResult<EncodedVideo> {
+            let started = Instant::now();
+            let expected = (src_width as usize) * (src_height as usize) * 4;
+            if rgba.len() != expected {
+                return Err(RemoteError::Encode("RGBA 长度与尺寸不符".to_owned()));
+            }
+            let (dw, dh) = self.encoder.size();
+            // 输入是 RGBA；`bgra_to_rgba` 只是交换第 0/2 字节，套在 RGBA 上正好得到 BGRA 布局。
+            let bgra = if (src_width, src_height) == (dw, dh) {
+                bgra_to_rgba(rgba)
+            } else {
+                let scaled = scale_rgba_box(rgba, src_width, src_height, dw, dh)
+                    .map_err(|err| RemoteError::Encode(format!("下采样失败: {err}")))?;
+                bgra_to_rgba(&scaled)
+            };
+            let packet = self
+                .encoder
+                .encode_bgra(&bgra, force_keyframe)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 编码失败: {err}")))?;
+            self.record(started, &packet);
+            Ok(EncodedVideo {
+                data: packet.data,
+                keyframe: packet.keyframe,
+            })
+        }
+
+        fn encode_frame(
+            &mut self,
+            frame: &RawFrame,
+            force_keyframe: bool,
+        ) -> RemoteResult<EncodedVideo> {
+            let Some(gpu) = frame.gpu.as_deref() else {
+                return self.encode(&frame.rgba, frame.width, frame.height, force_keyframe);
+            };
+            let started = Instant::now();
+            let gpu_frame = gpu
+                .as_any()
+                .downcast_ref::<BenchGpuFrame>()
+                .ok_or_else(|| RemoteError::Encode("收到无法识别的 GPU 帧".to_owned()))?;
+            let texture = &gpu_frame.texture;
+            let same_device = self.encoder.is_same_device(&texture.device);
+            let target = self.encoder.size();
+            let packet = if same_device && (texture.width, texture.height) == target {
+                self.encoder
+                    .encode_texture(&texture.texture, force_keyframe)
+                    .map_err(|err| RemoteError::Encode(format!("NVENC 纹理直通失败: {err}")))?
+            } else {
+                let (w, h, bgra) = texture
+                    .read_bgra()
+                    .map_err(|err| RemoteError::Encode(format!("GPU 回读失败: {err}")))?;
+                let (dw, dh) = target;
+                let mut data = if (w, h) == (dw, dh) {
+                    bgra
+                } else {
+                    let scaled = scale_bgra_to_rgba(&bgra, w, h, dw, dh)
+                        .map_err(|err| RemoteError::Encode(format!("回读下采样失败: {err}")))?;
+                    let mut out = scaled;
+                    for px in out.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                    }
+                    out
+                };
+                // `data` 现在是 BGRA（同尺寸时的 bgra 已是 BGRA）。
+                let _ = &mut data;
+                self.encoder
+                    .encode_bgra(&data, force_keyframe)
+                    .map_err(|err| RemoteError::Encode(format!("NVENC 编码失败: {err}")))?
+            };
+            self.record(started, &packet);
+            Ok(EncodedVideo {
+                data: packet.data,
+                keyframe: packet.keyframe,
+            })
+        }
+    }
+
     // ─────────────────────────── 解码器（MF + DXVA） ───────────────────────────
 
-    /// 带自采指标的解码器工厂。
-    #[derive(Debug, Clone)]
+    /// 带自采指标的解码器工厂（H.264 / H.265，MF + DXVA）。
     struct BenchDecoderFactory {
-        /// 与 sink 共享的指标。
+        codec: CodecId,
         metrics: Arc<CtrlMetrics>,
+    }
+
+    impl std::fmt::Debug for BenchDecoderFactory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BenchDecoderFactory")
+                .field("codec", &self.codec)
+                .field("metrics", &self.metrics)
+                .finish()
+        }
     }
 
     impl VideoDecoderFactory for BenchDecoderFactory {
         fn codec(&self) -> CodecId {
-            CodecId::H264
+            self.codec
         }
 
         fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
             Ok(Box::new(BenchDecoder {
+                codec: self.codec,
                 decoder: None,
                 configured: None,
                 metrics: Arc::clone(&self.metrics),
@@ -1524,13 +1821,10 @@ mod bench {
 
     /// 惰性 MF 解码适配器（DXVA 优先，输出紧包 NV12）。
     struct BenchDecoder {
-        /// 解码器实例。
-        decoder: Option<H264Decoder>,
-        /// 当前适配的尺寸。
+        codec: CodecId,
+        decoder: Option<MfVideoDecoder>,
         configured: Option<(u32, u32)>,
-        /// 指标。
         metrics: Arc<CtrlMetrics>,
-        /// 最近一次上报的后端信息。
         info: DecoderInfo,
     }
 
@@ -1539,20 +1833,30 @@ mod bench {
             if self.decoder.is_some() && self.configured == Some((width, height)) {
                 return Ok(());
             }
-            let decoder = H264Decoder::new_with_preference_and_output(
+            let kind = match self.codec {
+                CodecId::H265 => WinCodecKind::H265,
+                _ => WinCodecKind::H264,
+            };
+            let decoder = MfVideoDecoder::new_with_codec_preference_and_output(
                 width,
                 height,
+                kind,
                 H264HardwarePreference::Auto,
                 H264OutputMode::Nv12,
             )
-            .map_err(|err| RemoteError::Encode(format!("H.264 解码器初始化失败: {err}")))?;
+            .map_err(|err| RemoteError::Encode(format!("{} 解码器初始化失败: {err}", kind.label())))?;
             self.info = DecoderInfo {
                 backend: match decoder.path() {
                     H264DecodePath::Dxva => "MF DXVA",
                     H264DecodePath::Software => "MF Software",
                 }
                 .to_owned(),
-                name: "MSH264DecoderMFT".to_owned(),
+                name: if self.codec == CodecId::H265 {
+                    "MSH265DecoderMFT"
+                } else {
+                    "MSH264DecoderMFT"
+                }
+                .to_owned(),
                 adapter: decoder.adapter_name().unwrap_or_default().to_owned(),
                 hardware: decoder.path() == H264DecodePath::Dxva,
             };
@@ -1569,11 +1873,11 @@ mod bench {
             let decoder = self
                 .decoder
                 .as_mut()
-                .ok_or_else(|| RemoteError::Encode("H.264 解码器尚未 configure".to_owned()))?;
+                .ok_or_else(|| RemoteError::Encode("解码器尚未 configure".to_owned()))?;
             let started = Instant::now();
             let frame = decoder
                 .decode(data)
-                .map_err(|err| RemoteError::Encode(format!("H.264 解码失败: {err}")))?;
+                .map_err(|err| RemoteError::Encode(format!("解码失败: {err}")))?;
             let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             let timings = decoder.last_phase_timings();
             let Some(frame) = frame else {
@@ -1681,6 +1985,10 @@ mod bench {
             };
             self.record_split(frame.seq, frame.capture_ts_us, now);
             self.metrics.record_frame(e2e_ms);
+        }
+
+        fn on_frame_stale(&self, _frame: DecodedFrame) {
+            // 与桌面客户端 `GuiFrameSink` 一致：迟到整帧只解码不上屏（丢弃）。
         }
 
         fn on_patch(&self, patch: DecodedPatch) {
@@ -2547,10 +2855,14 @@ mod bench {
                 mode: RemoteMode::Control,
                 stats: SessionStatsReporter::new(ctrl_stats_tx),
                 h264_decoder_factory: Some(Arc::new(BenchDecoderFactory {
+                    codec: CodecId::H264,
                     metrics: Arc::clone(&ctrl_metrics),
                 })),
-                h265_decoder_factory: None,
-                prefer_h265: true,
+                h265_decoder_factory: Some(Arc::new(BenchDecoderFactory {
+                    codec: CodecId::H265,
+                    metrics: Arc::clone(&ctrl_metrics),
+                })),
+                prefer_h265: args.codec == "h265",
                 audio: None,
                 audio_enabled: false,
                 reliable: None,
@@ -2578,11 +2890,25 @@ mod bench {
                 capture_watchdog: CAPTURE_WATCHDOG,
                 unchanged_resend: UNCHANGED_RESEND_INTERVAL,
                 stats: SessionStatsReporter::new(ctld_stats_tx),
-                h264_encoder_factory: Some(Arc::new(MftOnlyFactory {
-                    metrics: Arc::clone(&ctld_metrics),
-                })),
-                h265_encoder_factory: None,
-                prefer_h265: true,
+                h264_encoder_factory: Some(if args.encoder == "nvenc" {
+                    Arc::new(NvencBenchFactory {
+                        codec: CodecId::H264,
+                        metrics: Arc::clone(&ctld_metrics),
+                    }) as Arc<dyn VideoEncoderFactory>
+                } else {
+                    Arc::new(MftOnlyFactory {
+                        metrics: Arc::clone(&ctld_metrics),
+                    })
+                }),
+                h265_encoder_factory: if args.encoder == "nvenc" {
+                    Some(Arc::new(NvencBenchFactory {
+                        codec: CodecId::H265,
+                        metrics: Arc::clone(&ctld_metrics),
+                    }) as Arc<dyn VideoEncoderFactory>)
+                } else {
+                    None
+                },
+                prefer_h265: args.codec == "h265",
                 prefer_444: false,
                 lock_on_disconnect: Arc::new(AtomicBool::new(false)),
                 audio: None,
@@ -2710,6 +3036,7 @@ mod bench {
             match args.capture {
                 CaptureMode::Dxgi => "DXGI",
                 CaptureMode::Wgc => "WGC（CPU 回读，补丁关闭）",
+                CaptureMode::WgcGpu => "WGC GPU（零拷贝）",
             },
         );
         // 负载侧的两个读数：窗口线程的**实际**重绘速率 + 显示器**当前模式**的刷新率。

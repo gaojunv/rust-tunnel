@@ -293,22 +293,56 @@ impl std::fmt::Debug for HardwareContext {
     }
 }
 
-/// 选一块适合 DXVA 的硬件适配器并建设备：Intel 核显优先，否则任意非软件适配器。
+/// 选一块适合 DXVA 的硬件适配器并建设备。
+///
+/// 排序：**独立显卡（非 Intel）优先**，同档按专用显存从大到小；核显垫底。
+/// 历史实现无条件优先 Intel 核显（省电考虑），但 4K60 解码在核显上单帧要 20+ ms
+/// 且会出现数百毫秒的 DXVA 回读停顿；独显（NVENC/NVDEC 所在 GPU）4K60 解码
+/// 稳定在 10 ms 量级。`RUST_TUNNEL_DXVA_VENDOR=nvidia|amd|intel` 可用于 A/B 覆盖。
 pub(super) fn create_device() -> Result<D3d11, WinVideoError> {
     let adapters = d3d11::adapters()?;
-    let chosen = adapters
-        .iter()
-        .find(|adapter| !adapter.software && adapter.vendor_id == d3d11::VENDOR_INTEL)
-        .or_else(|| adapters.iter().find(|adapter| !adapter.software))
-        .ok_or_else(|| {
-            WinVideoError::Decode("没有可用的硬件适配器（DXVA 需要 D3D11）".to_owned())
-        })?;
-    let device = d3d11::create(Some(chosen.index))?;
-    // 多线程保护已由 `d3d11::create` 统一开启（`VIDEO_SUPPORT` 的要求）；这里再调一次
-    // 是幂等的，只为把「此前已开启 / 本次开启」写进日志，行为与之前完全一致。
-    d3d11::enable_multithread_protection(&device.device);
-    tracing::debug!(adapter = %device.adapter.name, "DXVA 解码设备已创建");
-    Ok(device)
+    let prefer = std::env::var("RUST_TUNNEL_DXVA_VENDOR")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let want_vendor = match prefer.as_str() {
+        "nvidia" => Some(d3d11::VENDOR_NVIDIA),
+        "amd" => Some(d3d11::VENDOR_AMD),
+        "intel" => Some(d3d11::VENDOR_INTEL),
+        _ => None,
+    };
+    let mut candidates: Vec<&d3d11::AdapterInfo> =
+        adapters.iter().filter(|adapter| !adapter.software).collect();
+    if let Some(vendor) = want_vendor {
+        candidates.sort_by_key(|adapter| u8::from(adapter.vendor_id != vendor));
+    } else {
+        candidates.sort_by_key(|adapter| {
+            (
+                adapter.vendor_id == d3d11::VENDOR_INTEL,
+                std::cmp::Reverse(adapter.dedicated_video_memory),
+            )
+        });
+    }
+    if candidates.is_empty() {
+        return Err(WinVideoError::Decode(
+            "没有可用的硬件适配器（DXVA 需要 D3D11）".to_owned(),
+        ));
+    }
+    let mut last_error = None;
+    for chosen in candidates {
+        match d3d11::create(Some(chosen.index)) {
+            Ok(device) => {
+                // 多线程保护已由 `d3d11::create` 统一开启（`VIDEO_SUPPORT` 的要求）；这里再调一次
+                // 是幂等的，只为把「此前已开启 / 本次开启」写进日志，行为与之前完全一致。
+                d3d11::enable_multithread_protection(&device.device);
+                tracing::debug!(adapter = %device.adapter.name, "DXVA 解码设备已创建");
+                return Ok(device);
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        WinVideoError::Decode("没有可用的硬件适配器（DXVA 需要 D3D11）".to_owned())
+    }))
 }
 
 impl HardwareContext {

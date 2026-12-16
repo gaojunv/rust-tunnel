@@ -1777,6 +1777,14 @@ impl FrameSink for GuiFrameSink {
         self.ctx.request_repaint_of(self.viewport);
     }
 
+    /// 一帧已解码但已被更新载荷取代的迟到帧：**不上屏**。
+    ///
+    /// 现行引擎已改为每解出一帧都走 [`Self::on_frame`]（按积压隐藏会整段冻结屏幕，见
+    /// `crates/remote/src/controller.rs` 的 `DECODE_QUEUE` 说明）；渲染侧按自身节拍取最新帧
+    /// 自然合并过期帧。保留此覆写以防未来/其他调用方仍按「迟到」标注——那时直接丢弃即可：
+    /// 不更新 `arrived_at` / `frame_count`，不唤醒重绘。
+    fn on_frame_stale(&self, _frame: DecodedFrame) {}
+
     /// 一批脏矩形补丁：**原地**拼进共享合成帧，并登记脏区供渲染侧增量上传。
     ///
     /// 没有基底（还没收到全帧）、尺寸与基底不符、或任一矩形非法时整批丢弃：缓冲一个字节都不改

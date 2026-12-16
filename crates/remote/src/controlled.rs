@@ -345,9 +345,10 @@ struct BudgetState {
     primed: bool,
 }
 
-/// 令牌桶容量 = 预算速率 × 该秒数（50 ms 的突发额度；4K60 预算 20 Mbps 时 ≈ 125 KB，
-/// 刚好容纳「一张整屏帧 + 少量小帧」，再多的可选帧被跳过）。
-const BUDGET_BURST_SECS: f64 = 0.05;
+/// 令牌桶容量 = 预算速率 × 该秒数（150 ms 的突发额度；50 Mbps 预算时 ≈ 937 KB，
+/// 能容纳一张 4K 整屏重绘帧 + 紧随的几张过渡帧，而不是一帧超额就让下一帧被跳过——
+/// 跳帧在 60 fps 下是肉眼可见的顿挫；持续超预算（平移/长视频）才会真正跳帧）。
+const BUDGET_BURST_SECS: f64 = 0.15;
 
 impl EncodeBudget {
     fn new() -> Self {
@@ -739,11 +740,14 @@ pub const UNCHANGED_RESEND_INTERVAL: Duration = Duration::from_millis(66);
 /// 尖峰（pacing 会把它摊开）。
 const PERIODIC_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 大帧 pacing 的最小帧载荷（96 KiB）。
+/// 大帧 pacing 的最小帧载荷（192 KiB）。
 ///
-/// IDR 典型 150–400 KB，而普通 P 帧在静止/低活跃下只有几 KB。门槛定在这里，是为了让「真的
-/// 会把链路堵住的帧」才付分段写的代价：交互帧本身就是延迟，给它们加 sleep 只会更慢。
-const PACING_MIN_FRAME_BYTES: usize = 96 * 1024;
+/// 只有 IDR / 整屏重绘这类真正的大帧（200–700 KB）才值得付分段写的代价：4K 高熵 40 Mbps
+/// 档的普通 P 帧就有 60–190 KB，若从 96 KiB 起每一帧都 sleep 最多 20 ms，写任务吞吐会
+/// 掉到 60 fps 以下——快速切窗口的整屏重绘突发里屏队列（深度 2）被塞满，编码前跳帧
+/// 20–40 帧（2026-12-16 4K60 视频快速切换实测，最大 P 帧 189 KB）。抬高门槛后 P 帧连续
+/// 写，限速仍交给传输层；IDR 的分块削峰保留。
+const PACING_MIN_FRAME_BYTES: usize = 192 * 1024;
 
 /// 大帧分段写的块大小（32 KiB）。
 ///
@@ -1786,7 +1790,22 @@ fn apply_rate_budget(queues: &OutboundQueues, rate: &RateController) {
         return;
     }
     queues.set_screen_pacing_kbps(rate.keyframe_bitrate_kbps());
-    queues.set_link_budget_kbps(rate.link_budget_kbps());
+    // 链路预算不得低于编码器当前生效码率的 1.25 倍：`link_budget_kbps` 来自「实测交付
+    // 峰值 × 1.25」，而实测交付字节本身受预算限制——静止/低复杂度内容把峰值拉低后，
+    // 切换到大面积重绘时预算会卡在 4–10 Mbps 的自我强化低点，把 40 Mbps 档位的正常出码
+    // 连续跳过（2026-12-16 本地 4K60 高熵视频：启动 3 秒仅 7 fps，QP 放宽后才慢慢恢复）。
+    // 真实慢链路时 QoS 会先把生效码率降下来，这个下限随之下移，不会过度灌满慢链路。
+    let budget_kbps = if rate.network_pressure() {
+        // 已出现网络压力：按实测交付峰值（×1.0）收紧，避免继续 25% 超发堆排队时延。
+        rate.link_budget_kbps()
+            .min(rate.constrained_budget_kbps())
+    } else {
+        // 健康链路：预算不低于当前生效码率 × 1.25，避免「预算限制实测峰值 → 预算更低」
+        // 的自我强化低点把 40 Mbps 档位的正常出码连续跳过。
+        let floor_kbps = rate.current().bitrate_kbps.saturating_mul(5).div_ceil(4);
+        rate.link_budget_kbps().max(floor_kbps)
+    };
+    queues.set_link_budget_kbps(budget_kbps);
 }
 
 /// 退出补丁模式：回到全帧视频，并让采集节拍**立刻**到期（先把用户操作的那一帧抓上来）。
@@ -3068,6 +3087,12 @@ pub(crate) async fn run_controlled_inner(
     // 省带宽）；H.264/H.265 是峰值受限 VBR（没有残差时只发几 KB），上限只会压低 VBV 单帧
     // 预算，让画面一变就被量化糊——画质优先，关闭。网络流量限制整体关闭时一律不启用。
     rate.set_content_caps_enabled(NETWORK_LIMITS_ENABLED && codec == CodecId::Vp9);
+    // 起步按保守码率探路（4K 档位上限 24–60 Mbps，慢上行上若一上来就按上限编码会先灌满
+    // 链路再被 QoS 砍回来）；探测期健康反馈会 ×1.5 快升，4 秒内回到档位上限。
+    // 网络流量限制整体关闭时直接按档位上限编码（原生档行为）。
+    if NETWORK_LIMITS_ENABLED {
+        rate.start_capacity_probe(crate::qos::STARTUP_PROBE_KBPS);
+    }
     let mut encode = rate.current();
     // pacing 按**链路**码率（AIMD）摊开：内容上限压的是「这一帧值多少比特」，不是链路速率
     // （见 [`RateController::keyframe_bitrate_kbps`]）。
@@ -3177,15 +3202,16 @@ pub(crate) async fn run_controlled_inner(
     // 最近一次收到 `HeartbeatAck` 的时刻：仅用于超时告警（不上线、不进协议）。
     let mut last_ack_at: Option<Instant> = None;
     // QoS 投递率的出码窗口：**每条 `QosFeedback` 推进一次**（不是固定 1 s 定时器），窗口
-    // 恰好是「上一条反馈 → 本条反馈」，与控制器 `recv_kbps` 的窗口只差一个单向延迟。
-    // `meter_primed == false` 时还没有窗口（首条反馈按无样本处理）。
+    // 恰好是「上一条反馈 → 本条反馈」，与控制器 `recv_kbps` 的窗口一致。
+    // 首条反馈也用「会话开始 → 首条反馈」这一段做窗口（不再当无样本）：起步探路时如果
+    // 上行只有 5 Mbps，第一秒编码出 10 Mbps、收 4.4 Mbps，有了 sent 样本才能立刻按
+    // 投递率刹住，而不是把 12→18 Mbps 的探针再抬一档。
     // 推进发生在两个 `QosFeedback` 分支之前，因此补丁模式下被忽略的反馈也会推进窗口——
     // 否则退出补丁模式后的第一窗口会把整个补丁期间的字节都算进一秒。
     let mut meter_bytes = 0_u64;
     // 同窗口的实测帧数：QoS 解码占用率按它算（见 [`Feedback::fps`]），不用设定档上限。
     let mut meter_frames = 0_u64;
     let mut meter_at = Instant::now();
-    let mut meter_primed = false;
     let mut reason = String::from("会话结束");
     let result: RemoteResult<SessionEnd> = loop {
         // 编码任务的运行时回退（见 [`EncodeFallback`]）：它在创建编码器失败后把新 codec 写进
@@ -4168,24 +4194,21 @@ pub(crate) async fn run_controlled_inner(
             incoming = reader.next() => {
                 // 出码窗口推进器：每收到一条 `QosFeedback` 推进一次（无论这条反馈会不会被
                 // 补丁模式忽略），窗口因此恰好是「上一条反馈 → 本条反馈」，与控制器
-                // `recv_kbps` 的窗口只差一个单向延迟。首条反馈没有窗口，返回 `(None, None)`。
+                // `recv_kbps` 的窗口一致。首条反馈的窗口是「会话开始 → 首条反馈」。
                 // 同时给出本窗口**实测发出帧率**（`frames`），供 QoS 解码占用率使用。
                 let mut advance_meter = |meter: &ScreenSendMeter| -> (Option<u32>, Option<u32>) {
                     let now = Instant::now();
                     let elapsed = now.duration_since(meter_at);
                     let total_bytes = meter.total_bytes();
                     let total_frames = meter.total_frames();
-                    let sample = meter_primed.then(|| {
-                        (
-                            window_kbps(meter_bytes, total_bytes, elapsed),
-                            window_fps(meter_frames, total_frames, elapsed),
-                        )
-                    });
+                    let sample = (
+                        window_kbps(meter_bytes, total_bytes, elapsed),
+                        window_fps(meter_frames, total_frames, elapsed),
+                    );
                     meter_bytes = total_bytes;
                     meter_frames = total_frames;
                     meter_at = now;
-                    meter_primed = true;
-                    sample.map_or((None, None), |(kbps, fps)| (Some(kbps), Some(fps)))
+                    (Some(sample.0), Some(sample.1))
                 };
                 match incoming {
                     Some(Ok(frame)) => {
@@ -4413,7 +4436,7 @@ pub(crate) async fn run_controlled_inner(
                             // `recv_kbps`（同一段窗口）只差一个单向延迟，可安全算投递率；
                             // 首条反馈没有窗口（`None`），不算投递率。
                             let (sent_kbps_now, measured_fps_now) = advance_meter(&screen_send_meter);
-                            let decision = rate.on_feedback(
+                            let decision = rate.on_feedback_at(
                                 Feedback {
                                     rtt_ms,
                                     recv_kbps,
@@ -4424,6 +4447,7 @@ pub(crate) async fn run_controlled_inner(
                                 },
                                 local_backlog,
                                 sent_kbps_now,
+                                std::time::Instant::now(),
                             );
                             if decision.rates.fps != encode.fps {
                                 // 帧率变了：采集节拍要立刻跟着变（与 `SetQuality` 同款）。
@@ -11154,19 +11178,19 @@ mod tests {
         budget.charge(500_000, t0);
         assert!(budget.admit(t0), "关闭时扣账无效");
 
-        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 50 ms × 3 MB/s = 150 KB
+        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 150 ms × 3 MB/s = 450 KB
         assert!(budget.admit(t0), "刚开始满额度");
-        budget.charge(100_000, t0);
-        assert!(budget.admit(t0), "还剩 50 KB 额度，允许继续");
-        budget.charge(120_000, t0);
-        assert!(!budget.admit(t0), "欠账 70 KB：可选帧应被跳过");
+        budget.charge(300_000, t0);
+        assert!(budget.admit(t0), "还剩 150 KB 额度，允许继续");
+        budget.charge(300_000, t0);
+        assert!(!budget.admit(t0), "欠账 150 KB：可选帧应被跳过");
         assert!(
-            !budget.admit(t0 + Duration::from_millis(10)),
-            "10 ms 只补 30 KB，仍欠账"
+            !budget.admit(t0 + Duration::from_millis(40)),
+            "40 ms 只补 120 KB，仍欠账 30 KB"
         );
         assert!(
-            budget.admit(t0 + Duration::from_millis(25)),
-            "25 ms 补 75 KB 后回正，恢复放行"
+            budget.admit(t0 + Duration::from_millis(60)),
+            "60 ms 补 180 KB 后回正，恢复放行"
         );
         // 再次关闭：恒放行。
         budget.set_rate_kbps(0);

@@ -362,11 +362,17 @@ fn intra_refresh_frames(fps: u32) -> u32 {
 /// 链路只有 20–30 Mbps 时编码器被地板顶住、出码远超目标码率，发送侧编码预算只能跳帧——
 /// 实测帧率掉到 19 fps。这里按窗口统计「每帧实际字节数 vs 目标均值码率的每帧预算」：
 /// - 持续超预算（> 1.25×）→ QP 上限 +3（编码器可以量化得更狠，帧变小、帧率保住）；
-/// - 持续远低于预算（< 0.6×）→ QP 上限 -2，回到 [`Self::base_qp`] 为止（静止/低熵内容恢复画质）；
+/// - 明显欠预算（< 0.5×）→ QP 上限 -4，回到 [`Self::base_qp`] 为止；
+/// - 远低于预算（< 0.25×，静止桌面/保活帧）→ **立刻回到**画质地板，保证停止运动后
+///   下一个窗口就恢复清晰，而不是按 -2/窗 慢慢回落（旧实现从 40 回到 20 要 10 个窗口，
+///   静止桌面的 66 ms 保活帧下约 10 秒——这就是「切窗口/最小化后动不动模糊」的来源）；
 /// - 中间地带不动。
 ///
-/// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR），静止桌面很快回落到
-/// 画质地板，所以「看视频时清晰度让步换 60 fps、停下来文字重新锐利」。
+/// 窗口按**时间**（约 250 ms）或帧数（`fps / 4`，取先到者）结算：旧实现只按帧数，
+/// 而编码预算跳帧时实际帧率只有 7 fps，一个 15 帧窗口被拉长到 2 秒，QP 还没放宽
+/// 就已经卡了好几秒。时间窗口让高帧率时行为不变、低帧率时仍按真实时间收敛。
+///
+/// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR）。
 #[derive(Debug, Clone)]
 struct AdaptiveQp {
     /// 画质地板（`crate::max_qp()`，即静止/文本场景使用的 QP 上限）。
@@ -382,30 +388,92 @@ struct AdaptiveQp {
     /// 本窗口累计的编码帧数与字节数。
     window: u32,
     bytes: u64,
+    /// 本窗口的起始时刻（时间窗口，见类型文档）。
+    window_started: std::time::Instant,
+    /// 上一窗口是否超预算：超预算时窗口缩短到 60 ms 快速收敛（码率刚被 QoS 砍半或会话
+    /// 起步目标是慢链路时，250 ms 窗口 + 3 的阶梯要约 1 秒才把 QP 抬到位，这 1 秒里
+    /// 编码器仍按高码率出码，链路队列一直排不空）。
+    hot: bool,
 }
 
-/// 自适应 QP 的上限（HEVC/H.264 8-bit QP 范围到 51；40 以上运动画面已明显有块效应）。
-const ADAPTIVE_QP_CAP: u32 = 40;
+/// 自适应 QP 的上限。
+///
+/// 32 是 4K 高熵 60 fps 在 40 Mbps 档位下实测够用的上限（QP 29 已能 59 fps / 25 Mbps）；
+/// 但限速链路上目标码率会降到 20/10 Mbps 甚至更低——4K60 高熵在 QP 32 下最低只能出到
+/// ~10–16 Mbps，编码器压不下去，链路队列永远排不空（10 Mbps 限速实测 e2e 稳定 2.6 秒）。
+/// 故硬上限放到 46：只在帧大小仍远超窗口预算（>1.25×）时才会继续放宽，静态/文本场景
+/// 帧本来就远低于预算，QP 仍停在地板 20（画质不受影响）。
+const ADAPTIVE_QP_CAP: u32 = 46;
 
-/// 自适应调整的窗口长度（约 250 ms：`fps / 4` 帧）。
-const ADAPTIVE_QP_WINDOW_SECS_DIVISOR: u32 = 4;
+/// 自适应调整的窗口长度（约 250 ms：`fps / 4` 帧，先到者触发）。
+const ADAPTIVE_QP_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 超预算（`hot`）时的快速窗口：约 60 ms（`fps / 16` 帧，至少 2 帧）。
+const ADAPTIVE_QP_FAST_WINDOW: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// 起步 QP 估计：目标码率相对像素吞吐越低，首帧就应量化得越狠。
+///
+/// 按 4K60 实测标定：QP 20 高熵 ~37 Mbps，QP 35 ~10 Mbps（约 8 QP 换一倍码率）。
+/// 目标 bpp（`峰值码率 / 像素数 / 帧率`）≥ 0.06 时用画质地板 20；更低时按
+/// `20 + 8·log2(0.06 / bpp)` 起算（封顶 `hard_cap`）。这样 5–12 Mbps 上行上的首张 4K
+/// 整屏帧不会先按 QP 20 编出几百 KB 把链路灌满（5 Mbps 实测首秒队列 2–3 秒），
+/// 后续仍由 `on_frame` 按真实出码微调。
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "尺寸/码率/帧率均有界正数，取整后落在 QP 值域内"
+)]
+fn estimate_initial_qp(
+    peak_bps: u32,
+    fps: u32,
+    width: u32,
+    height: u32,
+    base_qp: u32,
+    hard_cap: u32,
+) -> u32 {
+    let pixel_frames = f64::from(width) * f64::from(height) * f64::from(fps.max(1));
+    if pixel_frames <= 0.0 {
+        return base_qp;
+    }
+    let bpp = f64::from(peak_bps) / pixel_frames;
+    if bpp >= 0.06 {
+        return base_qp;
+    }
+    let steps = (0.06 / bpp).log2() * 8.0;
+    let qp = base_qp.saturating_add(steps.round() as u32);
+    qp.clamp(base_qp, hard_cap.max(base_qp))
+}
 
 impl AdaptiveQp {
-    fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32) -> Self {
+    fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32, initial_qp: u32) -> Self {
         let hard_cap = hard_cap.max(base_qp);
         Self {
             base_qp,
             hard_cap,
-            current_qp: base_qp.min(hard_cap),
+            current_qp: initial_qp.clamp(base_qp, hard_cap),
             peak_bps: peak_bps.max(1),
             fps: fps.max(1),
             window: 0,
             bytes: 0,
+            window_started: std::time::Instant::now(),
+            hot: true,
         }
     }
 
     fn window_frames(&self) -> u32 {
-        (self.fps / ADAPTIVE_QP_WINDOW_SECS_DIVISOR).max(1)
+        if self.hot {
+            (self.fps / 16).max(2)
+        } else {
+            (self.fps / 4).max(1)
+        }
+    }
+
+    fn window_duration(&self) -> std::time::Duration {
+        if self.hot {
+            ADAPTIVE_QP_FAST_WINDOW
+        } else {
+            ADAPTIVE_QP_WINDOW
+        }
     }
 
     /// 当前生效的 QP 上限（仅单测断言用）。
@@ -417,10 +485,16 @@ impl AdaptiveQp {
     fn reset_window(&mut self) {
         self.window = 0;
         self.bytes = 0;
+        self.window_started = std::time::Instant::now();
     }
 
     fn set_peak_bps(&mut self, peak_bps: u32) {
+        let decreased = peak_bps.max(1) < self.peak_bps;
         self.peak_bps = peak_bps.max(1);
+        if decreased {
+            // QoS 砍码率后要立刻快收敛，不等 250 ms 窗口。
+            self.hot = true;
+        }
         self.reset_window();
     }
 
@@ -435,22 +509,29 @@ impl AdaptiveQp {
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.window < self.window_frames() {
+        let window_full = self.window >= self.window_frames()
+            || self.window_started.elapsed() >= self.window_duration();
+        if !window_full {
             return None;
         }
         // 窗口预算（字节）= 均值码率 / 8 / fps × 帧数 = vbr_average(peak) × n / (8 × fps)。
-        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.6 判欠。
+        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.5 判欠，
+        // < 预算 × 0.25 判「远欠」（静止/保活，直接回地板）。
         let total = u128::from(self.bytes);
         let frames = u128::from(self.window);
         let fps = u128::from(self.fps);
         let avg_bps = u128::from(vbr_average(self.peak_bps));
         let over = total * 8 * fps * 4 > avg_bps * frames * 5;
-        let under = total * 40 * fps < avg_bps * frames * 3;
+        let under = total * 16 * fps < avg_bps * frames;
+        let very_under = total * 32 * fps < avg_bps * frames;
         self.reset_window();
+        self.hot = over;
         let next = if over {
             self.current_qp.saturating_add(3).min(self.hard_cap)
+        } else if very_under {
+            self.base_qp
         } else if under {
-            self.current_qp.saturating_sub(2).max(self.base_qp)
+            self.current_qp.saturating_sub(4).max(self.base_qp)
         } else {
             self.current_qp
         };
@@ -1119,7 +1200,15 @@ impl<'a> NvencEncoder<'a> {
             frame_idx: 0,
             adaptive_qp: {
                 let qp_floor = crate::max_qp();
-                AdaptiveQp::new(bitrate_bps, config.fps, qp_floor, ADAPTIVE_QP_CAP)
+                let initial_qp = estimate_initial_qp(
+                    bitrate_bps,
+                    config.fps,
+                    config.width,
+                    config.height,
+                    qp_floor,
+                    ADAPTIVE_QP_CAP,
+                );
+                AdaptiveQp::new(bitrate_bps, config.fps, qp_floor, ADAPTIVE_QP_CAP, initial_qp)
             },
             codec: config.codec,
         })
@@ -1623,8 +1712,8 @@ fn pic_flag(flag: sys::_NV_ENC_PIC_FLAGS) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        intra_refresh_frames, vbr_average, vbv_size, AdaptiveQp, LruCache, ADAPTIVE_QP_CAP,
-        INTRA_REFRESH_SECONDS, VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
+        estimate_initial_qp, intra_refresh_frames, vbr_average, vbv_size, AdaptiveQp, LruCache,
+        ADAPTIVE_QP_CAP, INTRA_REFRESH_SECONDS, VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
     };
 
     /// Intra refresh 的周期按「秒 × fps」算；刷新跨度的帧数必须 ≥1 且不除零。
@@ -1771,12 +1860,26 @@ mod tests {
         assert!(cache.get_mut(1).is_none(), "drain 之后表必须为空");
     }
 
+    /// 低 bpp 目标（慢上行）起步就抬 QP，避免首帧按 QP 20 编出巨帧灌满链路；
+    /// 高 bpp 目标（40 Mbps 档位）仍从画质地板 20 起步。
+    #[test]
+    fn initial_qp_scales_with_target_bpp() {
+        // 4K60 40 Mbps：bpp ≈ 0.08 → 地板 20。
+        assert_eq!(estimate_initial_qp(40_000_000, 60, 3840, 2160, 20, 46), 20);
+        // 4K60 12 Mbps：bpp ≈ 0.024 → 20 + 8×log2(2.5) ≈ 31。
+        let q12 = estimate_initial_qp(12_000_000, 60, 3840, 2160, 20, 46);
+        assert!((30..=33).contains(&q12), "实际 {q12}");
+        // 4K60 4 Mbps：bpp ≈ 0.008 → 20 + 8×log2(7.5) ≈ 43。
+        let q4 = estimate_initial_qp(4_000_000, 60, 3840, 2160, 20, 46);
+        assert!((40..=46).contains(&q4), "实际 {q4}");
+    }
+
     /// 高熵内容持续超预算：QP 上限按 +3 阶梯放宽，封顶 `ADAPTIVE_QP_CAP`。
     #[test]
     fn adaptive_qp_raises_when_frames_exceed_budget() {
         // 24 Mbps 峰值、60 fps：均值预算 = 24M × 0.7 / 8 / 60 ≈ 35 KB/帧。
         // 4K60 全屏视频在 QP 20 下实测 ~162 KB/帧 → 远超 1.25×，连续放宽。
-        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
         assert_eq!(aqp.current_qp(), 20);
         let mut raises = Vec::new();
         for _ in 0..(10 * 15) {
@@ -1785,27 +1888,26 @@ mod tests {
             }
         }
         assert_eq!(raises[..3], [23, 26, 29], "每 250 ms 窗口 +3");
-        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在 40");
+        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在硬上限");
     }
 
     /// 低熵内容（静止/打字）：CF 远低于预算时逐窗回落，但绝不跌破画质地板。
     #[test]
     fn adaptive_qp_recovers_toward_floor_but_never_below() {
-        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
         // 先推到上限。
         for _ in 0..(10 * 15) {
             aqp.on_frame(162_000);
         }
         assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
-        // 静止画面每帧 2 KB（远低于 35 KB × 0.6）：每窗 -2，最终停在地板 20。
-        let mut lowers = Vec::new();
-        for _ in 0..(15 * 15) {
-            if let Some(qp) = aqp.on_frame(2_000) {
-                lowers.push(qp);
-            }
+        // 静止画面每帧 2 KB（远低于 35 KB × 0.25）：**一个窗口直接回到地板 20**
+        // （60 fps 下窗口 15 帧 ≈ 250 ms；时间窗口语义下低帧率也按 250 ms 收敛）。
+        let mut qp = None;
+        for _ in 0..15 {
+            qp = aqp.on_frame(2_000).or(qp);
         }
-        assert_eq!(lowers.first(), Some(&(ADAPTIVE_QP_CAP - 2)));
-        assert_eq!(lowers.last().copied(), Some(20), "回落到画质地板为止");
+        assert_eq!(qp, Some(20), "静止/保活帧下直接回落到画质地板");
+        assert_eq!(aqp.current_qp(), 20);
         // 已在地板时继续低熵不再产出调整。
         for _ in 0..(2 * 15) {
             assert_eq!(aqp.on_frame(2_000), None);
@@ -1815,20 +1917,23 @@ mod tests {
     /// 中间地带（预算 0.6–1.25×）保持不动；窗口内未满不调整；码率/帧率变更重置窗口预算。
     #[test]
     fn adaptive_qp_holds_when_within_band_and_tracks_rate() {
-        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP);
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
         // 预算 ~35 KB/帧，取 35 KB（落在中间带）。
         for _ in 0..(4 * 15) {
             assert_eq!(aqp.on_frame(35_000), None);
         }
         assert_eq!(aqp.current_qp(), 20);
         // 码率降到 8 Mbps（预算 ~11.7 KB/帧）：35 KB 超过 1.25× → 放宽。
+        // 砍码率后进入快窗（60 ms ≈ 3 帧 @60fps）：前 2 帧不满窗不调整，第 3 帧放宽到 23。
         aqp.set_peak_bps(8_000_000);
-        let mut adjusted = None;
-        for _ in 0..15 {
-            adjusted = aqp.on_frame(35_000);
-        }
-        assert_eq!(adjusted, Some(23));
-        // 未满一个窗口（fps=60 → 15 帧）不调整。
+        assert_eq!(aqp.on_frame(35_000), None);
+        assert_eq!(aqp.on_frame(35_000), None);
+        assert_eq!(aqp.on_frame(35_000), Some(23), "超预算按 60 ms 快窗 +3");
+        // 连续低熵帧：快窗 3 帧结算后直接回到画质地板，hot 退出（回到 250 ms 常规窗）。
+        assert_eq!(aqp.on_frame(10), None);
+        assert_eq!(aqp.on_frame(10), None);
+        assert_eq!(aqp.on_frame(10), Some(20));
+        // 未满一个常规窗口（fps=60 → 15 帧）不调整。
         aqp.set_fps(60);
         for _ in 0..14 {
             assert_eq!(aqp.on_frame(10), None);

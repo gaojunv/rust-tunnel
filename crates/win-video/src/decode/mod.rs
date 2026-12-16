@@ -1163,6 +1163,10 @@ fn convert_frame(
 ///
 /// `display` 必须是编码帧内的偶数矩形（由 [`nv12_crop_supported`] 预判）；
 /// 不满足时返回 [`WinVideoError::Decode`]，而不是产生半帧数据。
+#[expect(
+    clippy::uninit_vec,
+    reason = "先用 with_capacity 分配、由 copy_rows 写满全部字节后才读取（源范围已校验）"
+)]
 fn pack_nv12(
     y: &[u8],
     y_pitch: usize,
@@ -1193,41 +1197,49 @@ fn pack_nv12(
         .checked_mul(height)
         .ok_or_else(|| WinVideoError::Decode("可见区域大小溢出".to_owned()))?;
 
-    let mut out_y = Vec::with_capacity(pixels);
-    for row in 0..height {
-        let start = top
-            .checked_add(row)
-            .and_then(|absolute| absolute.checked_mul(y_pitch))
-            .and_then(|base| base.checked_add(x))
-            .ok_or_else(|| WinVideoError::Decode("Y 平面偏移溢出".to_owned()))?;
-        let end = start
-            .checked_add(width)
-            .ok_or_else(|| WinVideoError::Decode("Y 平面偏移溢出".to_owned()))?;
-        let Some(line) = y.get(start..end) else {
-            return Err(WinVideoError::Decode("可见区域超出 Y 平面".to_owned()));
-        };
-        out_y.extend_from_slice(line);
+    // 4K NV12 每帧约 12.4 MB：先从 DXVA staging 映射区拷到紧包缓冲。逐行
+    // `extend_from_slice` 在 4K 上实测 color_us 10–18 ms（单线程读映射区 + 逐行
+    // 重新分配），直接把单帧解码推到 20+ ms、4K60 永远追不上 16.7 ms 节拍。
+    // 这里改为：一次性校验整块范围 → 预分配未初始化输出 → 按行分块多线程拷贝。
+    let y_last_row = top
+        .checked_add(height - 1)
+        .ok_or_else(|| WinVideoError::Decode("Y 平面偏移溢出".to_owned()))?;
+    let y_end = y_last_row
+        .checked_mul(y_pitch)
+        .and_then(|base| base.checked_add(x))
+        .and_then(|start| start.checked_add(width))
+        .ok_or_else(|| WinVideoError::Decode("Y 平面偏移溢出".to_owned()))?;
+    if height > 0 && y_end > y.len() {
+        return Err(WinVideoError::Decode("可见区域超出 Y 平面".to_owned()));
     }
-
     let chroma_height = height / 2;
-    let mut out_uv = Vec::with_capacity(pixels / 2);
+    let mut out_y: Vec<u8> = Vec::with_capacity(pixels);
+    // SAFETY: 下面 `copy_rows` 会写满 `pixels` 个字节；源范围已校验，
+    // 行拷贝不会越界或 panic。
+    unsafe { out_y.set_len(pixels) };
+    copy_rows(y, y_pitch, x, top, width, &mut out_y);
+
+    let mut out_uv: Vec<u8> = Vec::with_capacity(pixels / 2);
     match chroma {
         ChromaPlanes::Interleaved { uv, pitch } => {
             // NV12 的 UV 交织布局里每个 luma 像素对应 1 字节，故 x 偏移就是
             // `display.x`（偶数 ⇒ 恰好落在 U 字节上）。
-            for row in 0..chroma_height {
-                let start = (top / 2)
-                    .checked_add(row)
-                    .and_then(|absolute| absolute.checked_mul(pitch))
-                    .and_then(|base| base.checked_add(x))
-                    .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
-                let end = start
-                    .checked_add(width)
-                    .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
-                let Some(line) = uv.get(start..end) else {
-                    return Err(WinVideoError::Decode("可见区域超出 UV 平面".to_owned()));
-                };
-                out_uv.extend_from_slice(line);
+            let uv_top = top / 2;
+            let last_row = uv_top
+                .checked_add(chroma_height.saturating_sub(1))
+                .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
+            let uv_end = last_row
+                .checked_mul(pitch)
+                .and_then(|base| base.checked_add(x))
+                .and_then(|start| start.checked_add(width))
+                .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
+            if chroma_height > 0 && uv_end > uv.len() {
+                return Err(WinVideoError::Decode("可见区域超出 UV 平面".to_owned()));
+            }
+            // SAFETY: 同 `out_y`：范围校验通过，拷贝写满 `pixels / 2`。
+            unsafe { out_uv.set_len(pixels / 2) };
+            if chroma_height > 0 {
+                copy_rows(uv, pitch, x, uv_top, width, &mut out_uv);
             }
         }
         ChromaPlanes::Planar { u, v, pitch } => {
@@ -1238,10 +1250,10 @@ fn pack_nv12(
                     .checked_add(row)
                     .and_then(|absolute| absolute.checked_mul(pitch))
                     .and_then(|base| base.checked_add(chroma_x))
-                    .ok_or_else(|| WinVideoError::Decode("色度平面偏移溢出".to_owned()))?;
+                    .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
                 let end = start
                     .checked_add(chroma_width)
-                    .ok_or_else(|| WinVideoError::Decode("色度平面偏移溢出".to_owned()))?;
+                    .ok_or_else(|| WinVideoError::Decode("UV 平面偏移溢出".to_owned()))?;
                 let (Some(u_row), Some(v_row)) = (u.get(start..end), v.get(start..end)) else {
                     return Err(WinVideoError::Decode("可见区域超出色度平面".to_owned()));
                 };
@@ -1256,6 +1268,42 @@ fn pack_nv12(
         y: out_y,
         uv: out_uv,
     })
+}
+
+/// 把源平面中 `width` 宽、`dst.len() / width` 行的矩形按行拷进紧包 `dst`。
+///
+/// 调用方已保证源范围在界内。大平面（≥ 512×512）按行拆给 [`crate::worker_count`]
+/// 个线程并行拷贝；线程间不共享可变切片。
+fn copy_rows(src: &[u8], src_pitch: usize, x: usize, top_row: usize, width: usize, dst: &mut [u8]) {
+    if width == 0 || dst.is_empty() {
+        return;
+    }
+    let rows = dst.len() / width;
+    let pixels = width.saturating_mul(rows);
+    let workers = if pixels >= 512 * 512 {
+        crate::worker_count(pixels, rows)
+    } else {
+        1
+    };
+    if workers <= 1 || rows < workers * 2 {
+        for (row, line) in dst.chunks_exact_mut(width).enumerate() {
+            let start = (top_row + row) * src_pitch + x;
+            line.copy_from_slice(&src[start..start + width]);
+        }
+        return;
+    }
+    let rows_per = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (index, chunk) in dst.chunks_mut(rows_per * width).enumerate() {
+            let first_row = top_row + index * rows_per;
+            scope.spawn(move || {
+                for (row, line) in chunk.chunks_exact_mut(width).enumerate() {
+                    let start = (first_row + row) * src_pitch + x;
+                    line.copy_from_slice(&src[start..start + width]);
+                }
+            });
+        }
+    });
 }
 
 /// 把一帧紧包 NV12 转成自顶向下 RGBA8（CPU 回退路径，供 GUI 使用）。
