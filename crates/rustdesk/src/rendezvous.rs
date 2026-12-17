@@ -731,6 +731,8 @@ impl RendezvousServer {
             RendezvousMessage::with(rendezvous_message::Union::FetchLocalAddr(FetchLocalAddr {
                 socket_addr,
                 relay_server,
+                // 请求方自报的 IPv6 信息原样透传（上游同名字段）。
+                socket_addr_v6: ph.socket_addr_v6,
                 ..Default::default()
             }))
         } else {
@@ -741,11 +743,15 @@ impl RendezvousServer {
             //
             // `socket_addr` 一个字都不能动：`forward_punch_result` 靠目标端回显的它去
             // `sinks` 表里找请求方那条信令 TCP 连接（按信令源地址索引），改了应答就找不到路由。
+            //
+            // `socket_addr_v6` 是请求方自报的 IPv6 P2P 候选（中继服务端只暴露 IPv4 公网，
+            // 观测不到 IPv6 源地址），原样透传给目标端，供目标端反向打洞 / 回传自身候选。
             RendezvousMessage::with(rendezvous_message::Union::PunchHole(PunchHole {
                 socket_addr,
                 nat_type: ph.nat_type,
                 relay_server,
                 udp_port: ph.udp_port,
+                socket_addr_v6: ph.socket_addr_v6,
                 ..Default::default()
             }))
         };
@@ -798,6 +804,8 @@ impl RendezvousServer {
             socket_addr: addr::encode(punch_addr),
             pk: self.sign_pk(&phs.version, &phs.id).await,
             relay_server: phs.relay_server,
+            // 目标端自报的 IPv6 P2P 候选原样透传（优先于 IPv4 的 `socket_addr` 由客户端决定）。
+            socket_addr_v6: phs.socket_addr_v6,
             ..Default::default()
         };
         if let Ok(nat_type) = NatType::try_from(phs.nat_type) {
@@ -821,6 +829,8 @@ impl RendezvousServer {
             socket_addr: la.local_addr,
             pk: self.sign_pk(&la.version, &la.id).await,
             relay_server: la.relay_server,
+            // 目标端内网监听的 IPv6 候选原样透传（客户端优先尝试 IPv6 直连）。
+            socket_addr_v6: la.socket_addr_v6,
             union: Some(punch_hole_response::Union::IsLocal(true)),
             ..Default::default()
         };
@@ -1603,6 +1613,7 @@ mod tests {
                     relay_server: "relay.example:21117".to_owned(),
                     nat_type: NatType::Asymmetric.into(),
                     version: "1.2.2".to_owned(),
+                    socket_addr_v6: addr::encode("[2001:db8::2]:40001".parse().unwrap()),
                     ..Default::default()
                 }),
             ))
@@ -1622,6 +1633,11 @@ mod tests {
             addr::decode(&response.socket_addr),
             Some(target_udp),
             "应答里的地址应是目标端已登记的 UDP 映射"
+        );
+        assert_eq!(
+            addr::decode(&response.socket_addr_v6),
+            Some("[2001:db8::2]:40001".parse().unwrap()),
+            "目标端自报的 IPv6 P2P 候选应原样透传给请求方"
         );
         assert_eq!(response.relay_server, "relay.example:21117");
         assert_eq!(
@@ -1654,6 +1670,7 @@ mod tests {
                     id: "peer-b-id".to_owned(),
                     version: "1.2.2".to_owned(),
                     udp_port: 54321,
+                    socket_addr_v6: addr::encode("[2001:db8::1]:40000".parse().unwrap()),
                     ..Default::default()
                 }),
             ))
@@ -1666,6 +1683,11 @@ mod tests {
                     addr::decode(&ph.socket_addr),
                     Some(requester_addr),
                     "socket_addr 仍须是请求方的信令 TCP 源地址（应答路由靠它）"
+                );
+                assert_eq!(
+                    addr::decode(&ph.socket_addr_v6),
+                    Some("[2001:db8::1]:40000".parse().unwrap()),
+                    "请求方自报的 IPv6 候选应原样透传给目标端"
                 );
             }
             other => panic!("期望 PunchHole，实得 {other:?}"),
@@ -1856,7 +1878,7 @@ mod tests {
                     relay_server: "relay.example:21117".to_owned(),
                     id: "peer-b-id".to_owned(),
                     version: "1.2.2".to_owned(),
-                    ..Default::default()
+                    socket_addr_v6: addr::encode("[fd00::5]:21118".parse().unwrap()),
                 }),
             ))
             .await;
@@ -1875,6 +1897,11 @@ mod tests {
             addr::decode(&response.socket_addr),
             Some("10.0.0.5:21118".parse().unwrap()),
             "应回传目标端的内网地址"
+        );
+        assert_eq!(
+            addr::decode(&response.socket_addr_v6),
+            Some("[fd00::5]:21118".parse().unwrap()),
+            "应透传目标端的 IPv6 内网监听地址"
         );
         server
             .key

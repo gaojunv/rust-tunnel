@@ -224,14 +224,36 @@ impl PunchRegistry {
     }
 
     /// 注销一个会话。
+    #[cfg(test)]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "签名由冻结的跨模块接口规定为 async，接线方按 async 调用"
+        reason = "保留与 register 一致的 async 签名，测试按 async 调用"
     )]
     pub(crate) async fn unregister(&self, conn_id: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.remove(&conn_id);
+        }
+    }
+
+    /// 仅当表项仍属于 `tx` 时才注销。
+    ///
+    /// 同一 `conn_id` 可能先后登记多次（例如 IPv6 打洞失败后立刻用同一 `conn_id` 重试
+    /// IPv4）：旧登记的清理任务若按 `conn_id` 无条件删除，会把新登记的表项误删，新流随后
+    /// 收不到任何数据报（静默半死）。用 [`mpsc::Sender::same_channel`] 确认身份后再删。
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "保留与 register/unregister 一致的 async 签名，接线方按 async 调用"
+    )]
+    pub(crate) async fn unregister_if(&self, conn_id: u64, tx: &mpsc::Sender<(SocketAddr, Bytes)>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard
+                .get(&conn_id)
+                .is_some_and(|current| current.same_channel(tx))
+            {
+                guard.remove(&conn_id);
+            }
         }
     }
 
@@ -410,6 +432,25 @@ mod tests {
         let from: SocketAddr = "198.51.100.1:1234".parse().unwrap();
         // 命中语义不受投递结果影响；关键是**不 panic、不阻塞**。
         assert!(reg.route(1, from, Bytes::from_static(b"x")).await);
+    }
+
+    /// 同一 `conn_id` 重新登记后，旧登记的清理（`unregister_if`）不得误删新表项。
+    #[tokio::test]
+    async fn unregister_if_keeps_newer_registration_for_same_conn_id() {
+        let reg = PunchRegistry::new();
+        let (old_tx, old_rx) = mpsc::channel(2);
+        let (new_tx, mut new_rx) = mpsc::channel(2);
+        reg.register(9, old_tx.clone()).await;
+        reg.register(9, new_tx).await;
+
+        // 旧登记的接收端被丢弃 → 清理任务按旧 tx 身份注销，不应删掉新登记。
+        drop(old_rx);
+        reg.unregister_if(9, &old_tx).await;
+        assert_eq!(reg.len(), 1, "新登记必须保留");
+
+        let from: SocketAddr = "203.0.113.10:5000".parse().unwrap();
+        assert!(reg.route(9, from, Bytes::from_static(b"new")).await);
+        assert_eq!(new_rx.recv().await.expect("应收到数据报").0, from);
     }
 
     /// 记录 `send_datagram` 的替身（`punch_back` 单测用）。
