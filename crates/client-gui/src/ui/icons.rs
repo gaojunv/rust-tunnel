@@ -74,6 +74,8 @@ pub enum Icon {
     Speaker,
     /// 声音关闭/静音。
     SpeakerMuted,
+    /// 收藏（星标）。
+    Star,
 }
 
 /// 分配一枚 `size`×`size` 的图标并返回悬停响应。
@@ -276,6 +278,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.line(&[(15.0, 9.0), (20.5, 15.0)]);
             pen.line(&[(20.5, 9.0), (15.0, 15.0)]);
         }
+        Icon::Star => {
+            // 五角星：外顶点半径 8.6、内凹点半径 3.8，从正上方开始交替。
+            let mut points = Vec::with_capacity(10);
+            for i in 0..10 {
+                let radius = if i % 2 == 0 { 8.6 } else { 3.8 };
+                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32) / 5.0;
+                points.push((12.0 + angle.cos() * radius, 12.0 + angle.sin() * radius));
+            }
+            pen.closed_line(&points);
+        }
     }
 }
 
@@ -422,7 +434,10 @@ mod tests {
             Icon::Info,
             Icon::Server,
             Icon::Gauge,
+            Icon::Speaker,
+            Icon::SpeakerMuted,
+            Icon::Star,
         ];
-        assert_eq!(icons.len(), 26);
+        assert_eq!(icons.len(), 29);
     }
 }

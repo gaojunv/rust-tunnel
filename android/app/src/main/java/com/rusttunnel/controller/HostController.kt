@@ -1,8 +1,10 @@
 package com.rusttunnel.controller
 
+import android.content.ClipboardManager
 import android.content.Context
 import com.rusttunnel.controller.audio.RemoteAudioPlayer
 import com.rusttunnel.controller.model.ControllerState
+import com.rusttunnel.controller.model.PeerInfo
 import com.rusttunnel.controller.model.RemoteDisplay
 import com.rusttunnel.controller.model.StateParser
 import com.rusttunnel.controller.stats.StatsRecorder
@@ -18,6 +20,17 @@ import kotlinx.coroutines.flow.asStateFlow
 private const val PROTO_KEY_SHIFT = 41
 private const val PROTO_MOD_SHIFT = 1 shl 2
 
+/** 异常断线自动重连：延迟序列（秒）与最大尝试次数。 */
+private val RECONNECT_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)
+private const val RECONNECT_MAX_ATTEMPTS = 5
+
+/** 重连 connect 发出后多久仍处于非活跃/非等待态就视为这次尝试失败（继续退避）。 */
+private const val RETRY_WATCHDOG_MS = 4_000L
+
+/** 剪贴板自动同步：轮询间隔与文本上限（256 KiB）。 */
+private const val CLIPBOARD_POLL_MS = 1_500L
+private const val CLIPBOARD_MAX_CHARS = 256 * 1024
+
 /**
  * 进程级控制器宿主门面。
  *
@@ -26,6 +39,13 @@ private const val PROTO_MOD_SHIFT = 1 shl 2
  * - Rust 回调（[NativeEvents]）只在这里落成 `StateFlow`/`SharedFlow`，Compose 侧收集。
  */
 object HostController {
+    /** 连接模式（与 `nativeConnect(handle, target, mode)` 契约 §2 一致）。 */
+    object Mode {
+        const val CONTROL = 0
+        const val VIEW_ONLY = 1
+        const val FILE_TRANSFER = 2
+    }
+
     /** 远端画面逻辑尺寸（[NativeEvents.onFrameInfo]）。 */
     data class FrameInfo(val width: Int, val height: Int, val display: Int)
 
@@ -107,6 +127,64 @@ object HostController {
     private val _soundEnabled = MutableStateFlow(true)
     val soundEnabled: StateFlow<Boolean> = _soundEnabled.asStateFlow()
 
+    /** 当前会话模式（[Mode] 之一）；状态 JSON 的 `mode` 非空时以引擎为准同步。 */
+    private val _activeMode = MutableStateFlow(Mode.CONTROL)
+    val activeMode: StateFlow<Int> = _activeMode.asStateFlow()
+
+    /** 断线自动重连提示（非 null 时界面显示提示条 +「停止重连」）；无重连 / 已停止时为 null。 */
+    private val _reconnectNotice = MutableStateFlow<String?>(null)
+    val reconnectNotice: StateFlow<String?> = _reconnectNotice.asStateFlow()
+
+    /** 远端声音播放音量（0..100）。 */
+    private val _audioVolume = MutableStateFlow(100)
+    val audioVolume: StateFlow<Int> = _audioVolume.asStateFlow()
+
+    // ── 自动重连状态（全部在 reconnectLock 内读写；lastPeer/lastMode 例外标注 volatile） ──
+    private val reconnectLock = Any()
+    @Volatile
+    private var lastPeer: PeerInfo? = null
+    @Volatile
+    private var lastMode: Int = Mode.CONTROL
+
+    /** 当前（或本轮重连前的）会话是否曾达到 active。 */
+    private var sessionWasActive = false
+
+    /** 是否处于自动重连周期（包含等待延迟与重试连接中）。 */
+    private var reconnectActive = false
+
+    /** 本轮已发出的重连次数（0..[RECONNECT_MAX_ATTEMPTS]）。 */
+    private var reconnectAttempts = 0
+
+    /** 已发出重连 connect、尚未到达 active / 再次结束。 */
+    private var retryInFlight = false
+
+    /** 用户主动断开 / 停止宿主 / 切换模式等：抑制自动重连。 */
+    private var userEnded = false
+
+    /** 重连令牌：自增即作废所有在途等待与看门狗。 */
+    private var reconnectToken = 0
+
+    private data class RetryPlan(
+        val token: Int,
+        val attempt: Int,
+        val delayMs: Long,
+        val peer: PeerInfo,
+        val mode: Int,
+    )
+
+    // ── 剪贴板自动同步 ────────────────────────────────────────────────────
+    private val clipboardLock = Any()
+    private var clipboardBaseline: String? = null
+    private var clipboardBaselineReady = false
+
+    /** 最近一次收到远端剪贴板内容的时间（写入本机剪贴板有短暂异步，留宽限期避免把旧内容发回）。 */
+    private var clipboardRemoteAt = 0L
+    private val clipboardLifecycleLock = Any()
+    @Volatile
+    private var clipboardRunning = false
+    @Volatile
+    private var clipboardGeneration = 0
+
     @Volatile
     private var polling = false
 
@@ -132,7 +210,10 @@ object HostController {
     fun attach(context: Context) {
         if (!::appContext.isInitialized) {
             appContext = context.applicationContext
-            _soundEnabled.value = Prefs(appContext).audioEnabled
+            val prefs = Prefs(appContext)
+            _soundEnabled.value = prefs.audioEnabled
+            _audioVolume.value = prefs.audioVolume
+            RemoteAudioPlayer.setVolume(_audioVolume.value)
         }
     }
 
@@ -218,9 +299,18 @@ object HostController {
         if (handle == 0L) {
             return Native.lastError?.let { "启动失败：$it" } ?: "启动失败（地址或 token 无效？）"
         }
-        // 把持久化的声音开关同步给引擎：引擎在注入播放器时默认「自动请求转发声音」，
-        // 静音偏好必须在下一次会话发出 SetAudioEnabled{true} 之前落到偏好原子位。
-        Native.setAudioEnabled(handle, _soundEnabled.value)
+        val prefs = Prefs(appContext)
+        val savedQuality = prefs.quality
+        val savedFrameRate = prefs.frameRate
+        val savedSound = prefs.audioEnabled
+        // 把持久化的声音开关 / 音量 / 画质 / 帧率同步给引擎：引擎在注入播放器时默认
+        // 「自动请求转发声音」，偏好必须在下一会话发出命令之前落到引擎偏好与 UI 镜像。
+        Native.setAudioEnabled(handle, savedSound)
+        Native.setQuality(handle, savedQuality)
+        Native.setFrameRate(handle, savedFrameRate)
+        _soundEnabled.value = savedSound
+        _audioVolume.value = prefs.audioVolume
+        RemoteAudioPlayer.setVolume(_audioVolume.value)
         _handle.value = handle
         // 手动启动成功即恢复自动启动资格（`stop()` 曾禁止过）。
         suppressAutoStart = false
@@ -229,10 +319,20 @@ object HostController {
         _displays.value = emptyList()
         _display.value = 0
         _cursor.value = -1
-        _quality.value = 0
-        _frameRate.value = 30
+        _quality.value = savedQuality
+        _frameRate.value = savedFrameRate
+        synchronized(reconnectLock) {
+            lastPeer = null
+            lastMode = Mode.CONTROL
+            sessionWasActive = false
+            userEnded = false
+            cancelReconnectLocked()
+        }
+        _reconnectNotice.value = null
+        _activeMode.value = Mode.CONTROL
         refreshSnapshot()
         startPolling()
+        startClipboardMonitor()
         null
     }
 
@@ -241,6 +341,16 @@ object HostController {
         // 用户显式停止后，本次进程运行内不再自动拉起。
         suppressAutoStart = true
         RemoteAudioPlayer.stop()
+        stopClipboardMonitor()
+        synchronized(reconnectLock) {
+            lastPeer = null
+            lastMode = Mode.CONTROL
+            sessionWasActive = false
+            userEnded = true
+            cancelReconnectLocked()
+        }
+        _reconnectNotice.value = null
+        _activeMode.value = Mode.CONTROL
         synchronized(startLock) {
             val handle = _handle.value
             if (handle == 0L) return
@@ -258,25 +368,106 @@ object HostController {
 
     // ── 命令 ────────────────────────────────────────────────────────────────
 
-    fun connect(peer: com.rusttunnel.controller.model.PeerInfo, mode: Int = 0) {
+    /**
+     * 连接在线设备。[mode] 见 [Mode]（0 完全控制 / 1 仅观看 / 2 仅文件传输）。
+     *
+     * 每次用户（或压测计划）主动发起连接都会终止上一轮自动重连并清空重试计数；
+     * 最近一次的对端与模式供断线自动重连使用。
+     */
+    fun connect(peer: PeerInfo, mode: Int = Mode.CONTROL) {
         val handle = _handle.value
         if (handle == 0L) return
-        Native.connect(handle, peer.clientName, mode)
+        val clamped = mode.coerceIn(Mode.CONTROL, Mode.FILE_TRANSFER)
+        synchronized(reconnectLock) {
+            cancelReconnectLocked()
+            sessionWasActive = false
+            userEnded = false
+            lastPeer = peer
+            lastMode = clamped
+        }
+        _reconnectNotice.value = null
+        _activeMode.value = clamped
+        Native.connect(handle, peer.clientName, clamped)
     }
 
+    /** 用户主动取消 / 断开：抑制本次会话的自动重连。 */
     fun cancelSession() {
         val handle = _handle.value
+        synchronized(reconnectLock) {
+            userEnded = true
+            cancelReconnectLocked()
+        }
+        _reconnectNotice.value = null
         if (handle == 0L) return
         Native.cancelSession(handle)
     }
 
+    /** 界面「停止重连」：终止自动重连周期；若正在等待被控端确认则一并取消本次连接。 */
+    fun stopReconnect() {
+        val handle = _handle.value
+        val cancelPending = synchronized(reconnectLock) {
+            userEnded = true
+            cancelReconnectLocked()
+            handle != 0L && _state.value.isPendingSession
+        }
+        _reconnectNotice.value = null
+        if (cancelPending) Native.cancelSession(handle)
+    }
+
+    /**
+     * 结束当前会话并以另一模式重新连接同一对端（例如从完全控制切到仅文件传输）。
+     *
+     * 先取消当前会话并等它真正结束（最多 3 秒）再发起新连接，避免与旧会话清理竞争；
+     * 这是一次用户显式操作，不会触发自动重连循环。
+     */
+    fun switchModeAndReconnect(mode: Int) {
+        val handle = _handle.value
+        if (handle == 0L) return
+        val peer = synchronized(reconnectLock) { lastPeer } ?: return
+        val clamped = mode.coerceIn(Mode.CONTROL, Mode.FILE_TRANSFER)
+        synchronized(reconnectLock) {
+            userEnded = true
+            cancelReconnectLocked()
+        }
+        _reconnectNotice.value = null
+        Native.cancelSession(handle)
+        Thread({
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline && _handle.value == handle) {
+                val session = _state.value.session
+                if (session != "active" && session != "awaiting_approval" && session != "connecting") break
+                try {
+                    Thread.sleep(80L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+            try {
+                Thread.sleep(120L)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (_handle.value != handle) return@Thread
+            connect(peer, clamped)
+        }, "rust-tunnel-mode-switch").apply { isDaemon = true }.start()
+    }
+
+    /** 当前会话是否允许向远端发送输入（仅观看 / 仅文件传输出不发送鼠标 / 键盘 / 滚轮 / 文本）。 */
+    fun allowsRemoteInput(): Boolean {
+        val parsed = modeFromState(_state.value.mode)
+        if (parsed != null) return parsed == Mode.CONTROL
+        return _activeMode.value == Mode.CONTROL
+    }
+
     fun sendMouseMove(x: Float, y: Float) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         Native.mouseMove(handle, x, y, _display.value)
     }
 
     fun sendMouseButton(button: Int, pressed: Boolean) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         Native.mouseButton(handle, button, pressed, _display.value)
@@ -286,12 +477,14 @@ object HostController {
 
     /** 横向 + 纵向滚轮（一格 = 1.0）。 */
     fun sendWheel(dx: Float, dy: Float) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         Native.wheel(handle, dx, dy)
     }
 
     fun sendKey(code: Int, pressed: Boolean, modifiers: Int) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         Native.sendKey(handle, code, pressed, modifiers)
@@ -299,6 +492,7 @@ object HostController {
 
     /** 把 Android `KeyEvent` 的键码映射后按「按下+抬起」点按发送（软键盘用）。 */
     fun sendAndroidKeyTap(androidKeyCode: Int) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         val code = Native.mapKey(androidKeyCode)
@@ -315,6 +509,7 @@ object HostController {
      * 方式一致：被控端收到的是真实的上档按键（`!` 即 Shift+1），由它自己的布局与输入法决定字符。
      */
     fun sendRawKeyTap(code: Int, shift: Boolean = false) {
+        if (!allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         if (!shift) {
@@ -329,25 +524,29 @@ object HostController {
     }
 
     fun sendText(text: String) {
-        if (text.isEmpty()) return
+        if (text.isEmpty() || !allowsRemoteInput()) return
         val handle = _handle.value
         if (handle == 0L) return
         Native.sendText(handle, text)
     }
 
+    /** 画质档位：立即下发并持久化（下次启动宿主沿用）。 */
     fun setQuality(preset: Int) {
         val handle = _handle.value
         if (handle == 0L) return
         val clamped = preset.coerceIn(0, 3)
         _quality.value = clamped
+        if (::appContext.isInitialized) Prefs(appContext).quality = clamped
         Native.setQuality(handle, clamped)
     }
 
+    /** 帧率上限：立即下发并持久化（下次启动宿主沿用；引擎允许 15..120）。 */
     fun setFrameRate(fps: Int) {
         val handle = _handle.value
         if (handle == 0L) return
         val clamped = fps.coerceIn(15, 120)
         _frameRate.value = clamped
+        if (::appContext.isInitialized) Prefs(appContext).frameRate = clamped
         Native.setFrameRate(handle, clamped)
     }
 
@@ -374,6 +573,44 @@ object HostController {
         val handle = _handle.value
         if (handle == 0L) return
         Native.lockScreen(handle)
+    }
+
+    // ── 文件浏览 / 传输（结果与进度由状态 JSON 的 remote_* / transfers 字段异步推回） ──
+
+    /** 列出被控端目录（`path == ""` 为虚拟根）；条目经 [state] 更新。 */
+    fun listRemoteDir(path: String) {
+        val handle = _handle.value
+        if (handle == 0L) return
+        Native.listDir(handle, path)
+    }
+
+    /** 下载被控端文件到宿主下载目录。 */
+    fun downloadRemoteFile(path: String) {
+        val handle = _handle.value
+        if (handle == 0L) return
+        Native.downloadFile(handle, path)
+    }
+
+    /** 上传本机文件到被控端（`remotePath` 为含文件名的远端虚拟路径）。 */
+    fun uploadLocalFile(localPath: String, remotePath: String) {
+        val handle = _handle.value
+        if (handle == 0L || localPath.isBlank() || remotePath.isBlank()) return
+        Native.uploadFile(handle, localPath, remotePath)
+    }
+
+    /** 取消一次在途传输（`id` 取自状态 JSON 的 `transfers[].id`；负数忽略）。 */
+    fun cancelTransfer(id: Long) {
+        val handle = _handle.value
+        if (handle == 0L || id < 0L) return
+        Native.cancelTransfer(handle, id)
+    }
+
+    /** 设置远端声音播放音量（0..100）：立即作用于当前播放器并持久化。 */
+    fun setAudioVolume(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        _audioVolume.value = clamped
+        if (::appContext.isInitialized) Prefs(appContext).audioVolume = clamped
+        RemoteAudioPlayer.setVolume(clamped)
     }
 
     /** 开关远端声音：立即作用于当前会话（被控端起停采集）并持久化为下次默认值。 */
@@ -559,11 +796,18 @@ object HostController {
         ) {
             _display.value = parsed.display
         }
+        // 会话模式：状态 JSON 的 `mode` 非空时以引擎为准，同步工具条 / 输入抑制判断。
+        val parsedMode = modeFromState(parsed.mode)
+        if (parsedMode != null && _activeMode.value != parsedMode) {
+            _activeMode.value = parsedMode
+        }
         val sessionChanged = previous.session != parsed.session
-        if (sessionChanged && parsed.session == "ended") {
-            notifySessionEnded(parsed.reason ?: "会话已结束")
-        } else if (sessionChanged && previous.isActiveSession && parsed.session == "none") {
-            notifySessionEnded(parsed.reason ?: "会话已结束")
+        if (parsed.session == "active") {
+            onSessionBecameActive()
+        } else if (sessionChanged && isSessionEndTransition(previous, parsed)) {
+            val reason = parsed.reason ?: "会话已结束"
+            onSessionEndedInternal(reason)
+            notifySessionEnded(reason)
         }
         if (sessionChanged && !parsed.isActiveSession) {
             _frameInfo.value = FrameInfo(0, 0, _display.value)
@@ -594,6 +838,14 @@ object HostController {
     }
 
     fun onClipboard(text: String) {
+        // 把刚收到的远端内容记为同步基线：自动同步不会再把它发回远端（防回环）。
+        // 自动同步关闭时保持「未就绪」，下次开启先以当前剪贴板为基线，避免旧内容被立刻外发。
+        val autoSync = ::appContext.isInitialized && Prefs(appContext).clipboardAutoSync
+        synchronized(clipboardLock) {
+            clipboardBaseline = text
+            clipboardBaselineReady = autoSync
+            clipboardRemoteAt = System.currentTimeMillis()
+        }
         _events.tryEmit(Event.ClipboardReceived(text))
     }
 
@@ -602,7 +854,9 @@ object HostController {
     }
 
     fun onSessionEnded(reason: String) {
-        notifySessionEnded(reason.ifBlank { "会话已结束" })
+        val text = reason.ifBlank { "会话已结束" }
+        onSessionEndedInternal(text)
+        notifySessionEnded(text)
     }
 
     fun onError(message: String) {
@@ -627,6 +881,259 @@ object HostController {
         if (now - lastEndNoticeAt < 2000L) return
         lastEndNoticeAt = now
         _events.tryEmit(Event.SessionEnded(reason))
+    }
+
+    // ── 自动重连 ────────────────────────────────────────────────────────────
+
+    private fun modeFromState(value: String?): Int? = when (value?.lowercase()) {
+        "control" -> Mode.CONTROL
+        "view_only" -> Mode.VIEW_ONLY
+        "file_transfer" -> Mode.FILE_TRANSFER
+        else -> null
+    }
+
+    /** 会话从进行中转入结束（`ended`，或直接从 `active/pending` 掉回 `none`）。 */
+    private fun isSessionEndTransition(previous: ControllerState, current: ControllerState): Boolean {
+        if (current.session == "active") return false
+        if (current.session == "ended") return true
+        return current.session == "none" && (previous.isActiveSession || previous.isPendingSession)
+    }
+
+    /** 必须在 [reconnectLock] 内调用：作废在途等待 / 看门狗并清零计数。 */
+    private fun cancelReconnectLocked() {
+        reconnectToken++
+        reconnectActive = false
+        reconnectAttempts = 0
+        retryInFlight = false
+    }
+
+    private fun autoReconnectEnabled(): Boolean =
+        if (::appContext.isInitialized) Prefs(appContext).autoReconnect else true
+
+    /** 会话到达 active：结束重连周期（若刚从重连恢复则清除提示并通知一次）。 */
+    private fun onSessionBecameActive() {
+        var recovered = false
+        synchronized(reconnectLock) {
+            sessionWasActive = true
+            retryInFlight = false
+            if (reconnectActive || reconnectAttempts > 0) {
+                recovered = true
+                reconnectToken++
+                reconnectActive = false
+                reconnectAttempts = 0
+            }
+        }
+        if (recovered) {
+            _reconnectNotice.value = null
+            _events.tryEmit(Event.Info("自动重连成功"))
+        }
+    }
+
+    /**
+     * 会话结束（状态机推进或 `onSessionEnded` 回调，二者可能重复到达）。
+     *
+     * 幂等：同一轮结束只调度一次重连。仅当本轮会话曾到达 active（或这是一次重连尝试）
+     * 且不是用户主动结束时才进入退避重试；次数用尽/关闭开关/主动取消时清理提示。
+     */
+    private fun onSessionEndedInternal(reason: String) {
+        val handle = _handle.value
+        var plan: RetryPlan? = null
+        var giveUp = false
+        var clearOnly = false
+        synchronized(reconnectLock) {
+            val relevant = sessionWasActive || retryInFlight
+            sessionWasActive = false
+            retryInFlight = false
+            if (!relevant) return
+            if (userEnded || handle == 0L || _state.value.connection == "stopped") {
+                cancelReconnectLocked()
+                clearOnly = true
+                return@synchronized
+            }
+            val peer = lastPeer
+            if (peer == null || !autoReconnectEnabled()) {
+                cancelReconnectLocked()
+                clearOnly = true
+                return@synchronized
+            }
+            val next = reconnectAttempts + 1
+            if (next > RECONNECT_MAX_ATTEMPTS) {
+                cancelReconnectLocked()
+                giveUp = true
+                return@synchronized
+            }
+            reconnectAttempts = next
+            reconnectActive = true
+            val token = ++reconnectToken
+            plan = RetryPlan(
+                token = token,
+                attempt = next,
+                delayMs = RECONNECT_BACKOFF_MS[(next - 1).coerceIn(0, RECONNECT_BACKOFF_MS.lastIndex)],
+                peer = peer,
+                mode = lastMode,
+            )
+        }
+        when {
+            giveUp -> {
+                _reconnectNotice.value = null
+                _events.tryEmit(
+                    Event.Info("自动重连失败：已重试 $RECONNECT_MAX_ATTEMPTS 次（$reason）"),
+                )
+            }
+
+            clearOnly -> _reconnectNotice.value = null
+            plan != null -> {
+                val p = plan!!
+                _reconnectNotice.value =
+                    "连接中断，${p.delayMs / 1000} 秒后自动重连（第 ${p.attempt}/$RECONNECT_MAX_ATTEMPTS 次）"
+                launchRetry(p)
+            }
+        }
+    }
+
+    /** 等待退避延迟后发起一次重连 connect；等待期间令牌变化（用户取消 / 新连接）即放弃。 */
+    private fun launchRetry(plan: RetryPlan) {
+        Thread({
+            try {
+                Thread.sleep(plan.delayMs)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            val handle = _handle.value
+            val allowed = synchronized(reconnectLock) {
+                reconnectActive && reconnectToken == plan.token && handle != 0L && !userEnded &&
+                    autoReconnectEnabled()
+            }
+            if (!allowed) {
+                val stale = synchronized(reconnectLock) {
+                    if (reconnectToken == plan.token) {
+                        // 开关被关掉 / 句柄失效：当作停止本轮重连，避免界面提示永远挂着。
+                        cancelReconnectLocked()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stale) _reconnectNotice.value = null
+                return@Thread
+            }
+            val started = synchronized(reconnectLock) {
+                if (!reconnectActive || reconnectToken != plan.token) {
+                    false
+                } else {
+                    retryInFlight = true
+                    true
+                }
+            }
+            if (!started) return@Thread
+            _reconnectNotice.value = "正在自动重连（第 ${plan.attempt}/$RECONNECT_MAX_ATTEMPTS 次）…"
+            _activeMode.value = plan.mode
+            Native.connect(handle, plan.peer.clientName, plan.mode)
+            launchRetryWatchdog(plan.token)
+        }, "rust-tunnel-reconnect").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 重连 connect 发出后若 4 秒仍停在非活跃且非等待态（例如控制通道未连上，引擎静默丢弃），
+     * 视为这次尝试失败并继续下一档退避；等待被控端确认（awaiting_approval）/ 建连中则不计。
+     */
+    private fun launchRetryWatchdog(token: Int) {
+        Thread({
+            try {
+                Thread.sleep(RETRY_WATCHDOG_MS)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            val failed = synchronized(reconnectLock) {
+                val state = _state.value
+                reconnectActive && retryInFlight && reconnectToken == token && _handle.value != 0L &&
+                    state.session != "active" && !state.isPendingSession
+            }
+            if (failed) onSessionEndedInternal("重连超时")
+        }, "rust-tunnel-reconnect-watchdog").apply { isDaemon = true }.start()
+    }
+
+    // ── 剪贴板自动同步（会话 active 且开关开启时轮询本机剪贴板；与基线不同才发） ──
+
+    private fun startClipboardMonitor() {
+        synchronized(clipboardLifecycleLock) {
+            if (clipboardRunning) return
+            clipboardRunning = true
+            val generation = ++clipboardGeneration
+            Thread({ clipboardLoop(generation) }, "rust-tunnel-clipboard").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun stopClipboardMonitor() {
+        synchronized(clipboardLifecycleLock) {
+            clipboardRunning = false
+            clipboardGeneration++
+        }
+        synchronized(clipboardLock) {
+            clipboardBaseline = null
+            clipboardBaselineReady = false
+        }
+    }
+
+    private fun clipboardLoop(generation: Int) {
+        while (clipboardRunning && generation == clipboardGeneration) {
+            try {
+                Thread.sleep(CLIPBOARD_POLL_MS)
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (!clipboardRunning || generation != clipboardGeneration) break
+            val handle = _handle.value
+            if (handle == 0L) break
+            if (!_state.value.isActiveSession || !Prefs(appContext).clipboardAutoSync) {
+                // 未开启自动同步 / 会话未活跃：下次启用时重新以当前剪贴板为基线（不立刻外发旧内容）。
+                synchronized(clipboardLock) { clipboardBaselineReady = false }
+                continue
+            }
+            val local = readSystemClipboardText(appContext)
+            val now = System.currentTimeMillis()
+            var outgoing: String? = null
+            synchronized(clipboardLock) {
+                if (!clipboardBaselineReady) {
+                    clipboardBaseline = local
+                    clipboardBaselineReady = true
+                } else if (
+                    local != null &&
+                    local != clipboardBaseline &&
+                    isSyncableClipboardText(local)
+                ) {
+                    // 刚收到远端剪贴板后 1.5 秒内本机可能还在写回：先跳过，避免把旧内容发回去。
+                    if (now - clipboardRemoteAt >= CLIPBOARD_POLL_MS) {
+                        clipboardBaseline = local
+                        outgoing = local
+                    }
+                }
+            }
+            val text = outgoing
+            if (text != null) Native.sendClipboard(handle, text)
+        }
+    }
+
+    private fun readSystemClipboardText(context: Context): String? = try {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = manager?.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            null
+        } else {
+            clip.getItemAt(0).coerceToText(context)?.toString()
+        }
+    } catch (_: Throwable) {
+        // Android 10+ 无焦点时读取可能被拒；静默跳过本轮。
+        null
+    }
+
+    private fun isSyncableClipboardText(text: String): Boolean {
+        if (text.isEmpty() || text.length > CLIPBOARD_MAX_CHARS) return false
+        // 跳过纯控制字符内容（换行 / 制表符以外的控制字符不算有意义的文本）。
+        return text.any { ch -> !ch.isISOControl() || ch == '\n' || ch == '\r' || ch == '\t' }
     }
 
     // ── 快照轮询（onState 是推送，这里兜底；每秒一次）─────────────────────

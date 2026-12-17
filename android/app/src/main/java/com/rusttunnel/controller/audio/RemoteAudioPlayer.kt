@@ -48,6 +48,13 @@ object RemoteAudioPlayer {
     private var worker: Thread? = null
     private var generation = 0
 
+    /** 播放音量（0..100，默认 100）；新建 AudioTrack 时也沿用当前值。 */
+    @Volatile
+    private var volumePercent: Int = 100
+
+    /** 当前播放线程持有的 AudioTrack（仅用于即时应用音量；生命周期仍由播放线程管理）。 */
+    private var activeTrack: AudioTrack? = null
+
     // 统计（onPacket 与播放线程都在 lock 内读写）
     private var received = 0L
     private var dropped = 0L
@@ -72,6 +79,25 @@ object RemoteAudioPlayer {
                 t.start()
             }
             lock.notifyAll()
+        }
+    }
+
+    /**
+     * 设置播放音量（0..100，线性增益 0.0..1.0）。
+     *
+     * 对当前正在播放的 AudioTrack 立即生效（`AudioTrack.setVolume`）；播放线程之后重建
+     * AudioTrack（格式变化 / 空闲释放后重启）时也会应用同一音量。
+     */
+    fun setVolume(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        volumePercent = clamped
+        synchronized(lock) {
+            val track = activeTrack ?: return
+            try {
+                track.setVolume(clamped / 100f)
+            } catch (_: Throwable) {
+                // 轨道正在释放/已失效：忽略，重建时会再次应用。
+            }
         }
     }
 
@@ -209,13 +235,7 @@ object RemoteAudioPlayer {
                         } else {
                             AudioFormat.ENCODING_PCM_16BIT
                         }
-                        try {
-                            track?.pause()
-                            track?.flush()
-                            track?.release()
-                        } catch (_: Throwable) {
-                            // 释放失败不影响重建。
-                        }
+                        releaseTrack(track)
                         track = createTrack(trackRate, trackChannels)
                         Log.i(
                             TAG,
@@ -283,13 +303,7 @@ object RemoteAudioPlayer {
             } catch (_: Throwable) {
                 // 同上。
             }
-            try {
-                track?.pause()
-                track?.flush()
-                track?.release()
-            } catch (_: Throwable) {
-                // 同上。
-            }
+            releaseTrack(track)
             synchronized(lock) {
                 if (worker === Thread.currentThread()) worker = null
             }
@@ -313,6 +327,21 @@ object RemoteAudioPlayer {
         return ByteBuffer.wrap(head)
     }
 
+    /** 释放播放线程持有的 AudioTrack，并清掉 [activeTrack] 引用（避免音量设置碰到已释放轨道）。 */
+    private fun releaseTrack(track: AudioTrack?) {
+        if (track == null) return
+        synchronized(lock) {
+            if (activeTrack === track) activeTrack = null
+        }
+        try {
+            track.pause()
+            track.flush()
+            track.release()
+        } catch (_: Throwable) {
+            // 释放失败不影响后续重建。
+        }
+    }
+
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack? {
         val channelMask = if (channels == 1) {
             AudioFormat.CHANNEL_OUT_MONO
@@ -331,7 +360,7 @@ object RemoteAudioPlayer {
             } else {
                 // 80 ms 缓冲：吸收解码调度与网络抖动，同时把声音延迟控制在可接受范围。
                 val target = max(minBuffer, sampleRate * channels * 2 * TRACK_BUFFER_MS / 1000)
-                AudioTrack.Builder()
+                val created = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -348,7 +377,12 @@ object RemoteAudioPlayer {
                     .setBufferSizeInBytes(target)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-                    .also { it.play() }
+                created.setVolume(volumePercent / 100f)
+                created.play()
+                synchronized(lock) {
+                    activeTrack = created
+                }
+                created
             }
         } catch (t: Throwable) {
             Log.w(TAG, "创建 AudioTrack 失败：${t.message}")

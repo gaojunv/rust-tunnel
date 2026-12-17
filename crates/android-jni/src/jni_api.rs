@@ -11,6 +11,7 @@
 //!
 //! 错误一律经 `onError` 回调或 `tracing` 记录，**不向 Java 抛异常**（契约未定义异常语义）。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jni::objects::{JClass, JObject, JString};
@@ -363,6 +364,112 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeCancelS
     if let Some(slot) = lookup(handle) {
         slot.commands.cancel_session();
     }
+}
+
+/// 列出被控端共享目录（`path` 为空串时由命令层当作虚拟根 `/`）。
+///
+/// 结果不直接返回：目录项经 `RemoteUiState` 镜像进状态 JSON 的 `remote_dir` /
+/// `remote_entries`（契约 §5），随后由 `onState` 推给 Kotlin。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；`path` 必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeListDir<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    path: JString<'local>,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Some(path) = read_string(&mut env, &path) else {
+        return;
+    };
+    slot.commands.list_remote_dir(&path);
+}
+
+/// 下载被控端文件到宿主下载目录（`nativeStart` 的 `downloadDir`）。
+///
+/// 路径为空等参数错误经 `onError` 上报，不向 Java 抛异常；受理后的进度走状态 JSON
+/// 的 `transfers` / `transfer_note`（契约 §5）。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；`path` 必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeDownloadFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    path: JString<'local>,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Some(path) = read_string(&mut env, &path) else {
+        return;
+    };
+    if let Err(err) = slot.commands.download_remote_file(&path) {
+        slot.bridge.error(&format!("下载失败：{err}"));
+    }
+}
+
+/// 上传本机文件到被控端共享目录（`local_path` 是本机路径，`remote_path` 是远端虚拟路径含文件名）。
+///
+/// 路径非法等参数错误经 `onError` 上报，不向 Java 抛异常；进度走状态 JSON 的
+/// `transfers` / `transfer_note`（契约 §5）。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；两个参数都必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeUploadFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    local_path: JString<'local>,
+    remote_path: JString<'local>,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let (Some(local_path), Some(remote_path)) = (
+        read_string(&mut env, &local_path),
+        read_string(&mut env, &remote_path),
+    ) else {
+        slot.bridge.error("上传失败：参数读取失败（字符串非法）");
+        return;
+    };
+    if let Err(err) = slot
+        .commands
+        .upload_local_file(PathBuf::from(local_path), &remote_path)
+    {
+        slot.bridge.error(&format!("上传失败：{err}"));
+    }
+}
+
+/// 取消一次在途传输（`id` 来自状态 JSON 的 `transfers[].id`；负数静默忽略）。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeCancelTransfer<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    id: jlong,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Ok(id) = u64::try_from(id) else {
+        tracing::debug!("nativeCancelTransfer 收到负传输 ID {id}");
+        return;
+    };
+    slot.commands.cancel_transfer(id);
 }
 
 /// 鼠标移动（`x`/`y` 为**远端像素**坐标）。

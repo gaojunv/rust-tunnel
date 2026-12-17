@@ -100,12 +100,14 @@ pub fn audio_endpoints() -> AudioEndpoints {
 }
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 // enigo 的 `move_mouse` / `button` / `scroll` / `key` 由这两个 trait 提供，必须引入。
 use enigo::{Keyboard as _, Mouse as _};
 // `Clipboard::get` 供后台线程读取本机剪贴板（见 `RemoteView::request_local_clipboard`）。
+use rust_tunnel_common::protocol::RemoteMode;
 use rust_tunnel_remote::Clipboard as _;
 use rust_tunnel_remote::{
     DecodedFrame, DecodedNv12, DisplayInfo, FrameSink, InputEvent, InputSink, KeyEvent,
@@ -1866,6 +1868,86 @@ impl FrameSink for GuiFrameSink {
 
 // ── 会话视图状态 ────────────────────────────────────────────────────
 
+/// 本机文件浏览器单次最多列出的条目数（超大目录只展示前若干项，避免拖慢 UI 线程）。
+pub const LOCAL_PICKER_LIMIT: usize = 200;
+
+/// 本机文件浏览器的一条目录项（纯数据；排序与渲染分离，便于单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+    /// 文件 / 目录名（不含路径）。
+    pub name: String,
+    /// 完整本机路径。
+    pub path: PathBuf,
+    /// 是否为目录。
+    pub is_dir: bool,
+    /// 文件大小（字节；目录为 0）。
+    pub size: u64,
+}
+
+/// 传输速度估算的采样间隔：不足该间隔时沿用上次估算，避免进度抖动把速度算飞。
+const TRANSFER_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 单个传输的速率采样状态（`id` 对应 [`TransferProgress::id`]）。
+///
+/// `rate_bps` 是上一次满间隔采样的结果；`None` 表示样本还不够（刚开始或刚启动）。
+#[derive(Debug, Clone)]
+pub struct TransferSample {
+    /// 传输 ID。
+    pub id: u64,
+    /// 上次采样时的已传字节。
+    pub done: u64,
+    /// 上次采样时刻。
+    pub at: Instant,
+    /// 最近一次估算的速度（字节/秒）。
+    pub rate_bps: Option<f64>,
+}
+
+/// 本机用户主目录（取不到时回退到当前目录，保证文件浏览器仍可打开）。
+#[must_use]
+pub fn local_home_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map_or_else(|| PathBuf::from("."), |base| base.home_dir().to_path_buf())
+}
+
+/// 读取本机目录并整理成可展示的条目：目录优先、名称不区分大小写排序，并截断到
+/// [`LOCAL_PICKER_LIMIT`] 条。
+///
+/// # Errors
+///
+/// 目录不存在或无权限读取时返回系统错误文本（UI 直接展示给用户）。
+pub fn list_local_entries(dir: &Path) -> Result<Vec<LocalEntry>, String> {
+    let read_dir = std::fs::read_dir(dir).map_err(|err| err.to_string())?;
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = file_type.is_dir();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 目录不需要大小（读 metadata 可能触发额外 IO / 权限失败），文件取不到时按 0 处理。
+        let size = if is_dir {
+            0
+        } else {
+            entry.metadata().map_or(0, |meta| meta.len())
+        };
+        entries.push(LocalEntry {
+            path: entry.path(),
+            name,
+            is_dir,
+            size,
+        });
+    }
+    sort_local_entries(&mut entries);
+    entries.truncate(LOCAL_PICKER_LIMIT);
+    Ok(entries)
+}
+
+/// 本机文件浏览器条目排序：目录优先，其次按名称不区分大小写（稳定排序）。
+pub fn sort_local_entries(entries: &mut [LocalEntry]) {
+    // `sort_by_cached_key` 是稳定排序，且只对每个条目计算一次小写键（避免比较时反复分配）。
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+}
+
 /// 会话窗口内需要跨帧留存的**本地输入态**（纯 UI 用，引擎不读取）。
 ///
 /// egui 是即时模式：文本框内容必须自己存着，否则每帧都会被清空。放在这里而不是 egui
@@ -1876,10 +1958,85 @@ pub struct SessionInputs {
     pub clipboard_out: String,
     /// 最近收到的对端剪贴板文本（供展示与「复制到本机」）。
     pub clipboard_in: Option<String>,
-    /// 待上传文件的**本机绝对路径**（无原生文件选择器，只能手填）。
+    /// 待上传文件的**本机绝对路径**（手填回退；文件浏览器选中后也会填入这里）。
     pub upload_local: String,
     /// 上传到被控端的目标文件名（相对当前虚拟目录）。
     pub upload_name: String,
+    /// 轻量本机文件浏览器是否展开。
+    pub local_picker_open: bool,
+    /// 本机文件浏览器当前目录（`None` = 尚未初始化，首次展开时落到用户主目录）。
+    pub local_dir: Option<PathBuf>,
+    /// 本机文件浏览器当前目录的条目（已按 [`sort_local_entries`] 排好）。
+    pub local_entries: Vec<LocalEntry>,
+    /// 本机文件浏览器的提示 / 错误（读取目录失败、打开文件夹失败等）。
+    pub local_note: Option<String>,
+    /// 各在途传输的速度估算采样（完成后清理）。
+    pub transfer_samples: Vec<TransferSample>,
+}
+
+impl SessionInputs {
+    /// 把本机文件浏览器切到 `dir` 并刷新条目；读取失败时清空列表并把原因写入 `local_note`。
+    pub fn browse_local_dir(&mut self, dir: PathBuf) {
+        match list_local_entries(&dir) {
+            Ok(entries) => {
+                self.local_entries = entries;
+                self.local_note = None;
+                self.local_dir = Some(dir);
+            }
+            Err(err) => {
+                self.local_entries.clear();
+                self.local_note = Some(format!("读取目录失败：{err}"));
+                self.local_dir = Some(dir);
+            }
+        }
+    }
+
+    /// 更新并返回某个传输的估算速度（字节/秒）。
+    ///
+    /// 首次见到该传输只登记基线（返回 `None`）；距上次采样满 [`TRANSFER_SAMPLE_INTERVAL`]
+    /// 才重算速率，否则沿用上次结果。这样进度条每帧刷新也不会让速度数字来回跳。
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "字节数与耗时只用于展示速度，f64 精度足够"
+    )]
+    pub fn update_transfer_rate(&mut self, id: u64, done: u64, now: Instant) -> Option<f64> {
+        if let Some(sample) = self.transfer_samples.iter_mut().find(|s| s.id == id) {
+            let elapsed = now.saturating_duration_since(sample.at);
+            if elapsed >= TRANSFER_SAMPLE_INTERVAL {
+                let secs = elapsed.as_secs_f64();
+                let delta = done.saturating_sub(sample.done);
+                if secs > 0.0 {
+                    sample.rate_bps = Some(delta as f64 / secs);
+                }
+                sample.done = done;
+                sample.at = now;
+            }
+            sample.rate_bps
+        } else {
+            self.transfer_samples.push(TransferSample {
+                id,
+                done,
+                at: now,
+                rate_bps: None,
+            });
+            None
+        }
+    }
+
+    /// 清理已不在途传输列表里的速率采样（完成 / 失败 / 取消后由 UI 调用）。
+    pub fn retain_transfer_samples(&mut self, active_ids: &[u64]) {
+        self.transfer_samples
+            .retain(|sample| active_ids.contains(&sample.id));
+    }
+
+    /// 复位本机文件浏览器与传输采样（换会话时调用；手填的上传路径保留作回退）。
+    fn reset_picker(&mut self) {
+        self.local_picker_open = false;
+        self.local_dir = None;
+        self.local_entries.clear();
+        self.local_note = None;
+        self.transfer_samples.clear();
+    }
 }
 
 /// 本机剪贴板异步读取的结果槽：`(请求代, 结果)`。`Arc<Mutex<..>>` 供短命后台线程写入、
@@ -2005,6 +2162,17 @@ pub struct RemoteView {
     frame_rate_sent: bool,
     /// 设置弹窗开关，不落盘（纯运行时状态：会话结束时关闭）。
     pub settings_open: bool,
+    /// 锁屏二次确认弹层开关，不落盘（纯运行时状态：会话结束时关闭）。
+    ///
+    /// 工具条上的锁屏按钮只把它置 true，由 `session_window` 画确认弹层——弹层打开期间
+    /// [`Self::capture_input`] 直接返回，Esc 也只关弹层、不退出全屏。
+    pub confirm_lock: bool,
+    /// 首次会话操作提示是否已关闭（**持久化镜像**，见 `GuiPrefs::remote_session_hint_dismissed`）。
+    ///
+    /// 跨会话保留：用户点过一次「知道了」之后不再显示；`GuiApp::sync_display_prefs` 回写 `gui.toml`。
+    pub session_hint_dismissed: bool,
+    /// 本场会话是否已因「仅文件传输」模式自动展开过侧栏（每场只自动展开一次）。
+    pub file_transfer_side_opened: bool,
     /// 画质档位（持久化镜像，见 `GuiPrefs::remote_quality`）。
     ///
     /// 会话开始时自动下发一次（见 [`Self::reconcile`] 的 `quality_sent`）。
@@ -2135,6 +2303,9 @@ impl RemoteView {
             frame_rate: DEFAULT_FRAME_RATE,
             frame_rate_sent: false,
             settings_open: false,
+            confirm_lock: false,
+            session_hint_dismissed: false,
+            file_transfer_side_opened: false,
             quality: QualityPreset::default(),
             quality_sent: false,
             sharpen: true,
@@ -2205,6 +2376,7 @@ impl RemoteView {
         view.upscale_mode = prefs.remote_upscale_mode;
         view.audio_enabled = prefs.remote_audio_enabled;
         view.audio_volume = prefs.remote_audio_volume.min(100);
+        view.session_hint_dismissed = prefs.remote_session_hint_dismissed;
         view
     }
 
@@ -2290,6 +2462,11 @@ impl RemoteView {
         // 画质同理；设置弹窗属于上一场的 UI 状态，不应带到下一场。
         self.quality_sent = false;
         self.settings_open = false;
+        self.confirm_lock = false;
+        self.file_transfer_side_opened = false;
+        // 本机文件浏览器的展开态与目录列表属于上一场会话的 UI 状态；传输采样也随会话作废。
+        // （`session_hint_dismissed` 是跨会话的持久化镜像，**不在这里复位**。）
+        self.inputs.reset_picker();
         // 采集时刻属于**上一场会话**：不清掉的话，新会话首帧到达前角标会用旧时间戳
         // 配新会话的时钟偏差，算出一个虚假的「采集→上屏」延迟。远端光标形状同理：
         // 新会话在收到第一条 `CursorShape` 之前必须是默认箭头，不能沿用上一场的形状。
@@ -2572,9 +2749,9 @@ impl RemoteView {
             self.pan_anchor = None;
             return;
         }
-        // 设置弹窗打开期间不转发任何输入：弹窗悬浮在画面之上，点击/按键都只属于本地 UI。
+        // 设置 / 锁屏确认弹窗打开期间不转发任何输入：弹窗悬浮在画面之上，点击/按键都只属于本地 UI。
         // 本帧不置 `capture_this_frame`，窗口回调会据此补发一次按键抬起。
-        if self.settings_open {
+        if self.settings_open || self.confirm_lock {
             self.pan_anchor = None;
             return;
         }
@@ -2827,6 +3004,13 @@ impl RemoteView {
             Some(active) => {
                 if self.last_session_id.as_deref() != Some(active.session_id.as_str()) {
                     self.begin_session(&active.session_id);
+                }
+                // 「仅文件传输」没有画面，文件面板是唯一入口：每场会话首次进入该模式时自动展开
+                // 一次侧栏（`file_transfer_side_opened` 保证用户手动收起后不会每帧又弹出来，
+                // `reset_session` 会把它复位给下一场）。
+                if active.mode == RemoteMode::FileTransfer && !self.file_transfer_side_opened {
+                    self.file_transfer_side_opened = true;
+                    self.side_panel_open = true;
                 }
                 // 每场会话自动下发一次画质偏好（与帧率同理）：被控端不会主动问，漏了这一步
                 // 弹窗里选的档位就只在手动点选时生效，下一场会显示已选但实际按默认档编码。
@@ -4447,5 +4631,56 @@ mod tests {
             view.last_pointer_move.elapsed() < Duration::from_secs(1),
             "展开应重置自动隐藏计时，否则开启自动隐藏时它会瞬间消失"
         );
+    }
+
+    /// 本机文件浏览器排序：目录在前、同类按名称不区分大小写（稳定）。
+    #[test]
+    fn local_entries_sort_dirs_first_then_case_insensitive_name() {
+        let entry = |name: &str, is_dir: bool| LocalEntry {
+            name: name.to_owned(),
+            path: PathBuf::from(name),
+            is_dir,
+            size: 0,
+        };
+        let mut entries = vec![
+            entry("zeta.txt", false),
+            entry("Beta", true),
+            entry("alpha.txt", false),
+            entry("alpha", true),
+            entry("Gamma.txt", false),
+        ];
+        sort_local_entries(&mut entries);
+        let order: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["alpha", "Beta", "alpha.txt", "Gamma.txt", "zeta.txt"],
+            "目录必须排在文件前，同类按名称不区分大小写"
+        );
+    }
+
+    /// 传输速度估算：首次只记基线；满 0.5 秒才重算；不足间隔沿用上次；完成后可清理。
+    #[test]
+    fn transfer_rate_samples_after_interval_and_cleans_up() {
+        let mut inputs = SessionInputs::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            inputs.update_transfer_rate(7, 0, t0),
+            None,
+            "首次只登记基线"
+        );
+        // 未满 0.5 秒：不更新速率（仍为 None），也不改写基线。
+        assert_eq!(
+            inputs.update_transfer_rate(7, 100, t0 + Duration::from_millis(200)),
+            None
+        );
+        // 满 1 秒、已传 1000 字节：速率 = 1000 B/s。
+        let rate = inputs.update_transfer_rate(7, 1000, t0 + Duration::from_secs(1));
+        assert_eq!(rate, Some(1000.0));
+        // 紧接着的调用（不足间隔）沿用上次速率，不因 1 帧的抖动重算。
+        let held = inputs.update_transfer_rate(7, 1000, t0 + Duration::from_millis(1100));
+        assert_eq!(held, Some(1000.0));
+        // 清理不在途的传输采样。
+        inputs.retain_transfer_samples(&[]);
+        assert!(inputs.transfer_samples.is_empty());
     }
 }

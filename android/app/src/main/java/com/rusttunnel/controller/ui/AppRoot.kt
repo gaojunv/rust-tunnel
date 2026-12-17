@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.rusttunnel.controller.HostController
+import com.rusttunnel.controller.Prefs
 import com.rusttunnel.controller.model.PeerInfo
 
 /**
@@ -67,6 +69,7 @@ fun AppRoot() {
     var selectedPeer by remember { mutableStateOf<PeerInfo?>(null) }
 
     LaunchedEffect(Unit) {
+        var lastClipboard: String? = null
         HostController.events.collect { event ->
             when (event) {
                 is HostController.Event.Info -> snackbarHostState.showSnackbar(event.message)
@@ -81,7 +84,13 @@ fun AppRoot() {
                         snackbarHostState.showSnackbar("远端剪贴板为空")
                     } else {
                         copyTextToClipboard(context, event.text)
-                        snackbarHostState.showSnackbar("已接收远端剪贴板（${event.text.length} 字）")
+                        // 自动同步开启时静默写回（防刷屏）；手动拉取时同内容不重复提示。
+                        val autoSync = Prefs(context).clipboardAutoSync
+                        val changed = event.text != lastClipboard
+                        lastClipboard = event.text
+                        if (!autoSync && changed) {
+                            snackbarHostState.showSnackbar("已接收远端剪贴板（${event.text.length} 字）")
+                        }
                     }
                 }
 
@@ -166,15 +175,20 @@ fun AppRoot() {
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            DevicesScreen(
-                                state = state,
-                                onOpenSettings = { showSettings = true },
-                                onRefresh = { HostController.refreshSnapshot() },
-                                expanded = true,
-                                selectedPeer = selectedPeer,
-                                onPeerSelected = { selectedPeer = it },
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            Column(Modifier.fillMaxSize()) {
+                                ReconnectNoticeBar()
+                                DevicesScreen(
+                                    state = state,
+                                    onOpenSettings = { showSettings = true },
+                                    onRefresh = { HostController.refreshSnapshot() },
+                                    expanded = true,
+                                    selectedPeer = selectedPeer,
+                                    onPeerSelected = { selectedPeer = it },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
@@ -192,17 +206,24 @@ fun AppRoot() {
                         .fillMaxSize(),
                 )
 
-                else -> DevicesScreen(
-                    state = state,
-                    onOpenSettings = { showSettings = true },
-                    onRefresh = { HostController.refreshSnapshot() },
-                    expanded = false,
-                    selectedPeer = selectedPeer,
-                    onPeerSelected = { selectedPeer = it },
+                else -> Column(
                     modifier = Modifier
                         .padding(padding)
                         .fillMaxSize(),
-                )
+                ) {
+                    ReconnectNoticeBar()
+                    DevicesScreen(
+                        state = state,
+                        onOpenSettings = { showSettings = true },
+                        onRefresh = { HostController.refreshSnapshot() },
+                        expanded = false,
+                        selectedPeer = selectedPeer,
+                        onPeerSelected = { selectedPeer = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                }
             }
         }
     }

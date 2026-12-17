@@ -102,6 +102,8 @@ xcap = "0.9.8"
 enigo = "0.6.1"
 # 被控端剪贴板同步。arboard 各平台后端由 crate 内部 cfg 处理，无需再门控。
 arboard = "3"
+# 打开下载目录（「打开文件夹」按钮，`open::that`）。workspace 已统一版本。
+open = { workspace = true }
 
 # 无 [build-dependencies]：Windows 图标（`build.rs`）直接调 mingw 的 windres，
 # 不再走 embed-resource——它的后端按 **host** 选，MSVC host 交叉编 gnu target 时会产出
@@ -176,6 +178,8 @@ windows-sys = { workspace = true, features = [
     # 线程数（`CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` + `Thread32First/Next`；
     # 见 mem.rs）。与 win-platform 的进程枚举用的是同一个 feature。
     "Win32_System_Diagnostics_ToolHelp",
+    # `MessageBeep`（接入请求 / 自动重连放弃的提示音；见 notify.rs 的 `alert`）。
+    "Win32_System_Diagnostics_Debug",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

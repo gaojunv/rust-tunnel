@@ -174,8 +174,9 @@ pub struct RemoteUiState {
     /// 已信任的对端客户端名：命中后不再弹窗、直接接受。
     ///
     /// **以客户端名为键**：`RemoteSessionIncoming` 只带 `from_name`、不带对方 ID，
-    /// 没有别的标识可用。后果有二——服务端管理员把客户端改名后该条目即失效（新名字不在表里，
-    /// 会重新弹窗）；且信任**只存内存**，进程退出即清空。这两点都是刻意的，不做持久化。
+    /// 没有别的标识可用——服务端管理员把客户端改名后该条目即失效（新名字不在表里，
+    /// 会重新弹窗）。引擎自身只存内存；GUI 负责把它持久化到 `gui.toml` 并在启动时
+    /// 经 [`RemoteManager::trust_peer`] 种回，用户可在 UI 逐条撤销。
     pub trusted_peers: Vec<String>,
     /// 最近实测延迟（毫秒，EMA 平滑）；无样本或会话已结束时为 `None`。
     pub latency_ms: Option<u32>,
@@ -1025,12 +1026,7 @@ impl RemoteManager {
             return;
         };
         if remember {
-            let name = req.from_name.clone();
-            self.update_ui(move |s| {
-                if !s.trusted_peers.iter().any(|n| n == &name) {
-                    s.trusted_peers.push(name);
-                }
-            });
+            self.trust_peer(req.from_name.clone());
         }
         self.update_ui(|s| s.pending_approval = None);
         // 理论上平台实现在 `handle_incoming` 里已校验过；若中途被卸下，只能拒绝。
@@ -1054,6 +1050,21 @@ impl RemoteManager {
     /// 清空信任列表。
     pub fn clear_trusted(&self) {
         self.update_ui(|s| s.trusted_peers.clear());
+    }
+
+    /// 把一个对端客户端名加入信任列表（幂等；命中后接入免弹窗确认）。
+    ///
+    /// 供 GUI 启动时把持久化在 `gui.toml` 的信任名单种回引擎，也供审批弹窗的「信任」复用；
+    /// 与 [`Self::untrust`] / [`Self::clear_trusted`] 对称。
+    pub fn trust_peer(&self, name: String) {
+        if name.is_empty() {
+            return;
+        }
+        self.update_ui(move |s| {
+            if !s.trusted_peers.iter().any(|n| n == &name) {
+                s.trusted_peers.push(name);
+            }
+        });
     }
 
     /// 从信任列表移除某个对端名。

@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
@@ -92,6 +93,8 @@ fun ConfigScreen(
     var tls by remember { mutableStateOf(prefs.tls) }
     var insecure by remember { mutableStateOf(prefs.insecure) }
     var autoStart by remember { mutableStateOf(prefs.autoStart) }
+    var autoReconnect by remember { mutableStateOf(prefs.autoReconnect) }
+    var clipboardAutoSync by remember { mutableStateOf(prefs.clipboardAutoSync) }
     var showToken by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -142,6 +145,8 @@ fun ConfigScreen(
             .imePadding(),
     ) {
         ConfigTopBar(canGoBack = canGoBack, flat = expanded, onBack = onBack)
+        // 自动重连进行中时在设置页顶部也显示提示条（可随时停止重连）。
+        ReconnectNoticeBar()
 
         Box(
             modifier = Modifier
@@ -212,6 +217,18 @@ fun ConfigScreen(
                                 autoStart = it
                                 prefs.autoStart = it
                             },
+                            autoReconnect = autoReconnect,
+                            onAutoReconnectChange = {
+                                autoReconnect = it
+                                prefs.autoReconnect = it
+                            },
+                        )
+                        SessionOptionsCard(
+                            clipboardAutoSync = clipboardAutoSync,
+                            onClipboardAutoSyncChange = {
+                                clipboardAutoSync = it
+                                prefs.clipboardAutoSync = it
+                            },
                         )
                         if (running) HostStatusCard(state)
                         VersionFooter()
@@ -266,6 +283,18 @@ fun ConfigScreen(
                         onCheckedChange = {
                             autoStart = it
                             prefs.autoStart = it
+                        },
+                        autoReconnect = autoReconnect,
+                        onAutoReconnectChange = {
+                            autoReconnect = it
+                            prefs.autoReconnect = it
+                        },
+                    )
+                    SessionOptionsCard(
+                        clipboardAutoSync = clipboardAutoSync,
+                        onClipboardAutoSyncChange = {
+                            clipboardAutoSync = it
+                            prefs.clipboardAutoSync = it
                         },
                     )
                     if (running) HostStatusCard(state)
@@ -610,6 +639,8 @@ private fun SecurityCard(
 private fun AutoStartCard(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    autoReconnect: Boolean,
+    onAutoReconnectChange: (Boolean) -> Unit,
 ) {
     RtCard(
         modifier = Modifier.fillMaxWidth(),
@@ -619,7 +650,7 @@ private fun AutoStartCard(
         CardHeader(
             icon = Icons.Rounded.Bolt,
             title = "启动",
-            subtitle = "应用启动后的宿主行为",
+            subtitle = "应用启动后的宿主行为与断线恢复",
         )
         HorizontalDivider(color = LocalRt.current.hairline)
         SwitchRow(
@@ -628,6 +659,42 @@ private fun AutoStartCard(
             checked = checked,
             enabled = true,
             onCheckedChange = onCheckedChange,
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "远程会话断线自动重连",
+            subtitle = "网络抖动导致会话异常断开后，按 2 / 4 / 8 / 16 / 30 秒退避自动重试（最多 5 次）；" +
+                "重连需被控端再次确认，用户主动断开不会重试",
+            checked = autoReconnect,
+            enabled = true,
+            onCheckedChange = onAutoReconnectChange,
+        )
+    }
+}
+
+@Composable
+private fun SessionOptionsCard(
+    clipboardAutoSync: Boolean,
+    onClipboardAutoSyncChange: (Boolean) -> Unit,
+) {
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        CardHeader(
+            icon = Icons.Rounded.ContentPaste,
+            title = "会话",
+            subtitle = "剪贴板与远程输入辅助",
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "剪贴板自动同步",
+            subtitle = "会话中约每 1.5 秒检查本机文本剪贴板，与远端不一致时自动发送；收到远端剪贴板也会写回本机并避免回环。" +
+                "剪贴板可能含密码等敏感内容，默认关闭",
+            checked = clipboardAutoSync,
+            enabled = true,
+            onCheckedChange = onClipboardAutoSyncChange,
         )
     }
 }

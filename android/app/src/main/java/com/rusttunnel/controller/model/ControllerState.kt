@@ -20,6 +20,28 @@ data class PeerInfo(
         get() = displayName.ifBlank { clientName }
 }
 
+/** 被控端共享目录里的一个条目（状态 JSON 的 `remote_entries[]`；`path` 为无前导 `/` 的虚拟路径）。 */
+data class RemoteFileEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val size: Long,
+)
+
+/** 在途 / 刚结束的一次文件传输（状态 JSON 的 `transfers[]`）。 */
+data class RemoteTransfer(
+    val id: Long,
+    val name: String,
+    /** `"download"` 或 `"upload"`。 */
+    val direction: String,
+    val done: Long,
+    /** 总字节数；`0` 表示未知。 */
+    val total: Long,
+) {
+    val isUpload: Boolean
+        get() = direction == "upload"
+}
+
 /** `onDisplays` 里的一个显示器。 */
 data class RemoteDisplay(
     val id: Int,
@@ -109,6 +131,15 @@ data class ControllerState(
     val hostDisplayHeight: Int = 0,
     val hostEncodeWidth: Int = 0,
     val hostEncodeHeight: Int = 0,
+    // ── 会话模式与文件传输（契约 §5） ─────────────────────────────────────
+    /** 当前会话模式："control" / "view_only" / "file_transfer"；无活跃会话为 null。 */
+    val mode: String? = null,
+    /** 文件浏览器当前虚拟路径（默认空串 = 根目录）。 */
+    val remoteDir: String = "",
+    val remoteEntries: List<RemoteFileEntry> = emptyList(),
+    val transfers: List<RemoteTransfer> = emptyList(),
+    /** 最近一次传输结果提示（成功落盘 / 远端路径或失败原因）。 */
+    val transferNote: String? = null,
 ) {
     /** 会话已建立、应当进入画面页。 */
     val isActiveSession: Boolean
@@ -196,7 +227,51 @@ object StateParser {
             hostDisplayHeight = obj.intOr("host_display_height", previous.hostDisplayHeight),
             hostEncodeWidth = obj.intOr("host_encode_width", previous.hostEncodeWidth),
             hostEncodeHeight = obj.intOr("host_encode_height", previous.hostEncodeHeight),
+            mode = obj.nullableString("mode", previous.mode)?.lowercase(),
+            remoteDir = obj.presentString("remote_dir", previous.remoteDir),
+            remoteEntries = obj.arrayOrNull("remote_entries")?.let(::parseRemoteEntries)
+                ?: previous.remoteEntries,
+            transfers = obj.arrayOrNull("transfers")?.let(::parseTransfers)
+                ?: previous.transfers,
+            transferNote = obj.nullableString("transfer_note", previous.transferNote),
         )
+    }
+
+    /** `remote_entries`：缺失 / 非法元素跳过，全部非法时返回空列表（视为空目录）。 */
+    fun parseRemoteEntries(array: JSONArray): List<RemoteFileEntry> = buildList {
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            val name = o.firstString("name") ?: ""
+            val path = o.firstString("path") ?: ""
+            if (name.isBlank() && path.isBlank()) continue
+            add(
+                RemoteFileEntry(
+                    name = name.ifBlank { path.substringAfterLast('/').substringAfterLast('\\') },
+                    path = path,
+                    isDir = o.optBoolean("is_dir", o.optBoolean("isDir", false)),
+                    size = o.optLongOr("size", 0L).coerceAtLeast(0L),
+                ),
+            )
+        }
+    }
+
+    /** `transfers`：缺失 / 非法元素跳过；`id` 负数或名称空白均视为非法。 */
+    fun parseTransfers(array: JSONArray): List<RemoteTransfer> = buildList {
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            val id = o.optLongOr("id", -1L)
+            val name = o.firstString("name") ?: ""
+            if (id < 0L || name.isBlank()) continue
+            add(
+                RemoteTransfer(
+                    id = id,
+                    name = name,
+                    direction = (o.firstString("direction") ?: "download").lowercase(),
+                    done = o.optLongOr("done", 0L).coerceAtLeast(0L),
+                    total = o.optLongOr("total", 0L).coerceAtLeast(0L),
+                ),
+            )
+        }
     }
 
     fun parsePeers(array: JSONArray): List<PeerInfo> = buildList {
@@ -248,6 +323,21 @@ private fun JSONObject.nullableString(key: String, fallback: String?): String? {
     if (!has(key)) return fallback
     if (isNull(key)) return null
     return optString(key).ifBlank { null }
+}
+
+/** 字段存在且非空串时返回原值（空串也是合法值，例如根目录 `remote_dir: ""`）。 */
+private fun JSONObject.presentString(key: String, fallback: String): String {
+    if (!has(key) || isNull(key)) return fallback
+    return optString(key)
+}
+
+/** 数字字段（容忍数字以字符串形式给出）；非法值回退。 */
+private fun JSONObject.optLongOr(key: String, fallback: Long): Long {
+    if (!has(key) || isNull(key)) return fallback
+    val raw = opt(key)
+    if (raw is Number) return raw.toLong()
+    if (raw is String) raw.trim().toLongOrNull()?.let { return it }
+    return fallback
 }
 
 private fun JSONObject.intOr(key: String, fallback: Int): Int {

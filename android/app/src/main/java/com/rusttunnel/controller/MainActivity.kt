@@ -77,7 +77,8 @@ class MainActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
         val handle = HostController.handle.value
-        val active = handle != 0L && HostController.state.value.isActiveSession
+        val active = handle != 0L && HostController.state.value.isActiveSession &&
+            HostController.allowsRemoteInput()
         if (active && Native.loaded) {
             val code = Native.mapKey(event.keyCode)
             if (code >= 0) {

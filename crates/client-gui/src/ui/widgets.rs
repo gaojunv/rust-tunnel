@@ -839,15 +839,15 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     ui.painter().galley(rect.min + padding, galley, fg);
 }
 
-/// 语义徽标（可带图标）。
-pub fn badge(ui: &mut Ui, text: &str, tone: Tone, icon: Option<Icon>) {
+/// 语义徽标（可带图标）；返回响应，调用方可链 `.on_hover_text(..)` 挂提示。
+pub fn badge(ui: &mut Ui, text: &str, tone: Tone, icon: Option<Icon>) -> Response {
     let p = palette(ui.style());
     let (fg, bg) = tone_colors(&p, tone);
     let font = egui::TextStyle::Small.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
     let pad = Vec2::new(8.0, 3.0);
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(
             galley.size().x + icon_w + pad.x * 2.0,
             galley.size().y + pad.y * 2.0,
@@ -866,6 +866,7 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, icon: Option<Icon>) {
         galley,
         fg,
     );
+    resp
 }
 
 /// 8px 状态圆点 + 文本。

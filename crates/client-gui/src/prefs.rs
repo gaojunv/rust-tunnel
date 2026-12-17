@@ -253,6 +253,25 @@ pub struct GuiPrefs {
     /// 关掉后本机不会打开 loopback 设备，对端会收到「本机已停止转发声音」。
     #[serde(default = "default_true")]
     pub remote_audio_allowed: bool,
+    /// 已信任的对端客户端名（持久保存；命中后接入免确认弹窗）。
+    ///
+    /// 以客户端名为键（`RemoteSessionIncoming` 只带 `from_name`、不带对方 ID），服务端改名后
+    /// 旧条目会自然失效。用户可在「远程 → 本机被控 → 已信任的对端」里逐条移除或全部清除；
+    /// 启动时由 `run_app` 种回引擎（见 `RemoteManager::trust_peer`）。
+    #[serde(default)]
+    pub remote_trusted_peers: Vec<String>,
+    /// 最近连接过的对端客户端名（最近在前，最多 [`RECENT_PEERS_LIMIT`] 个）。
+    #[serde(default)]
+    pub remote_recent_peers: Vec<String>,
+    /// 收藏的对端客户端名（在线客户端列表里星标，排序时优先展示）。
+    #[serde(default)]
+    pub remote_favorite_peers: Vec<String>,
+    /// 首次控制器会话的操作提示是否已关闭（用户点过「知道了」）。
+    ///
+    /// 默认 `false`：新用户第一次进入会话窗口时显示一次操作提示，点「知道了」后持久化关闭，
+    /// 之后不再打扰。
+    #[serde(default)]
+    pub remote_session_hint_dismissed: bool,
     /// 远程控制**分阶段延迟诊断日志**开关（默认关闭）。
     ///
     /// 打开后引擎每秒输出一行阶段汇总（采集/编码/发送/网络/解码/上屏），慢帧另打明细，
@@ -313,11 +332,42 @@ impl Default for GuiPrefs {
             remote_audio_enabled: true,
             remote_audio_volume: default_audio_volume(),
             remote_audio_allowed: true,
+            remote_trusted_peers: Vec::new(),
+            remote_recent_peers: Vec::new(),
+            remote_favorite_peers: Vec::new(),
+            remote_session_hint_dismissed: false,
             remote_latency_log: false,
             remote_latency_log_frames: false,
             update_auto_check: true,
             update_skipped_version: None,
         }
+    }
+}
+
+/// 「最近连接的对端」列表最多保留的条数。
+pub const RECENT_PEERS_LIMIT: usize = 8;
+
+/// 记录一次最近连接：去重后插到最前，并截断到 [`RECENT_PEERS_LIMIT`] 条。
+///
+/// 空名直接忽略（`client_name` 缺失时不该污染列表）。纯函数、无 I/O，便于单测。
+pub fn note_recent_peer(list: &mut Vec<String>, client_name: &str) {
+    if client_name.is_empty() {
+        return;
+    }
+    list.retain(|name| name != client_name);
+    list.insert(0, client_name.to_owned());
+    list.truncate(RECENT_PEERS_LIMIT);
+}
+
+/// 切换某个对端的收藏状态：已收藏则移除，否则追加到末尾。
+pub fn toggle_favorite_peer(list: &mut Vec<String>, client_name: &str) {
+    if client_name.is_empty() {
+        return;
+    }
+    if let Some(pos) = list.iter().position(|name| name == client_name) {
+        list.remove(pos);
+    } else {
+        list.push(client_name.to_owned());
     }
 }
 
@@ -871,5 +921,79 @@ mod tests {
         assert_eq!(normalize_remote_frame_rate(30), 30);
         assert_eq!(normalize_remote_frame_rate(60), 60);
         assert_eq!(normalize_remote_frame_rate(200), 60, "超上限钳到 60");
+    }
+
+    /// 信任 / 最近 / 收藏 / 首次会话提示：默认值正确，旧配置缺键不丢偏好，往返保留。
+    #[test]
+    fn peer_lists_and_hint_default_and_roundtrip() {
+        let defaults = GuiPrefs::default();
+        assert!(defaults.remote_trusted_peers.is_empty());
+        assert!(defaults.remote_recent_peers.is_empty());
+        assert!(defaults.remote_favorite_peers.is_empty());
+        assert!(
+            !defaults.remote_session_hint_dismissed,
+            "全新安装应显示首次会话提示"
+        );
+
+        // 旧配置缺键：全部落到安全默认（空列表 / 未关闭提示），不得解析失败。
+        let legacy: GuiPrefs = toml::from_str("theme = \"dark\"\n").expect("旧配置应能解析");
+        assert!(legacy.remote_trusted_peers.is_empty());
+        assert!(legacy.remote_recent_peers.is_empty());
+        assert!(legacy.remote_favorite_peers.is_empty());
+        assert!(!legacy.remote_session_hint_dismissed);
+
+        // 往返保留用户数据。
+        let saved = toml::to_string(&GuiPrefs {
+            remote_trusted_peers: vec!["nas".to_owned()],
+            remote_recent_peers: vec!["nas".to_owned(), "mini".to_owned()],
+            remote_favorite_peers: vec!["mini".to_owned()],
+            remote_session_hint_dismissed: true,
+            ..GuiPrefs::default()
+        })
+        .unwrap();
+        let reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
+        assert_eq!(reparsed.remote_trusted_peers, vec!["nas".to_owned()]);
+        assert_eq!(
+            reparsed.remote_recent_peers,
+            vec!["nas".to_owned(), "mini".to_owned()]
+        );
+        assert_eq!(reparsed.remote_favorite_peers, vec!["mini".to_owned()]);
+        assert!(reparsed.remote_session_hint_dismissed);
+    }
+
+    /// 最近连接：去重、最近的插到最前、最多保留 8 条、空名忽略。
+    #[test]
+    fn recent_peers_dedupe_promote_and_truncate() {
+        let mut list = Vec::new();
+        note_recent_peer(&mut list, "a");
+        note_recent_peer(&mut list, "b");
+        note_recent_peer(&mut list, "c");
+        assert_eq!(list, vec!["c", "b", "a"]);
+        // 再次连接 a：去重后提到最前，而不是出现两条。
+        note_recent_peer(&mut list, "a");
+        assert_eq!(list, vec!["a", "c", "b"]);
+        // 空名不进入列表。
+        note_recent_peer(&mut list, "");
+        assert_eq!(list.len(), 3);
+        // 超过上限只保留最近的 8 条。
+        for i in 0..12 {
+            note_recent_peer(&mut list, &format!("peer-{i}"));
+        }
+        assert_eq!(list.len(), RECENT_PEERS_LIMIT);
+        assert_eq!(list.first().map(String::as_str), Some("peer-11"));
+        assert_eq!(list.last().map(String::as_str), Some("peer-4"));
+    }
+
+    /// 收藏切换：点一次加入、再点一次移除，顺序保持稳定，空名忽略。
+    #[test]
+    fn favorite_peers_toggle() {
+        let mut list = Vec::new();
+        toggle_favorite_peer(&mut list, "nas");
+        toggle_favorite_peer(&mut list, "mini");
+        assert_eq!(list, vec!["nas", "mini"]);
+        toggle_favorite_peer(&mut list, "nas");
+        assert_eq!(list, vec!["mini"]);
+        toggle_favorite_peer(&mut list, "");
+        assert_eq!(list, vec!["mini"]);
     }
 }

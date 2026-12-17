@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -50,6 +51,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,6 +77,7 @@ import com.rusttunnel.controller.model.RemoteDisplay
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 会话页底部控制条的输入状态快照（只读，避免一长串参数）。
@@ -94,6 +97,7 @@ data class SessionBarState(
     val recording: Boolean,
     val audioAvailable: Boolean,
     val audioEnabled: Boolean,
+    val audioVolume: Int = 100,
 )
 
 /** 底部控制条的回调集合；会话页给每个动作包一层 `pokeChrome()` 以重置自动隐藏计时。 */
@@ -111,17 +115,25 @@ data class SessionBarActions(
     val onResetZoom: () -> Unit,
     val onToggleRecording: () -> Unit,
     val onToggleAudio: () -> Unit,
+    val onAudioVolume: (Int) -> Unit,
+    /** 打开文件传输入口：仅文件传输模式下直接展示面板，其余模式提示切换并重连。 */
+    val onFiles: () -> Unit,
 )
 
 // ── 顶部状态胶囊 ────────────────────────────────────────────────────────────
 
-/** 顶部浮动状态胶囊：断开按钮 + 目标名 + 连接状态（路径 / fps / 延迟）+ 记录标识。 */
+/**
+ * 顶部浮动状态胶囊：断开按钮 + 目标名 + 连接状态（路径 / fps / 延迟）+ 记录标识。
+ *
+ * [modeBadge] 非空时在标题行显示模式标识（如「仅观看」「仅文件传输」）。
+ */
 @Composable
 fun SessionStatusPill(
     state: ControllerState,
     recording: Boolean,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
+    modeBadge: String? = null,
 ) {
     val rt = LocalRt.current
     Surface(
@@ -166,6 +178,14 @@ fun SessionStatusPill(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 240.dp),
                     )
+                    if (modeBadge != null) {
+                        Spacer(Modifier.width(6.dp))
+                        Pill(
+                            text = modeBadge,
+                            color = rt.accentSoft,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     if (recording) {
                         Spacer(Modifier.width(8.dp))
                         RecordingBadge()
@@ -211,36 +231,40 @@ fun RecordingBadge(modifier: Modifier = Modifier) {
     }
 }
 
-/** 工具栏隐藏时浮现的小胶囊：连接状态点 + 延迟 + 实测帧率，点一下唤出顶部/底部工具条。 */
+/**
+ * 工具栏隐藏时浮现的小胶囊：连接状态点 +（可选模式标识）+ 延迟 + 实测帧率。
+ *
+ * 只负责视觉：点击（唤出工具栏）与拖动（改变位置、持久化到 Prefs）由调用方在 `modifier`
+ * 上的手势处理，避免这里内置 `clickable` 与拖动手势争抢事件。
+ */
 @Composable
 fun ChromeRevealPill(
     latencyMs: Int?,
     fps: Int,
-    onReveal: () -> Unit,
     modifier: Modifier = Modifier,
     statusColor: Color = Color.White,
+    modeTag: String? = null,
 ) {
     val rt = LocalRt.current
     Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .clickable(role = Role.Button, onClick = onReveal),
+        modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = rt.glass,
+        color = rt.glass.copy(alpha = 0.78f),
         contentColor = Color.White,
-        border = BorderStroke(1.dp, rt.glassBorder),
-        shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, rt.glassBorder.copy(alpha = 0.7f)),
+        shadowElevation = 4.dp,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusDot(statusColor, size = 5.dp)
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             Text(
-                text = "${latencyMs?.let { "$it ms" } ?: UNKNOWN_VALUE} · $fps fps",
-                style = MaterialTheme.typography.labelMedium.merge(TabularNums),
-                color = Color.White.copy(alpha = 0.9f),
+                text = "${modeTag?.let { "$it · " }.orEmpty()}" +
+                    "${latencyMs?.let { "$it ms" } ?: UNKNOWN_VALUE} · $fps fps",
+                style = MaterialTheme.typography.labelSmall.merge(TabularNums),
+                color = Color.White.copy(alpha = 0.78f),
                 maxLines = 1,
             )
         }
@@ -364,16 +388,33 @@ private fun QualitySegment(bar: SessionBarState, actions: SessionBarActions) {
     )
 }
 
+/** 可选帧率上限档位（引擎允许 15..120）。 */
+private val FRAME_RATE_OPTIONS = listOf(30, 60, 90, 120)
+
+/** 当前帧率 → 最接近的档位下标（引擎快照可能给出 15..120 之间的任意值）。 */
+private fun frameRateIndex(fps: Int): Int {
+    var bestIndex = 0
+    var bestDiff = Int.MAX_VALUE
+    FRAME_RATE_OPTIONS.forEachIndexed { index, value ->
+        val diff = abs(value - fps)
+        if (diff < bestDiff) {
+            bestDiff = diff
+            bestIndex = index
+        }
+    }
+    return bestIndex
+}
+
 @Composable
 private fun FrameRateSegment(bar: SessionBarState, actions: SessionBarActions) {
     SegmentedTrack(
-        options = listOf("30 fps", "60 fps"),
-        selected = if (bar.frameRate >= 60) 1 else 0,
-        onSelect = { actions.onFrameRate(if (it == 0) 30 else 60) },
+        options = FRAME_RATE_OPTIONS.map { "$it fps" },
+        selected = frameRateIndex(bar.frameRate),
+        onSelect = { actions.onFrameRate(FRAME_RATE_OPTIONS[it]) },
     )
 }
 
-/** 触控 / 触控板 / 锁定 分段控件：轨道 + 选中滑块，44dp 触控高度。 */
+/** 触控 / 触控板 / 锁定分段控件：轨道 + 选中滑块，44dp 触控高度。 */
 @Composable
 private fun SegmentedTrack(
     options: List<String>,
@@ -458,7 +499,7 @@ private fun DockButton(
     }
 }
 
-/** 工具组：声音 / 键盘 / 剪贴板 / 锁屏 / 统计 / 更多。 */
+/** 工具组：声音 / 键盘 / 剪贴板 / 文件 / 锁屏 / 统计 / 更多。 */
 @Composable
 private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -475,6 +516,7 @@ private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
         )
         DockButton(icon = Icons.Rounded.Keyboard, label = "键盘", onClick = actions.onKeyboard)
         ClipboardMenu(actions)
+        DockButton(icon = Icons.Rounded.FolderOpen, label = "文件", onClick = actions.onFiles)
         DockButton(icon = Icons.Rounded.Lock, label = "锁屏", onClick = actions.onLockScreen)
         DockButton(
             icon = Icons.Rounded.BarChart,
@@ -603,10 +645,11 @@ private fun ScreenMenu(bar: SessionBarState, actions: SessionBarActions) {
             }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             MenuSection("帧率")
-            listOf(30, 60).forEach { fps ->
+            val selectedFrameRate = frameRateIndex(bar.frameRate)
+            FRAME_RATE_OPTIONS.forEachIndexed { index, fps ->
                 MenuCheckItem(
                     label = "$fps fps",
-                    selected = (bar.frameRate >= 60) == (fps == 60),
+                    selected = selectedFrameRate == index,
                     onClick = {
                         open = false
                         actions.onFrameRate(fps)
@@ -629,7 +672,7 @@ private fun ScreenMenu(bar: SessionBarState, actions: SessionBarActions) {
     }
 }
 
-/** 「更多」菜单：灵敏度、重置缩放、手势说明、性能记录开关。 */
+/** 「更多」菜单：音量、灵敏度、重置缩放、手势说明、性能记录开关。 */
 @Composable
 private fun MoreMenu(bar: SessionBarState, actions: SessionBarActions) {
     var open by remember { mutableStateOf(false) }
@@ -647,6 +690,30 @@ private fun MoreMenu(bar: SessionBarState, actions: SessionBarActions) {
             shape = RoundedCornerShape(16.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            MenuSection("音量（${bar.audioVolume}%）")
+            Box(
+                modifier = Modifier
+                    .width(260.dp)
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+            ) {
+                Slider(
+                    value = bar.audioVolume.toFloat().coerceIn(0f, 100f),
+                    onValueChange = { actions.onAudioVolume(it.roundToInt().coerceIn(0, 100)) },
+                    valueRange = 0f..100f,
+                    enabled = bar.audioAvailable,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (!bar.audioAvailable) {
+                Text(
+                    text = "当前会话不可用远端声音（被控端未开启音频转发）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
             MenuSection("输入灵敏度（触控板 / 锁定）")
             SensitivityItem("低 · 0.7×", 0.7f, bar, actions) { open = false }
             SensitivityItem("标准 · 1.0×", 1.0f, bar, actions) { open = false }
@@ -768,6 +835,51 @@ private fun SensitivityItem(
     )
 }
 
+/** 操作手势说明（含工具栏唤出 / 拖动说明），供「更多 → 操作手势」与首次提示卡复用。 */
+@Composable
+fun GestureHelpContent(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        GestureGroup(
+            title = "触控（默认）",
+            lines = listOf(
+                "单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键",
+                "双指上下滑 = 滚轮 · 双指轻点 = 右键",
+                "双指捏合 = 本机缩放 / 平移",
+            ),
+        )
+        GestureGroup(
+            title = "触控板",
+            lines = listOf(
+                "单指拖动 = 移动虚拟光标 · 单指点按 = 左键",
+                "长按 / 双指点按 = 右键 · 三指点按 = 中键",
+                "双指拖动 = 滚轮",
+            ),
+        )
+        GestureGroup(
+            title = "指针锁定",
+            lines = listOf(
+                "外接鼠标被捕获后相对移动，按 Esc 或经工具条退出",
+                "触摸仍按绝对位置工作",
+            ),
+        )
+        GestureGroup(
+            title = "外接鼠标 / 触控板",
+            lines = listOf("悬停移动 · 左 / 右 / 中键 · 竖向与横向滚轮"),
+        )
+        GestureGroup(
+            title = "工具条与更多",
+            lines = listOf(
+                "无操作 6 秒后自动隐藏；轻点右下角悬浮胶囊或按系统返回键唤出",
+                "悬浮胶囊可拖动（位置会记住）",
+                "「更多」里可调音量、灵敏度、性能记录，并再次查看本说明",
+            ),
+        )
+    }
+}
+
 /** 操作手势说明弹窗（原设备页底部的手势卡收进会话内「更多」菜单）。 */
 @Composable
 fun GestureHelpDialog(onDismiss: () -> Unit) {
@@ -780,38 +892,70 @@ fun GestureHelpDialog(onDismiss: () -> Unit) {
         onConfirm = onDismiss,
         onDismiss = onDismiss,
     ) {
-        Column(
+        GestureHelpContent(
             modifier = Modifier
                 .heightIn(max = 380.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        )
+    }
+}
+
+/** 首次进入会话页的操作提示卡（只覆盖卡片自身区域，不阻塞卡片外的远端点击）。 */
+@Composable
+fun SessionHintCard(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val rt = LocalRt.current
+    Surface(
+        modifier = modifier.widthIn(max = 460.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = rt.glassStrong,
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, rt.glassBorder),
+        shadowElevation = 14.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconTile(
+                    icon = Icons.Rounded.HelpOutline,
+                    size = 38.dp,
+                    iconSize = 19.dp,
+                    container = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "会话手势速览",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                )
+            }
             GestureGroup(
-                title = "触控（默认）",
+                title = "触摸",
                 lines = listOf(
-                    "单指点按 = 左键 · 拖动 = 左键拖动 · 长按 = 右键",
-                    "双指上下滑 = 滚轮 · 双指轻点 = 右键",
-                    "双指捏合 = 本机缩放 / 平移",
+                    "点按 = 左键 · 拖动 = 拖拽 · 长按 = 右键",
+                    "双指滑动 = 滚轮 · 双指轻点 = 右键 · 捏合 = 本机缩放",
                 ),
             )
             GestureGroup(
-                title = "触控板",
+                title = "工具栏",
                 lines = listOf(
-                    "单指拖动 = 移动虚拟光标 · 单指点按 = 左键",
-                    "长按 / 双指点按 = 右键 · 三指点按 = 中键",
-                    "双指拖动 = 滚轮",
+                    "6 秒无操作自动隐藏：轻点悬浮胶囊或按系统返回键唤出（胶囊可拖动）",
+                    "底部工具条可切换触控 / 触控板 / 锁定、画质与帧率",
                 ),
             )
             GestureGroup(
-                title = "指针锁定",
-                lines = listOf(
-                    "外接鼠标被捕获后相对移动，按 Esc 或经工具条退出",
-                    "触摸仍按绝对位置工作",
-                ),
+                title = "更多",
+                lines = listOf("音量、灵敏度、性能记录与完整手势说明都在「更多」菜单里"),
             )
-            GestureGroup(
-                title = "外接鼠标 / 触控板",
-                lines = listOf("悬停移动 · 左 / 右 / 中键 · 竖向与横向滚轮"),
+            PrimaryButton(
+                text = "知道了",
+                onClick = onDismiss,
+                modifier = Modifier.align(Alignment.End),
             )
         }
     }

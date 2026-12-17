@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText, Ui};
-use rust_tunnel_common::protocol::RemoteMode;
+use rust_tunnel_common::protocol::{RemoteMode, RemotePeerInfo};
 use rust_tunnel_remote::session::HostStats;
 use rust_tunnel_remote::stats::{KeyframeReason, TransportStats};
 use rust_tunnel_remote::{
     ActiveSessionInfo, CodecId, QualityPreset, RemoteManager, RemoteUiState, SessionRole,
-    TransportPath,
+    SessionState, TransportPath,
 };
 
 use super::{
@@ -35,7 +35,10 @@ use super::{
     theme, widgets,
 };
 use crate::remote::nv12_renderer::Nv12Callback;
-use crate::remote::{display_size, FramePaint, RemoteView, ViewScale, WindowSize, MIN_INNER};
+use crate::remote::{
+    display_size, download_dir, FramePaint, ReconnectTarget, RemoteView, ViewScale, WindowSize,
+    MIN_INNER,
+};
 use crate::ui::remote::state_label;
 
 /// 会话窗口的 viewport ID（父窗口定位子窗口、子窗口发给自身都用它）。
@@ -81,11 +84,7 @@ pub fn show(ctx: &egui::Context, view: &Arc<Mutex<RemoteView>>, manager: &Arc<Re
     else {
         return; // 非控制器会话（或无会话）：不注册 viewport
     };
-    let title = format!(
-        "远程控制 — {} · {}",
-        active.peer_name,
-        state_label(active.state)
-    );
+    let title = session_window_title(active.mode, &active.peer_name, active.state);
 
     // 锁内取值算好 builder 参数，**锁外**再注册（见模块文档：持锁注册会自死锁）。工具条自动隐藏
     // 开关也在这里读——它由工具条上的开关改动（写在回调里），必须在锁内取到最新镜像。
@@ -141,14 +140,15 @@ fn session_viewport_ui(
 
     let mut v = lock(view);
 
-    // 关窗 = 结束会话：置 `window_open = false` 让父窗口停止注册，`abort_active` 让本端成为「主动
-    // 结束」。后者**不会**触发断线自动重连——本端自己收尾的路径根本不写 `session_end`
-    // （见 `crates/remote/src/manager.rs` 里该字段的契约），而重连判据只认它。
+    // 点标题栏 X = 只隐藏窗口、**不结束会话**（与工具条上的「隐藏窗口」按钮、以及主窗口点 X
+    // 隐藏到托盘同一套心智）。置 `window_open = false` 后父窗口停止注册 viewport，会话本身
+    // 保留在引擎里，可在「远程」Tab 点「显示窗口」召回；要结束会话请用工具条红色按钮或
+    // 「远程」Tab 的「中断会话」。这里必须**当场**补发一次输入抬起——回调随后不再运行，
+    // 否则用户此刻按住的键会在远端一直按着（会话仍在，没人替它收尾）。
     let vp = ctx.input(|i| i.viewport().clone());
     if vp.close_requested() {
         v.release_input(manager);
         v.window_open = false;
-        manager.abort_active();
         return;
     }
 
@@ -170,6 +170,14 @@ fn session_viewport_ui(
 
     // 本帧捕获判据：先清零，`capture_input` 真正运行时再置 true（见 `RemoteView::capture_this_frame`）。
     v.capture_this_frame = false;
+    // 「仅文件传输」且侧栏被用户收起时，画面区仍要接收拖入的文件（侧栏打开时由 `show_files`
+    // 处理；同一帧不能两处都消费 `raw.dropped_files`，否则会重复上传）。
+    if active.mode == RemoteMode::FileTransfer && !v.side_panel_open {
+        let uploaded = upload_dropped_files(ctx, manager, &state.remote_dir);
+        if uploaded > 0 {
+            tracing::info!(count = uploaded, dir = %state.remote_dir, "已把拖入的文件加入上传队列");
+        }
+    }
     let embedded = matches!(class, egui::ViewportClass::Embedded);
     // 会话视口的样式覆盖：必须在**本视口的第一次绘制之前**装上，且守卫活到回调结束（析构时恢复
     // 主窗口样式）。放在 `render` 前而不是回调开头，是因为前面的逻辑只读视图状态、不画任何东西。
@@ -178,6 +186,11 @@ fn session_viewport_ui(
     // 设置弹层在画面**之后**画：它要以浮层身份盖在画面与工具条之上，并吃掉本帧的 Esc
     // （`Modal::should_close` 会消费它，故 `handle_shortcuts` 在弹层打开时不碰 Esc）。
     settings_modal(ctx, &mut v, manager, &state);
+    // 锁屏二次确认弹层：与设置弹层同一套「模态期间不注入输入、Esc 只关弹层」的规则。
+    lock_confirm_modal(ctx, &mut v, manager);
+    // 首次会话操作提示：不抢焦点、不挡操作；提示本身是可交互浮层，点它的按钮不会注入远端
+    // （`capture_input` 用 `layer_id_at` 判定指针是否在画面面板层上）。
+    session_hint(ctx, &mut v);
 
     // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下），或窗口失焦/最小化 →
     // 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等，多调用无副作用。
@@ -200,7 +213,11 @@ fn handle_shortcuts(ctx: &egui::Context, v: &mut RemoteView) {
     if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
         v.fullscreen = !v.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
-    } else if v.fullscreen && !v.settings_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    } else if v.fullscreen
+        && !v.settings_open
+        && !v.confirm_lock
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         // 刻意**不**在这里把 `v.fullscreen` 改成 false：本帧还要靠它让 `capture_input` 吞掉这次
         // Esc（否则它会透传给远端）。下一帧 `vp.fullscreen` 变 false 时自然同步。
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -242,7 +259,9 @@ fn update_toolbar_visibility(ctx: &egui::Context, v: &mut RemoteView, autohide: 
         moved,
         down,
         idle: now.saturating_duration_since(v.last_pointer_move),
-        modal_open: v.settings_open,
+        // 任何模态弹层（设置 / 锁屏确认）打开期间工具条都保持可见——它们是弹层的召回入口，
+        // 也是「当前档位」的读数；用户关掉弹层后还应完整停留一个 `TOOLBAR_IDLE` 窗口。
+        modal_open: v.settings_open || v.confirm_lock,
     });
     if decision.reset_activity {
         v.last_pointer_move = now;
@@ -388,7 +407,7 @@ fn render(
                     });
                 }
                 if v.side_panel_open {
-                    side_contents(ui, v, manager, state);
+                    side_contents(ui, v, manager, state, active);
                 }
                 scene(ui, v, manager, active);
             });
@@ -466,7 +485,7 @@ fn render(
                 ui.add_space(6.0);
                 widgets::divider(ui);
                 ui.add_space(6.0);
-                side_contents(ui, v, manager, state);
+                side_contents(ui, v, manager, state, active);
             });
     }
 
@@ -481,8 +500,8 @@ fn render(
         v.poll_keyframe_rate(total, Instant::now());
     }
 
-    // 设置弹层打开时不画统计角标：模态层要独占视线，读数在弹层底部已有摘要。
-    if v.stats_overlay && !v.settings_open {
+    // 模态弹层（设置 / 锁屏确认）打开时不画统计角标：模态层要独占视线，读数在弹层底部已有摘要。
+    if v.stats_overlay && !v.settings_open && !v.confirm_lock {
         stats_overlay(ctx, v, active, state);
     }
 }
@@ -518,6 +537,37 @@ fn toolbar_contents(
                     .size(11.5),
             );
         }
+        // 非「完全控制」模式常驻显示模式徽标：否则用户会以为按钮坏了/画面点不动。
+        if active.mode != RemoteMode::Control {
+            let tip = if active.mode == RemoteMode::ViewOnly {
+                "仅观看：键鼠输入不会发送到远端；可点右侧「请求控制」重新申请完全控制"
+            } else {
+                "仅文件传输：不传输画面，也不会发送键鼠输入"
+            };
+            widgets::badge(
+                ui,
+                mode_short(active.mode),
+                widgets::Tone::Accent,
+                Some(Icon::Shield),
+            )
+            .on_hover_text(tip);
+        }
+        // 仅观看时给一个显式升级入口：先松开本端输入、结束只读会话，再向同一对端重新请求
+        // 完全控制（对方需要再次确认接入）。
+        if active.mode == RemoteMode::ViewOnly
+            && widgets::button_sized(
+                ui,
+                "请求控制",
+                Some(Icon::Shield),
+                widgets::ButtonKind::Secondary,
+                26.0,
+                12.0,
+            )
+            .on_hover_text("结束当前仅观看会话并重新请求「完全控制」；对方需要再次确认接入")
+            .clicked()
+        {
+            request_control(v, manager, state, active);
+        }
 
         widgets::toolbar_divider(ui);
 
@@ -533,11 +583,70 @@ fn toolbar_contents(
         {
             v.settings_open = true;
         }
+        // 多显示器时在工具条上直接给一个紧凑下拉，不必打开设置弹层就能切屏。
+        toolbar_display_switch(ui, v, manager);
 
         widgets::toolbar_divider(ui);
         audio_controls(ui, v, manager, state);
         toolbar_actions(ui, v, manager, active, state.transport, &p);
     });
+}
+
+/// 工具条上的多显示器快捷切换：只有一台显示器时不占位（设置弹层里仍有选择器）。
+fn toolbar_display_switch(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+    let displays = v.displays();
+    if displays.len() <= 1 {
+        return;
+    }
+    let current = v
+        .selected_display()
+        .or_else(|| displays.first().map(|d| d.id));
+    let current_name = current
+        .and_then(|id| displays.iter().find(|d| d.id == id))
+        .map_or("显示器", |d| d.name.as_str());
+    let mut picked = current;
+    egui::ComboBox::from_id_salt("session_toolbar_display")
+        .width(108.0)
+        .selected_text(RichText::new(current_name).size(12.0))
+        .show_ui(ui, |ui| {
+            for display in &displays {
+                ui.selectable_value(&mut picked, Some(display.id), display.name.as_str());
+            }
+        });
+    if let Some(id) = picked.filter(|id| Some(*id) != current) {
+        v.set_selected_display(id, manager);
+    }
+}
+
+/// 「请求控制」：从仅观看升级为完全控制（对同一对端重新发起连接请求）。
+///
+/// 目标 client_name 从在线客户端列表按展示名反查（`active.peer_name` 是展示名）；列表里
+/// 找不到（对端刚离线 / 展示名变了）时用展示名兜底。先 `release_input` 再中断当前只读会话，
+/// 并把重连目标更新成 Control——新会话若再断线，自动重连才会按完全控制重试。
+fn request_control(
+    v: &mut RemoteView,
+    manager: &Arc<RemoteManager>,
+    state: &RemoteUiState,
+    active: &ActiveSessionInfo,
+) {
+    v.release_input(manager);
+    let target = resolve_peer_client_name(&state.peers, &active.peer_name);
+    v.reconnect.note_connect(ReconnectTarget {
+        client_name: target.clone(),
+        mode: RemoteMode::Control,
+    });
+    // 先结束当前只读会话再发起新请求：`abort_active` 会清掉当前 active / pending_grant，
+    // 若放在 `request_connect` 之后，可能把刚发出的新请求的协商状态一并抹掉。
+    manager.abort_active();
+    manager.request_connect(&target, RemoteMode::Control);
+}
+
+/// 按展示名从在线客户端列表反查 `client_name`（查不到时用展示名兜底）。
+fn resolve_peer_client_name(peers: &[RemotePeerInfo], peer_name: &str) -> String {
+    peers
+        .iter()
+        .find(|peer| peer.display_name == peer_name)
+        .map_or_else(|| peer_name.to_owned(), |peer| peer.client_name.clone())
 }
 
 /// 工具条上的声音开关。
@@ -621,7 +730,7 @@ fn toolbar_actions(
             widgets::toolbar_icon_colored(
                 ui,
                 Icon::Lock,
-                "锁定远端屏幕（会话保持连接；锁屏后画面可能无法继续采集）",
+                "锁定远端屏幕（会先弹出二次确认；锁屏后画面可能无法继续采集）",
                 color,
             )
         })
@@ -632,7 +741,9 @@ fn toolbar_actions(
         lock.on_disabled_hover_text("仅『完全控制』模式可锁定远端屏幕")
     };
     if lock.clicked() {
-        manager.lock_screen();
+        // 锁屏不可逆（且 GUI 被控端锁屏后可能无法继续采集画面）→ 先弹确认框，
+        // 由 `lock_confirm_modal` 在用户确认后才真正调用 `manager.lock_screen()`。
+        v.confirm_lock = true;
     }
     // 只在中继会话上出现：再点一次也只是「再试一次打洞」，不会打断会话。
     if transport == Some(TransportPath::Relay)
@@ -656,7 +767,7 @@ fn toolbar_actions(
     if widgets::toolbar_icon(
         ui,
         Icon::ChevronDown,
-        "关闭窗口但保留会话；在「远程」Tab 可召回",
+        "隐藏窗口但保留会话（结束会话请用红色按钮）；在「远程」Tab 可点「显示窗口」召回",
     )
     .clicked()
     {
@@ -807,6 +918,114 @@ fn settings_modal(
     if resp.inner || resp.should_close() {
         v.settings_open = false;
         v.last_pointer_move = Instant::now();
+    }
+}
+
+/// 锁屏二次确认弹层：工具条锁屏按钮只置 `confirm_lock`，由这里向用户确认后才真正下发。
+///
+/// 用 `egui::Modal` 与设置弹层同款：模态期间 `capture_input` 直接返回（点击/按键不注入远端），
+/// `should_close()` 消费 Esc（`handle_shortcuts` 在 `confirm_lock` 时不退出全屏），
+/// `update_toolbar_visibility` 把弹层打开视为 `modal_open` 让工具条保持可见。
+fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+    if !v.confirm_lock {
+        return;
+    }
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let resp = egui::Modal::new(egui::Id::new("session_lock_confirm")).show(ctx, |ui| {
+        let p = theme::palette(ui.style());
+        ui.set_width(400.0);
+        ui.horizontal(|ui| {
+            icons::icon(ui, Icon::Lock, 18.0, p.warn);
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("锁定远端屏幕？")
+                    .font(icons::heading_font(18.0))
+                    .color(p.text),
+            );
+        });
+        ui.add_space(8.0);
+        widgets::info_bar(
+            ui,
+            widgets::Tone::Warn,
+            None,
+            "被控端会立即锁定屏幕；若被控端以 GUI 模式运行，锁屏后可能无法继续采集画面，\
+             本会话可能需要重新连接才能恢复。",
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            widgets::right_row(ui, |ui| {
+                if widgets::button(ui, "锁定", Some(Icon::Lock), widgets::ButtonKind::Danger)
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+                if widgets::button(ui, "取消", None, widgets::ButtonKind::Secondary).clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    });
+    if confirmed {
+        manager.lock_screen();
+    }
+    if confirmed || cancelled || resp.should_close() {
+        v.confirm_lock = false;
+        v.last_pointer_move = Instant::now();
+    }
+}
+
+/// 首次控制器会话的操作提示浮层（不抢焦点、不挡画面操作，点「知道了」后持久关闭）。
+///
+/// 放在底部居中；它是**可交互** `Area`（里面有按钮），`capture_input` 用
+/// `layer_id_at(pos) == 面板层` 判定指针是否在画面上——点在提示上的按钮不会注入远端。
+fn session_hint(ctx: &egui::Context, v: &mut RemoteView) {
+    if v.session_hint_dismissed || v.settings_open || v.confirm_lock {
+        return;
+    }
+    let mut dismissed = false;
+    egui::Area::new(egui::Id::new("session_first_hint"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+        .show(ctx, |ui| {
+            theme::card_frame(ui.style()).show(ui, |ui| {
+                let p = theme::palette(ui.style());
+                ui.set_max_width(560.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Info, 16.0, p.accent);
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("操作提示")
+                                .font(icons::heading_font(13.0))
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "点击画面可操作远端；顶部延迟胶囊可展开工具条；右上角设置可调画质 / \
+                                 显示器 / 缩放；F11 全屏、Esc 退出全屏；结束会话请用工具条上的红色按钮。",
+                            )
+                            .size(11.5)
+                            .color(p.text_weak),
+                        );
+                    });
+                    if widgets::button_sized(
+                        ui,
+                        "知道了",
+                        None,
+                        widgets::ButtonKind::Secondary,
+                        26.0,
+                        12.0,
+                    )
+                    .clicked()
+                    {
+                        dismissed = true;
+                    }
+                });
+            });
+        });
+    if dismissed {
+        v.session_hint_dismissed = true;
     }
 }
 
@@ -1080,6 +1299,148 @@ fn reconnect_strip(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>
     });
 }
 
+/// 会话窗口标题：非「完全控制」模式带上模式，避免用户忘了自己为什么点不动鼠标。
+fn session_window_title(mode: RemoteMode, peer_name: &str, state: SessionState) -> String {
+    let mode_suffix = match mode {
+        RemoteMode::Control => "",
+        RemoteMode::ViewOnly => "（仅观看）",
+        RemoteMode::FileTransfer => "（仅文件传输）",
+    };
+    format!(
+        "远程控制{mode_suffix} — {peer_name} · {}",
+        state_label(state)
+    )
+}
+
+/// 首帧未到时的等待阶段文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaitingCopy {
+    /// 主标题。
+    title: &'static str,
+    /// 副标题（补充说明）。
+    subtitle: &'static str,
+    /// 是否提供「取消连接」按钮。
+    cancellable: bool,
+}
+
+/// 按会话状态给出首帧到达前的等待文案。
+///
+/// 纯函数、单独单测：过去首帧未到一律显示「正在接收远端画面 / 首帧到达后自动开始显示」，
+/// 于是「等对方点允许」和「正在打洞」看起来完全一样，用户不知道卡在哪一步、也不知道能取消。
+fn waiting_copy(state: SessionState) -> WaitingCopy {
+    match state {
+        SessionState::Negotiating => WaitingCopy {
+            title: "等待对方确认接入…",
+            subtitle: "对方需在约 45 秒内点击「允许」；超时未确认会自动取消本次连接",
+            cancellable: true,
+        },
+        SessionState::Connecting => WaitingCopy {
+            title: "正在建立安全通道…",
+            subtitle: "正在尝试 P2P 直连 / 打洞 / 中继，通常只需几秒",
+            cancellable: true,
+        },
+        SessionState::Active => WaitingCopy {
+            title: "正在等待远端首帧",
+            subtitle: "首帧到达后自动开始显示",
+            cancellable: true,
+        },
+        SessionState::Ended => WaitingCopy {
+            title: "会话已结束",
+            subtitle: "正在收尾…",
+            cancellable: false,
+        },
+    }
+}
+
+/// 首帧到达前的等待画面：按会话阶段显示文案 + 取消连接。
+fn waiting_scene(
+    ui: &mut Ui,
+    v: &mut RemoteView,
+    manager: &Arc<RemoteManager>,
+    active: &ActiveSessionInfo,
+) {
+    let p = theme::palette(ui.style());
+    let copy = waiting_copy(active.state);
+    let size = ui.available_size();
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(26.0).color(p.accent));
+                ui.add_space(10.0);
+                ui.label(RichText::new(copy.title).size(14.0).color(p.text_weak));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(copy.subtitle)
+                        .size(11.5)
+                        .color(p.text_disabled),
+                );
+                if copy.cancellable {
+                    ui.add_space(14.0);
+                    if widgets::button_sized(
+                        ui,
+                        "取消连接",
+                        Some(Icon::Close),
+                        widgets::ButtonKind::Secondary,
+                        28.0,
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        v.release_input(manager);
+                        manager.abort_active();
+                    }
+                }
+            });
+        },
+    );
+}
+
+/// 「仅文件传输」会话的画面区：该模式不传画面，引导用户使用右侧文件面板。
+fn file_transfer_scene(ui: &mut Ui, v: &mut RemoteView) {
+    let p = theme::palette(ui.style());
+    let size = ui.available_size();
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            ui.vertical_centered(|ui| {
+                icons::icon(ui, Icon::Download, 34.0, p.accent);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("仅文件传输会话")
+                        .font(icons::heading_font(15.0))
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "此模式不传输画面；请使用右侧文件面板上传、下载，或把本机文件拖入侧栏上传。",
+                    )
+                    .size(12.0)
+                    .color(p.text_weak),
+                );
+                if !v.side_panel_open {
+                    ui.add_space(10.0);
+                    if widgets::button_sized(
+                        ui,
+                        "打开文件面板",
+                        Some(Icon::Download),
+                        widgets::ButtonKind::Primary,
+                        30.0,
+                        13.0,
+                    )
+                    .clicked()
+                    {
+                        v.side_panel_open = true;
+                    }
+                }
+            });
+        },
+    );
+}
+
 /// 画面区域：按缩放档位决定绘制尺寸。两个「适应窗口」档都等比适配可用区域
 /// （`Fit` 铺满、`FitNoUpscale` 只缩不放）；固定档位用滚动区承载溢出，并支持中键拖拽平移。
 fn scene(
@@ -1088,31 +1449,14 @@ fn scene(
     manager: &Arc<RemoteManager>,
     active: &ActiveSessionInfo,
 ) {
+    // 「仅文件传输」没有画面：不要转圈等首帧，直接给出文件面板引导。
+    if active.mode == RemoteMode::FileTransfer {
+        file_transfer_scene(ui, v);
+        return;
+    }
     let Some(paint) = v.upload(ui.ctx()) else {
-        // 首帧未到：在整块画面区居中显示「接收中」提示（原先从左上角往下排，像漏画）。
-        let p = theme::palette(ui.style());
-        let size = ui.available_size();
-        ui.allocate_ui_with_layout(
-            size,
-            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-            |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Spinner::new().size(26.0).color(p.accent));
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("正在接收远端画面")
-                            .size(14.0)
-                            .color(p.text_weak),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("首帧到达后自动开始显示")
-                            .size(11.5)
-                            .color(p.text_disabled),
-                    );
-                });
-            },
-        );
+        // 首帧未到：按会话阶段给出等待文案（等待对方确认 / 建立安全通道 / 等待首帧）。
+        waiting_scene(ui, v, manager, active);
         return;
     };
     let (width, height) = paint.size();
@@ -1400,24 +1744,11 @@ fn stats_compact(ui: &mut Ui, state: &RemoteUiState, secs: u64) {
     widgets::divider(ui);
     ui.add_space(5.0);
 
-    let encoder = host.map_or_else(
-        || UNKNOWN.to_owned(),
-        |h| format!("{} · {}", dash(&h.encoder_backend), gpu_cpu(h.gpu_encode)),
-    );
-    let capture = host.map_or_else(
-        || UNKNOWN.to_owned(),
-        |h| format!("{} · {}", dash(&h.capture_backend), gpu_cpu(h.gpu_capture)),
-    );
-    let capture_us = host.map_or_else(|| UNKNOWN.to_owned(), |h| format_us(h.capture_us));
-    let encode_ms = host.map_or_else(|| UNKNOWN.to_owned(), |h| format!("{} ms", h.encode_ms));
+    // 简洁档只留一眼要看的核心读数：三块指标砖（延迟 / 实测 fps / 码率）+ 路径 + 端到端。
+    // 编码器 / 采集方式 / 采集耗时 / 编码耗时属于排查信息，留在详细档（`stats_detail`）里看。
     let path = state.transport.map_or(UNKNOWN, transport_label).to_owned();
-
     let rows = [
         ("路径", path, false),
-        ("编码器", encoder, false),
-        ("采集", capture, false),
-        ("采集耗时", capture_us, true),
-        ("编码耗时", encode_ms, true),
         ("端到端", e2e_cell(state.e2e_ms), true),
     ];
     for (label, value, mono) in &rows {
@@ -2179,15 +2510,16 @@ fn e2e_ms_from(now_us: u64, offset_us: i64, capture_ts_us: u64) -> u32 {
     u32::try_from(elapsed_us / 1000).unwrap_or(u32::MAX)
 }
 
-/// 右侧面板内容：剪贴板 + 文件传输（整体从旧「远程」Tab 迁来，逻辑不变）。
+/// 右侧面板内容：剪贴板 + 文件传输（整体从旧「远程」Tab 迁来）。
 fn side_contents(
     ui: &mut Ui,
     v: &mut RemoteView,
     manager: &Arc<RemoteManager>,
     state: &RemoteUiState,
+    active: &ActiveSessionInfo,
 ) {
     show_clipboard(ui, v, manager);
-    show_files(ui, v, manager, state);
+    show_files(ui, v, manager, state, active);
 }
 
 /// 剪贴板同步：发送本机剪贴板、索取对端剪贴板、展示收到的对端文本。
@@ -2236,29 +2568,53 @@ fn show_clipboard(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>)
     }
 }
 
-/// 文件面板：浏览被控端共享目录、下载、上传、查看传输进度。
+/// 文件面板：本机下载目录、被控端共享目录浏览、上传（手填 / 本机浏览器 / 拖入）、传输进度。
 #[expect(
     clippy::cast_precision_loss,
     reason = "传输字节数有界，f32 进度条精度足够"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "文件面板是一整块连续操作流（远端目录 / 本机浏览 / 上传 / 传输列表），拆散只会让共享的 ui/v 反复传递"
 )]
 fn show_files(
     ui: &mut Ui,
     v: &mut RemoteView,
     manager: &Arc<RemoteManager>,
     state: &RemoteUiState,
+    active: &ActiveSessionInfo,
 ) {
     ui.separator();
+
+    // 拖入文件上传：仅当「仅文件传输」会话，或侧栏打开且指针位于侧栏内（控制会话里往画面上
+    // 拖文件不该被当成上传）。`raw.dropped_files` 是每帧事件，同一帧只能由一个地方消费：
+    // 侧栏被收起的「仅文件传输」会话由 `session_viewport_ui` 处理。
+    let pointer_in_panel = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| ui.max_rect().contains(pos));
+    if active.mode == RemoteMode::FileTransfer || pointer_in_panel {
+        let uploaded = upload_dropped_files(ui.ctx(), manager, &state.remote_dir);
+        if uploaded > 0 {
+            tracing::info!(count = uploaded, dir = %state.remote_dir, "已把拖入的文件加入上传队列");
+        }
+    }
+
     egui::CollapsingHeader::new("文件传输")
-        .default_open(false)
+        // 「仅文件传输」会话里文件面板是主界面：默认展开；控制会话里仍默认收起，不挡剪贴板。
+        .default_open(active.mode == RemoteMode::FileTransfer)
         .show(ui, |ui| {
+            show_download_dir(ui, v);
+            ui.add_space(4.0);
+
             let shown_dir = if state.remote_dir.is_empty() {
                 "/".to_owned()
             } else {
                 state.remote_dir.clone()
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("当前目录：{shown_dir}"))
+                    RichText::new(format!("远端目录：{shown_dir}"))
                         .weak()
                         .small(),
                 );
@@ -2269,6 +2625,11 @@ fn show_files(
                     manager.list_remote_dir(&state.remote_dir);
                 }
             });
+            ui.label(
+                RichText::new("可把本机文件直接拖进此面板，上传到当前远端目录")
+                    .weak()
+                    .small(),
+            );
 
             if state.remote_entries.is_empty() {
                 ui.label(
@@ -2292,14 +2653,30 @@ fn show_files(
                         }
                     }
                     if !entry.is_dir {
-                        ui.label(RichText::new(format!("{} B", entry.size)).weak().small());
+                        ui.label(RichText::new(format_bytes(entry.size)).weak().small());
                     }
                 });
             }
 
             ui.add_space(4.0);
-            // 上传：无原生文件选择器（不为此引入文件对话框依赖），只能手填本机绝对路径。
-            ui.horizontal(|ui| {
+            // 上传：轻量本机浏览器选文件（填入路径），或继续手填绝对路径作为回退。
+            ui.horizontal_wrapped(|ui| {
+                let picker_open = v.inputs_mut().local_picker_open;
+                if ui
+                    .button(if picker_open {
+                        "收起本机浏览"
+                    } else {
+                        "选择本机文件"
+                    })
+                    .clicked()
+                {
+                    let inputs = v.inputs_mut();
+                    inputs.local_picker_open = !inputs.local_picker_open;
+                    if inputs.local_picker_open && inputs.local_dir.is_none() {
+                        let home = crate::remote::local_home_dir();
+                        inputs.browse_local_dir(home);
+                    }
+                }
                 ui.label(RichText::new("上传").weak().small());
                 ui.add(
                     egui::TextEdit::singleline(&mut v.inputs_mut().upload_local)
@@ -2320,24 +2697,57 @@ fn show_files(
                     }
                 }
             });
+            let local_note = v.inputs_mut().local_note.clone();
+            if let Some(note) = local_note {
+                ui.label(
+                    RichText::new(note)
+                        .size(11.5)
+                        .color(theme::palette(ui.style()).warn),
+                );
+            }
+            local_picker(ui, v);
 
             if let Some(note) = &state.transfer_note {
                 ui.label(RichText::new(note.as_str()).weak().small());
             }
+            let now = Instant::now();
             for transfer in &state.transfers {
-                ui.horizontal(|ui| {
+                let bps = v
+                    .inputs_mut()
+                    .update_transfer_rate(transfer.id, transfer.done, now);
+                let fraction = if transfer.total == 0 {
+                    0.0
+                } else {
+                    transfer.done.min(transfer.total) as f32 / transfer.total as f32
+                };
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
                         "{}（{}）",
                         transfer.name,
                         transfer.direction.label()
                     ));
-                    let fraction = transfer.done as f32 / transfer.total.max(1) as f32;
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(120.0));
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(100.0));
+                    ui.label(
+                        RichText::new(format_transfer_progress(transfer.done, transfer.total))
+                            .weak()
+                            .small(),
+                    );
                     if ui.button("取消").clicked() {
                         manager.cancel_transfer(transfer.id);
                     }
                 });
+                if let Some(bps) = bps {
+                    let mut detail = format!("速度 {}", format_speed(bps));
+                    if let Some(eta) = format_eta(transfer.done, transfer.total, bps) {
+                        detail.push_str(" · ");
+                        detail.push_str(&eta);
+                    }
+                    ui.label(RichText::new(detail).weak().small());
+                }
             }
+            // 清理已完成 / 取消的传输采样，避免采样表随会话无限增长。
+            let active_ids: Vec<u64> = state.transfers.iter().map(|t| t.id).collect();
+            v.inputs_mut().retain_transfer_samples(&active_ids);
 
             if let Some(dir) = manager.share_dir() {
                 ui.label(
@@ -2347,6 +2757,212 @@ fn show_files(
                 );
             }
         });
+}
+
+/// 本机下载目录 + 「打开文件夹」按钮（下载落盘位置一目了然，并能一键打开）。
+fn show_download_dir(ui: &mut Ui, v: &mut RemoteView) {
+    let dir = download_dir();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("本机下载目录：{}", dir.display()))
+                .weak()
+                .small(),
+        );
+        if ui
+            .button("打开文件夹")
+            .on_hover_text("在系统文件管理器中打开下载目录")
+            .clicked()
+        {
+            // 目录可能还没被创建过（尚未下载过任何文件）：先建再打开。
+            let opened = std::fs::create_dir_all(&dir).and_then(|()| open::that(&dir));
+            if let Err(err) = opened {
+                tracing::warn!(error = %err, dir = %dir.display(), "打开下载目录失败");
+                v.inputs_mut().local_note = Some(format!("打开下载目录失败：{err}"));
+            }
+        }
+    });
+}
+
+/// 轻量「选择本机文件」浏览器：展开后列当前本机目录，点目录进入、点文件填入上传路径。
+///
+/// 不引入原生文件对话框依赖：`std::fs::read_dir` 列目录（目录优先、限制条数，见
+/// [`crate::remote::list_local_entries`]），失败时把原因显示在面板里。
+fn local_picker(ui: &mut Ui, v: &mut RemoteView) {
+    let inputs = v.inputs_mut();
+    if !inputs.local_picker_open {
+        return;
+    }
+    let current = inputs
+        .local_dir
+        .clone()
+        .unwrap_or_else(crate::remote::local_home_dir);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("本机目录").strong().small());
+        ui.label(RichText::new(current.display().to_string()).weak().small());
+        if ui.button("上级").clicked() {
+            if let Some(parent) = current.parent() {
+                inputs.browse_local_dir(parent.to_path_buf());
+            }
+        }
+        if ui.button("刷新").clicked() {
+            inputs.browse_local_dir(current.clone());
+        }
+    });
+    let mut clicked_dir: Option<std::path::PathBuf> = None;
+    let mut clicked_file: Option<(String, String)> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("local_picker_scroll")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            if inputs.local_entries.is_empty() {
+                ui.label(RichText::new("（此目录没有可显示的文件）").weak().small());
+            }
+            for entry in &inputs.local_entries {
+                ui.horizontal(|ui| {
+                    let label = if entry.is_dir {
+                        format!("[目录] {}", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    if ui.selectable_label(false, label).clicked() {
+                        if entry.is_dir {
+                            clicked_dir = Some(entry.path.clone());
+                        } else {
+                            clicked_file =
+                                Some((entry.path.display().to_string(), entry.name.clone()));
+                        }
+                    }
+                    if !entry.is_dir {
+                        ui.label(RichText::new(format_bytes(entry.size)).weak().small());
+                    }
+                });
+            }
+        });
+    if let Some(dir) = clicked_dir {
+        inputs.browse_local_dir(dir);
+    }
+    if let Some((path, name)) = clicked_file {
+        inputs.upload_local = path;
+        inputs.upload_name = name;
+        // 选中文件后收起浏览器：把位置让给「上传」按钮与传输列表。
+        inputs.local_picker_open = false;
+    }
+}
+
+/// 处理本帧拖入窗口的文件：上传到当前远端虚拟目录，文件名取本地文件名；忽略没有 `path` 的项。
+///
+/// 返回实际入队的文件数。`raw.dropped_files` 是每帧事件（只在这一帧存在），同一帧只应由一个
+/// 调用方消费，否则会重复上传。
+fn upload_dropped_files(
+    ctx: &egui::Context,
+    manager: &Arc<RemoteManager>,
+    remote_dir: &str,
+) -> usize {
+    let paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|file| file.path.clone())
+            .collect()
+    });
+    let mut uploaded = 0;
+    for path in paths {
+        // 只上传真实文件；拖进来的目录不递归展开（避免误传整棵目录树）。
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let remote = join_virtual(remote_dir, &name);
+        manager.upload_local_file(path, &remote);
+        uploaded += 1;
+    }
+    uploaded
+}
+
+/// 字节数的可读表示：B / KB / MB / GB（KB 起保留一位小数；整数运算避免浮点误差）。
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    // 用 u128 做「×10 再除」得到一位小数，既避免浮点误差也避免 u64 乘法溢出。
+    let scaled = |unit: u64| -> String {
+        let tenths = u128::from(bytes) * 10 / u128::from(unit);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{} KB", scaled(KB))
+    } else if bytes < GB {
+        format!("{} MB", scaled(MB))
+    } else {
+        format!("{} GB", scaled(GB))
+    }
+}
+
+/// 传输进度文本：`已传 / 总量 · 百分比`（总量未知时只显示已传）。
+fn format_transfer_progress(done: u64, total: u64) -> String {
+    if total == 0 {
+        return format!("{} · 未知大小", format_bytes(done));
+    }
+    let clamped = done.min(total);
+    let pct = u32::try_from(u128::from(clamped) * 100 / u128::from(total)).unwrap_or(100);
+    format!(
+        "{} / {} · {pct}%",
+        format_bytes(clamped),
+        format_bytes(total)
+    )
+}
+
+/// 传输速度文本：`1.2 MB/s`；无效或非正值显示 `—/s`。
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "速度只用于展示：正值浮点转 u64 在 Rust 里饱和截断，不会回绕"
+)]
+fn format_speed(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return format!("{UNKNOWN}/s");
+    }
+    let rounded = bytes_per_sec.round() as u64;
+    format!("{}/s", format_bytes(rounded))
+}
+
+/// 剩余时间估算：`剩余 12 秒` / `剩余 2 分 05 秒` / `剩余 1 小时 3 分`。
+///
+/// 无有效速度、总量未知或已传完时返回 `None`（不显示估算）。
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "剩余字节与速度只用于展示估算；范围远小于 f64 精确整数上限，且已钳到非负"
+)]
+fn format_eta(done: u64, total: u64, bytes_per_sec: f64) -> Option<String> {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 || total == 0 {
+        return None;
+    }
+    let remaining = total.saturating_sub(done);
+    if remaining == 0 {
+        return None;
+    }
+    let secs = (remaining as f64 / bytes_per_sec).ceil().max(1.0);
+    if secs >= 3600.0 {
+        let hours = (secs / 3600.0).floor() as u64;
+        let mins = ((secs % 3600.0) / 60.0).floor() as u64;
+        return Some(format!("剩余 {hours} 小时 {mins} 分"));
+    }
+    let secs = secs as u64;
+    if secs >= 60 {
+        Some(format!("剩余 {} 分 {:02} 秒", secs / 60, secs % 60))
+    } else {
+        Some(format!("剩余 {secs} 秒"))
+    }
 }
 
 /// 延迟分档配色：`<60ms` 绿、`<150ms` 黄、其余红。
@@ -2616,5 +3232,100 @@ mod tests {
         assert_eq!(format_permille(125), "12.5%");
         assert_eq!(format_avg_keyframe(0, 0), UNKNOWN);
         assert_eq!(format_duration(125), "02:05");
+    }
+
+    /// 首帧未到的等待文案必须按会话阶段区分（等待确认 / 建立通道 / 等待首帧）。
+    #[test]
+    fn waiting_copy_distinguishes_session_phases() {
+        let negotiating = waiting_copy(SessionState::Negotiating);
+        assert!(
+            negotiating.title.contains("等待对方确认"),
+            "{negotiating:?}"
+        );
+        assert!(negotiating.subtitle.contains("45"), "{negotiating:?}");
+        assert!(negotiating.subtitle.contains("允许"), "{negotiating:?}");
+        assert!(negotiating.cancellable, "等待确认阶段应能取消连接");
+
+        let connecting = waiting_copy(SessionState::Connecting);
+        assert!(connecting.title.contains("安全通道"), "{connecting:?}");
+        assert!(
+            connecting.subtitle.contains("P2P") && connecting.subtitle.contains("中继"),
+            "{connecting:?}"
+        );
+        assert!(connecting.cancellable);
+
+        let active = waiting_copy(SessionState::Active);
+        assert!(active.title.contains("首帧"), "{active:?}");
+        assert!(active.subtitle.contains("首帧到达"), "{active:?}");
+        assert!(active.cancellable);
+
+        // 三种阶段文案互不相同，避免回归成「一律显示正在接收远端画面」。
+        assert_ne!(negotiating.title, connecting.title);
+        assert_ne!(connecting.title, active.title);
+        assert_ne!(negotiating.title, active.title);
+    }
+
+    /// 会话窗口标题：非完全控制模式带上模式后缀。
+    #[test]
+    fn session_window_title_includes_mode_for_non_control() {
+        assert_eq!(
+            session_window_title(RemoteMode::Control, "NAS", SessionState::Active),
+            "远程控制 — NAS · 已连接"
+        );
+        assert_eq!(
+            session_window_title(RemoteMode::ViewOnly, "NAS", SessionState::Active),
+            "远程控制（仅观看） — NAS · 已连接"
+        );
+        assert_eq!(
+            session_window_title(RemoteMode::FileTransfer, "NAS", SessionState::Negotiating),
+            "远程控制（仅文件传输） — NAS · 协商中"
+        );
+    }
+
+    /// 「请求控制」反查目标 client_name：命中展示名用 client_name，否则用展示名兜底。
+    #[test]
+    fn resolve_peer_client_name_prefers_client_name_and_falls_back() {
+        let peers = vec![RemotePeerInfo {
+            client_name: "home-nas".to_owned(),
+            display_name: "HOME-NAS".to_owned(),
+            platform: "windows".to_owned(),
+            displays: 2,
+        }];
+        assert_eq!(resolve_peer_client_name(&peers, "HOME-NAS"), "home-nas");
+        assert_eq!(resolve_peer_client_name(&peers, "OFFLINE-PC"), "OFFLINE-PC");
+        assert_eq!(resolve_peer_client_name(&[], "HOME-NAS"), "HOME-NAS");
+    }
+
+    /// 文件传输的字节 / 进度 / 速度 / 剩余时间格式化。
+    #[test]
+    fn transfer_formatting_helpers() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+
+        assert_eq!(format_transfer_progress(0, 0), "0 B · 未知大小");
+        assert_eq!(format_transfer_progress(512, 1024), "512 B / 1.0 KB · 50%");
+        assert_eq!(
+            format_transfer_progress(2048, 1024),
+            "1.0 KB / 1.0 KB · 100%",
+            "超出总量时按 100% 封顶"
+        );
+
+        assert_eq!(format_speed(1024.0), "1.0 KB/s");
+        assert_eq!(format_speed(0.0), "—/s");
+        assert_eq!(format_speed(f64::NAN), "—/s");
+
+        assert_eq!(format_eta(0, 1024, 512.0), Some("剩余 2 秒".to_owned()));
+        assert_eq!(
+            format_eta(0, 600 * 1024, 1024.0),
+            Some("剩余 10 分 00 秒".to_owned())
+        );
+        assert_eq!(format_eta(1024, 1024, 512.0), None, "已传完不再估算");
+        assert_eq!(format_eta(0, 1024, 0.0), None, "无有效速度不估算");
+        assert_eq!(format_eta(0, 0, 512.0), None, "总量未知不估算");
     }
 }

@@ -9,6 +9,10 @@
 //! `quality`、`latency_ms`、`codec`、`session_id`、`capability`、
 //! `connected`。
 //!
+//! **会话模式与文件传输字段**：`mode`（`control|view_only|file_transfer`，无活跃会话为
+//! `null`）、`remote_dir`、`remote_entries`、`transfers`、`transfer_note` 取自聚合快照的
+//! `active` 与引擎 `RemoteUiState`，供 Kotlin 展示会话模式与文件浏览/传输进度。
+//!
 //! **压测监控字段**（2026-12）：控制器侧解码/端到端读数与被控端编码侧读数一并序列化，供
 //! Android 的 `StatsRecorder` 每秒写进 CSV——没有这些字段时，「延迟高」只能看到心跳 RTT，
 //! 无法区分是采集/编码慢、链路排队、还是本机解码慢。字段全部为 `Option`，无会话时为 `null`，
@@ -32,8 +36,11 @@
 //! - `connection` 的 `Idle` / `Stopped` 都折算为 `disconnected`（契约只有四个值）。
 //! - `kbps` 恒为数字：尚无样本时为 `0`（而非 `null`），方便 Kotlin 直接显示。
 
+use rust_tunnel_common::RemoteMode;
 use rust_tunnel_controller_core::{ConnectionState, ControllerSnapshot, SessionPhase};
-use rust_tunnel_remote::{CodecId, DisplayInfo, QualityPreset, RemoteUiState, TransportPath};
+use rust_tunnel_remote::{
+    CodecId, DisplayInfo, QualityPreset, RemoteUiState, TransferDirection, TransportPath,
+};
 use serde_json::{json, Value};
 
 /// 最近一帧「解码完成 → swap 返回」耗时（微秒）。Android 渲染线程持续更新；主机单测恒 0。
@@ -109,6 +116,39 @@ pub(crate) fn state_json(
         })
         .collect();
 
+    // 会话模式（无活跃会话时为 null）：Kotlin 据此区分控制 / 仅观看 / 仅文件传输。
+    let mode = snap.active.as_ref().map(|active| mode_str(active.mode));
+
+    // 文件浏览器当前目录项（虚拟路径；`path` 已含目录前缀，根目录项为空串）。
+    let remote_entries: Vec<Value> = remote
+        .remote_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "path": entry.path,
+                "is_dir": entry.is_dir,
+                "size": entry.size,
+                "modified_ms": entry.modified_ms,
+            })
+        })
+        .collect();
+
+    // 在途/刚结束的传输进度（`total == 0` 表示总大小未知）。
+    let transfers: Vec<Value> = remote
+        .transfers
+        .iter()
+        .map(|transfer| {
+            json!({
+                "id": transfer.id,
+                "name": transfer.name,
+                "direction": direction_str(transfer.direction),
+                "done": transfer.done,
+                "total": transfer.total,
+            })
+        })
+        .collect();
+
     // 被控端整机遥测（协议 v8 的 `HostStats`）：控制器侧收到的唯一一份「主机侧」读数，
     // 压测时用它判断「帧率上不去」是采集/编码慢、还是出站队列背压。
     let host = remote.host.as_ref();
@@ -156,6 +196,15 @@ pub(crate) fn state_json(
         "session_id": session_id,
         "capability": snap.capability,
         "connected": snap.is_connected(),
+        // ── 会话模式与文件传输 ──
+        // 会话模式：control / view_only / file_transfer；无活跃会话时为 null。
+        "mode": mode,
+        // 文件浏览器当前虚拟路径（默认空串 = 尚未浏览）与目录项列表。
+        "remote_dir": remote.remote_dir,
+        "remote_entries": remote_entries,
+        // 在途传输进度（id 用于 nativeCancelTransfer）与最近一次结果提示（成功落盘路径或失败原因）。
+        "transfers": transfers,
+        "transfer_note": remote.transfer_note,
         // ── 压测监控（控制器侧） ──
         // 解码耗时 / 端到端用 0 表示「尚无样本 / 时钟偏差未知」，JSON 里转成 null 让 UI 显示 —
         // 而非「0 ms」。
@@ -282,13 +331,31 @@ fn codec_str(codec: CodecId) -> &'static str {
     }
 }
 
+/// 会话模式 → 契约取值。
+fn mode_str(mode: RemoteMode) -> &'static str {
+    match mode {
+        RemoteMode::Control => "control",
+        RemoteMode::ViewOnly => "view_only",
+        RemoteMode::FileTransfer => "file_transfer",
+    }
+}
+
+/// 传输方向 → 契约取值。
+fn direction_str(direction: TransferDirection) -> &'static str {
+    match direction {
+        TransferDirection::Download => "download",
+        TransferDirection::Upload => "upload",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_tunnel_common::{RemoteMode, RemotePeerInfo};
     use rust_tunnel_controller_core::LoopPhase;
     use rust_tunnel_remote::{
-        ActiveSessionInfo, CodecId, SessionEnd, SessionRole, SessionState, TransportPath,
+        ActiveSessionInfo, CodecId, FileEntry, SessionEnd, SessionRole, SessionState,
+        TransferProgress, TransportPath,
     };
 
     fn snapshot_default() -> ControllerSnapshot {
@@ -347,6 +414,123 @@ mod tests {
         assert_eq!(v["quality"], "balanced");
         assert_eq!(v["capability"], true);
         assert_eq!(v["connected"], true);
+        // 会话模式与文件传输的默认值
+        assert!(v["mode"].is_null(), "无活跃会话时 mode 为 null");
+        assert_eq!(v["remote_dir"], "");
+        assert_eq!(
+            v["remote_entries"]
+                .as_array()
+                .expect("remote_entries 数组")
+                .len(),
+            0
+        );
+        assert_eq!(v["transfers"].as_array().expect("transfers 数组").len(), 0);
+        assert!(v["transfer_note"].is_null());
+    }
+
+    #[test]
+    fn mode_and_file_transfer_fields() {
+        // 三种会话模式各自映射到契约字符串。
+        let mut snap = snapshot_default();
+        snap.phase = SessionPhase::Active;
+        for (mode, expected) in [
+            (RemoteMode::Control, "control"),
+            (RemoteMode::ViewOnly, "view_only"),
+            (RemoteMode::FileTransfer, "file_transfer"),
+        ] {
+            snap.active = Some(ActiveSessionInfo {
+                session_id: "sid-x".into(),
+                role: SessionRole::Controller,
+                peer_name: "office-pc".into(),
+                peer_platform: "windows".into(),
+                mode,
+                state: SessionState::Active,
+                started_at_ms: 1,
+            });
+            let v = parse(&state_json(
+                &snap,
+                &RemoteUiState::default(),
+                FrameGeometry::default(),
+                "pc",
+            ));
+            assert_eq!(v["mode"], expected);
+        }
+
+        let remote = RemoteUiState {
+            remote_dir: "/docs".into(),
+            remote_entries: vec![
+                FileEntry {
+                    name: "sub".into(),
+                    path: "/docs/sub".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: 1_700_000_000_000,
+                },
+                FileEntry {
+                    name: "report.pdf".into(),
+                    path: "/docs/report.pdf".into(),
+                    is_dir: false,
+                    size: 123_456,
+                    modified_ms: 1_700_000_123_456,
+                },
+            ],
+            transfers: vec![
+                TransferProgress {
+                    id: 7,
+                    name: "report.pdf".into(),
+                    direction: TransferDirection::Download,
+                    done: 1_024,
+                    total: 123_456,
+                },
+                TransferProgress {
+                    id: 8,
+                    name: "photo.jpg".into(),
+                    direction: TransferDirection::Upload,
+                    done: 50,
+                    total: 0,
+                },
+            ],
+            transfer_note: Some("已保存到 /sdcard/Download/report.pdf".into()),
+            ..RemoteUiState::default()
+        };
+        let v = parse(&state_json(&snap, &remote, FrameGeometry::default(), "pc"));
+        // 循环最后一轮是 FileTransfer，快照沿用该轮。
+        assert_eq!(v["mode"], "file_transfer");
+        assert_eq!(v["remote_dir"], "/docs");
+
+        let entries = v["remote_entries"].as_array().expect("remote_entries 数组");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "sub");
+        assert_eq!(entries[0]["path"], "/docs/sub");
+        assert_eq!(entries[0]["is_dir"], true);
+        assert_eq!(entries[0]["size"], 0);
+        assert_eq!(entries[0]["modified_ms"], 1_700_000_000_000_u64);
+        assert_eq!(entries[1]["name"], "report.pdf");
+        assert_eq!(entries[1]["path"], "/docs/report.pdf");
+        assert_eq!(entries[1]["is_dir"], false);
+        assert_eq!(entries[1]["size"], 123_456);
+        assert_eq!(entries[1]["modified_ms"], 1_700_000_123_456_u64);
+        assert!(entries[0]["size"].is_u64(), "size 是 JSON 数字（u64）");
+        assert!(
+            entries[0]["modified_ms"].is_u64(),
+            "modified_ms 是 JSON 数字（u64）"
+        );
+
+        let transfers = v["transfers"].as_array().expect("transfers 数组");
+        assert_eq!(transfers.len(), 2);
+        assert_eq!(transfers[0]["id"], 7);
+        assert_eq!(transfers[0]["name"], "report.pdf");
+        assert_eq!(transfers[0]["direction"], "download");
+        assert_eq!(transfers[0]["done"], 1_024);
+        assert_eq!(transfers[0]["total"], 123_456);
+        assert!(transfers[0]["id"].is_u64(), "id 是 JSON 数字（u64）");
+        assert_eq!(transfers[1]["id"], 8);
+        assert_eq!(transfers[1]["name"], "photo.jpg");
+        assert_eq!(transfers[1]["direction"], "upload");
+        assert_eq!(transfers[1]["done"], 50);
+        assert_eq!(transfers[1]["total"], 0);
+
+        assert_eq!(v["transfer_note"], "已保存到 /sdcard/Download/report.pdf");
     }
 
     #[test]

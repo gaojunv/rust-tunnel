@@ -90,7 +90,10 @@ fn initial_remote_page() -> ui::remote::RemotePage {
         Some("remote" | "other") => ui::remote::RemoteTab::OtherDevices,
         _ => ui::remote::RemoteTab::LocalControl,
     };
-    ui::remote::RemotePage { tab }
+    ui::remote::RemotePage {
+        tab,
+        search: String::new(),
+    }
 }
 
 struct GuiApp {
@@ -115,6 +118,9 @@ struct GuiApp {
     /// 上一帧待确认请求的会话 ID。用于检测 `None → Some` 跳变，仅在**首次出现**时
     /// 强制显示并聚焦窗口（见 `update`），避免每帧与用户抢焦点。
     last_pending_approval: Option<String>,
+    /// 是否已为「自动重连已放弃」发过系统通知 / 提示音。note 清除或不再是「放弃」时复位，
+    /// 从而下一轮重连耗尽还能再提醒一次。
+    reconnect_exhausted_alerted: bool,
     /// 无人值守被控端的操作与状态（在途操作 / 最近结果 / 服务状态缓存），跨帧存活。
     service_ui: service_ui::ServiceOps,
     /// 上一帧看到的「可用更新版本」。用于检测新版本首次出现时强制显示并聚焦窗口
@@ -168,6 +174,7 @@ impl GuiApp {
             remote_view,
             approval_remember: false,
             last_pending_approval: None,
+            reconnect_exhausted_alerted: false,
             service_ui: service_ui::ServiceOps::default(),
             last_update_version: None,
             apply_rx: None,
@@ -532,6 +539,10 @@ impl GuiApp {
             self.prefs.remote_audio_volume = view.audio_volume;
             changed = true;
         }
+        if self.prefs.remote_session_hint_dismissed != view.session_hint_dismissed {
+            self.prefs.remote_session_hint_dismissed = view.session_hint_dismissed;
+            changed = true;
+        }
         drop(view);
         if changed {
             if let Err(e) = prefs::save(&self.prefs) {
@@ -606,6 +617,19 @@ impl eframe::App for GuiApp {
         let remote_manager = self.app_state.remote();
         // 一帧只取一次远程状态快照：托盘 tooltip、会话生命周期收敛与重连都基于它。
         let remote_state = remote_manager.as_ref().map(|m| m.snapshot());
+        // 信任名单同步：引擎是运行时事实来源（审批弹窗勾选 / 移除 / 全部清除都改它），
+        // 这里把变化回写 `gui.toml`。启动时 `spawn_runtime` 已先把 prefs 里的名单种回引擎，
+        // 故首帧两边一致、不会把持久化数据清空。演示模式的合成状态不写偏好文件。
+        if let Some(state) = remote_state.as_ref() {
+            if !preview::enabled() && self.prefs.remote_trusted_peers != state.trusted_peers {
+                self.prefs
+                    .remote_trusted_peers
+                    .clone_from(&state.trusted_peers);
+                if let Err(e) = prefs::save(&self.prefs) {
+                    tracing::warn!("信任对端列表保存失败：{e}");
+                }
+            }
+        }
         let pending_id = remote_state
             .as_ref()
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
@@ -617,6 +641,19 @@ impl eframe::App for GuiApp {
         if pending_id.is_some() && self.last_pending_approval != pending_id {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // 用户可能不在电脑前 / 窗口藏在托盘：除系统通知外再补一声短促提示音。
+            if let Some(pending) = remote_state
+                .as_ref()
+                .and_then(|state| state.pending_approval.as_ref())
+            {
+                notify::alert(
+                    "rust-tunnel — 有远程接入请求",
+                    &format!(
+                        "「{}」请求接入本机；45 秒内未确认将自动拒绝。",
+                        pending.from_name
+                    ),
+                );
+            }
         }
         self.last_pending_approval = pending_id;
 
@@ -639,6 +676,7 @@ impl eframe::App for GuiApp {
 
         // 远程会话的每帧收敛（父窗口负责，因为它必须每帧都跑，而子窗口回调只在窗口存在时才跑）：
         // 安装帧通道、开窗 / 关窗 / 断线重连、剪贴板同步、帧率结算。
+        let mut reconnect_note_after: Option<String> = None;
         if let Some(manager) = remote_manager.as_ref() {
             let now = Instant::now();
             let mut view = self
@@ -657,6 +695,20 @@ impl eframe::App for GuiApp {
                 view.poll_clipboard(manager, active_controller, now);
             }
             view.poll_fps(now);
+            reconnect_note_after.clone_from(&view.reconnect_note);
+        }
+        // 自动重连次数用尽：系统通知 + 提示音提醒一次。note 消失或换成非「放弃」文案时复位，
+        // 下一轮重连耗尽还能再提醒（`reconnect_exhausted_alerted` 去重，避免每帧重复弹）。
+        if let Some(note) = reconnect_note_after
+            .as_deref()
+            .filter(|note| note.contains("放弃"))
+        {
+            if !self.reconnect_exhausted_alerted {
+                notify::alert("rust-tunnel — 自动重连已放弃", note);
+                self.reconnect_exhausted_alerted = true;
+            }
+        } else {
+            self.reconnect_exhausted_alerted = false;
         }
 
         let mut remote_actions = ui::remote::RemoteTabActions::default();
@@ -685,6 +737,10 @@ impl eframe::App for GuiApp {
                             &remote_view,
                             remote_manager.as_ref(),
                             remote_page,
+                            ui::remote::PeerHighlights {
+                                favorites: &prefs_mut.remote_favorite_peers,
+                                recent: &prefs_mut.remote_recent_peers,
+                            },
                             app_state,
                         );
                     }
@@ -721,6 +777,32 @@ impl eframe::App for GuiApp {
         }
         if let Some(on) = remote_actions.auto_lock_on_disconnect {
             self.apply_auto_lock_on_disconnect(on);
+        }
+        if let Some(peer) = remote_actions.toggle_favorite.take() {
+            prefs::toggle_favorite_peer(&mut self.prefs.remote_favorite_peers, &peer);
+            if let Err(e) = prefs::save(&self.prefs) {
+                tracing::warn!("收藏对端保存失败：{e}");
+            }
+        }
+        if let Some(peer) = remote_actions.connected_peer.take() {
+            prefs::note_recent_peer(&mut self.prefs.remote_recent_peers, &peer);
+            if let Err(e) = prefs::save(&self.prefs) {
+                tracing::warn!("最近连接记录保存失败：{e}");
+            }
+        }
+        // macOS 授权后的「立即重启」：以原参数拉起新进程后退出当前进程。拉起失败只记日志、
+        // 不置 should_exit——当前窗口保持可用，用户还能手动退出再打开。
+        if remote_actions.restart_app {
+            match relaunch_current_app() {
+                Ok(()) => {
+                    tracing::info!("授权后立即重启应用");
+                    self.app_state
+                        .should_exit
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => tracing::warn!(error = %err, "重启应用失败"),
+            }
         }
         // 更新弹窗与接入确认一样常驻所有 Tab 之上；设置页里的按钮优先于弹窗。
         let modal_action = ui::update::modal(
@@ -931,6 +1013,7 @@ fn spawn_runtime(
     initial_audio_enabled: bool,
     initial_audio_allowed: bool,
     initial_audio_volume: u8,
+    initial_trusted_peers: Vec<String>,
 ) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1040,6 +1123,11 @@ fn spawn_runtime(
                     initial_audio_volume,
                 ),
             );
+            // 把持久化的信任名单种回引擎——必须在 `set_remote` **之前**：GUI 首帧就会拿引擎
+            // 快照回写 prefs，若引擎此时还是空名单，会把用户持久化的信任清空。
+            for name in initial_trusted_peers {
+                remote_manager.trust_peer(name);
+            }
             app_state.set_remote(Arc::clone(&remote_manager));
 
             // 身份归属监督：Windows 服务在跑时本进程**不注册**（服务端按客户端名唯一，
@@ -1667,6 +1755,16 @@ fn log_wgpu_adapters(path: &std::path::Path) {
 #[cfg(not(target_os = "windows"))]
 fn log_wgpu_adapters(_path: &std::path::Path) {}
 
+/// 以当前 exe 与原命令行参数重新拉起一个新进程（macOS 授权后「立即重启」用）。
+///
+/// 不等待子进程结束：调用方随后置 `should_exit` 并发送 `ViewportCommand::Close` 退出当前进程。
+fn relaunch_current_app() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    command.args(std::env::args_os().skip(1));
+    command.spawn().map(|_child| ())
+}
+
 /// 用指定 renderer 重新拉起自身（`value` 为 `"wgpu"` 或 `"glow"`）。
 ///
 /// 两个方向各有用处：Glow 依赖 OpenGL 驱动，部分 Windows 10 机器（老驱动、虚拟机、远程
@@ -1810,6 +1908,7 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             prefs.remote_audio_enabled,
             prefs.remote_audio_allowed,
             prefs.remote_audio_volume,
+            prefs.remote_trusted_peers.clone(),
         );
     }
 
@@ -2014,7 +2113,10 @@ mod tests {
     fn instance_only_flags_without_instance_are_rejected() {
         for flag in ["--config", "--share", "--download"] {
             let err = parse_launch_mode(args(&[flag, "x"])).unwrap_err();
-            assert!(err.contains("只能与 --instance 一起用"), "{flag}: {err}");
+            assert!(
+                err.contains("只能与 --instance / --login-agent / --install-login-agent 一起用"),
+                "{flag}: {err}"
+            );
         }
     }
 
@@ -2032,6 +2134,6 @@ mod tests {
         assert!(parse_launch_mode(args(&["--apply-update"])).is_err());
         // 不能与实例模式混用
         let err = parse_launch_mode(args(&["--instance", "--apply-update", target])).unwrap_err();
-        assert!(err.contains("不能与其他参数一起用"), "{err}");
+        assert!(err.contains("不能同时使用"), "{err}");
     }
 }

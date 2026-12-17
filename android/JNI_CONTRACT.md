@@ -24,6 +24,10 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeSetSurfaceDecode(handle, enabled: Boolean)` | 强制开/关硬解 Surface 零拷贝输出（进程级开关，下一次 `decode()` 生效；默认开，关闭即回退 ByteBuffer） |
 | `nativeConnect(handle, targetClient: String, mode: Int)` | `mode`: 0=Control，1=ViewOnly，2=FileTransfer |
 | `nativeCancelSession(handle)` | 取消当前会话 |
+| `nativeListDir(handle, path: String)` | 列出被控端共享目录（`path` 为空串时视为虚拟根 `/`）；结果不直接返回，经状态 JSON 的 `remote_dir` / `remote_entries`（§5）推回 |
+| `nativeDownloadFile(handle, path: String)` | 下载被控端文件到 `nativeStart` 的 `downloadDir`；路径为空等参数错误经 `onError` 上报（不抛 Java 异常），进度见 §5 `transfers` / `transfer_note` |
+| `nativeUploadFile(handle, localPath: String, remotePath: String)` | 上传本机文件到被控端共享目录（`remotePath` 是含文件名的远端虚拟路径）；参数非法经 `onError` 上报（不抛 Java 异常），进度见 §5 `transfers` / `transfer_note` |
+| `nativeCancelTransfer(handle, id: Long)` | 取消一次在途传输（`id` 取自状态 JSON 的 `transfers[].id`；负数静默忽略） |
 | `nativeSendMouseMove(handle, x: Float, y: Float, display: Int)` | 远端像素坐标 |
 | `nativeSendMouseButton(handle, button: Int, pressed: Boolean, display: Int)` | `button`: 0=左，1=右，2=中 |
 | `nativeSendWheel(handle, dx: Float, dy: Float)` | 滚轮增量（一格 = 1.0） |
@@ -92,7 +96,16 @@ Kotlin 侧必须自己 `runOnUiThread`。
   "kbps": 2400,
   "path": "relay|direct|punch",
   "audio_available": false,
-  "error": null
+  "error": null,
+  "mode": "control|view_only|file_transfer",
+  "remote_dir": "/docs",
+  "remote_entries": [
+    {"name": "report.pdf", "path": "/docs/report.pdf", "is_dir": false, "size": 123456, "modified_ms": 1700000123456}
+  ],
+  "transfers": [
+    {"id": 7, "name": "report.pdf", "direction": "download", "done": 1024, "total": 123456}
+  ],
+  "transfer_note": null
 }
 ```
 
@@ -103,6 +116,20 @@ Kotlin 侧必须自己 `runOnUiThread`。
 - `fps` 是**实测上屏更新帧率**（本秒解码完成交给 sink 的整帧数 + 已应用补丁批数，帧/秒；
   无样本为 0），不是控制器设置的帧率上限；后者单独放在 `target_fps`（30 / 60）。工具条
   帧率选中态必须用 `target_fps` 同步，不能用会在每一秒跳动的实测 `fps`。
+- `mode`：当前会话模式 `control|view_only|file_transfer`，与 `nativeConnect` 的
+  `mode`（0/1/2）对应；**无活跃会话时为 `null`**。会话模式以本字段为准，不要按用户最后
+  一次选择的模式在本地猜。
+- `remote_dir`：文件浏览器当前虚拟路径（`/` 分隔；默认空串 = 尚未浏览）。由
+  `nativeListDir` 发起后随 `onState` 更新。
+- `remote_entries`：当前目录项数组（无目录数据时为空数组 `[]`），每项
+  `{"name": String, "path": String, "is_dir": bool, "size": u64, "modified_ms": u64}`。
+  `path` 是相对共享根的虚拟路径（已含目录前缀）；目录项 `is_dir == true` 且 `size == 0`；
+  `size` 单位字节；`modified_ms` 是毫秒时间戳（取不到为 0）。
+- `transfers`：在途/刚结束的传输进度数组（通常 0 或 1 项），每项
+  `{"id": Long, "name": String, "direction": "download|upload", "done": u64, "total": u64}`。
+  `done` / `total` 单位字节，`total == 0` 表示总大小未知；`id` 传给 `nativeCancelTransfer`。
+- `transfer_note`：最近一次传输结果提示（`String`：成功时的本地落盘路径 / 远端路径，或
+  失败原因）；无提示时为 `null`。
 
 ## 5.1 音频（控制器播放被控端声音）
 

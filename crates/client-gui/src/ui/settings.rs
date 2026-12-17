@@ -470,6 +470,26 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
                 );
                 changed = true;
             }
+            ui.add_space(2.0);
+            widgets::divider(ui);
+            ui.add_space(2.0);
+
+            // 断线自动重连：`GuiApp::update` 每帧从 prefs 读取并喂给 `RemoteView::reconcile`，
+            // 所以这里改完 `changed = true` 落盘即立即生效（无需重启）。
+            let mut auto_reconnect = prefs.remote_auto_reconnect;
+            if widgets::switch_row(
+                ui,
+                "断线自动重连",
+                Some(
+                    "会话因断线（非主动结束）时按退避自动重连；重连需要被控端再次确认接入\
+                     （可在接入弹窗勾选「信任该对端」以免以后重复确认）。",
+                ),
+                &mut auto_reconnect,
+            ) {
+                prefs.remote_auto_reconnect = auto_reconnect;
+                tracing::info!("断线自动重连：{}", if auto_reconnect { "开" } else { "关" });
+                changed = true;
+            }
         },
     );
     ui.add_space(10.0);

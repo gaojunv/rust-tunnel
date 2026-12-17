@@ -43,6 +43,8 @@ cargo test --target x86_64-pc-windows-gnu -p rust-tunnel-android-jni --lib
 `nativeModifiers(androidMetaState): Int`、`nativeSendText(handle, text)`、
 `nativeSetQuality(handle, preset)`、`nativeSetFrameRate(handle, fps)`、`nativeSelectDisplay(handle, display)`、
 `nativeSendClipboard(handle, text)`、`nativeRequestClipboard(handle)`、`nativeLockScreen(handle)`、
+`nativeListDir(handle, path)`、`nativeDownloadFile(handle, path)`、
+`nativeUploadFile(handle, localPath, remotePath)`、`nativeCancelTransfer(handle, id)`、
 `nativeSnapshot(handle): String`。
 
 约定：
@@ -152,8 +154,9 @@ nativeSetSurface (JNI 线程)
   **MediaCodec 解码器工厂尚未接线**——`ControllerConfig` 已能注入
   `h264_decoder_factory` / `h265_decoder_factory` 与 `prefer_h265`，实际实现与 Kotlin 侧开关
   属于后续工作。音频播放（AAudio + Opus）仍属于 M1b。
-- 契约 §2 没有文件浏览/上传下载的 JNI 方法，故本 crate 未导出它们；`nativeConnect(mode=2)`
-  只建立「仅文件传输」会话（引擎侧的 `ControllerCommands` 已有完整文件 API，等契约扩展后再接）。
+- 文件浏览/上传下载经 `nativeListDir` / `nativeDownloadFile` / `nativeUploadFile` /
+  `nativeCancelTransfer` 导出（契约 §2），状态 JSON 带 `remote_dir` / `remote_entries` /
+  `transfers` / `transfer_note` / `mode` 字段；`nativeConnect(mode=2)` 建立「仅文件传输」会话。
 - 修饰键位序**与桌面控制器 `crates/client-gui/src/remote/mod.rs` 的 `modifier` 模块逐位一致**：
   `ALT=1<<0`、`CTRL=1<<1`、`SHIFT=1<<2`、`META=1<<3`。当前引擎注入侧不读取
   `KeyEvent.modifiers`（修饰键走独立的键位事件），但这是线上字段，故不另起一套位序。

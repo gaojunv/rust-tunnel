@@ -39,6 +39,22 @@ object NativeBridge {
     @JvmStatic
     external fun nativeCancelSession(handle: Long)
 
+    /** 列出被控端共享目录（`path == ""` 视为虚拟根）；结果经 `onState` 的状态 JSON 推回。 */
+    @JvmStatic
+    external fun nativeListDir(handle: Long, path: String)
+
+    /** 下载被控端文件到宿主下载目录；参数错误经 `onError` 上报。 */
+    @JvmStatic
+    external fun nativeDownloadFile(handle: Long, path: String)
+
+    /** 上传本机文件到被控端（`remotePath` 为含文件名的远端虚拟路径）。 */
+    @JvmStatic
+    external fun nativeUploadFile(handle: Long, localPath: String, remotePath: String)
+
+    /** 取消一次在途传输（`id` 来自状态 JSON 的 `transfers[].id`）。 */
+    @JvmStatic
+    external fun nativeCancelTransfer(handle: Long, id: Long)
+
     @JvmStatic
     external fun nativeSendMouseMove(handle: Long, x: Float, y: Float, display: Int)
 
@@ -154,6 +170,18 @@ object Native {
         guard(Unit) { NativeBridge.nativeConnect(handle, target, mode) }
 
     fun cancelSession(handle: Long) = guard(Unit) { NativeBridge.nativeCancelSession(handle) }
+
+    fun listDir(handle: Long, path: String) =
+        guard(Unit) { NativeBridge.nativeListDir(handle, path) }
+
+    fun downloadFile(handle: Long, path: String) =
+        guard(Unit) { NativeBridge.nativeDownloadFile(handle, path) }
+
+    fun uploadFile(handle: Long, localPath: String, remotePath: String) =
+        guard(Unit) { NativeBridge.nativeUploadFile(handle, localPath, remotePath) }
+
+    fun cancelTransfer(handle: Long, id: Long) =
+        guard(Unit) { NativeBridge.nativeCancelTransfer(handle, id) }
 
     fun mouseMove(handle: Long, x: Float, y: Float, display: Int) =
         guard(Unit) { NativeBridge.nativeSendMouseMove(handle, x, y, display) }

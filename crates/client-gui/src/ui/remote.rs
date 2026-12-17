@@ -87,13 +87,27 @@ pub enum RemoteTab {
     OtherDevices,
 }
 
-/// 「远程」页的跨帧 UI 状态（目前只有选中的 Tab）。
+/// 「远程」页的跨帧 UI 状态（选中的 Tab 与在线客户端搜索词）。
 ///
-/// 由 `GuiApp` 持有并传入 [`show`]：Tab 选择必须在帧之间保持，否则每次重绘都会跳回第一个 Tab。
+/// 由 `GuiApp` 持有并传入 [`show`]：Tab 选择与搜索词必须在帧之间保持，否则每次重绘都会跳回
+/// 第一个 Tab / 清空搜索。
 #[derive(Default)]
 pub struct RemotePage {
     /// 当前选中的 Tab（默认「本机被控」）。
     pub tab: RemoteTab,
+    /// 在线客户端列表的搜索词（按 display_name / client_name / 平台，大小写不敏感）。
+    pub search: String,
+}
+
+/// 在线客户端列表的收藏 / 最近连接信息（只读借用自 `GuiPrefs`）。
+///
+/// 排序规则：收藏优先 → 最近连接顺序 → 其余（保持服务端列表原顺序，稳定排序）。
+#[derive(Clone, Copy, Default)]
+pub struct PeerHighlights<'a> {
+    /// 收藏的对端 `client_name`。
+    pub favorites: &'a [String],
+    /// 最近连接的对端 `client_name`（最近在前）。
+    pub recent: &'a [String],
 }
 
 /// 「远程」Tab 的用户操作结果，由 `GuiApp` 同步到引擎与偏好文件。
@@ -105,6 +119,12 @@ pub struct RemoteTabActions {
     pub approval_policy: Option<ApprovalPolicy>,
     /// 用户切换了「会话结束后自动锁定本机屏幕」（`Some` 表示有变化）。
     pub auto_lock_on_disconnect: Option<bool>,
+    /// 用户点了某个在线客户端的收藏星标（`Some(client_name)`）。
+    pub toggle_favorite: Option<String>,
+    /// 用户对某个在线客户端发起了连接（任意模式）；`client_name` 用于记录最近连接。
+    pub connected_peer: Option<String>,
+    /// macOS 授权后点「立即重启」：`GuiApp` 重新拉起自身并退出当前进程。
+    pub restart_app: bool,
 }
 
 /// 页头右侧的控制通道状态徽标。
@@ -129,6 +149,7 @@ pub fn show(
     view: &Arc<Mutex<RemoteView>>,
     manager: Option<&Arc<RemoteManager>>,
     page: &mut RemotePage,
+    highlights: PeerHighlights<'_>,
     _app_state: &Arc<AppState>,
 ) -> RemoteTabActions {
     let Some(manager) = manager else {
@@ -185,28 +206,37 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| match page.tab {
             RemoteTab::LocalControl => {
-                show_permissions(ui);
-                actions = show_local_control(ui, &state);
+                show_permissions(ui, &mut actions);
+                show_local_control(ui, &state, &mut actions);
                 show_trusted_peers(ui, &state, manager);
                 // 被控方的会话摘要只在这个 Tab 出现：它属于「别人正在连我」这条任务线。
                 show_session(ui, view, manager, &state, SessionRole::Controlled);
             }
             RemoteTab::OtherDevices => {
                 show_reconnect(ui, view, manager);
+                // 控制端的最近错误（对端离线 / 被拒绝 / 审批超时等）必须在这个 Tab 也看得到：
+                // 它原本只画在「本机被控」Tab 的本机元信息里，用户点了连接后站在这个 Tab 上
+                // 只会看到「什么都没发生」。放在 show_peers 之前，避免被任何 early return 吞掉。
+                if let Some(err) = state.last_error.as_deref() {
+                    widgets::info_bar(ui, Tone::Err, None, &format!("最近错误：{err}"));
+                }
                 // 控制中的会话摘要并进「在线客户端」卡片，直接显示在列表上方（同一张卡，
                 // 不再单独占一张卡片）；被控方的摘要仍留在「本机被控」Tab。
-                show_peers(ui, &state, manager, view);
+                show_peers(ui, &state, manager, view, page, highlights, &mut actions);
             }
         });
     actions
 }
 
 /// 平台权限提示（缺失时给出「去授权」按钮，避免被控时静默黑屏）。
-fn show_permissions(ui: &mut Ui) {
+///
+/// macOS 上授权后必须重启进程才生效，故缺失权限时额外给一个「立即重启」按钮（其它平台不显示）。
+fn show_permissions(ui: &mut Ui, actions: &mut RemoteTabActions) {
     let perms = remote::permissions();
     if !perms.supported || perms.all_granted() {
         return;
     }
+    let restart = cfg!(target_os = "macos");
     widgets::info_bar_custom(ui, Tone::Warn, |ui| {
         let p = palette(ui.style());
         ui.label(
@@ -255,12 +285,27 @@ fn show_permissions(ui: &mut Ui) {
             .size(12.0)
             .color(p.text_weak),
         );
+        if restart {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "立即重启", Some(Icon::Refresh), ButtonKind::Secondary)
+                    .on_hover_text("以原参数重新启动应用，让刚授予的权限生效")
+                    .clicked()
+                {
+                    actions.restart_app = true;
+                }
+                ui.label(
+                    RichText::new("授予权限后点此重启，无需手动退出再打开")
+                        .size(12.0)
+                        .color(p.text_weak),
+                );
+            });
+        }
     });
 }
 
 /// 「本机被控」卡片：被控开关、接入确认策略、自动锁屏、本机元信息。
-fn show_local_control(ui: &mut Ui, state: &RemoteUiState) -> RemoteTabActions {
-    let mut actions = RemoteTabActions::default();
+fn show_local_control(ui: &mut Ui, state: &RemoteUiState, actions: &mut RemoteTabActions) {
     widgets::card(ui, |ui| {
         // 卡片标题：这一张卡是「本机被控」这条任务线的主开关区。
         ui.horizontal(|ui| {
@@ -283,7 +328,7 @@ fn show_local_control(ui: &mut Ui, state: &RemoteUiState) -> RemoteTabActions {
         widgets::divider(ui);
         ui.add_space(8.0);
 
-        show_approval_policy(ui, state, &mut actions);
+        show_approval_policy(ui, state, actions);
 
         ui.add_space(2.0);
         widgets::divider(ui);
@@ -308,7 +353,6 @@ fn show_local_control(ui: &mut Ui, state: &RemoteUiState) -> RemoteTabActions {
         show_local_meta(ui, state);
     });
     ui.add_space(10.0);
-    actions
 }
 
 /// 接入确认策略选择器与对应的风险说明。
@@ -351,7 +395,6 @@ fn show_approval_policy(ui: &mut Ui, state: &RemoteUiState, actions: &mut Remote
 
 /// 本机元信息：三枚状态胶囊（控制通道 / 服务端能力 / 平台）+ 最近错误。
 fn show_local_meta(ui: &mut Ui, state: &RemoteUiState) {
-    let p = palette(ui.style());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         widgets::badge(
@@ -405,7 +448,8 @@ fn show_local_meta(ui: &mut Ui, state: &RemoteUiState) {
 
 /// 已信任对端列表：逐条可移除、可一键全清。列表为空时整段隐藏。
 ///
-/// 信任**只存内存**（见 [`RemoteUiState::trusted_peers`]），故明确告知用户退出即失效。
+/// 信任名单由 GUI 持久化到 `gui.toml`（`GuiPrefs::remote_trusted_peers`，启动时种回引擎），
+/// 因此这里说明的是「持久保存、可随时移除」，而不是旧版的「退出即清除」。
 fn show_trusted_peers(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteManager>) {
     if state.trusted_peers.is_empty() {
         return;
@@ -421,9 +465,12 @@ fn show_trusted_peers(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMa
             });
         });
         ui.label(
-            RichText::new("信任仅本次运行有效，退出应用即清除。")
-                .size(12.0)
-                .color(p.text_weak),
+            RichText::new(
+                "已信任的对端会持久保存（退出应用后仍有效），接入时不再弹窗确认。\
+                 请只信任你自己的设备，可随时逐条移除或全部清除。",
+            )
+            .size(12.0)
+            .color(p.text_weak),
         );
         ui.add_space(8.0);
         for (index, name) in state.trusted_peers.iter().enumerate() {
@@ -903,11 +950,14 @@ pub fn approval_modal(
             RemoteMode::FileTransfer => "批准后对方可读取共享目录中的文件，并可向其中写入文件。",
         };
         widgets::info_bar(ui, Tone::Warn, None, risk);
-        widgets::switch_row(ui, "本次运行内不再询问该对端", None, remember);
+        widgets::switch_row(ui, "信任该对端（以后免确认）", None, remember);
         ui.label(
-            RichText::new("信任仅在本次运行内有效，退出应用即清除。")
-                .size(12.0)
-                .color(p.text_weak),
+            RichText::new(
+                "勾选后该对端会被记住并持久保存，下次接入不再弹窗；可随时在「远程 → 本机被控 → \
+                 已信任的对端」中移除。请只信任你自己的设备。",
+            )
+            .size(12.0)
+            .color(p.text_weak),
         );
         ui.add_space(10.0);
         // 右对齐，主操作「允许」放最右（Windows 对话框惯例）；「拒绝」是默认安全出口。
@@ -925,18 +975,73 @@ pub fn approval_modal(
     });
 }
 
-/// 在线客户端卡片：可被远程控制的客户端列表 + 一键连接。
+/// 在线客户端列表的过滤与排序（纯函数，便于单测）。
+///
+/// - 搜索词非空时按 `display_name` / `client_name` / 平台展示名做大小写不敏感的子串匹配；
+///   空搜索词不过滤。
+/// - 排序：收藏优先（按收藏列表顺序）→ 最近连接（按最近顺序）→ 其余保持原顺序（稳定）。
+pub(crate) fn visible_peers<'a>(
+    peers: &'a [RemotePeerInfo],
+    query: &str,
+    favorites: &[String],
+    recent: &[String],
+) -> Vec<&'a RemotePeerInfo> {
+    let needle = query.trim().to_lowercase();
+    let matches = |peer: &RemotePeerInfo| {
+        needle.is_empty()
+            || peer.display_name.to_lowercase().contains(&needle)
+            || peer.client_name.to_lowercase().contains(&needle)
+            || platform_label(&peer.platform)
+                .to_lowercase()
+                .contains(&needle)
+    };
+    let rank = |list: &[String], name: &str| {
+        list.iter()
+            .position(|item| item == name)
+            .unwrap_or(usize::MAX)
+    };
+    let mut ranked: Vec<(usize, usize, usize, &RemotePeerInfo)> = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| matches(peer))
+        .map(|(idx, peer)| {
+            (
+                rank(favorites, &peer.client_name),
+                rank(recent, &peer.client_name),
+                idx,
+                peer,
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|(fav, recent_rank, idx, _)| (*fav, *recent_rank, *idx));
+    ranked.into_iter().map(|(_, _, _, peer)| peer).collect()
+}
+
+/// 在线客户端卡片：搜索、收藏 / 最近排序、可被远程控制的客户端列表 + 一键连接。
 fn show_peers(
     ui: &mut Ui,
     state: &RemoteUiState,
     manager: &Arc<RemoteManager>,
     view: &Arc<Mutex<RemoteView>>,
+    page: &mut RemotePage,
+    highlights: PeerHighlights<'_>,
+    actions: &mut RemoteTabActions,
 ) {
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
             widgets::inline_title(ui, Icon::Monitor, "在线客户端");
             let count = state.peers.len().to_string();
             widgets::badge(ui, count.as_str(), Tone::Neutral, None);
+        });
+        ui.add_space(8.0);
+        // 搜索框：按展示名 / 客户端名 / 平台过滤（大小写不敏感）；无匹配时显示空状态。
+        ui.horizontal(|ui| {
+            widgets::search_field(ui, &mut page.search, "搜索设备（名称 / 客户端名 / 平台）");
+            if !page.search.is_empty()
+                && widgets::button(ui, "清除", None, ButtonKind::Subtle).clicked()
+            {
+                page.search.clear();
+            }
         });
         ui.add_space(8.0);
         // 控制中的会话摘要直接画在列表上方（同一张卡）：用户切到这个 Tab 时，先看到
@@ -974,22 +1079,44 @@ fn show_peers(
             );
             return;
         }
-        for (idx, peer) in state.peers.iter().enumerate() {
+        let visible = visible_peers(
+            &state.peers,
+            &page.search,
+            highlights.favorites,
+            highlights.recent,
+        );
+        if visible.is_empty() {
+            widgets::empty_state(
+                ui,
+                Icon::Search,
+                "没有匹配的设备",
+                "换个关键词试试，或点「清除」查看全部在线客户端。",
+            );
+            return;
+        }
+        for (idx, peer) in visible.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(4.0);
             }
-            peer_row(ui, peer, view, manager);
+            let is_favorite = highlights
+                .favorites
+                .iter()
+                .any(|name| name == &peer.client_name);
+            peer_row(ui, peer, view, manager, is_favorite, actions);
         }
     });
     ui.add_space(10.0);
 }
 
-/// 单个在线客户端行：浅抬升面卡片（图标砖 + 显示名 + 平台/屏数/ID），右侧「仅观看 / 连接」。
+/// 单个在线客户端行：浅抬升面卡片（图标砖 + 显示名 + 平台/屏数 + 收藏星标），
+/// 右侧「连接 / 仅观看 / 文件」三个紧凑按钮。
 fn peer_row(
     ui: &mut Ui,
     peer: &RemotePeerInfo,
     view: &Arc<Mutex<RemoteView>>,
     manager: &Arc<RemoteManager>,
+    is_favorite: bool,
+    actions: &mut RemoteTabActions,
 ) {
     let p = palette(ui.style());
     egui::Frame::new()
@@ -1013,8 +1140,8 @@ fn peer_row(
                 ui.add_space(4.0);
 
                 // 文本列给固定宽度：`ui.vertical` 在水平布局里会吃掉全部剩余宽度，
-                // 不先算好宽度右侧按钮会被挤出卡片。
-                let text_w = (ui.available_width() - 140.0).max(96.0);
+                // 不先算好宽度右侧按钮会被挤出卡片。三个紧凑按钮 + 星标约占 240px。
+                let text_w = (ui.available_width() - 244.0).max(72.0);
                 ui.allocate_ui_with_layout(
                     egui::Vec2::new(text_w, 36.0),
                     Layout::top_down(Align::Min),
@@ -1031,12 +1158,37 @@ fn peer_row(
                 );
 
                 widgets::right_row(ui, |ui| {
-                    // 右对齐布局里先加的在最右：「连接」在右、「仅观看」在左。
-                    if widgets::button(ui, "连接", None, ButtonKind::Primary).clicked() {
+                    // 三个按钮做紧凑布局（高 28、字号 12.5、间距 4），避免窄窗口下被挤出卡片。
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // 右对齐布局里先加的在最右：「连接」在右、往左依次是「仅观看」「文件」、星标。
+                    if widgets::button_sized(ui, "连接", None, ButtonKind::Primary, 28.0, 12.5)
+                        .clicked()
+                    {
                         connect(view, manager, &peer.client_name, RemoteMode::Control);
+                        actions.connected_peer = Some(peer.client_name.clone());
                     }
-                    if widgets::button(ui, "仅观看", None, ButtonKind::Secondary).clicked() {
+                    if widgets::button_sized(ui, "仅观看", None, ButtonKind::Secondary, 28.0, 12.5)
+                        .clicked()
+                    {
                         connect(view, manager, &peer.client_name, RemoteMode::ViewOnly);
+                        actions.connected_peer = Some(peer.client_name.clone());
+                    }
+                    if widgets::button_sized(ui, "文件", None, ButtonKind::Secondary, 28.0, 12.5)
+                        .on_hover_text("仅传输文件，不传输画面")
+                        .clicked()
+                    {
+                        connect(view, manager, &peer.client_name, RemoteMode::FileTransfer);
+                        actions.connected_peer = Some(peer.client_name.clone());
+                    }
+                    let star_color = if is_favorite { p.warn } else { p.text_weak };
+                    let tip = if is_favorite {
+                        "取消收藏"
+                    } else {
+                        "收藏"
+                    };
+                    if widgets::icon_button_colored(ui, Icon::Star, tip, Some(star_color)).clicked()
+                    {
+                        actions.toggle_favorite = Some(peer.client_name.clone());
                     }
                 });
             });
@@ -1062,4 +1214,69 @@ fn connect(
         mode,
     });
     manager.request_connect(client_name, mode);
+}
+
+#[cfg(test)]
+mod tests {
+    //! 在线客户端列表的纯逻辑单测（搜索过滤与收藏 / 最近排序）。
+
+    use super::*;
+
+    fn peer(client_name: &str, display_name: &str, platform: &str) -> RemotePeerInfo {
+        RemotePeerInfo {
+            client_name: client_name.to_owned(),
+            display_name: display_name.to_owned(),
+            platform: platform.to_owned(),
+            displays: 1,
+        }
+    }
+
+    fn names<'a>(peers: &[&'a RemotePeerInfo]) -> Vec<&'a str> {
+        peers.iter().map(|p| p.client_name.as_str()).collect()
+    }
+
+    #[test]
+    fn visible_peers_filters_case_insensitively_on_name_and_platform() {
+        let peers = vec![
+            peer("home-nas", "HOME-NAS", "windows"),
+            peer("mac-mini", "Mac mini", "macos"),
+            peer("office-pc", "Office PC", "linux"),
+        ];
+        // 空搜索词：全部保留。
+        assert_eq!(
+            names(&visible_peers(&peers, "  ", &[], &[])),
+            vec!["home-nas", "mac-mini", "office-pc"]
+        );
+        // 按展示名 / client_name，大小写不敏感。
+        assert_eq!(
+            names(&visible_peers(&peers, "nas", &[], &[])),
+            vec!["home-nas"]
+        );
+        assert_eq!(
+            names(&visible_peers(&peers, "MINI", &[], &[])),
+            vec!["mac-mini"]
+        );
+        // 按平台展示名（macOS / Linux）。
+        assert_eq!(
+            names(&visible_peers(&peers, "linux", &[], &[])),
+            vec!["office-pc"]
+        );
+        // 无匹配：空列表（UI 显示空状态）。
+        assert!(visible_peers(&peers, "nonexistent", &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn visible_peers_sorts_favorites_then_recent_then_original() {
+        let peers = vec![
+            peer("a", "Alpha", "windows"),
+            peer("b", "Beta", "windows"),
+            peer("c", "Gamma", "windows"),
+            peer("d", "Delta", "windows"),
+        ];
+        // 收藏优先（按收藏列表顺序），其余按最近连接顺序，最后保持原顺序。
+        let favorites = vec!["c".to_owned(), "a".to_owned()];
+        let recent = vec!["d".to_owned(), "a".to_owned()];
+        let sorted = visible_peers(&peers, "", &favorites, &recent);
+        assert_eq!(names(&sorted), vec!["c", "a", "d", "b"]);
+    }
 }

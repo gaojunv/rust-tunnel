@@ -8572,6 +8572,7 @@ dependencies = [
  "notify-rust",
  "objc2-core-foundation",
  "objc2-core-video",
+ "open",
  "raw-window-handle",
  "rust-tunnel-client",
  "rust-tunnel-common",

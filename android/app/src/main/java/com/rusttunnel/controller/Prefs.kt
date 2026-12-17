@@ -52,6 +52,45 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUDIO_ENABLED, true)
         set(value) = sp.edit().putBoolean(KEY_AUDIO_ENABLED, value).apply()
 
+    /** 远端声音播放音量（0..100，默认 100）。 */
+    var audioVolume: Int
+        get() = sp.getInt(KEY_AUDIO_VOLUME, 100).coerceIn(0, 100)
+        set(value) = sp.edit().putInt(KEY_AUDIO_VOLUME, value.coerceIn(0, 100)).apply()
+
+    /** 远程会话异常断线后自动重连（默认开启；用户主动断开不重连）。 */
+    var autoReconnect: Boolean
+        get() = sp.getBoolean(KEY_AUTO_RECONNECT, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_RECONNECT, value).apply()
+
+    /** 剪贴板自动同步（默认关闭：剪贴板可能含敏感内容）。 */
+    var clipboardAutoSync: Boolean
+        get() = sp.getBoolean(KEY_CLIPBOARD_AUTO_SYNC, false)
+        set(value) = sp.edit().putBoolean(KEY_CLIPBOARD_AUTO_SYNC, value).apply()
+
+    /** 画质档位（0 均衡 / 1 流畅 / 2 高清 / 3 原生；与引擎 preset 数值一致）。 */
+    var quality: Int
+        get() = sp.getInt(KEY_QUALITY, 0).coerceIn(0, 3)
+        set(value) = sp.edit().putInt(KEY_QUALITY, value.coerceIn(0, 3)).apply()
+
+    /** 帧率上限（15..120，默认 30）。 */
+    var frameRate: Int
+        get() = sp.getInt(KEY_FRAME_RATE, 30).coerceIn(15, 120)
+        set(value) = sp.edit().putInt(KEY_FRAME_RATE, value.coerceIn(15, 120)).apply()
+
+    /** 首次进入会话页的手势提示是否已确认过。 */
+    var sessionHintSeen: Boolean
+        get() = sp.getBoolean(KEY_SESSION_HINT_SEEN, false)
+        set(value) = sp.edit().putBoolean(KEY_SESSION_HINT_SEEN, value).apply()
+
+    /** 工具栏隐藏时悬浮胶囊相对默认位置（底部靠右）的偏移（dp，≤ 0）。 */
+    var pillOffsetX: Float
+        get() = sp.getFloat(KEY_PILL_OFFSET_X, 0f)
+        set(value) = sp.edit().putFloat(KEY_PILL_OFFSET_X, value).apply()
+
+    var pillOffsetY: Float
+        get() = sp.getFloat(KEY_PILL_OFFSET_Y, 0f)
+        set(value) = sp.edit().putFloat(KEY_PILL_OFFSET_Y, value).apply()
+
     companion object {
         const val DEFAULT_CLIENT_NAME = "android-tablet"
         const val DEFAULT_INPUT_MODE = "touch"
@@ -64,5 +103,13 @@ class Prefs(context: Context) {
         private const val KEY_INPUT_MODE = "input_mode"
         private const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
         private const val KEY_AUDIO_ENABLED = "audio_enabled"
+        private const val KEY_AUDIO_VOLUME = "audio_volume"
+        private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+        private const val KEY_CLIPBOARD_AUTO_SYNC = "clipboard_auto_sync"
+        private const val KEY_QUALITY = "quality"
+        private const val KEY_FRAME_RATE = "frame_rate"
+        private const val KEY_SESSION_HINT_SEEN = "session_hint_seen"
+        private const val KEY_PILL_OFFSET_X = "pill_offset_x"
+        private const val KEY_PILL_OFFSET_Y = "pill_offset_y"
     }
 }

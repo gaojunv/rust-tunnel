@@ -1,7 +1,9 @@
 package com.rusttunnel.controller.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,18 +29,29 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Monitor
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -142,7 +155,10 @@ private fun CompactDevicesScreen(
                         PeerCard(
                             peer = peer,
                             enabled = canConnect,
-                            onClick = { HostController.connect(peer, 0) },
+                            onClick = {
+                                HostController.connect(peer, HostController.Mode.CONTROL)
+                            },
+                            onConnectMode = { mode -> HostController.connect(peer, mode) },
                         )
                     }
                 }
@@ -191,9 +207,17 @@ private fun CompactTopBar(onOpenSettings: () -> Unit, onRefresh: () -> Unit) {
     }
 }
 
-/** 紧凑屏设备卡片：整卡可点即连接。 */
+/**
+ * 紧凑屏设备卡片：整卡可点即「连接（完全控制）」；尾部溢出菜单提供「仅观看」「仅文件传输」。
+ */
 @Composable
-private fun PeerCard(peer: PeerInfo, enabled: Boolean, onClick: () -> Unit) {
+private fun PeerCard(
+    peer: PeerInfo,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onConnectMode: (Int) -> Unit = {},
+) {
+    var menuOpen by remember { mutableStateOf(false) }
     RtCard(
         modifier = Modifier.fillMaxWidth(),
         onClick = onClick,
@@ -228,6 +252,94 @@ private fun PeerCard(peer: PeerInfo, enabled: Boolean, onClick: () -> Unit) {
             }
             Spacer(Modifier.width(10.dp))
             ConnectPill(enabled = enabled)
+            Box {
+                CircleIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "更多连接方式",
+                    onClick = { menuOpen = true },
+                    container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    size = 36.dp,
+                )
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                    shape = RoundedCornerShape(16.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("仅观看（不发送鼠标键盘）") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Visibility, contentDescription = null)
+                        },
+                        enabled = enabled,
+                        onClick = {
+                            menuOpen = false
+                            onConnectMode(HostController.Mode.VIEW_ONLY)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("仅文件传输（不传画面）") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                        },
+                        enabled = enabled,
+                        onClick = {
+                            menuOpen = false
+                            onConnectMode(HostController.Mode.FILE_TRANSFER)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 断线自动重连提示条（设备页顶部；重连成功 / 停止后自动消失）。 */
+@Composable
+fun ReconnectNoticeBar(modifier: Modifier = Modifier) {
+    val notice by HostController.reconnectNotice.collectAsState()
+    val text = notice ?: return
+    val rt = LocalRt.current
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = rt.warningContainer,
+        contentColor = rt.onWarningContainer,
+        border = BorderStroke(1.dp, rt.warning.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Sync,
+                contentDescription = null,
+                tint = rt.warning,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = rt.onWarningContainer,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                onClick = { HostController.stopReconnect() },
+                shape = RoundedCornerShape(50),
+                color = rt.warning,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
+                Text(
+                    text = "停止重连",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -305,7 +417,7 @@ private fun WideDevicesScreen(
                 else -> PeerDetailPanel(
                     peer = current,
                     canConnect = canConnect,
-                    onConnect = { HostController.connect(current, 0) },
+                    onConnect = { mode -> HostController.connect(current, mode) },
                 )
             }
         }
@@ -414,8 +526,15 @@ private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) 
 private fun PeerDetailPanel(
     peer: PeerInfo,
     canConnect: Boolean,
-    onConnect: () -> Unit,
+    onConnect: (Int) -> Unit,
 ) {
+    // 连接模式：完全控制 / 仅观看 / 仅文件传输（下标与选项一一对应，换设备时重置为完全控制）。
+    var modeIndex by remember(peer.clientName) { mutableIntStateOf(0) }
+    val mode = when (modeIndex) {
+        1 -> HostController.Mode.VIEW_ONLY
+        2 -> HostController.Mode.FILE_TRANSFER
+        else -> HostController.Mode.CONTROL
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -483,19 +602,47 @@ private fun PeerDetailPanel(
                 )
             }
 
-            // 主操作
+            // 连接模式选择
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "连接模式",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ConnectionModeSegment(
+                    selected = modeIndex,
+                    onSelect = { modeIndex = it },
+                )
+            }
+
+            // 主操作（按所选模式发起连接）
             PrimaryButton(
-                text = "发起远程控制",
-                onClick = onConnect,
+                text = when (mode) {
+                    HostController.Mode.VIEW_ONLY -> "发起仅观看连接"
+                    HostController.Mode.FILE_TRANSFER -> "发起文件传输连接"
+                    else -> "发起远程控制"
+                },
+                onClick = { onConnect(mode) },
                 enabled = canConnect,
-                icon = Icons.Rounded.PlayArrow,
+                icon = when (mode) {
+                    HostController.Mode.VIEW_ONLY -> Icons.Rounded.Visibility
+                    HostController.Mode.FILE_TRANSFER -> Icons.Rounded.FolderOpen
+                    else -> Icons.Rounded.PlayArrow
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                text = if (canConnect) {
-                    "被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
-                } else {
-                    "控制通道未就绪，暂不可发起连接。"
+                text = when {
+                    !canConnect -> "控制通道未就绪，暂不可发起连接。"
+                    mode == HostController.Mode.VIEW_ONLY ->
+                        "仅接收远程画面，不发送鼠标、键盘与滚轮输入。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                    mode == HostController.Mode.FILE_TRANSFER ->
+                        "不采集远程画面，只浏览被控端共享目录并上传 / 下载文件。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                    else ->
+                        "画面与鼠标键盘控制，并可在会话中切换文件传输。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (canConnect) {
@@ -506,6 +653,45 @@ private fun PeerDetailPanel(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+}
+
+/** 连接模式分段控件（完全控制 / 仅观看 / 仅文件传输）：跟随页面主题色，不依赖会话深色玻璃底。 */
+@Composable
+private fun ConnectionModeSegment(selected: Int, onSelect: (Int) -> Unit) {
+    val options = listOf("完全控制", "仅观看", "仅文件传输")
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEachIndexed { index, label ->
+            val isSelected = index == selected
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    )
+                    .clickable(role = Role.RadioButton) { onSelect(index) }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
