@@ -915,11 +915,12 @@ fn install_service(
         verify_sha256(&gui_exe, expected)?;
     }
 
-    // 1) 先停掉正在跑的服务：旧实例占着 exe 文件，不先停就替换不了（`std::fs::copy`
-    //    覆盖一个正在运行的 exe 会失败——升级路径必须走这一步）。
+    // 1) 先停掉正在跑的服务：旧服务进程占着 exe 文件，不先停就替换不了。
     //    这一步现在**真的**同步：`service::run` 在上报 `SERVICE_STOPPED` 之前会先跑收尾
-    //    回调（杀掉实例、join 监督线程），所以轮询到 `Stopped` 时服务进程（连同实例的
-    //    exe 映像）已经退出，随后的覆盖不会撞上共享冲突。
+    //    回调（杀掉实例、join 监督线程），所以轮询到 `Stopped` 时服务进程（连同它拉起的
+    //    实例）已经退出。但**用户自己的 GUI 进程**可能仍跑在 installed_instance_exe 上
+    //    （从 `%ProgramFiles%` / `RUST_TUNNEL_HOME` 直接启动的那份），`copy_exe` 用改名
+    //    换入的方式处理它，不能依赖 `fs::copy` 覆盖。
     stop_running_service()?;
 
     // 2) 两个 exe 复制到非管理员不可写的目录，并把 DACL 写实。exe 目录额外给
@@ -927,8 +928,18 @@ fn install_service(
     let exe_dir = paths::program_files_root();
     security::harden_exe_directory(&exe_dir)
         .map_err(|err| format!("加固 {} 失败：{err}", exe_dir.display()))?;
-    copy_exe(&service_exe, &paths::installed_service_exe())?;
-    copy_exe(&gui_exe, &paths::installed_instance_exe())?;
+    let service_replaced = copy_exe(&service_exe, &paths::installed_service_exe())?;
+    let gui_replaced = match copy_exe(&gui_exe, &paths::installed_instance_exe()) {
+        Ok(replaced) => replaced,
+        Err(err) => {
+            // GUI 换入失败时把服务 exe 换回旧的：绝不能让磁盘停在「新服务 + 旧 GUI」
+            // 的半套状态（两端数据面协议版本硬相等）。
+            service_replaced.rollback();
+            return Err(err);
+        }
+    };
+    service_replaced.commit();
+    gui_replaced.commit();
 
     // 3) 数据目录（日志 + host.toml + 共享/下载）。同样去掉继承、只留 SYSTEM + Administrators
     //    ——`%ProgramData%` 本身对 `BUILTIN\Users` 开放，直接放它下面等于全局可读。
@@ -1048,15 +1059,110 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
 }
 
 /// 复制一个 exe（目标目录必须已经存在且加固过）。
-fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
+///
+/// **不能直接 `std::fs::copy` 覆盖目标**：自更新时正在运行的 GUI 很可能就是从
+/// `installed_instance_exe()` 启动的（`RUST_TUNNEL_HOME` 或装完后从 `%ProgramFiles%`
+/// 里直接点开的那份），`copy` 覆盖一个运行中的 exe 会以共享冲突（os error 32）失败，
+/// 于是 `--install` 在已经换掉服务 exe 之后卡在 GUI 这一步——正是「更新时无人值守
+/// 服务安装失败」的现场。
+///
+/// Windows 不允许覆盖正在运行的 exe，但**允许把它改名**。所以走与
+/// `client-gui::update::swap_in_file` 同一套办法：先在同目录写临时文件（顺便继承
+/// 加固后的目录 DACL），再把旧目标改名为 `.old`，最后把临时文件改名成目标。旧文件的
+/// `.old` 若仍被运行中的映像占用，删不掉就留着（下次更新会再试），不影响换入。
+/// 一次成功换入的结果：保留旧文件备份，供后续步骤失败时回滚。
+struct ReplacedExe {
+    /// 新文件所在的目标路径。
+    target: PathBuf,
+    /// 被换下来的旧文件；原来没有目标文件时为 `None`。
+    backup: Option<PathBuf>,
+}
+
+impl ReplacedExe {
+    /// 确认换入：尽力删掉旧文件备份（仍被运行中的映像占用时删不掉，留给下次更新）。
+    fn commit(self) {
+        if let Some(backup) = self.backup {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+
+    /// 回滚：删掉新文件并换回旧文件。
+    fn rollback(self) {
+        let _ = std::fs::remove_file(&self.target);
+        if let Some(backup) = self.backup {
+            let _ = std::fs::rename(&backup, &self.target);
+        }
+    }
+}
+
+fn copy_exe(from: &Path, to: &Path) -> Result<ReplacedExe, String> {
     if from == to {
         // 已经在目标位置（例如用户直接在 `%ProgramFiles%\rust-tunnel` 里跑 `--install`）：
         // 自我复制会把源文件截断成 0 字节。
-        return Ok(());
+        return Ok(ReplacedExe {
+            target: to.to_path_buf(),
+            backup: None,
+        });
     }
-    std::fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|err| format!("复制 {} → {} 失败：{err}", from.display(), to.display()))
+    let parent = to
+        .parent()
+        .ok_or_else(|| format!("目标没有父目录：{}", to.display()))?;
+    let name = to
+        .file_name()
+        .ok_or_else(|| format!("目标没有文件名：{}", to.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let staging = parent.join(format!(".{name}.new-{}", std::process::id()));
+    std::fs::copy(from, &staging).map_err(|err| {
+        let _ = std::fs::remove_file(&staging);
+        format!(
+            "复制 {} → {} 失败：{err}",
+            from.display(),
+            staging.display()
+        )
+    })?;
+
+    let mut backup = parent.join(format!(".{name}.old"));
+    // 上一次留下的 `.old` 可能仍在被某个运行中的映像占用：删不掉就换一个唯一名字，
+    // 因为 `rename` 在 Windows 上不会覆盖已存在的目标。
+    let _ = std::fs::remove_file(&backup);
+    if backup.exists() {
+        backup = parent.join(format!(".{name}.old-{}", next_stamp()));
+    }
+    let had_target = to.exists();
+    if had_target {
+        if let Err(err) = std::fs::rename(to, &backup) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!(
+                "暂存旧版本 {} 失败：{err}（它可能正被另一个进程占用）",
+                to.display()
+            ));
+        }
+    }
+    if let Err(err) = std::fs::rename(&staging, to) {
+        // 把旧文件换回去，别留下一个没有目标 exe 的安装目录。
+        if had_target {
+            let _ = std::fs::rename(&backup, to);
+        }
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!("换入新版本 {} 失败：{err}", to.display()));
+    }
+    Ok(ReplacedExe {
+        target: to.to_path_buf(),
+        backup: had_target.then_some(backup),
+    })
+}
+
+/// 生成一个进程内唯一的后缀（`copy_exe` 给删不掉的 `.old` 换名用）。
+fn next_stamp() -> u128 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos.wrapping_add(u128::from(count))
 }
 
 /// 请服务停下来并等它真的停（`--install` 与 `--stop` **共用**）。
@@ -1467,6 +1573,42 @@ mod tests {
             );
             assert!(!name.contains(['\\', '/']), "只放文件名，不放路径：{name}");
         }
+    }
+
+    #[test]
+    fn copy_exe_replaces_an_existing_target_and_leaves_no_staging_files() {
+        let dir = std::env::temp_dir().join(format!("rt-copy-exe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("source.exe");
+        let to = dir.join("target.exe");
+        std::fs::write(&from, b"new-binary").unwrap();
+        std::fs::write(&to, b"old-binary").unwrap();
+
+        copy_exe(&from, &to).unwrap().commit();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new-binary");
+        // 换入后不该留下 staged / .old 残留（旧文件没有进程占用，能直接删掉）。
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "不该留下临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_exe_works_when_the_target_does_not_exist_yet() {
+        let dir = std::env::temp_dir().join(format!("rt-copy-exe-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("source.exe");
+        let to = dir.join("target.exe");
+        std::fs::write(&from, b"fresh").unwrap();
+        copy_exe(&from, &to).unwrap().commit();
+        assert_eq!(std::fs::read(&to).unwrap(), b"fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
