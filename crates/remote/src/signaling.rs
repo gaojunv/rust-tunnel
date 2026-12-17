@@ -59,6 +59,7 @@ use rust_tunnel_rustdesk::proto::{
 };
 use sha2::Sha256;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -75,6 +76,21 @@ const CLIENT_VERSION: &str = "1.2.2";
 
 /// 心跳间隔；必须小于 hbbs 的 `REG_TIMEOUT`（30s）。
 const REGISTER_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 刷新「服务端观测到的公网 UDP 端口」的间隔。
+///
+/// 构造期只探测一次；但 NAT 映射会随 **休眠唤醒 / 换网 / 路由器重拨 / NAT 超时** 变化。
+/// 被控端自己的地址由 hbbs 的 `RegisterPeer` 心跳每 15s 刷新，控制器填进
+/// `PunchHoleRequest.udp_port` 的却不能用启动时的旧值——否则对端会往一个已经不存在的
+/// NAT 映射端口反向打洞，本端过滤窗口也只对错误端口开放，打洞必失败（典型现象：同一台
+/// 机器做被控端能 P2P、做控制器就不行，直到重启客户端）。故每 5s 从同一个套接字发一次
+/// `TestNatRequest`，用 `TestNatResponse` 刷新下面这个共享端口。
+#[cfg(not(test))]
+const PUBLIC_PORT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 测试里缩短刷新间隔，避免单测等 5 秒。
+#[cfg(test)]
+const PUBLIC_PORT_REFRESH_INTERVAL: Duration = Duration::from_millis(150);
 
 /// 等待中继信令推送的最长时间（略小于中继的 `pair_window`）。
 const RELAY_WAIT: Duration = Duration::from_secs(25);
@@ -376,8 +392,9 @@ pub struct RustDeskTransport {
     udp: Arc<UdpSocket>,
     /// 本端 UDP 套接字的**本地**端口（NAT 探测失败时兜底填进 `PunchHoleRequest.udp_port`）。
     local_udp_port: u16,
-    /// 服务端观测到的**公网** UDP 源端口（仅主端口探测成功时有值）。见 [`Self::udp_port_for_peer`]。
-    public_udp_port: Option<u16>,
+    /// 服务端观测到的**公网** UDP 源端口（0 = 尚无样本）。构造期探测初值，之后由 demux
+    /// 周期刷新（见 [`PUBLIC_PORT_REFRESH_INTERVAL`]）。见 [`Self::udp_port_for_peer`]。
+    public_udp_port: Arc<AtomicU16>,
     /// 本端 NAT 类型（`new()` 里预判一次）。
     nat_class: NatClass,
     /// 打洞失败缓存（按对端 `rd_id` 索引；仅控制器侧使用，见 `establish`）。
@@ -458,6 +475,7 @@ impl RustDeskTransport {
         // NAT 预判**必须在 spawn demux 之前**做完：demux 是 UDP 套接字唯一的 `recv_from` 读者，
         // 两条读路径会互相偷走数据报（这里偷走心跳应答、那里偷走探测应答）。见 `probe_nat`。
         let (nat_class, public_udp_port) = probe_nat(&udp, hbbs, cfg.rendezvous_port).await;
+        let public_udp_port = Arc::new(AtomicU16::new(public_udp_port.unwrap_or(0)));
 
         let (push_tx, push_rx) = mpsc::unbounded_channel();
         let (direct_tx, direct_rx) = mpsc::unbounded_channel();
@@ -471,6 +489,7 @@ impl RustDeskTransport {
             direct_addr,
             push_tx,
             Arc::clone(&punch_registry),
+            Arc::clone(&public_udp_port),
             cancel.clone(),
         ));
         let acceptor = tokio::spawn(accept_task(listener, direct_tx, cancel.clone()));
@@ -506,7 +525,12 @@ impl RustDeskTransport {
     /// 打洞，若填本地端口而 NAT 不做端口保持（很常见），那个端口在本端 NAT 上**没有映射**，包会
     /// 被直接丢掉。探测失败/老服务端（无观测值）时兜底填**本地端口**——退化成上游行为，不会更差。
     fn udp_port_for_peer(&self) -> i32 {
-        i32::from(self.public_udp_port.unwrap_or(self.local_udp_port))
+        let observed = self.public_udp_port.load(AtomicOrdering::Relaxed);
+        i32::from(if observed == 0 {
+            self.local_udp_port
+        } else {
+            observed
+        })
     }
 
     /// 本端 NAT 分类（单测断言用）。
@@ -518,7 +542,10 @@ impl RustDeskTransport {
     /// 公网观测端口（单测断言用）。
     #[cfg(test)]
     fn public_udp_port_for_test(&self) -> Option<u16> {
-        self.public_udp_port
+        match self.public_udp_port.load(AtomicOrdering::Relaxed) {
+            0 => None,
+            port => Some(port),
+        }
     }
 
     /// 登记一个打洞会话，返回按 `conn_id` 路由进来的数据报接收端。
@@ -1130,6 +1157,10 @@ async fn probe_local_ip(remote: SocketAddr) -> std::net::IpAddr {
 ///
 /// 未命中登记表的 `conn_id` **永远不被投递给任何会话、且永远不产生任何回复**（反反射）。解析失败
 /// / 未知变体一律静默丢弃。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "demux 需要持有套接字、配置、推送队列、打洞登记表与共享端口等协作句柄，拆成结构体反而多一层无意义样板"
+)]
 async fn udp_demux_task(
     udp: Arc<UdpSocket>,
     cfg: SignalingConfig,
@@ -1137,6 +1168,7 @@ async fn udp_demux_task(
     direct_addr: SocketAddr,
     pushes: mpsc::UnboundedSender<RendezvousMessage>,
     punch_registry: Arc<PunchRegistry>,
+    public_udp_port: Arc<AtomicU16>,
     cancel: CancellationToken,
 ) {
     let device_uuid = uuid::Uuid::new_v4().into_bytes().to_vec();
@@ -1145,6 +1177,10 @@ async fn udp_demux_task(
 
     let mut ticker = interval(REGISTER_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // 公网端口刷新：首拍跳过（构造期的 `probe_nat` 刚探过一次），之后每 5s 一次。
+    let mut nat_refresh = interval(PUBLIC_PORT_REFRESH_INTERVAL);
+    nat_refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    nat_refresh.tick().await;
     let mut serial: i32 = 0;
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -1159,6 +1195,15 @@ async fn udp_demux_task(
                 }));
                 if udp.send_to(&msg.encode_to_vec(), hbbs).await.is_err() {
                     debug!("心跳发送失败");
+                }
+            }
+            _ = nat_refresh.tick() => {
+                // 从同一个登记套接字发探测，hbbs 回报它此刻看到的源端口。
+                let msg = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest {
+                    serial: 0,
+                }));
+                if udp.send_to(&msg.encode_to_vec(), hbbs).await.is_err() {
+                    debug!("公网端口刷新探测发送失败");
                 }
             }
             received = udp.recv_from(&mut buf) => {
@@ -1195,6 +1240,15 @@ async fn udp_demux_task(
                         let dropped = pushes.send(msg).is_err();
                         if dropped {
                             debug!("中继推送无人接收，丢弃");
+                        }
+                    }
+                    Some(Union::TestNatResponse(resp)) if from == hbbs => {
+                        // 周期刷新的观测端口：只认 hbbs 主端口的应答，防伪造改写本端对外
+                        // 宣告的打洞端口（旧值保留到下一次成功样本，不因单次丢包清空）。
+                        if let Ok(port) = u16::try_from(resp.port) {
+                            if port != 0 {
+                                public_udp_port.store(port, AtomicOrdering::Relaxed);
+                            }
                         }
                     }
                     Some(Union::PunchHole(ph)) => {
@@ -1482,7 +1536,7 @@ mod tests {
     use crate::reliable::{self, DatagramSender, SEGMENT_HEADER_LEN};
     use bytes::Bytes;
     use rust_tunnel_rustdesk::proto::{PunchHoleResponse, TestNatResponse};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::Mutex as StdMutex;
 
     #[test]
@@ -1623,6 +1677,8 @@ mod tests {
         symmetric_nat: AtomicBool,
         /// 是否完全不回 NAT 探测应答（模拟老服务端 / 端口被墙）。
         silent_nat: AtomicBool,
+        /// 主端口应答的观测端口附加偏移（模拟 NAT 重绑后端口变化）。
+        main_bump: AtomicI32,
     }
 
     /// 假 hbbs（UDP 主端口 + UDP NAT 端口 + TCP 信令端口）+ 假 hbbr（TCP 中继端口）。
@@ -1755,6 +1811,8 @@ mod tests {
             }
             let bump = if state.symmetric_nat.load(Ordering::SeqCst) {
                 delta
+            } else if delta == 0 {
+                state.main_bump.load(Ordering::SeqCst)
             } else {
                 0
             };
@@ -2256,6 +2314,70 @@ mod tests {
             req.udp_port,
             i32::from(local),
             "无观测值时 udp_port 兜底本地端口"
+        );
+    }
+
+    /// 回归：NAT 重绑后（休眠唤醒/换网）公网观测端口会变，控制器填进 `PunchHoleRequest`
+    /// 的 `udp_port` 必须跟着刷新，不能钉在构造期的旧值上。
+    #[tokio::test]
+    async fn public_udp_port_refreshes_after_nat_rebinding() {
+        let hbbs = FakeHbbs::start().await;
+        let transport = hbbs.make_transport().await;
+        let first = transport
+            .public_udp_port_for_test()
+            .expect("构造期应有观测值");
+        assert_eq!(first, hbbs.client_udp().unwrap().port());
+
+        // 模拟 NAT 端口重绑：hbbs 此后观测到的源端口整体偏移 +7。
+        hbbs.state.main_bump.store(7, Ordering::SeqCst);
+        let refreshed = wait_for(&|| {
+            transport
+                .public_udp_port_for_test()
+                .filter(|port| *port == first.wrapping_add(7))
+        })
+        .await;
+        assert_eq!(
+            refreshed,
+            Some(first.wrapping_add(7)),
+            "周期刷新应把 PunchHoleRequest.udp_port 更新到新映射端口"
+        );
+
+        hbbs.set_punch_response(
+            "127.0.0.1:1".parse().unwrap(),
+            Some(punch_hole_response::Union::IsLocal(true)),
+        );
+        let _ = transport.signal_punch("222222222").await;
+        let req = wait_for(&|| {
+            hbbs.received().iter().find_map(|m| match &m.union {
+                Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
+                _ => None,
+            })
+        })
+        .await
+        .expect("应收到 PunchHoleRequest");
+        assert_eq!(
+            req.udp_port,
+            i32::from(first.wrapping_add(7)),
+            "打洞请求应使用刷新后的端口"
+        );
+    }
+
+    /// 构造期探测无应答（端口被墙/服务端刚重启）时兜底本地端口；之后探测恢复应自动纠正为
+    /// 服务端真正观测到的公网端口。
+    #[tokio::test]
+    async fn public_udp_port_recovers_after_silent_startup_probe() {
+        let hbbs = FakeHbbs::start().await;
+        hbbs.state.silent_nat.store(true, Ordering::SeqCst);
+        let transport = hbbs.make_transport().await;
+        assert_eq!(transport.public_udp_port_for_test(), None);
+
+        hbbs.state.silent_nat.store(false, Ordering::SeqCst);
+        let local = hbbs.client_udp().unwrap().port();
+        let recovered = wait_for(&|| transport.public_udp_port_for_test()).await;
+        assert_eq!(
+            recovered,
+            Some(local),
+            "探测恢复后应补上观测端口，而不是永远用本地端口"
         );
     }
 
