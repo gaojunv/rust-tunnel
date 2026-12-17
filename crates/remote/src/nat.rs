@@ -62,7 +62,7 @@ pub(crate) fn classify(port_a: Option<u16>, port_b: Option<u16>) -> NatClass {
     }
 }
 
-/// 进程内的打洞失败缓存（按对端 `rd_id` 索引）。
+/// 进程内的打洞失败缓存（按对端 客户端名 索引）。
 ///
 /// # 为什么刻意不放 client-gui 的偏好文件
 ///
@@ -72,7 +72,7 @@ pub(crate) fn classify(port_a: Option<u16>, port_b: Option<u16>) -> NatClass {
 /// 时钟用 [`tokio::time::Instant`]（而非 `std`）以便单测用虚拟时钟确定性地跨过 TTL。
 #[derive(Debug, Default)]
 pub(crate) struct NatCache {
-    /// 对端 `rd_id` → 最近一次失败时刻。
+    /// 对端 客户端名 → 最近一次失败时刻。
     failures: Mutex<HashMap<String, Instant>>,
 }
 
@@ -88,7 +88,7 @@ impl NatCache {
     /// `Symmetric` → 恒 `false`（打洞无望，省下 [`crate::punch::PUNCH_BUDGET`]）。
     /// `Cone` / `Unknown` → 除非该对端在 [`NAT_FAILURE_TTL`] 内刚失败过。
     #[must_use]
-    pub(crate) fn should_punch(&self, peer_rd_id: &str, class: NatClass) -> bool {
+    pub(crate) fn should_punch(&self, peer_name: &str, class: NatClass) -> bool {
         if class == NatClass::Symmetric {
             return false;
         }
@@ -96,23 +96,23 @@ impl NatCache {
             // 锁中毒：按「没失败过」处理（fail-open，照打一次）。
             return true;
         };
-        match guard.get(peer_rd_id) {
+        match guard.get(peer_name) {
             Some(at) => at.elapsed() >= NAT_FAILURE_TTL,
             None => true,
         }
     }
 
     /// 记录一次打洞失败（进入 TTL 冷却）。
-    pub(crate) fn record_failure(&self, peer_rd_id: &str) {
+    pub(crate) fn record_failure(&self, peer_name: &str) {
         if let Ok(mut guard) = self.failures.lock() {
-            guard.insert(peer_rd_id.to_owned(), Instant::now());
+            guard.insert(peer_name.to_owned(), Instant::now());
         }
     }
 
     /// 记录一次打洞成功（清掉失败记录，下次照打）。
-    pub(crate) fn record_success(&self, peer_rd_id: &str) {
+    pub(crate) fn record_success(&self, peer_name: &str) {
         if let Ok(mut guard) = self.failures.lock() {
-            guard.remove(peer_rd_id);
+            guard.remove(peer_name);
         }
     }
 
@@ -178,7 +178,7 @@ mod tests {
             !cache.should_punch("peer-1", NatClass::Unknown),
             "Unknown 也受抑制"
         );
-        // 另一个对端不受影响（按 rd_id 索引）。
+        // 另一个对端不受影响（按 客户端名 索引）。
         assert!(cache.should_punch("peer-2", NatClass::Cone));
 
         // 逼近 TTL 边界：仍不打。

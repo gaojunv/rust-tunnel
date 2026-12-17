@@ -113,7 +113,7 @@
     "reverseProxy": "Reverse Proxy",
     "shadowsocks": "Shadowsocks",
     "trojan": "Trojan",
-    "rustdesk": "RustDesk",
+    "remoteAccess": "Remote Control",
     "acmeCerts": "ACME Certs",
     "ai": "AI",
     "llmGateway": "LLM Gateway",
@@ -146,7 +146,7 @@
       "reverseProxy": "Reverse Proxy",
       "shadowsocks": "Shadowsocks",
       "trojan": "Trojan",
-      "rustdesk": "RustDesk",
+      "remoteAccess": "Remote Control",
       "connections": "{{count}} connections · {{entities}} entities"
     },
     "connectedClients": "Connected Clients",
@@ -159,7 +159,7 @@
       "proxy": "Proxy",
       "shadowsocks": "Shadowsocks",
       "trojan": "Trojan",
-      "rustdesk": "RustDesk"
+      "remote_access": "Remote Control"
     },
     "noTraffic": "No {{type}} traffic",
     "clientList": {
@@ -406,9 +406,9 @@
       }
     }
   },
-  "rustdesk": {
-    "title": "RustDesk Server",
-    "description": "Monitor the built-in RustDesk rendezvous and relay server",
+  "remoteAccess": {
+    "title": "Remote Control",
+    "description": "Monitor and configure the built-in remote-access rendezvous and relay service",
     "stats": {
       "status": "Service Status",
       "onlinePeers": "Online Peers",
@@ -423,7 +423,7 @@
       "empty": "No throughput data available"
     },
     "config": {
-      "title": "RustDesk Server",
+      "title": "Remote Access Service",
       "enable": "Enable",
       "rendezvousPort": "Rendezvous Port",
       "natTestPortHint": "NAT test port: {{port}} (rendezvous port − 1)",
@@ -436,17 +436,6 @@
       "maskHint": "CIDR range treated as the local network, e.g. 192.168.0.0/16.",
       "alwaysUseRelay": "Always Use Relay",
       "alwaysUseRelayHint": "Force sessions through the relay instead of direct P2P connections.",
-      "key": "Server Key",
-      "keyPlaceholder": "Server key",
-      "keyHint": {
-        "enabled": "Leave blank to keep the current key",
-        "disabled": "No key set yet — generate one so clients can connect"
-      },
-      "generateKey": "Generate Key",
-      "generatedKey": {
-        "title": "New server key (shown once)",
-        "hint": "Copy it now — clients must be configured with this exact key to connect."
-      },
       "lastError": {
         "message": "Last configuration apply failed: {{error}} — fix the issue and save again."
       },
@@ -466,7 +455,7 @@
         "relayTotalPairs": "{{count}} relay pairs since start",
         "rejectedTotal": "{{count}} rejected since start"
       },
-      "save": "Save RustDesk Config"
+      "save": "Save Remote Access Config"
     }
   },
   "acme": {

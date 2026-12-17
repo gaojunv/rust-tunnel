@@ -6,8 +6,8 @@ import {
   updateShadowsocksConfig,
   getTrojanConfig,
   updateTrojanConfig,
-  getRustdeskConfig,
-  updateRustdeskConfig,
+  getRemoteAccessConfig,
+  updateRemoteAccessConfig,
   getLogs,
   setLogsLevel,
   getLlmLogging,
@@ -129,7 +129,7 @@ import type {
   CreateRoleRequest,
   UpdateRoleRequest,
   RoleListParams,
-  RustdeskConfig,
+  RemoteAccessConfig,
 } from '../types';
 
 // Shadowsocks hooks
@@ -179,22 +179,22 @@ export function useUpdateTrojanConfig() {
   });
 }
 
-// RustDesk hooks
-export function useRustdeskConfig() {
+// Remote Access hooks
+export function useRemoteAccessConfig() {
   return useQuery({
-    queryKey: ['rustdesk-config'],
-    queryFn: () => getRustdeskConfig(),
+    queryKey: ['remoteAccess-config'],
+    queryFn: () => getRemoteAccessConfig(),
   });
 }
 
-export function useUpdateRustdeskConfig() {
+export function useUpdateRemoteAccessConfig() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (config: Partial<RustdeskConfig> & { generate_key?: boolean }) =>
-      updateRustdeskConfig(config),
+    mutationFn: (config: Partial<RemoteAccessConfig>) =>
+      updateRemoteAccessConfig(config),
     meta: { successToast: 'common.toast.saved' },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['rustdesk-config'] });
+      queryClient.invalidateQueries({ queryKey: ['remoteAccess-config'] });
       queryClient.invalidateQueries({ queryKey: ['stats'] });
     },
   });

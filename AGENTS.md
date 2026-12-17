@@ -11,7 +11,7 @@ rust-tunnel 是一个基于 Rust 的**客户端-服务器内网穿透与边缘�
 - **控制通道**：v2 协议，客户端以 `name` + `password` 注册到 `ClientRegistry`，支持心跳、RTT 测量、断线自动重连。
 - **反向代理**：HTTP/TCP/UDP 规则，支持 SNI 解析、TLS 终止、轮询/加权负载均衡，后端可以是直连地址或内网客户端（通过控制通道隧道）。
 - **Shadowsocks / Trojan 代理**：SS 支持 AES-256-GCM / ChaCha20-Poly1305；Trojan TLS 必需、SHA-224 认证、失败回退，支持独立监听或与反向代理共享端口。
-- **内置 RustDesk 兼容服务**：hbbs 会合（21115/21116 TCP+UDP）+ hbbr 中继（21117 TCP），独立协议实现（非链接上游 AGPL 代码），支撑原生 RustDesk 客户端接入与 rust-tunnel GUI 客户端互控。详见 `RUSTDESK.md`。
+- **内置 远程接入服务**：会合服务（21115/21116 TCP+UDP）+ 中继服务（21117 TCP），独立协议实现（非链接上游 AGPL 代码），支撑原生 远程接入 客户端接入与 rust-tunnel GUI 客户端互控。详见 `REMOTE-ACCESS.md`。
 - **远程控制**：GUI 客户端之间互相远程桌面（协议 + 引擎在 `crates/remote`），Windows（WGC/DXGI 采集、NVENC/QSV H.264/H.265、脏矩形补丁、GPU 零拷贝、音频转发）与 macOS 14+（ScreenCaptureKit + VideoToolbox + AudioQueue）双平台被控端，Windows 无人值守 SYSTEM 服务、macOS 登录窗口只读 LaunchAgent，Android 平板作为纯控制端。
 - **统一统计系统（StatsCollector）**：`client` / `proxy` / `shadowsocks` / `trojan` 四类实体的流量、速率、连接数，分钟级快照持久化，API 查询/汇总/SSE 实时推送。
 - **Mesh 组网**：STUN（RFC 5389）打洞、P2P 直连与中继、服务注册。
@@ -39,7 +39,7 @@ rust-tunnel 是一个基于 Rust 的**客户端-服务器内网穿透与边缘�
 - 数据库：sqlx 0.8 + SQLite（WAL）。
 - 配置：clap 4 + figment（TOML + 环境变量）。
 - 反向代理：hyper 1 + hyper-util + hyper-rustls + reqwest。
-- 远程控制：`shadowsocks`、`qdrant-edge`（`rag` feature）、`agent-client-protocol`、`portable-pty`、`prost` + `ed25519-dalek`（RustDesk 协议）、vendored `shiguredo_libvpx`（VP9 4:4:4，见 `vendor/`）、Windows 裸 FFI 走 `windows-sys`、macOS 平台 crate 直连系统框架。
+- 远程控制：`shadowsocks`、`qdrant-edge`（`rag` feature）、`agent-client-protocol`、`portable-pty`、`prost` + `ed25519-dalek`（远程接入协议）、vendored `shiguredo_libvpx`（VP9 4:4:4，见 `vendor/`）、Windows 裸 FFI 走 `windows-sys`、macOS 平台 crate 直连系统框架。
 - 其他：`hickory-proto` / `hickory-resolver`、`jsonwebtoken`、`chrono`、`uuid`。
 
 **前端（`frontend/`）**
@@ -153,7 +153,7 @@ cargo clean                          # 全量清空
 | `client-gui` | `rust-tunnel-client-gui` | 桌面托盘客户端（eframe/egui）+ 远程控制平台适配 + 自更新 + 无人值守实例模式 + macOS 登录 agent |
 | `server` | `rust-tunnel-server` | 服务端装配层：control_plane / mgmt / net / config / runtime，bins：`rust-tunnel-server`、`checkdb` |
 | `remote` | `rust-tunnel-remote` | 远程控制协议 + 引擎（会话/加密/鉴权/信令/传输/打洞/可靠层/QoS/补丁/文件传输/审批/路径迁移），无平台或 UI 依赖 |
-| `rustdesk` | `rust-tunnel-rustdesk` | 内置 RustDesk 兼容 hbbs/hbbr 协议库（frame/proto/addr/key/peer/relay/rendezvous），不依赖任何本仓 crate |
+| `remote-access` | `rust-tunnel-remote-access` | 内置 远程接入 会合服务/中继服务 协议库（frame/proto/addr/key/peer/relay/rendezvous），不依赖任何本仓 crate |
 | `controller-core` | `rust-tunnel-controller-core` | Android 无头控制器宿主（重连、引擎驱动、状态聚合） |
 | `android-jni` | `rust-tunnel-android-jni` | Android JNI 桥 + EGL/GLES 渲染（`libandroid_jni.so`） |
 | `android-video` | `rust-tunnel-android-video` | Android MediaCodec 硬解（H.264/H.265 → NV12） |
@@ -175,7 +175,7 @@ cargo clean                          # 全量清空
 
 依赖约束（必须遵守）：
 
-- `common ← client`、`common ← server`、`common ← remote ← client-gui`；`rustdesk` 不依赖任何本仓 crate。
+- `common ← client`、`common ← server`、`common ← remote ← client-gui`；`remote-access` 不依赖任何本仓 crate。
 - `win-platform ← win-service`；`win-video`/`win-audio`/`mac-video`/`mac-capture`/`mac-audio` 均**不得依赖 `remote`**（否则 libvpx 会被拖进服务 exe / MSVC 构建失败）。
 - `rag` 为非默认 feature，门控 qdrant-edge 与向量索引侧。
 
@@ -192,11 +192,11 @@ cargo clean                          # 全量清空
   - `update.rs` — 客户端自更新：扫描 `client_dist_dir`、版本与文件分片下发。
   - `port_info.rs` / `acme_config.rs` — ShadowSocks/Trojan 端口与 ACME 运行时配置。
 - `mgmt/` — 管理面
-  - `api/` — Axum 路由：`mod.rs`、`login`/`clients`/`stats`/`logs`/`preferences`/`settings`/`shadowsocks`/`trojan`/`reverse_proxy`/`dns`/`mesh`/`acme`/`server_auth`/`rustdesk`/`llm`/`llm_relay`/`client_downloads`/`static_files`，以及子模块 `agent/`（ws、sessions、workspaces、roles、skills、memory、github）与 `knowledge/`（sources、docs、pages、query_events）。
+  - `api/` — Axum 路由：`mod.rs`、`login`/`clients`/`stats`/`logs`/`preferences`/`settings`/`shadowsocks`/`trojan`/`reverse_proxy`/`dns`/`mesh`/`acme`/`server_auth`/`remote-access`/`llm`/`llm_relay`/`client_downloads`/`static_files`，以及子模块 `agent/`（ws、sessions、workspaces、roles、skills、memory、github）与 `knowledge/`（sources、docs、pages、query_events）。
   - `auth.rs` — JWT 中间件；`logs.rs` — tracing Layer + SQLite；`stats.rs` — 统计装饰；`dynamic_config.rs` — DB 驱动的运行时动态配置。
 - `net/` — `listener.rs` 已移至 `protocols`；`mesh/`（router/relay/stun）、`dns/`（registry/zone）。
-- `config/` — `cli.rs`（clap）、`file.rs`（TOML）、`merge.rs`（合并校验）、`rustdesk_validation.rs`、`mod.rs`（`ServerConfig`）。
-- `rustdesk_runtime.rs` — RustDesk 会合/中继监听绑定与运行。
+- `config/` — `cli.rs`（clap）、`file.rs`（TOML）、`merge.rs`（合并校验）、`remote_access_validation.rs`、`mod.rs`（`ServerConfig`）。
+- `remote_access_runtime.rs` — 远程接入会合/中继监听绑定与运行。
 - `trojan_runtime.rs` — Trojan 运行时管理（ACME 证书解析、共享/独立模式、证书热更新）。
 
 ### `crates/protocols/src/`
@@ -222,13 +222,13 @@ cargo clean                          # 全量清空
 
 ### 前端结构（`frontend/src/`）
 
-- `pages/` — AcmePage、AgentPage、ClientDetailPage、ClientsPage、DashboardPage、DnsPage、DownloadsPage、ErrorPage、KnowledgePage、LLMPage、LoginPage、LogsPage、MeshPage、NotFoundPage、ReverseProxyPage、RustdeskPage、SettingsPage、ShadowsocksPage、TrojanPage。
+- `pages/` — AcmePage、AgentPage、ClientDetailPage、ClientsPage、DashboardPage、DnsPage、DownloadsPage、ErrorPage、KnowledgePage、LLMPage、LoginPage、LogsPage、MeshPage、NotFoundPage、ReverseProxyPage、RemoteAccessPage、SettingsPage、ShadowsocksPage、TrojanPage。
 - `components/` — `ui/`（shadcn 基础）、`layout/`、`shared/`（ChartContainer、StatCard、TimeRangeSelector、MobileBottomNav）、`agent/`、`knowledge/{source,wiki}/` 及功能组件。
 - `api/` — `client.ts`（Axios + JWT 拦截器）、`hooks.ts`；`types/index.ts`；路径别名 `@` → `./src`。
 
 ### 集成测试（根 `tests/`）
 
-`tests/common/`（`TestHarness`、带 JWT 的 reqwest 封装、echo 服务、`wait_until`）与用例：`tunnel_basic`、`tunnel_reconnect`、`api_auth`、`api_preferences`、`api_sse`、`config_persist`、`stats_client`、`stats_proxy`、`stats_ss_trojan`、`trojan_domain`、`llm_gateway`、`llm_failover`、`rag_multiformat`、`agent_basic`、`agent_memory`、`agent_skill`、`acp_spawn_probe`、`opencode_mcp_probe`、`remote_session`（远程控制端到端）、`rustdesk_server`（RustDesk 协议端到端）。
+`tests/common/`（`TestHarness`、带 JWT 的 reqwest 封装、echo 服务、`wait_until`）与用例：`tunnel_basic`、`tunnel_reconnect`、`api_auth`、`api_preferences`、`api_sse`、`config_persist`、`stats_client`、`stats_proxy`、`stats_ss_trojan`、`trojan_domain`、`llm_gateway`、`llm_failover`、`rag_multiformat`、`agent_basic`、`agent_memory`、`agent_skill`、`acp_spawn_probe`、`opencode_mcp_probe`、`remote_session`（远程控制端到端）、`remote_access_server`（远程接入协议端到端）。
 
 ## 配置
 
@@ -240,7 +240,7 @@ cargo clean                          # 全量清空
 - `contrib/rust-tunnel-server.service` — systemd 单元。
 - `.env.example` — 环境变量示例。
 
-优先级（高 → 低）：**命令行参数 > 环境变量 > TOML 配置文件 > 默认值**。例外：RustDesk 配置一旦落库（打开过开关）即以 DB 为唯一事实来源，配置文件只做首次 seed。
+优先级（高 → 低）：**命令行参数 > 环境变量 > TOML 配置文件 > 默认值**。例外：远程接入 配置一旦落库（打开过开关）即以 DB 为唯一事实来源，配置文件只做首次 seed。
 
 ### 服务器关键配置项（`crates/server/src/config/mod.rs`）
 
@@ -249,7 +249,7 @@ cargo clean                          # 全量清空
 - `tls`、`tls_cert`、`tls_key`、`log`、`db_path`（默认 `./data/rust-tunnel.db`）
 - `client_dist_dir`、`wiki_dist_dir` — 只读产物归档目录（下载页 + 自更新源）
 - `ss_*`、`trojan_*`、`dns_*`、`reverse_proxy_*`、`api_tls`、`api_domain`、`acme_*`
-- `rustdesk_*` — `rustdesk_enabled`、`rustdesk_rendezvous_port`（默认 21116，NAT 探测 = 此值 - 1）、`rustdesk_relay_port`（默认 21117）、`rustdesk_key`、`rustdesk_relay_server`、`rustdesk_always_use_relay`、`rustdesk_local_ip`、`rustdesk_mask`、`rustdesk_bind_addr`
+- `remote_access_*` — `remote_access_enabled`、`remote_access_rendezvous_port`（默认 21116，NAT 探测 = 此值 - 1）、`remote_access_relay_port`（默认 21117）、`（已移除）`、`remote_access_relay_server`、`remote_access_always_use_relay`、`remote_access_local_ip`、`remote_access_mask`、`remote_access_bind_addr`
 
 ### 客户端关键配置项
 
@@ -282,7 +282,7 @@ cargo test --test tunnel_basic        # 指定文件
 
 ### 前端测试
 
-`npm test`（Vitest），现有 `DashboardPage`、`AgentPage`、`KnowledgePage`、`DownloadsPage`、`RustdeskPage` 等测试。
+`npm test`（Vitest），现有 `DashboardPage`、`AgentPage`、`KnowledgePage`、`DownloadsPage`、`RemoteAccessPage` 等测试。
 
 ## API 概览
 
@@ -292,7 +292,7 @@ cargo test --test tunnel_basic        # 指定文件
 - 受保护（`admin_password` 设置时需 JWT Bearer）：
   - `/api/logout`、`/api/stats/query`、`/api/stats/summary`
   - `/api/clients`（列表/备注/删除/踢下线）、`/api/server-auth`、`/api/server-auth/rotate`
-  - `/api/shadowsocks`、`/api/trojan`、`/api/rustdesk`（配置与状态，密钥仅回 `key_set`）
+  - `/api/shadowsocks`、`/api/trojan`、`/api/remote-access`（配置与状态，密钥仅回 `key_set`）
   - `/api/mesh*`、`/api/dns/*`、`/api/logs*`、`/api/proxy/rules*`、`/api/acme/*`、`/api/settings*`、`/api/preferences`
   - `/api/llm/*`（gateway/providers/models/api-keys/usage/model-groups）+ 网关入口 `POST /v1/chat/completions`、`POST /v1/messages`、`POST /v1/responses`
   - `/api/knowledge*`（CRUD、docs、query、pages、graph、search、test-embedding）
@@ -312,17 +312,17 @@ cargo test --test tunnel_basic        # 指定文件
 - **线协议向后兼容**：`ControlMessage` / `SessionMessage` 变体只追加在末尾；`Hello`/`HelloAck`/`DisplayInfo` 字节形状冻结；新 S→C 推送必须过版本门控（`MIN_REMOTE_CLIENT_VERSION` / `MIN_UPDATE_CLIENT_VERSION` 等，见 `crates/agent/src/runner/version_gate.rs`）；数据面 `SESSION_PROTO_VERSION` 两端硬相等。
 - **客户端抬版**：`crates/client`、`crates/client-gui`、`crates/win-platform`、`crates/win-service` 四者版本同步抬；发布 tag 必须与清单版本一致（`scripts/resolve-release-version.sh` 校验）。
 - `vendor/shiguredo_libvpx/` 为打补丁的第三方 crate（7 处 `PATCH:` 补丁），改动需同步 `crates/remote/tests/vendor_patches.rs` 机械锁。
-- 设计/交付文档放仓库根目录（`docs/` 被 gitignore）：`RUSTDESK.md`、`WINDOWS-SECURE-DESKTOP.md`、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
+- 设计/交付文档放仓库根目录（`docs/` 被 gitignore）：`REMOTE-ACCESS.md`、`WINDOWS-SECURE-DESKTOP.md`、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
 
 ## 安全注意事项
 
 - 控制通道 **TLS 默认开启**；服务器无证书时自动生成 Ed25519 自签证书存于 `./data/tls/`。客户端默认 TOFU（`tls_insecure = true`），生产环境应使用受信证书并关闭。
-- `admin_password`、`jwt_secret`、`password`、SS/Trojan 密码、`rustdesk_key`、LLM 提供商 Key 均为敏感配置。**不要把真实凭据提交进仓库**（`server.toml`、`client.toml`、`.env`、`data/` 已 gitignore）。
+- `admin_password`、`jwt_secret`、`password`、SS/Trojan 密码、`（已移除）`、LLM 提供商 Key 均为敏感配置。**不要把真实凭据提交进仓库**（`server.toml`、`client.toml`、`.env`、`data/` 已 gitignore）。
 - 未设置 `jwt_secret` 时服务器自动生成，重启后旧 token 失效——预期行为。
-- 远程控制：会话鉴权不依赖 hbbs（服务端签发 `session_id` + 一次性 token 进 KDF）；被控端默认 `Confirm` 接入确认；`PendingApproval` 绝不持有 token；`file.rs` 沙箱路径需语法与 canonicalize 双层校验。
+- 远程控制：会话鉴权不依赖 会合服务（服务端签发 `session_id` + 一次性 token 进 KDF）；被控端默认 `Confirm` 接入确认；`PendingApproval` 绝不持有 token；`file.rs` 沙箱路径需语法与 canonicalize 双层校验。
 - Windows 无人值守服务以 SYSTEM 运行，exe 必须位于仅 SYSTEM + Administrators 可写的 `%ProgramFiles%\rust-tunnel\`；`win-platform` 不得依赖 `remote`。
 - 控制端口（`--bind`）与反向代理/远程暴露端口必须不同。
-- RustDesk 监听端口固定为 21115/21116/21117（21116 UDP 是打洞关键），不参与 `PortRegistry`/SNI 路由。
+- 远程接入 监听端口固定为 21115/21116/21117（21116 UDP 是打洞关键），不参与 `PortRegistry`/SNI 路由。
 
 ## CI/CD 与部署
 
@@ -347,5 +347,5 @@ GitHub Actions（`.github/workflows/`）：
 - `data/` 中的 SQLite、TLS 证书、WAL 为运行时数据，已 gitignore。
 - `CLAUDE.md` 与本文件并存（CLAUDE.md 含大量历史设计细节，但 crate 划分部分已过时：目前 25 个 crate，以本文件与 `Cargo.toml` 为准）。
 - `docs/` 被 gitignore，交付/设计文档放仓库根目录。
-- 专题文档：`RUSTDESK.md`（RustDesk 服务与客户端互控）、`WINDOWS-SECURE-DESKTOP.md`（SYSTEM 服务与安全桌面）、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
+- 专题文档：`REMOTE-ACCESS.md`（远程接入 服务与客户端互控）、`WINDOWS-SECURE-DESKTOP.md`（SYSTEM 服务与安全桌面）、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
 - 开发时建议使用 worktree 隔离，并使用 subagent 进行代码开发。

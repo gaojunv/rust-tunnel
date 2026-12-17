@@ -23,7 +23,7 @@
 //!   [`rust_tunnel_common::remote_bridge::RemoteBridge`]，由 `crates/client` 的读循环驱动。
 //! - 数据面：会话帧协议跑在一条**双向字节流**上，由 [`transport::TransportEstablisher`]
 //!   建立。建立策略是**三条路径**：**跨 NAT UDP 打洞**（优先，走 [`reliable`] 可靠层）→
-//!   **同内网 TCP 直连**（优化）→ **hbbr 中继兜底**（所有 NAT 场景可用）。
+//!   **同内网 TCP 直连**（优化）→ **relay_server 中继兜底**（所有 NAT 场景可用）。
 //! - 接入确认：被控端默认 [`approval::ApprovalPolicy::Confirm`]——收到 `RemoteSessionIncoming`
 //!   后先弹窗等本机用户拍板，**批准了才登记 token 并回 `accepted:true`**（未批准前不登记、
 //!   不回包、不派生采集任务）。因此控制器把数据面建立**推迟到看见 `accepted:true` 之后**，
@@ -38,19 +38,19 @@
 //! - 帧：4 字节大端长度前缀 + 1 字节 `lane` + bincode 载荷，上限
 //!   [`session::MAX_SESSION_FRAME`]（16 MiB）。**不复用控制通道的 1 MiB 上限**。
 //! - 握手鉴权：服务端经控制通道下发一次性 `token`，控制器发
-//!   `HMAC-SHA256(token, session_id ‖ controller_rd_id ‖ nonce)`，被控端用挂起 pending
+//!   `HMAC-SHA256(token, session_id ‖ controller_name ‖ nonce)`，被控端用挂起 pending
 //!   会话的 token 常数时间比对（`hmac::verify_slice`），TTL 60s、一次性。
 //! - 版本：`Hello.proto_version` 硬相等校验（[`session::SESSION_PROTO_VERSION`]）。混合版本在
 //!   握手阶段**明文干净拒绝**，不会退化成 bincode 解码失败导致的硬断链。
-//! - 保活：[`session::HEARTBEAT_INTERVAL`]（1s，硬性小于 hbbr 的 30s `idle_timeout`）。
+//! - 保活：[`session::HEARTBEAT_INTERVAL`]（1s，硬性小于 relay_server 的 30s `idle_timeout`）。
 //!   1s 的探测节拍同时让 QoS 闭环每秒都拿到新鲜的 RTT 样本；可信上限另由
 //!   [`session::TRUSTED_RTT_MAX`]（10s）约束。
 //! - 加密：握手交换 X25519 临时公钥，ChaCha20-Poly1305 加密后续帧（见 [`crypto`]）。
 //!
-//! # 与 `crates/rustdesk` 的关系
+//! # 与 `crates/remote-access` 的关系
 //!
 //! 帧编解码、protobuf 定义、地址编码、会合/中继的**服务端语义**全部复用
-//! `rust-tunnel-rustdesk`（[`transport`] 与 [`signaling`] 直接调用其 `frame`/`proto`/`addr`）。
+//! `rust-tunnel-remote-access`（[`transport`] 与 [`signaling`] 直接调用其 `frame`/`proto`/`addr`）。
 //! 本 crate 只实现**客户端侧**的会合与中继编排。
 
 pub mod approval;

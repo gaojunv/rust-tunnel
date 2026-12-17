@@ -66,7 +66,7 @@ const COMMAND_CAPACITY: usize = 256;
 /// 建立数据面的整体超时兜底。
 ///
 /// 覆盖最慢的合法路径：被控端要等中继推送 `RELAY_WAIT`（25s，见 [`crate::signaling`]），
-/// 控制器要先试 `DIRECT_SIGNAL_TIMEOUT`（2s）再走中继，hbbr 的配对窗口是 30s。取 45s 留足余量。
+/// 控制器要先试 `DIRECT_SIGNAL_TIMEOUT`（2s）再走中继，relay_server 的配对窗口是 30s。取 45s 留足余量。
 ///
 /// # 为什么必须有兜底
 ///
@@ -112,8 +112,6 @@ pub struct ActiveSessionInfo {
     /// 不要把它当成「未知平台」之外的语义。会话内被控端上报 `HostStats.platform` 后，
     /// [`RemoteUiState::host`] 会给出真实值。
     pub peer_platform: String,
-    /// 对端 RustDesk ID（控制器侧 = 被控端 rd_id；被控端侧未知，为空串）。
-    pub peer_rd_id: String,
     /// 会话模式。
     pub mode: RemoteMode,
     /// 生命周期状态。
@@ -140,8 +138,6 @@ pub struct RemoteUiState {
     pub enabled: bool,
     /// 服务端是否支持远程控制（`RemoteCapability.params` 是否为 `Some`）。
     pub capability: bool,
-    /// 服务端分配的本端 RustDesk ID（未启用时为空串）。
-    pub rd_id: String,
     /// 本端平台标识。
     pub self_platform: String,
     /// 可被远程控制的在线客户端列表。
@@ -177,7 +173,7 @@ pub struct RemoteUiState {
     pub pending_approval: Option<PendingApproval>,
     /// 已信任的对端客户端名：命中后不再弹窗、直接接受。
     ///
-    /// **以客户端名为键**：`RemoteSessionIncoming` 只带 `from_name`、不带 `from_rd_id`，
+    /// **以客户端名为键**：`RemoteSessionIncoming` 只带 `from_name`、不带对方 ID，
     /// 没有别的标识可用。后果有二——服务端管理员把客户端改名后该条目即失效（新名字不在表里，
     /// 会重新弹窗）；且信任**只存内存**，进程退出即清空。这两点都是刻意的，不做持久化。
     pub trusted_peers: Vec<String>,
@@ -458,8 +454,8 @@ struct PendingGrant {
     session_id: String,
     /// 服务端下发的一次性 token。
     token: String,
-    /// 被控端 RustDesk ID。
-    target_rd_id: String,
+    /// 被控端 远程接入 ID。
+    target_client: String,
     /// 被控端平台标识（仅日志）。
     target_platform: String,
     /// 会合/中继参数（已补齐 host）。
@@ -477,8 +473,6 @@ struct PendingGrant {
 struct Inner {
     /// 服务端下发的会合/中继参数（已补齐 host）。
     params: Option<RemoteParams>,
-    /// 本端 RustDesk ID。
-    rd_id: String,
     /// 当前会话句柄。
     active: Option<ActiveHandle>,
     /// 被控端挂起会话表。
@@ -1141,18 +1135,12 @@ impl RemoteManager {
         if !self.ui_tx.borrow().enabled {
             return;
         }
-        let (params, rd_id) = {
-            let inner = self.lock_inner();
-            (inner.params.clone(), inner.rd_id.clone())
-        };
+        let params = self.lock_inner().params.clone();
         let Some(params) = params else {
             debug!("会合参数尚未下发，跳过预登记");
             return;
         };
-        if rd_id.is_empty() {
-            debug!("本端 rd_id 尚未分配，跳过预登记");
-            return;
-        }
+        let self_name = self.cfg.self_client_name.clone();
         let Some(rt) = self.rt.clone() else {
             // 无运行时上下文（如未在 Tokio 内构造管理器的单测）：跳过即可，首个会话仍会
             // 在 `establish` 时构造传输。
@@ -1161,7 +1149,7 @@ impl RemoteManager {
         };
         let establisher = Arc::clone(&self.cfg.establisher);
         rt.spawn(async move {
-            if let Err(err) = establisher.prepare(&params, &rd_id).await {
+            if let Err(err) = establisher.prepare(&params, &self_name).await {
                 warn!(error = %err, "数据面预登记失败；会话发起时会重新构造传输");
             }
         });
@@ -1183,9 +1171,9 @@ impl RemoteManager {
             .unwrap_or_else(|| Arc::new(NullFrameSink))
     }
 
-    /// 本端 RustDesk ID。
-    fn local_rd_id(&self) -> String {
-        self.lock_inner().rd_id.clone()
+    /// 本端客户端名（远程接入中的对端标识）。
+    fn local_name(&self) -> String {
+        self.cfg.self_client_name.clone()
     }
 
     /// 当前会合参数（未收到 `RemoteCapability` 时为 `Err`）。
@@ -1459,7 +1447,7 @@ impl RemoteManager {
 
     /// 处理**未签发会话**的拒绝（`RemoteSessionResponse{accepted:false}` 且 `session_id` 为空）。
     ///
-    /// 服务端在会话签发之前就会拒绝（目标离线 / 未开启被控 / 无 rd_id，见
+    /// 服务端在会话签发之前就会拒绝（目标离线 / 未开启被控，见
     /// `crates/server/src/control_plane/remote.rs::deny_connect`），此时响应里没有 id 可对号。
     ///
     /// 为什么不能直接用 [`Self::conclude_session(None, _)`]：它的 `None` 语义是「当前任意会话」，
@@ -1487,7 +1475,7 @@ impl RemoteManager {
     }
 
     /// 处理 `RemoteCapability`。
-    fn on_capability(&self, params: Option<RemoteParams>, rd_id: String) {
+    fn on_capability(&self, params: Option<RemoteParams>) {
         let filled = params.map(|mut p| {
             if p.rendezvous_host.is_empty() {
                 p.rendezvous_host.clone_from(&self.cfg.server_host);
@@ -1497,17 +1485,15 @@ impl RemoteManager {
         let capability = filled.is_some();
         {
             let mut inner = self.lock_inner();
-            inner.rd_id.clone_from(&rd_id);
             inner.params = filled;
         }
         self.update_ui(move |s| {
-            s.rd_id = rd_id;
             s.capability = capability;
         });
         if capability {
             self.announce();
             // 提前登记到会合服务器。**这一步不能省**：控制器的中继请求若早于被控端登记到达
-            // hbbs，会被静默丢弃（见 `TransportEstablisher::prepare` 的说明）。
+            // signal_server，会被静默丢弃（见 `TransportEstablisher::prepare` 的说明）。
             self.prewarm();
         }
     }
@@ -1521,7 +1507,7 @@ impl RemoteManager {
         &self,
         session_id: &str,
         token: String,
-        target_rd_id: String,
+        target_client: String,
         target_platform: &str,
         params: RemoteParams,
     ) {
@@ -1560,23 +1546,21 @@ impl RemoteManager {
             cancel: cancel.clone(),
             established: false,
         });
-        // `RemoteConnectGrant` 只带 `target_rd_id`，不带展示名：回查可远程列表把名字补上，
-        // 否则会话窗口会显示一串 9 位数字。列表里查不到（对端刚离线等）就回落到 rd_id。
+        // `RemoteConnectGrant` 按客户端名寻址：回查可远程列表把展示名补上。
         let peer_name = {
             let ui = self.ui_tx.borrow();
             ui.peers
                 .iter()
-                .find(|p| p.rd_id == target_rd_id)
-                .map_or_else(|| target_rd_id.clone(), |p| p.display_name.clone())
+                .find(|p| p.client_name == target_client)
+                .map_or_else(|| target_client.clone(), |p| p.display_name.clone())
         };
         debug!(target_platform = %target_platform, peer = %peer_name, "受理控制器会话，等待对端确认");
         let info = ActiveSessionInfo {
             session_id: session_id.to_owned(),
             role: SessionRole::Controller,
             peer_name,
-            // 控制器侧已知对端的平台与 rd_id（来自授权消息/目标选择）。
+            // 控制器侧已知对端的平台（来自授权消息/目标选择）。
             peer_platform: target_platform.to_owned(),
-            peer_rd_id: target_rd_id.clone(),
             mode,
             state: SessionState::Negotiating,
             started_at_ms: now_ms(),
@@ -1592,7 +1576,7 @@ impl RemoteManager {
         let grant = PendingGrant {
             session_id: session_id.to_owned(),
             token,
-            target_rd_id,
+            target_client,
             target_platform: target_platform.to_owned(),
             params: filled,
             mode,
@@ -1637,7 +1621,7 @@ impl RemoteManager {
                 .controller_task(
                     sid.clone(),
                     grant.token,
-                    grant.target_rd_id,
+                    grant.target_client,
                     grant.params,
                     grant.mode,
                     grant.cmd_rx,
@@ -1658,25 +1642,25 @@ impl RemoteManager {
         self: &Arc<Self>,
         session_id: String,
         token: String,
-        target_rd_id: String,
+        target_client: String,
         params: RemoteParams,
         mode: RemoteMode,
         cmd_rx: mpsc::Receiver<ControllerCommand>,
         cancel: CancellationToken,
     ) -> RemoteResult<SessionEnd> {
-        let local_rd_id = self.local_rd_id();
-        let handshake = plan_controller_handshake(&session_id, &token, &local_rd_id)?;
+        let local_name = self.local_name();
+        let handshake = plan_controller_handshake(&session_id, &token, &local_name)?;
         // 迁移运行时需要这些；`request` 会把它们 move 走。
         let migrate_params = params.clone();
-        let migrate_peer = target_rd_id.clone();
+        let migrate_peer = target_client.clone();
         let request = EstablishRequest {
             session_id: session_id.clone(),
-            local_rd_id: local_rd_id.clone(),
-            peer_rd_id: target_rd_id,
+            local_name: local_name.clone(),
+            peer_name: target_client,
             params,
             prefer_direct: true,
             early: handshake.hello_frame.clone(),
-            // 打洞会话标识由一次性 token 派生：两端各自算出同一个值，hbbs 的明文会合流量里
+            // 打洞会话标识由一次性 token 派生：两端各自算出同一个值，signal_server 的明文会合流量里
             // 看不到它（见 `crate::punch`）。`token` 就在手边。
             punch_cookie: crate::punch::conn_id_from_token(&token).to_be_bytes(),
         };
@@ -1712,7 +1696,7 @@ impl RemoteManager {
             session_id,
             // token 同时用于 KDF 认证，必须与被控端 `RemoteSessionIncoming` 收到的那个一致。
             token,
-            local_rd_id,
+            local_name,
             mode,
             stats,
             h264_decoder_factory: self.cfg.h264_decoder_factory.clone(),
@@ -1787,7 +1771,7 @@ impl RemoteManager {
         session_id: &str,
         path: TransportPath,
         params: RemoteParams,
-        peer_rd_id: String,
+        peer_name: String,
         stats: SessionStatsReporter,
         cancel: CancellationToken,
     ) -> Option<Arc<MigrateRuntime>> {
@@ -1803,8 +1787,8 @@ impl RemoteManager {
             establisher: Arc::clone(&self.cfg.establisher),
             params,
             session_id: session_id.to_owned(),
-            local_rd_id: self.local_rd_id(),
-            peer_rd_id,
+            local_name: self.local_name(),
+            peer_name,
             // 控制器在构造后立刻 `set_token`；被控端的 token 只有 `authorize` 之后才有，
             // 由 `run_controlled_inner` 填写。
             token: std::sync::OnceLock::new(),
@@ -1918,9 +1902,8 @@ impl RemoteManager {
             session_id: req.session_id.clone(),
             role: SessionRole::Controlled,
             peer_name: req.from_name,
-            // 被控端拿不到对端身份：`RemoteSessionIncoming` 只带 `from_name`（没有 rd_id/平台）。
+            // 被控端拿不到对端平台：`RemoteSessionIncoming` 只带 `from_name`。
             peer_platform: String::new(),
-            peer_rd_id: String::new(),
             mode: req.mode,
             state: SessionState::Connecting,
             started_at_ms: now_ms(),
@@ -1965,8 +1948,8 @@ impl RemoteManager {
         let params = self.current_params()?;
         let request = EstablishRequest {
             session_id: session_id.clone(),
-            local_rd_id: self.local_rd_id(),
-            peer_rd_id: String::new(),
+            local_name: self.local_name(),
+            peer_name: String::new(),
             params: params.clone(),
             prefer_direct: true,
             early: Vec::new(),
@@ -2030,7 +2013,7 @@ impl RemoteManager {
         );
         let config = ControlledConfig {
             session_id,
-            local_rd_id: self.local_rd_id(),
+            local_name: self.local_name(),
             mode,
             pending,
             encode: self.cfg.encode,
@@ -2084,7 +2067,7 @@ impl RemoteManager {
     ///   且只清占位会话（见 [`Self::deny_unissued_request`]）。
     ///
     /// **拒绝路径的 `session_id` 可能是空串**（服务端在会话签发之前就拒绝了：目标离线/未开启
-    /// 被控/无 rd_id，见 `crates/server/src/control_plane/remote.rs::deny_connect`），因此不能拿它
+    /// 被控，见 `crates/server/src/control_plane/remote.rs::deny_connect`），因此不能拿它
     /// 去对号。注意**不能**假设「当前 active 就是被拒的那一个」：`start_controller` 只在**授权**
     /// （`RemoteConnectGrant`）到达时才中断旧会话，所以在「发出请求」到「收到授权」之间，`active`
     /// 仍可能是上一条**已建立**的会话——此时这条空 id 拒绝与它无关，必须原样保留。
@@ -2250,8 +2233,8 @@ impl RemoteBridge for RemoteManager {
 
     fn handle_control_message(&self, msg: ControlMessage) -> bool {
         match msg {
-            ControlMessage::RemoteCapability { params, rd_id } => {
-                self.on_capability(params, rd_id);
+            ControlMessage::RemoteCapability { params } => {
+                self.on_capability(params);
                 true
             }
             // 这三个变体是「客户端 → 服务端」方向的，正常不会下发；认领并忽略。
@@ -2265,11 +2248,11 @@ impl RemoteBridge for RemoteManager {
             ControlMessage::RemoteConnectGrant {
                 session_id,
                 token,
-                target_rd_id,
+                target_client,
                 target_platform,
                 params,
             } => {
-                self.start_controller(&session_id, token, target_rd_id, &target_platform, params);
+                self.start_controller(&session_id, token, target_client, &target_platform, params);
                 true
             }
             ControlMessage::RemoteSessionIncoming {
@@ -2615,7 +2598,7 @@ mod tests {
     /// 记录 `prepare` 调用的建立器替身（验证预登记时序）。
     #[derive(Default)]
     struct SpyEstablisher {
-        /// 已收到的 `prepare` 调用：(本端 rd_id, 会合主机)。
+        /// 已收到的 `prepare` 调用：(本端客户端名, 会合主机)。
         prepared: std::sync::Mutex<Vec<(String, String)>>,
     }
 
@@ -2628,11 +2611,11 @@ mod tests {
 
     #[async_trait]
     impl TransportEstablisher for SpyEstablisher {
-        async fn prepare(&self, params: &RemoteParams, local_rd_id: &str) -> RemoteResult<()> {
+        async fn prepare(&self, params: &RemoteParams, local_name: &str) -> RemoteResult<()> {
             self.prepared
                 .lock()
                 .unwrap()
-                .push((local_rd_id.to_owned(), params.rendezvous_host.clone()));
+                .push((local_name.to_owned(), params.rendezvous_host.clone()));
             Ok(())
         }
 
@@ -2723,7 +2706,7 @@ mod tests {
 
     /// `RemoteCapability` 到达且本端允许被控时，应**提前**登记数据面。
     ///
-    /// 回归用例：hbbs 会静默丢弃「目标尚未登记」的中继请求，而控制器的请求往往在被控端登记
+    /// 回归用例：signal_server 会静默丢弃「目标尚未登记」的中继请求，而控制器的请求往往在被控端登记
     /// 之前就发出（控制器只需一个 RTT，被控端要等用户/桥接接受）。不预登记则会话必现超时。
     #[tokio::test]
     async fn capability_prewarms_data_plane_when_enabled() {
@@ -2732,7 +2715,6 @@ mod tests {
 
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "123456789".to_owned(),
         });
 
         assert!(
@@ -2741,8 +2723,8 @@ mod tests {
         );
         assert_eq!(
             spy.calls(),
-            vec![("123456789".to_owned(), "tunnel.example:8080".to_owned())],
-            "预登记应带上本端 rd_id 与补齐后的会合主机"
+            vec![("home-nas".to_owned(), "tunnel.example:8080".to_owned())],
+            "预登记应带上本端客户端名与补齐后的会合主机"
         );
     }
 
@@ -2754,7 +2736,6 @@ mod tests {
 
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "123456789".to_owned(),
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2772,12 +2753,11 @@ mod tests {
         // 控制器路径：capability → grant(token = "t1") → accepted。
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".to_owned(),
         });
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s-ctl".to_owned(),
             token: "t1".to_owned(),
-            target_rd_id: "987654321".to_owned(),
+            target_client: "987654321".to_owned(),
             target_platform: "linux".to_owned(),
             params: params(),
         });
@@ -2831,7 +2811,6 @@ mod tests {
 
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "123456789".to_owned(),
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(spy.calls().is_empty(), "关闭状态不应预登记");
@@ -2887,7 +2866,6 @@ mod tests {
             rendezvous_port: 21116,
             relay_port: 21117,
             relay_server: String::new(),
-            public_key: "k".into(),
             always_use_relay: false,
         }
     }
@@ -2900,7 +2878,6 @@ mod tests {
 
         let consumed = mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "123456789".to_owned(),
         });
         assert!(consumed, "远程变体应被消费");
 
@@ -2918,9 +2895,8 @@ mod tests {
             other => panic!("应为 RemoteAnnounce，实得 {other:?}"),
         }
 
-        // rd_id 与 capability 应写入 UI 状态，rendezvous_host 用本机 server 补齐。
+        // capability 应写入 UI 状态，rendezvous_host 用本机 server 补齐。
         let snap = mgr.snapshot();
-        assert_eq!(snap.rd_id, "123456789");
         assert!(snap.capability);
         assert_eq!(
             mgr.current_params().unwrap().rendezvous_host,
@@ -2949,10 +2925,7 @@ mod tests {
     async fn all_nine_remote_variants_are_consumed() {
         let mgr = manager(true);
         let variants = vec![
-            ControlMessage::RemoteCapability {
-                params: None,
-                rd_id: String::new(),
-            },
+            ControlMessage::RemoteCapability { params: None },
             ControlMessage::RemoteAnnounce {
                 enabled: false,
                 platform: "linux".into(),
@@ -2967,7 +2940,7 @@ mod tests {
             ControlMessage::RemoteConnectGrant {
                 session_id: "s".into(),
                 token: "t".into(),
-                target_rd_id: "1".into(),
+                target_client: "1".into(),
                 target_platform: "linux".into(),
                 params: params(),
             },
@@ -3002,7 +2975,6 @@ mod tests {
         mgr.attach(tx);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "1".into(),
         });
         let _ = rx.try_recv(); // 丢弃 capability 触发的 announce
 
@@ -3014,13 +2986,12 @@ mod tests {
         }
     }
 
-    /// 控制器会话的 `peer_name` 应是**展示名**，不是服务端下发的 9 位 `rd_id`。
+    /// 控制器会话的 `peer_name` 应是**展示名**，不是数字 ID。
     #[tokio::test]
     async fn grant_resolves_peer_display_name_from_list() {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".into(),
         });
         mgr.handle_control_message(ControlMessage::RemotePeerList {
             peers: vec![RemotePeerInfo {
@@ -3028,13 +2999,12 @@ mod tests {
                 display_name: "Office PC".into(),
                 platform: "windows".into(),
                 displays: 2,
-                rd_id: "987654321".into(),
             }],
         });
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s1".into(),
             token: "t1".into(),
-            target_rd_id: "987654321".into(),
+            target_client: "office-pc".into(),
             target_platform: "windows".into(),
             params: params(),
         });
@@ -3043,18 +3013,17 @@ mod tests {
         assert_eq!(active.peer_name, "Office PC", "应显示对端展示名");
     }
 
-    /// 列表里查不到（对端刚离线）时回落到 `rd_id`，而不是留空。
+    /// 列表里查不到（对端刚离线）时回落到客户端名，而不是留空。
     #[tokio::test]
-    async fn grant_falls_back_to_rd_id_when_peer_unknown() {
+    async fn grant_falls_back_to_client_name_when_peer_unknown() {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".into(),
         });
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s1".into(),
             token: "t1".into(),
-            target_rd_id: "987654321".into(),
+            target_client: "987654321".into(),
             target_platform: "windows".into(),
             params: params(),
         });
@@ -3072,7 +3041,6 @@ mod tests {
                 display_name: "Peer A".into(),
                 platform: "macos".into(),
                 displays: 2,
-                rd_id: "987654321".into(),
             }],
         });
         let peers = mgr.snapshot().peers;
@@ -3233,12 +3201,11 @@ mod tests {
     fn drive_controller_to_establish(mgr: &Arc<RemoteManager>) {
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".to_owned(),
         });
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s1".to_owned(),
             token: "t1".to_owned(),
-            target_rd_id: "987654321".to_owned(),
+            target_client: "987654321".to_owned(),
             target_platform: "linux".to_owned(),
             params: params(),
         });
@@ -3351,12 +3318,11 @@ mod tests {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".to_owned(),
         });
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s-control".to_owned(),
             token: "t".to_owned(),
-            target_rd_id: "987654321".to_owned(),
+            target_client: "987654321".to_owned(),
             target_platform: "linux".to_owned(),
             params: params(),
         });
@@ -3390,7 +3356,6 @@ mod tests {
         );
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".to_owned(),
         });
         // 策略为 Auto + 已装平台：直接接受，进入被控 active（未 attach，不会真发消息）。
         mgr.handle_control_message(ControlMessage::RemoteSessionIncoming {
@@ -3417,13 +3382,12 @@ mod tests {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".to_owned(),
         });
         // 请求 A 先拿到授权。
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s-a".to_owned(),
             token: "t".to_owned(),
-            target_rd_id: "987654321".to_owned(),
+            target_client: "987654321".to_owned(),
             target_platform: "linux".to_owned(),
             params: params(),
         });
@@ -3431,7 +3395,7 @@ mod tests {
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s-b".to_owned(),
             token: "t".to_owned(),
-            target_rd_id: "987654321".to_owned(),
+            target_client: "987654321".to_owned(),
             target_platform: "linux".to_owned(),
             params: params(),
         });
@@ -3485,7 +3449,6 @@ mod tests {
                     role,
                     peer_name: "office-pc".to_owned(),
                     peer_platform: "windows".to_owned(),
-                    peer_rd_id: "222222222".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
                     started_at_ms: 0,
@@ -3527,7 +3490,6 @@ mod tests {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
-            rd_id: "111111111".into(),
         });
         // 确认先到（授权还没来）→ 暂存。
         mgr.handle_control_message(ControlMessage::RemoteSessionResponse {
@@ -3545,7 +3507,7 @@ mod tests {
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s3".into(),
             token: "t3".into(),
-            target_rd_id: "987654321".into(),
+            target_client: "987654321".into(),
             target_platform: "linux".into(),
             params: params(),
         });
@@ -3600,7 +3562,6 @@ mod tests {
                     role: SessionRole::Controller,
                     peer_name: "peer".to_owned(),
                     peer_platform: "windows".to_owned(),
-                    peer_rd_id: "222222222".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
                     started_at_ms: 0,

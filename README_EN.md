@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A Rust-based client-server intranet penetration and edge proxy platform with a React/TypeScript management UI. The server runs on the public internet and forwards traffic to intranet clients over an encrypted control channel. It also provides Shadowsocks / Trojan proxies, a reverse proxy (with direct and tunnel backends), embedded DNS / mesh service discovery, automatic ACME certificates, SQLite persistence, real-time observability, an LLM gateway (with a RAG knowledge base), an AI Agent workbench, as well as cross-platform **remote desktop control** and a built-in **RustDesk-compatible rendezvous/relay service**.
+A Rust-based client-server intranet penetration and edge proxy platform with a React/TypeScript management UI. The server runs on the public internet and forwards traffic to intranet clients over an encrypted control channel. It also provides Shadowsocks / Trojan proxies, a reverse proxy (with direct and tunnel backends), embedded DNS / mesh service discovery, automatic ACME certificates, SQLite persistence, real-time observability, an LLM gateway (with a RAG knowledge base), an AI Agent workbench, as well as cross-platform **remote desktop control** and a built-in **remote-access rendezvous/relay service** (own protocol for this project's GUI/Android clients only).
 
 ## Features
 
@@ -15,7 +15,7 @@ A Rust-based client-server intranet penetration and edge proxy platform with a R
   - **Windows host**: WGC/DXGI capture → GPU zero-copy → NVENC / Media Foundation hardware encoding, WASAPI loopback + Opus audio; unattended SYSTEM service (`rust-tunnel-client-service`) covers the lock/login screen and elevated windows
   - **macOS host** (14+): ScreenCaptureKit capture/patches/cursor, VideoToolbox codecs, system audio + AudioQueue + Opus; read-only LaunchAgent for the login window (macOS 14.4+)
   - **Android tablet controller**: `android/` (Kotlin/Compose) + JNI/EGL rendering + MediaCodec hardware decoding; controller only, never controlled
-- **Built-in RustDesk-compatible service**: hbbs rendezvous (21115/21116 TCP+UDP) and hbbr relay (21117 TCP) in the same process; independent protocol implementation so native RustDesk clients can connect directly
+- **Built-in remote-access service**: rendezvous (21116 TCP+UDP, NAT probe 21115) and relay (21117 TCP) in the same process; own protocol with magic-prefixed frames, clients addressed by client name (no remote ID or server key)
 - **Client self-update**: version announcements and 256 KiB chunks delivered over the control channel, SHA-256 verified, GUI and unattended service updated in pairs
 - **LLM gateway**: OpenAI / Anthropic / Responses protocol endpoints, provider / model / api-key / usage / model-groups (failover and circuit breaking) management, `compat` tool-call rewriting
 - **Unified knowledge container**: multi-format extraction (PDF/Word/Excel/PPT → Markdown) → chunking → remote embedding → dual indexing with qdrant-edge vectors + page graph; background ingestion, reindexing, retrieval preview, and cross-source search
@@ -37,7 +37,7 @@ The root meta-crate `rust-tunnel` hosts only the `tests/` e2e tests and contains
 | `crates/client-gui` | desktop tray client (eframe/egui) + remote-control platform adapters + self-update + unattended instance + macOS login agent |
 | `crates/server` | server assembly (`control_plane` / `mgmt` / `net` / `config` / runtime); bins: `rust-tunnel-server`, `checkdb` |
 | `crates/remote` | remote-control protocol + engine (session / crypto / auth / signaling / punching / reliable layer / QoS / patches / file transfer / path migration), no platform or UI dependencies |
-| `crates/rustdesk` | built-in RustDesk-compatible hbbs/hbbr protocol library (independent; depends on no other workspace crate) |
+| `crates/remote-access` | built-in remote-access rendezvous/relay protocol library (independent; depends on no other workspace crate) |
 | `crates/controller-core` | Android headless controller host (reconnect / engine driver / state aggregation) |
 | `crates/android-jni` / `android-video` | Android JNI bridge + EGL/GLES rendering / MediaCodec hardware decoding |
 | `crates/win-platform` / `win-service` | Windows platform layer (raw Win32 FFI) / unattended SYSTEM service bin (`rust-tunnel-client-service`) |
@@ -65,9 +65,9 @@ Dependencies flow one way: `common ← client`, `common ← server`, `common ←
 
 **Remote control**
 
-1. The server assigns and persists a 9-digit `rd_id` per client name and sends `RemoteCapability` over the encrypted control channel (version-gated)
+1. Once remote access is enabled, the server sends `RemoteCapability` over the encrypted control channel (version-gated)
 2. The controller initiates → the server issues a `session_id` + one-time `token` (TTL 60s) and notifies both ends → the host approves or rejects per its access-confirmation policy
-3. The data plane connects via RustDesk-compatible rendezvous/relay: **P2P hole punching → LAN direct → relay fallback**, and an active session can migrate from hbbr relay to punched/direct paths
+3. The data plane connects via the built-in remote-access rendezvous/relay: **P2P hole punching → LAN direct → relay fallback**, and an active session can migrate from relay to punched/direct paths
 4. Session frames are multiplexed over `Lane{Control,Screen,File,Audio}`; after the `Hello` plaintext handshake the session runs under X25519 + ChaCha20-Poly1305
 
 ## Installing Rust
@@ -114,8 +114,8 @@ cargo run -p rust-tunnel-server --features rag -- --bind 0.0.0.0:8080
   --trojan-enabled true --trojan-port 443 --trojan-password <pwd> --trojan-fallback 127.0.0.1:80 \
   --dns-enabled true --dns-bind 0.0.0.0:53
 
-# Enable the built-in RustDesk-compatible rendezvous/relay (default ports 21115/21116/21117; generate the key in the Web UI)
-./rust-tunnel-server --rustdesk-enabled true
+# Enable the built-in remote-access rendezvous/relay (default ports 21116/21117, NAT probe 21116-1)
+./rust-tunnel-server --remote-access-enabled true
 ```
 
 Common arguments (see `--help` for the full list):
@@ -129,7 +129,7 @@ Common arguments (see `--help` for the full list):
 - `--client-dist-dir / --wiki-dist-dir` — read-only archive directories (populated by CI, consumed by the downloads page and client self-update)
 - `--ss-enabled / --ss-port / --ss-cipher / --ss-password`
 - `--trojan-enabled / --trojan-port / --trojan-password / --trojan-fallback`
-- `--rustdesk-enabled / --rustdesk-rendezvous-port / --rustdesk-relay-port / --rustdesk-key / --rustdesk-relay-server / --rustdesk-always-use-relay / --rustdesk-bind-addr`
+- `--remote-access-enabled / --remote-access-rendezvous-port / --remote-access-relay-port / --remote-access-relay-server / --remote-access-always-use-relay / --remote-access-bind-addr`
 - `--dns-enabled / --dns-bind / --dns-tunnel-domain / --dns-mesh-domain`
 - `--reverse-proxy-enabled / --reverse-proxy-max-connections / --reverse-proxy-connection-timeout / --reverse-proxy-buffer-size`
 - `--api-tls / --api-domain`
@@ -196,9 +196,9 @@ bash scripts/build-android-apk.sh          # cargo ndk builds libandroid_jni.so 
 bash scripts/android-adb-test.sh help      # on-device install / logs / perf collection helper
 ```
 
-### Built-in RustDesk-Compatible Service
+### Built-in Remote-Access Service
 
-Once `rustdesk_enabled` is turned on (or toggled on the Web RustDesk page), native RustDesk clients can point their ID/relay server at this host; the same service also backs remote control between rust-tunnel GUI clients (users never touch IDs/keys). Ports 21115/21116/21117 (21116 UDP is essential for hole punching); the key is generated and persisted by the server. See [`RUSTDESK.md`](RUSTDESK.md) for details.
+Once `remote_access_enabled` is turned on (or toggled on the Web "Remote Control" page), this project's GUI/Android clients can control each other by client name (users never touch IDs, keys or public keys). Default ports 21116/21117 (NAT probe 21116-1, 21116 UDP is essential for hole punching); configuration is persisted in `remote_access_config`. It uses an own protocol and is not compatible with third-party remote-desktop clients. See [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) for details.
 
 ### Wiki Desktop
 
@@ -206,18 +206,18 @@ Located in `wiki-desktop-ui` (Tauri 2). Artifacts are built by [`release-wiki-cl
 
 ## Configuration
 
-Three-level priority: **CLI > environment variables > TOML config file > defaults** (RustDesk config is persisted in the DB once saved — the config file only seeds it the first time).
+Three-level priority: **CLI > environment variables > TOML config file > defaults** (remote-access config is persisted in the DB once saved — the config file only seeds it the first time).
 
 - Server TOML reference: [`config/server.example.toml`](config/server.example.toml)
 - Client TOML reference: [`config/client.example.toml`](config/client.example.toml)
 - Environment variable examples: [`.env.example`](.env.example)
 - Deployment template: [`contrib/config.toml.template`](contrib/config.toml.template)
 
-Server environment variable mapping (excerpt): `CONTROL_ADDR` / `API_BIND` / `ADMIN_PASSWORD` / `JWT_SECRET` / `CLIENT_AUTH_TOKEN` / `TLS` / `TLS_CERT` / `TLS_KEY` / `LOG_LEVEL` / `DB_PATH` / `CLIENT_DIST_DIR` / `WIKI_DIST_DIR` / `DNS_ENABLED` / `DNS_BIND` / `DNS_TUNNEL_DOMAIN` / `DNS_MESH_DOMAIN` / `TROJAN_ENABLED` / `TROJAN_PORT` / `TROJAN_PASSWORD` / `TROJAN_FALLBACK` / `RUSTDESK_ENABLED` / `RUSTDESK_RENDEZVOUS_PORT` / `RUSTDESK_RELAY_PORT` / `RUSTDESK_KEY`, etc. See `config/server.example.toml` and `--help` for the full list.
+Server environment variable mapping (excerpt): `CONTROL_ADDR` / `API_BIND` / `ADMIN_PASSWORD` / `JWT_SECRET` / `CLIENT_AUTH_TOKEN` / `TLS` / `TLS_CERT` / `TLS_KEY` / `LOG_LEVEL` / `DB_PATH` / `CLIENT_DIST_DIR` / `WIKI_DIST_DIR` / `DNS_ENABLED` / `DNS_BIND` / `DNS_TUNNEL_DOMAIN` / `DNS_MESH_DOMAIN` / `TROJAN_ENABLED` / `TROJAN_PORT` / `TROJAN_PASSWORD` / `TROJAN_FALLBACK` / `REMOTE_ACCESS_ENABLED` / `REMOTE_ACCESS_RENDEZVOUS_PORT` / `REMOTE_ACCESS_RELAY_PORT`, etc. See `config/server.example.toml` and `--help` for the full list.
 
 Client environment variables: `SERVER_ADDR` / `PASSWORD` / `NAME` / `TLS` / `TLS_SERVER_NAME` / `TLS_INSECURE` / `MESH_ID` / `MESH_NAME` / `MESH_SERVICES` (comma-separated) / `LOG_LEVEL`.
 
-Database (SQLite, WAL): `--db-path` (default `./data/rust-tunnel.db`). Tables: `port_traffic` / `traffic_buckets` / `client_sessions` / `connection_quality_history` / `shadowsocks_config` / `trojan_config` / `rustdesk_config` / `log_entries` / `clients` / `server_auth` / `knowledge_sources` / `knowledge_docs` / `knowledge_doc_index` / `knowledge_chunks` / `knowledge_pages` / `knowledge_page_edges` / `agent_workspaces` / `agent_sessions` / `agent_messages` / `agent_roles`, etc. Vector data lives under `<db_parent>/rag/<source_id>/`, and document originals under `<db_parent>/knowledge_docs/<source_id>/`; the vector index is compiled only with the `rag` feature.
+Database (SQLite, WAL): `--db-path` (default `./data/rust-tunnel.db`). Tables: `port_traffic` / `traffic_buckets` / `client_sessions` / `connection_quality_history` / `shadowsocks_config` / `trojan_config` / `remote_access_config` / `log_entries` / `clients` / `server_auth` / `knowledge_sources` / `knowledge_docs` / `knowledge_doc_index` / `knowledge_chunks` / `knowledge_pages` / `knowledge_page_edges` / `agent_workspaces` / `agent_sessions` / `agent_messages` / `agent_roles`, etc. Vector data lives under `<db_parent>/rag/<source_id>/`, and document originals under `<db_parent>/knowledge_docs/<source_id>/`; the vector index is compiled only with the `rag` feature.
 
 ## Web Management UI
 
@@ -226,7 +226,7 @@ After startup, visit `http://<server>:3000` (or the address given by `--api-bind
 - Dashboard / Mesh / DNS / Clients (with details and kick-offline) / Shadowsocks / Trojan / Reverse Proxy / ACME / Logs / Settings
 - LLM gateway (`LLMPage`) and unified knowledge container (`KnowledgePage`, dual vector + page indexing)
 - AI Agent workbench (`AgentPage`: session list / message stream / approval popover / @file references / workspace management and ACP engine configuration)
-- RustDesk (`RustdeskPage`: rendezvous/relay toggles, ports, key generation and runtime status)
+- Remote Control (`RemoteAccessPage`: remote-access rendezvous/relay toggles, ports and runtime status)
 - Downloads page (client binaries and Wiki desktop installers, shown in sections from read-only archive directories)
 
 Tech stack: `react-router-dom v6` (`createBrowserRouter` + `ProtectedRoute`, route-level lazy loading), `@tanstack/react-query v5`, Vite (`/api` proxied to `localhost:3000`), `Tailwind CSS` / `Radix UI` / `Recharts` / `CodeMirror 6` / `xterm.js` / `streamdown`, etc. Shared components live in `frontend/src/components/shared/`, pages in `frontend/src/pages/`, types in `frontend/src/types/index.ts`, and the API client in `frontend/src/api/client.ts` (Axios + JWT interceptor).
@@ -237,8 +237,7 @@ Tech stack: `react-router-dom v6` (`createBrowserRouter` + `ProtectedRoute`, rou
 - The client accepts self-signed certificates via TOFU by default (`--tls-insecure true`); SNI can be specified with `--tls-server-name`
 - API TLS and ACME (`instant-acme` + `hickory-proto`) support auto-renewal and port-80 redirection
 - Web JWT authentication (enabled with `--admin-password`), client access tokens (`--client-auth-token` / `server_auth` table), and `?token=` query-parameter validation on download endpoints
-- Remote control: the server issues a one-time `session_id` + `token` (TTL 60s) that feeds the key derivation, and the host defaults to `Confirm` access approval; session authentication does not depend on hbbs
-- The RustDesk service key is persisted in the DB; the management API only returns a `key_set` boolean, never plaintext
+- Remote control: the server issues a one-time `session_id` + `token` (TTL 60s) that feeds the key derivation, and the host defaults to `Confirm` access approval; session authentication does not depend on the rendezvous server
 
 ## Observability
 
@@ -298,7 +297,7 @@ Lint baseline (`[workspace.lints]`): `clippy::pedantic = deny` (`doc_markdown = 
 See [`crates/server/src/mgmt/api/mod.rs`](crates/server/src/mgmt/api/mod.rs) for the complete route list.
 
 - Public: `POST /api/login`, `GET /api/health`, `GET /api/knowledge/events` (SSE, `?token=`), `GET /api/stats/stream`, `GET /api/logs/stream`, `GET /api/agent/ws`, `GET /api/preferences`, etc. Downloads: `GET /api/client-downloads/:version/:file`, `GET /api/wiki-downloads/:version/:file` (validated via `?token=`)
-- Protected (JWT required when a password is set): `POST /api/logout`, `/api/clients`, `/api/server-auth`, `/api/stats/query`, `/api/stats/summary`, `/api/shadowsocks/*`, `/api/trojan/*`, `/api/rustdesk`, `/api/mesh/*`, `/api/dns/*`, `/api/logs/*`, `/api/proxy/rules`, `/api/acme/*`, `/api/llm/*`, `/api/knowledge/*`, `/api/agent/*`, `/api/preferences`, `/api/settings`, etc.
+- Protected (JWT required when a password is set): `POST /api/logout`, `/api/clients`, `/api/server-auth`, `/api/stats/query`, `/api/stats/summary`, `/api/shadowsocks/*`, `/api/trojan/*`, `/api/remote-access`, `/api/mesh/*`, `/api/dns/*`, `/api/logs/*`, `/api/proxy/rules`, `/api/acme/*`, `/api/llm/*`, `/api/knowledge/*`, `/api/agent/*`, `/api/preferences`, `/api/settings`, etc.
 - LLM: `/api/llm/gateway`, `/api/llm/providers`, `/api/llm/providers/:provider_id/models`, `/api/llm/models`, `/api/llm/api-keys`, `/api/llm/usage/*`, `/api/llm/model-groups/*`, plus `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/responses`
 - Knowledge container: `/api/knowledge` CRUD, `/api/knowledge/:id/docs`, `/api/knowledge/:id/query`, `/api/knowledge/:id/pages|graph|search`, `/api/knowledge/search`
 - Agent: `/api/agent/workspaces`, `/api/agent/workspaces/:id/files|fs/*|git/*|github/*|sessions`, `/api/agent/sessions/:id` (including `/model`, `/role`, `/archive`, `/messages`, `/export`), `/api/agent/roles`, `/api/agent/default-model`
@@ -319,7 +318,7 @@ Client release versions are resolved automatically from the manifests by `script
 
 ## Related Documents
 
-- [`RUSTDESK.md`](RUSTDESK.md) — built-in RustDesk-compatible service (ports / firewall / key / client interop)
+- [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) — built-in remote-access service (ports, firewall, client interop and security model)
 - [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) — Windows unattended host (SYSTEM service + secure desktop)
 - [`MACOS-REMOTE.md`](MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md) — macOS remote control and login-window agent
 - [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) — Android tablet controller

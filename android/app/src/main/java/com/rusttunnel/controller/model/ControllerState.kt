@@ -14,7 +14,6 @@ data class PeerInfo(
     val displayName: String,
     val platform: String,
     val displays: Int,
-    val rdId: String,
 ) {
     /** 界面首选展示名；空则回落到客户端名。 */
     val label: String
@@ -61,7 +60,6 @@ data class ControllerState(
     val peers: List<PeerInfo> = emptyList(),
     val quality: String? = null,
     val codec: String? = null,
-    val selfRdId: String? = null,
     val capability: Boolean? = null,
     // ── 压测监控（控制器侧；无样本时为 null） ─────────────────────────────
     val decodeMs: Int? = null,
@@ -147,7 +145,6 @@ object StateParser {
             peers = obj.arrayOrNull("peers")?.let(::parsePeers) ?: previous.peers,
             quality = obj.nullableString("quality", previous.quality),
             codec = obj.nullableString("codec", previous.codec),
-            selfRdId = obj.nullableString("self_rd_id", previous.selfRdId),
             capability = obj.nullableBoolean("capability", previous.capability),
             decodeMs = obj.nullableInt("decode_ms", previous.decodeMs),
             e2eMs = obj.nullableInt("e2e_ms", previous.e2eMs),
@@ -214,7 +211,6 @@ object StateParser {
                     displayName = displayName,
                     platform = o.firstString("platform", "os").orEmpty(),
                     displays = o.firstInt("displays", "display_count", "displayCount") ?: 1,
-                    rdId = o.firstString("rd_id", "rdId", "id").orEmpty(),
                 ),
             )
         }

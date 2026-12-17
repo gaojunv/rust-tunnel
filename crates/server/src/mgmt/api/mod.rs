@@ -44,10 +44,10 @@ pub mod logs;
 pub mod mesh;
 /// 用户偏好路由。
 pub mod preferences;
+/// 远程接入 会合/中继配置路由。
+pub mod remote_access;
 /// 反向代理规则与配置路由。
 pub mod reverse_proxy;
-/// RustDesk 会合/中继配置路由。
-pub mod rustdesk;
 /// 服务端接入 Token 管理路由。
 pub mod server_auth;
 /// 通用设置路由。
@@ -316,10 +316,11 @@ pub async fn run_api_server(
             "/api/trojan",
             get(trojan::get_trojan_config).post(trojan::update_trojan_config),
         )
-        // RustDesk rendezvous/relay management endpoints
+        // 远程接入 rendezvous/relay management endpoints
         .route(
-            "/api/rustdesk",
-            get(rustdesk::get_rustdesk_config).post(rustdesk::update_rustdesk_config),
+            "/api/remote-access",
+            get(remote_access::get_remote_access_config)
+                .post(remote_access::update_remote_access_config),
         )
         // Mesh network endpoints
         .route("/api/mesh", get(mesh::list_meshes))

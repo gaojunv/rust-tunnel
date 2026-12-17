@@ -286,7 +286,6 @@ fn params() -> RemoteParams {
         rendezvous_port: 21116,
         relay_port: 21117,
         relay_server: String::new(),
-        public_key: "server-pub".into(),
         always_use_relay: false,
     }
 }
@@ -460,16 +459,14 @@ async fn establish_session_with_mode(
     ctrl_mode: RemoteMode,
     ctld_mode: RemoteMode,
 ) {
-    // 双方先拿到能力通告（设置 params / rd_id）。
+    // 双方先拿到能力通告（设置 params）。
     ctrl.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "111111111".to_owned(),
     });
     ctld.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "222222222".to_owned(),
     });
-    // 控制器记录本次请求模式：`RemoteConnectGrant` 只带 `target_rd_id`、不带模式，
+    // 控制器记录本次请求模式：`RemoteConnectGrant` 只带 `target_client`、不带模式，
     // 控制器侧的模式是从这里回查的（见 `start_controller`）。
     ctrl.request_connect("office-pc", ctrl_mode);
 
@@ -485,7 +482,7 @@ async fn establish_session_with_mode(
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-1".to_owned(),
         token: "tok-1".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params(),
     });
@@ -530,14 +527,12 @@ async fn full_session_between_two_managers() {
     ctrl.install_frame_sink(ctrl_sink.clone());
     ctld.install_platform(Arc::new(FakeScreen), ctld_input.clone());
 
-    // 双方先拿到能力通告（设置 params / rd_id）。
+    // 双方先拿到能力通告（设置 params）。
     ctrl.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "111111111".to_owned(),
     });
     ctld.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "222222222".to_owned(),
     });
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(64);
@@ -551,7 +546,7 @@ async fn full_session_between_two_managers() {
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-1".to_owned(),
         token: "tok-1".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params(),
     });
@@ -675,7 +670,7 @@ async fn wrong_token_is_rejected_by_controlled() {
 
     let ctld_cfg = ControlledConfig {
         session_id: "sess-1".to_owned(),
-        local_rd_id: "222222222".to_owned(),
+        local_name: "222222222".to_owned(),
         mode: RemoteMode::Control,
         pending,
         encode: EncodeOptions::default(),
@@ -694,7 +689,7 @@ async fn wrong_token_is_rejected_by_controlled() {
     let ctrl_cfg = ControllerConfig {
         session_id: "sess-1".to_owned(),
         token: "tok-1".to_owned(),
-        local_rd_id: "111111111".to_owned(),
+        local_name: "111111111".to_owned(),
         mode: RemoteMode::Control,
         stats: SessionStatsReporter::noop(),
         h264_decoder_factory: None,
@@ -769,7 +764,7 @@ async fn correct_token_completes_handshake_and_streams() {
         Box::new(b),
         ControlledConfig {
             session_id: "sess-2".to_owned(),
-            local_rd_id: "222222222".to_owned(),
+            local_name: "222222222".to_owned(),
             mode: RemoteMode::ViewOnly,
             pending,
             encode: EncodeOptions::default(),
@@ -797,7 +792,7 @@ async fn correct_token_completes_handshake_and_streams() {
         ControllerConfig {
             session_id: "sess-2".to_owned(),
             token: "TOK".to_owned(),
-            local_rd_id: "111111111".to_owned(),
+            local_name: "111111111".to_owned(),
             mode: RemoteMode::ViewOnly,
             stats: SessionStatsReporter::noop(),
             h264_decoder_factory: None,
@@ -842,14 +837,13 @@ async fn establish_failure_surfaces_as_session_error() {
     mgr.attach(tx);
     mgr.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "111111111".to_owned(),
     });
     let _ = rx.try_recv();
 
     mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-x".to_owned(),
         token: "t".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params(),
     });
@@ -923,7 +917,7 @@ async fn tampered_hello_ack_pubkey_is_rejected() {
         ControllerConfig {
             session_id: "sess-1".to_owned(),
             token: token.to_owned(),
-            local_rd_id: "111111111".to_owned(),
+            local_name: "111111111".to_owned(),
             mode: RemoteMode::Control,
             stats: SessionStatsReporter::noop(),
             h264_decoder_factory: None,
@@ -1402,11 +1396,9 @@ async fn controller_waits_for_acceptance_before_establishing() {
     // 双方先拿到能力通告。
     ctrl.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "111111111".to_owned(),
     });
     ctld.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params()),
-        rd_id: "222222222".to_owned(),
     });
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(64);
@@ -1420,7 +1412,7 @@ async fn controller_waits_for_acceptance_before_establishing() {
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-1".to_owned(),
         token: "tok-1".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params(),
     });
@@ -1529,7 +1521,7 @@ async fn handshake_against_unregistered_token(
         Box::new(b),
         ControlledConfig {
             session_id: session_id.to_owned(),
-            local_rd_id: "222222222".to_owned(),
+            local_name: "222222222".to_owned(),
             mode: RemoteMode::Control,
             // 传**管理器真实的那张表**：断言的是「拒绝/超时路径没有往表里登记」，
             // 而不是「一张新造的空表里查不到」。
@@ -1919,7 +1911,7 @@ async fn audio_packets_reach_the_controller_when_enabled() {
         Box::new(b),
         ControlledConfig {
             session_id: "sess-audio".to_owned(),
-            local_rd_id: "222222222".to_owned(),
+            local_name: "222222222".to_owned(),
             mode: RemoteMode::ViewOnly,
             pending,
             encode: EncodeOptions::default(),
@@ -1949,7 +1941,7 @@ async fn audio_packets_reach_the_controller_when_enabled() {
         ControllerConfig {
             session_id: "sess-audio".to_owned(),
             token: "TOK".to_owned(),
-            local_rd_id: "111111111".to_owned(),
+            local_name: "111111111".to_owned(),
             mode: RemoteMode::ViewOnly,
             stats: SessionStatsReporter::noop(),
             h264_decoder_factory: None,
@@ -2098,11 +2090,11 @@ fn migration_runtime(
         establisher,
         params: params(),
         session_id: session_id.to_owned(),
-        local_rd_id: match role {
+        local_name: match role {
             Role::Controller => "111111111".to_owned(),
             Role::Controlled => "222222222".to_owned(),
         },
-        peer_rd_id: match role {
+        peer_name: match role {
             Role::Controller => "222222222".to_owned(),
             Role::Controlled => String::new(),
         },
@@ -2193,7 +2185,7 @@ async fn spawn_migration_pair(
         ctld_stream,
         ControlledConfig {
             session_id: session_id.to_owned(),
-            local_rd_id: "222222222".to_owned(),
+            local_name: "222222222".to_owned(),
             mode: RemoteMode::ViewOnly,
             pending,
             encode: EncodeOptions::default(),
@@ -2221,7 +2213,7 @@ async fn spawn_migration_pair(
         ControllerConfig {
             session_id: session_id.to_owned(),
             token: token.to_owned(),
-            local_rd_id: "111111111".to_owned(),
+            local_name: "111111111".to_owned(),
             mode: RemoteMode::ViewOnly,
             stats: SessionStatsReporter::noop(),
             h264_decoder_factory: None,

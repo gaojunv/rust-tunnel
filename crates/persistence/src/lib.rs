@@ -37,12 +37,12 @@ pub mod proxy_rules;
 pub mod rag;
 /// 数据库行记录类型定义。
 pub mod records;
+/// 远程接入（会合/中继）配置的持久化操作（单行表）。
+pub mod remote_access;
 /// 反向代理全局配置的持久化操作。
 pub mod reverse_proxy;
 /// Agent 角色定义的持久化操作。
 pub mod roles;
-/// RustDesk 会合/中继配置的持久化操作（单行表）。
-pub mod rustdesk;
 /// 数据库表结构初始化与迁移。
 pub mod schema;
 /// 服务端鉴权 token 的持久化操作。

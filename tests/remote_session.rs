@@ -2,13 +2,13 @@
 //!
 //! 分两部分：
 //!
-//! - **A 部分（控制面）**：`TestHarness` 起真实服务端 → `POST /api/rustdesk` 开启内置
-//!   RustDesk → 两个**真实** `rust-tunnel-client`（经 `run_client_with_status` 注入远程桥接）
+//! - **A 部分（控制面）**：`TestHarness` 起真实服务端 → `POST /api/remote-access` 开启内置
+//!   远程接入 → 两个**真实** `rust-tunnel-client`（经 `run_client_with_status` 注入远程桥接）
 //!   连上来 → 断言控制面消息流：`RemoteCapability` 下发 → `RemoteAnnounce` → `RemotePeerList`
 //!   → `RemoteConnectRequest` → `RemoteSessionIncoming`/`RemoteConnectGrant` → 应答转发 →
 //!   `RemoteSessionEnd` 清理。
-//! - **B 部分（数据面）**：真实 hbbs 会合 + hbbr 中继（A 部分开出的端口）+ 两个真实
-//!   [`RemoteManager`]，各自用**真实** [`RustDeskTransport`] 走**中继路径**建立会话 →
+//! - **B 部分（数据面）**：真实 signal_server 会合 + relay_server 中继（A 部分开出的端口）+ 两个真实
+//!   [`RemoteManager`]，各自用**真实** [`RemoteAccessTransport`] 走**中继路径**建立会话 →
 //!   断言往返屏幕帧与输入事件。
 //! - **C 部分（数据面时序回归）**：与 B 相同的中继链路，但两侧改用 [`LazyTransport`]
 //!   （GUI 客户端的真实行为：拿到 `RemoteCapability` 才预登记，否则等到首个 `establish`），
@@ -25,7 +25,7 @@ use common::api_client::ApiClient;
 use common::harness::{HarnessOpts, TestHarness};
 use rust_tunnel_common::protocol::{ControlMessage, RemoteMode, RemoteParams};
 use rust_tunnel_common::remote_bridge::RemoteBridge;
-use rust_tunnel_remote::signaling::{LazyTransport, RustDeskTransport, SignalingConfig};
+use rust_tunnel_remote::signaling::{LazyTransport, RemoteAccessTransport, SignalingConfig};
 use rust_tunnel_remote::{
     ApprovalPolicy, DecodedFrame, DisplayInfo, EncodeOptions, EstablishRequest, EstablishedStream,
     FrameSink, InputEvent, InputSink, KeyEvent, MouseButton, RawFrame, RemoteManager,
@@ -38,16 +38,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// RustDesk 管理 API 路由。
-const RUSTDESK_PATH: &str = "/api/rustdesk";
+/// 远程接入 管理 API 路由。
+const REMOTE_ACCESS_PATH: &str = "/api/remote-access";
 
 /// 单条等待的上限，避免测试挂死。
 const WAIT: Duration = Duration::from_secs(10);
 
-// ── 端口分配（照搬 tests/rustdesk_server.rs，独立二进制内自带去重表）──────
+// ── 端口分配（照搬 tests/remote_access_server.rs，独立二进制内自带去重表）──────
 
-/// 一次测试独占的 RustDesk 端口对（会合 / NAT 探测由 -1 推导 / 中继）。
-struct RustdeskPorts {
+/// 一次测试独占的 远程接入 端口对（会合 / NAT 探测由 -1 推导 / 中继）。
+struct RemoteAccessPorts {
     rendezvous: u16,
     relay: u16,
 }
@@ -83,10 +83,10 @@ fn seed() -> u64 {
 /// # 为什么是五个（别退回四个）
 ///
 /// S0 之后服务端在 **NAT 探测端口（= rendezvous − 1）上同时绑 TCP 和 UDP**（UDP 半边供客户端
-/// 自判 NAT 映射类型，见 `crates/server/src/rustdesk_runtime.rs`）。这里少探那个 UDP 半边，
+/// 自判 NAT 映射类型，见 `crates/server/src/remote_access_runtime.rs`）。这里少探那个 UDP 半边，
 /// 「端口全空闲」的保证就不再成立——若某次分配恰好选中一个已被他人占用的 UDP 端口，
 /// `bind_listeners` 会**偶发失败**（表现为随机红，最难查）。
-fn alloc_rustdesk_ports() -> RustdeskPorts {
+fn alloc_remote_access_ports() -> RemoteAccessPorts {
     let mut used = used_ports().lock().expect("端口集合锁");
     let mut state = seed();
     for _ in 0..20_000 {
@@ -114,19 +114,19 @@ fn alloc_rustdesk_ports() -> RustdeskPorts {
             used.insert(rendezvous);
             used.insert(nat);
             used.insert(relay);
-            return RustdeskPorts { rendezvous, relay };
+            return RemoteAccessPorts { rendezvous, relay };
         }
     }
-    panic!("在 20000..32000 内找不到空闲的 RustDesk 端口三元组");
+    panic!("在 20000..32000 内找不到空闲的 远程接入 端口三元组");
 }
 
-/// `POST /api/rustdesk` 开启服务；`generate_key=true` 时一次性回传新公钥。
+/// `POST /api/remote-access` 开启服务。
 ///
 /// `always_use_relay` 控制是否强制走中继：B 部分传 `true`，否则回环两端同 IP 会被
-/// hbbs 判成「同内网」走直连，绕过要验证的中继路径。
+/// signal_server 判成「同内网」走直连，绕过要验证的中继路径。
 async fn enable(
     api: &ApiClient,
-    ports: &RustdeskPorts,
+    ports: &RemoteAccessPorts,
     always_use_relay: bool,
 ) -> serde_json::Value {
     let body = serde_json::json!({
@@ -134,12 +134,11 @@ async fn enable(
         "rendezvous_port": ports.rendezvous,
         "relay_port": ports.relay,
         "always_use_relay": always_use_relay,
-        "generate_key": true,
     });
-    let (status, resp) = api.post_json(RUSTDESK_PATH, body).await;
+    let (status, resp) = api.post_json(REMOTE_ACCESS_PATH, body).await;
     assert!(
         status.is_success(),
-        "开启 RustDesk 应成功，实得 {status}: {resp}"
+        "开启远程接入应成功，实得 {status}: {resp}"
     );
     resp
 }
@@ -254,28 +253,12 @@ async fn relay_acceptance(
     assert!(ctrl.handle_control_message(msg), "控制器应消费被控端应答");
 }
 
-/// 断言 `rd_id` 是 9 位数字（服务端分配的稳定 RustDesk ID）。
-fn assert_nine_digit_rd_id(rd_id: &str) {
-    assert_eq!(rd_id.len(), 9, "rd_id 应为 9 位，实得 {rd_id:?}");
-    assert!(
-        rd_id.chars().all(|c| c.is_ascii_digit()),
-        "rd_id 应全为数字：{rd_id:?}"
-    );
-}
-
 /// A 部分：控制面完整流程（真实服务端 + 两个真实客户端）。
 #[tokio::test]
 async fn control_plane_full_flow_over_real_clients() {
     let mut harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
-    // generate_key=true：POST 一次性回传新公钥，它正是服务端 remote_params 会下发的
-    // 归一化公钥（ServerKey::parse(&rd.key).key()），可直接当客户端的 licence_key。
+    let ports = alloc_remote_access_ports();
     let resp = enable(&harness.api_client(), &ports, false).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
-    assert!(!public_key.is_empty(), "回传的公钥不应为空");
 
     // 两个真实客户端，各注入一个记录型桥接。
     let (ctrl_down_tx, mut ctrl_rx) = mpsc::unbounded_channel();
@@ -285,27 +268,21 @@ async fn control_plane_full_flow_over_real_clients() {
     let _ctrl = harness.spawn_remote_client(Some("ctrl"), ctrl_bridge.bridge());
     let _target = harness.spawn_remote_client(Some("target"), target_bridge.bridge());
 
-    // 1) RemoteCapability：注册后首包，两端各收到一次（含会合/中继参数 + 分配的 rd_id）。
-    let (ctrl_params, ctrl_rd_id) =
-        recv_match(&mut ctrl_rx, "控制器 RemoteCapability", |m| match m {
-            ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
-            _ => None,
-        })
-        .await;
-    let (target_params, target_rd_id) =
-        recv_match(&mut target_rx, "被控端 RemoteCapability", |m| match m {
-            ControlMessage::RemoteCapability { params, rd_id } => Some((params, rd_id)),
-            _ => None,
-        })
-        .await;
+    // 1) RemoteCapability：注册后首包，两端各收到一次（含会合/中继参数）。
+    let ctrl_params = recv_match(&mut ctrl_rx, "控制器 RemoteCapability", |m| match m {
+        ControlMessage::RemoteCapability { params } => Some(params),
+        _ => None,
+    })
+    .await;
+    let target_params = recv_match(&mut target_rx, "被控端 RemoteCapability", |m| match m {
+        ControlMessage::RemoteCapability { params } => Some(params),
+        _ => None,
+    })
+    .await;
     for (who, params) in [("ctrl", &ctrl_params), ("target", &target_params)] {
         let p = params
             .as_ref()
-            .unwrap_or_else(|| panic!("{who} 应收到 Some(params)（RustDesk 已启用）"));
-        assert_eq!(
-            p.public_key, public_key,
-            "{who} 的 licence_key 应为服务端公钥"
-        );
+            .unwrap_or_else(|| panic!("{who} 应收到 Some(params)（远程接入 已启用）"));
         assert_eq!(p.rendezvous_port, ports.rendezvous, "{who} 会合端口");
         assert_eq!(p.relay_port, ports.relay, "{who} 中继端口");
         assert_eq!(
@@ -313,9 +290,6 @@ async fn control_plane_full_flow_over_real_clients() {
             "{who} rendezvous_host 应留空由客户端补齐"
         );
     }
-    assert_nine_digit_rd_id(&ctrl_rd_id);
-    assert_nine_digit_rd_id(&target_rd_id);
-    assert_ne!(ctrl_rd_id, target_rd_id, "两端应拿到不同的 rd_id");
 
     // 2) RemoteAnnounce：被控端上报开启被控 → 服务端广播最新可远程列表。
     target_bridge.send(ControlMessage::RemoteAnnounce {
@@ -334,10 +308,6 @@ async fn control_plane_full_flow_over_real_clients() {
         "控制器应只看到被控端一个可远程对端：{peers:?}"
     );
     assert_eq!(peers[0].client_name, "target");
-    assert_eq!(
-        peers[0].rd_id, target_rd_id,
-        "列表里的 rd_id 应与被控端通告一致"
-    );
     assert_eq!(peers[0].platform, "linux");
     assert_eq!(peers[0].displays, 2);
 
@@ -360,15 +330,15 @@ async fn control_plane_full_flow_over_real_clients() {
         },
     )
     .await;
-    let (grant_sid, grant_token, grant_target_rd_id, grant_platform, grant_params) =
+    let (grant_sid, grant_token, grant_target_client, grant_platform, grant_params) =
         recv_match(&mut ctrl_rx, "控制器 RemoteConnectGrant", |m| match m {
             ControlMessage::RemoteConnectGrant {
                 session_id,
                 token,
-                target_rd_id,
+                target_client,
                 target_platform,
                 params,
-            } => Some((session_id, token, target_rd_id, target_platform, params)),
+            } => Some((session_id, token, target_client, target_platform, params)),
             _ => None,
         })
         .await;
@@ -379,9 +349,8 @@ async fn control_plane_full_flow_over_real_clients() {
     );
     assert_eq!(from_name, "ctrl", "被控端看到的发起方应是控制器名");
     assert_eq!(mode, RemoteMode::Control);
-    assert_eq!(grant_target_rd_id, target_rd_id);
+    assert_eq!(grant_target_client, "target");
     assert_eq!(grant_platform, "linux");
-    assert_eq!(grant_params.public_key, public_key);
 
     // 4) 被控端应答 accepted → 服务端转发给控制器。
     target_bridge.send(ControlMessage::RemoteSessionResponse {
@@ -560,12 +529,11 @@ impl FrameSink for RecordingSink {
 /// 构造一个连到本 harness 的 [`RemoteManager`]。
 ///
 /// `establisher` 收 `Arc<dyn TransportEstablisher>`（而非具体类型）：既接受真实
-/// [`RustDeskTransport`]，也接受测试自己的包装建立器（见 [`CuttableEstablisher`]）。
+/// [`RemoteAccessTransport`]，也接受测试自己的包装建立器（见 [`CuttableEstablisher`]）。
 fn manager(
     server_host: &str,
     name: &str,
     enabled: bool,
-    rd_id: &str,
     params: &RemoteParams,
     establisher: Arc<dyn TransportEstablisher>,
 ) -> Arc<RemoteManager> {
@@ -584,7 +552,7 @@ fn manager(
         },
         share_dir: None,
         download_dir: std::env::temp_dir(),
-        // 这两个用例测的是**真实 hbbr 中继的数据面**，不是接入确认门控（后者由
+        // 这两个用例测的是**真实 relay_server 中继的数据面**，不是接入确认门控（后者由
         // `crates/remote` 的集成测试覆盖）。用 `Auto` 免去弹窗，但控制器仍会等应答，
         // 故下面仍要手工转达 `accepted`——见 `relay_acceptance`。
         approval_policy: ApprovalPolicy::Auto,
@@ -598,13 +566,12 @@ fn manager(
         audio_sink: None,
         audio_enabled: false,
         audio_allowed: Arc::new(AtomicBool::new(true)),
-        // 这些用例不测会话内迁移（部分用真实 RustDeskTransport，但默认关闭宏以免影响既有断言）。
+        // 这些用例不测会话内迁移（部分用真实 RemoteAccessTransport，但默认关闭宏以免影响既有断言）。
         punch_migration: false,
     });
-    // 双方先拿到能力通告（设置 params / rd_id），与真实控制通道下发等价。
+    // 双方先拿到能力通告（设置 params），与真实控制通道下发等价。
     mgr.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params.clone()),
-        rd_id: rd_id.to_owned(),
     });
     mgr
 }
@@ -617,7 +584,6 @@ fn manager_lazy(
     server_host: &str,
     name: &str,
     enabled: bool,
-    rd_id: &str,
     params: &RemoteParams,
 ) -> Arc<RemoteManager> {
     let mgr = RemoteManager::new(RemoteManagerConfig {
@@ -635,7 +601,7 @@ fn manager_lazy(
         },
         share_dir: None,
         download_dir: std::env::temp_dir(),
-        // 这两个用例测的是**真实 hbbr 中继的数据面**，不是接入确认门控（后者由
+        // 这两个用例测的是**真实 relay_server 中继的数据面**，不是接入确认门控（后者由
         // `crates/remote` 的集成测试覆盖）。用 `Auto` 免去弹窗，但控制器仍会等应答，
         // 故下面仍要手工转达 `accepted`——见 `relay_acceptance`。
         approval_policy: ApprovalPolicy::Auto,
@@ -649,17 +615,16 @@ fn manager_lazy(
         audio_sink: None,
         audio_enabled: false,
         audio_allowed: Arc::new(AtomicBool::new(true)),
-        // 这些用例不测会话内迁移（部分用真实 RustDeskTransport，但默认关闭宏以免影响既有断言）。
+        // 这些用例不测会话内迁移（部分用真实 RemoteAccessTransport，但默认关闭宏以免影响既有断言）。
         punch_migration: false,
     });
     mgr.handle_control_message(ControlMessage::RemoteCapability {
         params: Some(params.clone()),
-        rd_id: rd_id.to_owned(),
     });
     mgr
 }
 
-/// 控制器侧的「可掐断」建立器：`establish` 转发给真实 [`RustDeskTransport`]，但把返回的流穿过
+/// 控制器侧的「可掐断」建立器：`establish` 转发给真实 [`RemoteAccessTransport`]，但把返回的流穿过
 /// 一条内存管道；测试可随时 [`Self::cut`] 丢弃桥接，让会话循环在收到任何数据之前先读到 **EOF**。
 ///
 /// # 为什么必须这样构造「断线」
@@ -674,13 +639,13 @@ fn manager_lazy(
 /// 只是多了一跳进程内转发，测试据此拿到一个断线开关。
 struct CuttableEstablisher {
     /// 真正的中继建立器。
-    inner: Arc<RustDeskTransport>,
+    inner: Arc<RemoteAccessTransport>,
     /// 桥接任务句柄；`cut` 时 abort 之，管道两端随之关闭、会话循环读到 EOF。
     bridge: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl CuttableEstablisher {
-    fn new(inner: Arc<RustDeskTransport>) -> Self {
+    fn new(inner: Arc<RemoteAccessTransport>) -> Self {
         Self {
             inner,
             bridge: Mutex::new(None),
@@ -732,17 +697,13 @@ impl TransportEstablisher for CuttableEstablisher {
     }
 }
 
-/// B 部分：真实 hbbs/hbbr + 两个 RemoteManager，走中继路径建立会话并往返画面/输入。
+/// B 部分：真实 signal_server/relay_server + 两个 RemoteManager，走中继路径建立会话并往返画面/输入。
 #[tokio::test]
 async fn data_plane_relay_session_between_two_managers() {
     let harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
+    let ports = alloc_remote_access_ports();
     // always_use_relay=true：强制中继，跳过打洞直连（回环两端同 IP 会被判成同内网）。
     let resp = enable(&harness.api_client(), &ports, true).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
 
     // server_host 就是 config.server（host:port）；signaling 的 resolve 会剥掉端口。
     let server_host = harness.control_addr.to_string();
@@ -751,19 +712,18 @@ async fn data_plane_relay_session_between_two_managers() {
         rendezvous_port: ports.rendezvous,
         relay_port: ports.relay,
         relay_server: String::new(),
-        public_key,
         always_use_relay: true,
     };
 
     // 两个真实传输：各自后台跑 UDP 登记 + 直连监听任务。
-    let ctrl_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctrl_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &params,
         "111111111".to_owned(),
         &server_host,
     ))
     .await
     .expect("构造控制器传输");
-    let ctld_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctld_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &params,
         "222222222".to_owned(),
         &server_host,
@@ -775,7 +735,6 @@ async fn data_plane_relay_session_between_two_managers() {
         &server_host,
         "home-nas",
         false,
-        "111111111",
         &params,
         ctrl_transport.clone(),
     );
@@ -783,7 +742,6 @@ async fn data_plane_relay_session_between_two_managers() {
         &server_host,
         "office-pc",
         true,
-        "222222222",
         &params,
         ctld_transport.clone(),
     );
@@ -799,7 +757,7 @@ async fn data_plane_relay_session_between_two_managers() {
     ctrl.attach(ctrl_tx);
     ctld.attach(ctld_tx);
 
-    // UDP `RegisterPeer` 心跳没有 ack：等两端在 hbbs 登记完成再发起连接，否则控制器
+    // UDP `RegisterPeer` 心跳没有 ack：等两端在 signal_server 登记完成再发起连接，否则控制器
     // 先发的 `RequestRelay` 会因目标不在登记表而被丢弃（推送丢失 → 会话建不起来）。
     // 回环往返亚毫秒，500ms 是安全裕量。
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -808,7 +766,7 @@ async fn data_plane_relay_session_between_two_managers() {
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-1".to_owned(),
         token: "tok-1".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params.clone(),
     });
@@ -820,7 +778,7 @@ async fn data_plane_relay_session_between_two_managers() {
     });
     relay_acceptance(&mut ctld_upstream, &ctrl).await;
 
-    // 控制器应收到显示器列表与至少一帧画面（全部经真实 hbbr 中继转发）。
+    // 控制器应收到显示器列表与至少一帧画面（全部经真实 relay_server 中继转发）。
     tokio::time::timeout(WAIT, frame_rx.recv())
         .await
         .expect("等画面超时")
@@ -847,7 +805,7 @@ async fn data_plane_relay_session_between_two_managers() {
     );
 
     // ── 阶段 3 新增①：数据面路径如实上报 ────────────────────────────────
-    // 本链路 `always_use_relay = true`，两端都实打实走 hbbr 中继，`transport` 就必须报
+    // 本链路 `always_use_relay = true`，两端都实打实走 relay_server 中继，`transport` 就必须报
     // [`TransportPath::Relay`]。建立方若把「实际走了中继」谎报成 `Direct`，UI 会向用户宣称一条
     // 根本不存在的内网直连，误导「为什么这么慢」的判断。这是 `EstablishedStream::path` →
     // `RemoteUiState::transport` 这条透传链路的真实网络版对照（内存版见 `crates/remote` 的
@@ -873,7 +831,7 @@ async fn data_plane_relay_session_between_two_managers() {
     // 读数」，而是「**很快**有」：心跳 interval 的首个 tick **立即到期**，所以会话一建立就有样本。
     // 上限必须**明显小于** `HEARTBEAT_INTERVAL`（1s）——把心跳起点改回
     // `now + HEARTBEAT_INTERVAL`（首个样本要等满一个周期）必然让本断言超时。
-    // 回环 + hbbr 中继的 RTT 只可能是亚毫秒到毫秒级，800ms 是宽松上限。
+    // 回环 + relay_server 中继的 RTT 只可能是亚毫秒到毫秒级，800ms 是宽松上限。
     // 两侧各跑一次心跳循环，故两侧都应有读数。
     assert!(
         wait_within(Duration::from_millis(800), || ctrl
@@ -956,7 +914,7 @@ async fn data_plane_relay_session_between_two_managers() {
     assert!(!end.reason.is_empty(), "结束原因不应为空，实得 {end:?}");
 
     // 传输现在靠 `Drop` 取消后台登记/直连任务（见 `signaling.rs` 的 `impl Drop`）；本用例断言
-    // 已完成，两个 `Arc<RustDeskTransport>` 随函数结束一起释放即可，无需显式关闭。
+    // 已完成，两个 `Arc<RemoteAccessTransport>` 随函数结束一起释放即可，无需显式关闭。
     drop((ctrl_transport, ctld_transport));
 }
 
@@ -964,23 +922,23 @@ async fn data_plane_relay_session_between_two_managers() {
 ///
 /// # 为什么需要它（否则打洞一次都走不到）
 ///
-/// hbbs 判「同内网」用的是 `peer_addr.ip() == remote.ip()`——两端**观测到的源 IP 是否相等**。
-/// harness 里控制服务器与 RustDesk 监听都绑 `127.0.0.1` / `0.0.0.0`，若两端都用 `127.0.0.1` 连
-/// hbbs，源 IP 相同 ⇒ 恒判同内网 ⇒ 只走 TCP 直连，UDP 打洞**一次都不会被走到**。让被控端换一个
-/// **不同的本机 IP** 去连 hbbs，源 IP 就不同 ⇒ 跨 NAT 分支 ⇒ hbbs 才会推 `PunchHole`。
+/// signal_server 判「同内网」用的是 `peer_addr.ip() == remote.ip()`——两端**观测到的源 IP 是否相等**。
+/// harness 里控制服务器与 远程接入 监听都绑 `127.0.0.1` / `0.0.0.0`，若两端都用 `127.0.0.1` 连
+/// signal_server，源 IP 相同 ⇒ 恒判同内网 ⇒ 只走 TCP 直连，UDP 打洞**一次都不会被走到**。让被控端换一个
+/// **不同的本机 IP** 去连 signal_server，源 IP 就不同 ⇒ 跨 NAT 分支 ⇒ signal_server 才会推 `PunchHole`。
 ///
 /// # 为什么只动 `rendezvous_host`、不动 `server_host`
 ///
 /// `server_host` 同时是**控制服务器**地址，而控制服务器只绑 `127.0.0.1`——改它会让客户端连不上
-/// 控制面（会话根本起不来）。`rendezvous_host` 是 `RemoteParams` 里独立字段，只影响 hbbs/hbbr
-/// 地址（`SignalingConfig::from_params` 优先取它），故只动它。harness 的 RustDesk 监听绑
-/// `0.0.0.0`（`rustdesk_bind_addr: None` → `effective_bind_addr` 兜底），所以被控端用
-/// `192.168.x.x` 也连得上 hbbs。
+/// 控制面（会话根本起不来）。`rendezvous_host` 是 `RemoteParams` 里独立字段，只影响 signal_server/relay_server
+/// 地址（`SignalingConfig::from_params` 优先取它），故只动它。harness 的 远程接入 监听绑
+/// `0.0.0.0`（`remote_access_bind_addr: None` → `effective_bind_addr` 兜底），所以被控端用
+/// `192.168.x.x` 也连得上 signal_server。
 ///
 /// # 取地址的两步
 ///
 /// 1. 先试 `127.0.0.2`：Linux 的 lo 覆盖整个 `127/8`，绑得上；它是**与 `127.0.0.1` 不同**的地址，
-///    足以让 `same_intranet` 为假（hbbs 只比「是否相等」，不关心它是不是回环）。macOS 的 lo0
+///    足以让 `same_intranet` 为假（signal_server 只比「是否相等」，不关心它是不是回环）。macOS 的 lo0
 ///    只有 `127.0.0.1`，这一步必然失败（`Errno 49`），落到第 2 步。
 /// 2. 纯 std 让内核按路由选源地址：`connect` 到 TEST-NET-1（`192.0.2.1:9`）**不发任何包**，只为
 ///    让内核把 `local_addr()` 填成出网卡地址。
@@ -991,7 +949,7 @@ fn second_rendezvous_ipv4() -> std::net::Ipv4Addr {
     if let Ok(sock) = StdUdpSocket::bind(("127.0.0.2", 0)) {
         if let Ok(addr) = sock.local_addr() {
             if let std::net::IpAddr::V4(v4) = addr.ip() {
-                // 127.0.0.2 属 127/8，但它是**另一个**地址——hbbs 只比相等性。
+                // 127.0.0.2 属 127/8，但它是**另一个**地址——signal_server 只比相等性。
                 if v4 != std::net::Ipv4Addr::LOCALHOST && !v4.is_unspecified() {
                     return v4;
                 }
@@ -1016,7 +974,7 @@ fn second_rendezvous_ipv4() -> std::net::Ipv4Addr {
 /// # 怎么让一台机器上的两端「跨 NAT」
 ///
 /// 见 [`second_rendezvous_ipv4`]：逐侧给不同的 `rendezvous_host`（控制器 `127.0.0.1`、被控端本机
-/// 第二个 IPv4）→ hbbs 观测到两个不同源 IP → 走跨 NAT 分支。除 `rendezvous_host` 外，两侧的
+/// 第二个 IPv4）→ signal_server 观测到两个不同源 IP → 走跨 NAT 分支。除 `rendezvous_host` 外，两侧的
 /// `rendezvous_port`/`relay_port`/`relay_server`/`public_key`/`always_use_relay` 完全一致。
 ///
 /// # 强断言为什么成立（这是本条 e2e 的全部价值）
@@ -1031,13 +989,9 @@ fn second_rendezvous_ipv4() -> std::net::Ipv4Addr {
 #[tokio::test]
 async fn data_plane_punch_session_between_two_managers() {
     let harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
+    let ports = alloc_remote_access_ports();
     // always_use_relay=false：两侧都必须允许打洞（传 true 会让两侧直接走那条死中继、会话必失败）。
     let resp = enable(&harness.api_client(), &ports, false).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
 
     // server_host 两侧都是控制服务器地址（只绑 127.0.0.1），**不能改**——差异只在 rendezvous_host。
     let server_host = harness.control_addr.to_string();
@@ -1047,7 +1001,6 @@ async fn data_plane_punch_session_between_two_managers() {
         // 死中继：端口 1 无人监听。`relay_server` 不含端口，端口由 `relay_port` 单独给（见上文）。
         relay_port: 1,
         relay_server: "127.0.0.1".to_owned(),
-        public_key,
         always_use_relay: false,
     };
     let mut ctrl_params = base.clone();
@@ -1055,16 +1008,15 @@ async fn data_plane_punch_session_between_two_managers() {
     let mut ctld_params = base;
     ctld_params.rendezvous_host = second_rendezvous_ipv4().to_string();
 
-    // rd_id 用一组**未被本文件其他用例占用**的值（part B / B续 / C 用 111111111 / 222222222）；
-    // 并行用例共用同一个 hbbs 进程，登记表按 id 索引，撞号会互相覆盖。
-    let ctrl_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    // 并行用例共用同一个 signal_server 进程，登记表按 id 索引，撞号会互相覆盖。
+    let ctrl_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &ctrl_params,
         "333333333".to_owned(),
         &server_host,
     ))
     .await
     .expect("构造控制器传输");
-    let ctld_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctld_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &ctld_params,
         "444444444".to_owned(),
         &server_host,
@@ -1076,7 +1028,6 @@ async fn data_plane_punch_session_between_two_managers() {
         &server_host,
         "home-nas",
         false,
-        "333333333",
         &ctrl_params,
         ctrl_transport.clone(),
     );
@@ -1084,7 +1035,6 @@ async fn data_plane_punch_session_between_two_managers() {
         &server_host,
         "office-pc",
         true,
-        "444444444",
         &ctld_params,
         ctld_transport.clone(),
     );
@@ -1099,14 +1049,14 @@ async fn data_plane_punch_session_between_two_managers() {
     ctrl.attach(ctrl_tx);
     ctld.attach(ctld_tx);
 
-    // UDP `RegisterPeer` 心跳没有 ack：等两端在 hbbs 登记完成再发起（理由同 part B）。被控端那条
-    // 登记尤其关键——hbbs 要拿它的**已登记 UDP 映射**当打洞目标回给控制器。
+    // UDP `RegisterPeer` 心跳没有 ack：等两端在 signal_server 登记完成再发起（理由同 part B）。被控端那条
+    // 登记尤其关键——signal_server 要拿它的**已登记 UDP 映射**当打洞目标回给控制器。
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-punch".to_owned(),
         token: "tok-punch".to_owned(),
-        target_rd_id: "444444444".to_owned(),
+        target_client: "444444444".to_owned(),
         target_platform: "linux".to_owned(),
         params: ctrl_params.clone(),
     });
@@ -1161,13 +1111,9 @@ async fn data_plane_punch_session_between_two_managers() {
 #[tokio::test]
 async fn dead_relay_negative_control_makes_the_session_fail() {
     let harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
+    let ports = alloc_remote_access_ports();
     // always_use_relay=true：两侧都禁止打洞（与上一条用例的唯一差异）。
     let resp = enable(&harness.api_client(), &ports, true).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
 
     let server_host = harness.control_addr.to_string();
     let base = RemoteParams {
@@ -1175,7 +1121,6 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
         rendezvous_port: ports.rendezvous,
         relay_port: 1,
         relay_server: "127.0.0.1".to_owned(),
-        public_key,
         always_use_relay: true, // ← 与上一条的唯一差异。
     };
     let mut ctrl_params = base.clone();
@@ -1183,14 +1128,14 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
     let mut ctld_params = base;
     ctld_params.rendezvous_host = second_rendezvous_ipv4().to_string();
 
-    let ctrl_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctrl_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &ctrl_params,
         "333333333".to_owned(),
         &server_host,
     ))
     .await
     .expect("构造控制器传输");
-    let ctld_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctld_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &ctld_params,
         "444444444".to_owned(),
         &server_host,
@@ -1202,7 +1147,6 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
         &server_host,
         "home-nas",
         false,
-        "333333333",
         &ctrl_params,
         ctrl_transport.clone(),
     );
@@ -1210,7 +1154,6 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
         &server_host,
         "office-pc",
         true,
-        "444444444",
         &ctld_params,
         ctld_transport.clone(),
     );
@@ -1230,7 +1173,7 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-deadrelay".to_owned(),
         token: "tok-deadrelay".to_owned(),
-        target_rd_id: "444444444".to_owned(),
+        target_client: "444444444".to_owned(),
         target_platform: "linux".to_owned(),
         params: ctrl_params.clone(),
     });
@@ -1273,13 +1216,9 @@ async fn dead_relay_negative_control_makes_the_session_fail() {
 #[tokio::test]
 async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
     let harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
-    // always_use_relay=true：强制中继（回环两端同 IP 会被 hbbs 判成同内网走直连）。
+    let ports = alloc_remote_access_ports();
+    // always_use_relay=true：强制中继（回环两端同 IP 会被 signal_server 判成同内网走直连）。
     let resp = enable(&harness.api_client(), &ports, true).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
 
     let server_host = harness.control_addr.to_string();
     let params = RemoteParams {
@@ -1287,18 +1226,17 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
         rendezvous_port: ports.rendezvous,
         relay_port: ports.relay,
         relay_server: String::new(),
-        public_key,
         always_use_relay: true,
     };
 
-    let ctrl_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctrl_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &params,
         "111111111".to_owned(),
         &server_host,
     ))
     .await
     .expect("构造控制器传输");
-    let ctld_transport = RustDeskTransport::new(SignalingConfig::from_params(
+    let ctld_transport = RemoteAccessTransport::new(SignalingConfig::from_params(
         &params,
         "222222222".to_owned(),
         &server_host,
@@ -1309,19 +1247,11 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
     // 控制器侧套一层可掐断的桥接；被控端用真实传输——它的正常收尾 `Bye` 会被已断的桥接吞掉，
     // 于是控制器只看到裸 EOF，正是「断线」而非「对端主动结束」。
     let cuttable = Arc::new(CuttableEstablisher::new(ctrl_transport.clone()));
-    let ctrl = manager(
-        &server_host,
-        "home-nas",
-        false,
-        "111111111",
-        &params,
-        cuttable.clone(),
-    );
+    let ctrl = manager(&server_host, "home-nas", false, &params, cuttable.clone());
     let ctld = manager(
         &server_host,
         "office-pc",
         true,
-        "222222222",
         &params,
         ctld_transport.clone(),
     );
@@ -1336,13 +1266,13 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
     ctrl.attach(ctrl_tx);
     ctld.attach(ctld_tx);
 
-    // 等两端在 hbbs 登记完成再发起（原因同 B 部分：UDP 登记没有 ack）。
+    // 等两端在 signal_server 登记完成再发起（原因同 B 部分：UDP 登记没有 ack）。
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-drop".to_owned(),
         token: "tok-drop".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params.clone(),
     });
@@ -1388,11 +1318,11 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
     drop((ctrl_transport, ctld_transport));
 }
 
-/// C 部分：**预登记**不变量的回归用例——被控端必须在会话发起前就登记到 hbbs。
+/// C 部分：**预登记**不变量的回归用例——被控端必须在会话发起前就登记到 signal_server。
 ///
 /// 两侧都用 [`LazyTransport`]（GUI 客户端的真实行为）：传输只在预登记或首个 `establish`
-/// 时才构造。控制器的 `RequestRelay` 是发给 hbbs、由 hbbs 转发到**目标已登记的**信令连接的；
-/// 若不在 `RemoteCapability`（及打开被控开关）时预登记，hbbs 会因目标不在登记表里**静默丢弃**
+/// 时才构造。控制器的 `RequestRelay` 是发给 signal_server、由 signal_server 转发到**目标已登记的**信令连接的；
+/// 若不在 `RemoteCapability`（及打开被控开关）时预登记，signal_server 会因目标不在登记表里**静默丢弃**
 /// 该请求（不回复、不排队、不重试），被控端随后白等满 `RELAY_WAIT`（25s）才失败。
 ///
 /// 接入确认门控加入后，控制器不再于被授权时立刻发 `RequestRelay`——它要等被控端的 `accepted`
@@ -1402,13 +1332,9 @@ async fn abrupt_disconnect_is_recorded_as_non_deliberate_end() {
 #[tokio::test]
 async fn relay_session_survives_controller_requesting_before_target_session_starts() {
     let harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
+    let ports = alloc_remote_access_ports();
     // always_use_relay=true：控制器直接走中继信令，不先试直连（把时序压到最短）。
     let resp = enable(&harness.api_client(), &ports, true).await;
-    let public_key = resp["key"]
-        .as_str()
-        .unwrap_or_else(|| panic!("generate_key 应回传公钥: {resp}"))
-        .to_owned();
 
     let server_host = harness.control_addr.to_string();
     let params = RemoteParams {
@@ -1416,13 +1342,12 @@ async fn relay_session_survives_controller_requesting_before_target_session_star
         rendezvous_port: ports.rendezvous,
         relay_port: ports.relay,
         relay_server: String::new(),
-        public_key,
         always_use_relay: true,
     };
 
     // 被控端 enabled=true → 收到能力即预登记；控制器 enabled=false → 只在 establish 时构造。
-    let ctrl = manager_lazy(&server_host, "home-nas", false, "111111111", &params);
-    let ctld = manager_lazy(&server_host, "office-pc", true, "222222222", &params);
+    let ctrl = manager_lazy(&server_host, "home-nas", false, &params);
+    let ctld = manager_lazy(&server_host, "office-pc", true, &params);
 
     let (ctrl_sink, mut frame_rx) = RecordingSink::with_notify();
     let (ctld_input, _input_rx) = RecordingInput::with_notify();
@@ -1435,15 +1360,15 @@ async fn relay_session_survives_controller_requesting_before_target_session_star
     ctrl.attach(ctrl_tx);
     ctld.attach(ctld_tx);
 
-    // 等被控端的**预登记**落到 hbbs。UDP `RegisterPeer` 没有 ack，回环往返亚毫秒，
+    // 等被控端的**预登记**落到 signal_server。UDP `RegisterPeer` 没有 ack，回环往返亚毫秒，
     // 500ms 是安全裕量。
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // 控制器先发起：中继请求即刻发往 hbbs。
+    // 控制器先发起：中继请求即刻发往 signal_server。
     ctrl.handle_control_message(ControlMessage::RemoteConnectGrant {
         session_id: "sess-c".to_owned(),
         token: "tok-c".to_owned(),
-        target_rd_id: "222222222".to_owned(),
+        target_client: "222222222".to_owned(),
         target_platform: "linux".to_owned(),
         params: params.clone(),
     });
@@ -1459,7 +1384,7 @@ async fn relay_session_survives_controller_requesting_before_target_session_star
     });
     relay_acceptance(&mut ctld_upstream, &ctrl).await;
 
-    // 画面仍应经真实 hbbr 中继到达（说明早先的推送被 hbbs 收下并缓存，未被丢弃）。
+    // 画面仍应经真实 relay_server 中继到达（说明早先的推送被 signal_server 收下并缓存，未被丢弃）。
     tokio::time::timeout(WAIT, frame_rx.recv())
         .await
         .expect("等画面超时——中继请求很可能在目标登记前被丢弃")
@@ -1545,8 +1470,8 @@ fn control_channel_manager(server_host: &str, name: &str, enabled: bool) -> Arc<
 #[tokio::test]
 async fn control_channel_reject_leaves_controller_without_session() {
     let mut harness = TestHarness::spawn(HarnessOpts::default()).await;
-    let ports = alloc_rustdesk_ports();
-    // 开 RustDesk 才有远程能力；本用例不建立数据面（被拒），故 relay 参数无关紧要。
+    let ports = alloc_remote_access_ports();
+    // 开 远程接入 才有远程能力；本用例不建立数据面（被拒），故 relay 参数无关紧要。
     let _ = enable(&harness.api_client(), &ports, false).await;
 
     let server_host = harness.control_addr.to_string();
@@ -1562,7 +1487,7 @@ async fn control_channel_reject_leaves_controller_without_session() {
     let _ctrl_client = harness.spawn_remote_client(Some("ctrl"), ctrl.bridge());
     let _target_client = harness.spawn_remote_client(Some("target"), target.bridge());
 
-    // 服务端下发 RemoteCapability 后 manager 才有 capability / rd_id。
+    // 服务端下发 RemoteCapability 后 manager 才有 capability。
     assert!(
         wait_for(|| ctrl.snapshot().capability).await,
         "控制器应收到能力通告"

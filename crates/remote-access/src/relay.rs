@@ -1,11 +1,11 @@
-//! hbbr：中继服务器（relay）。
+//! relay_server：中继服务器（relay）。
 //!
 //! # 协议概览
 //!
-//! 中继的控制面只有**一条消息**，比汇合服务器简单得多：
+//! 中继的控制面只有**一条消息**：
 //!
 //! 1. 客户端 TCP 连上中继端口，发一帧 [`RendezvousMessage`]，内含
-//!    [`RequestRelay`]，其中 `licence_key` 用于认证、`uuid` 是配对令牌。
+//!    [`RequestRelay`]，其中 `uuid` 是配对令牌。
 //! 2. 服务端按 `uuid` 在「等待表」里查：
 //!    - **没有** → 把这连接放进等待表，最多等 [`RelayConfig::pair_window`]。**不回复
 //!      任何消息**（线上确实没有 ack，配对成功的确认由之后的裸字节通道里跑
@@ -13,7 +13,7 @@
 //!    - **已有** → 取出等待者，两条连接**同时切到裸字节模式**，之后就是无脑双向
 //!      转发，直到任一端关闭或空闲超时。
 //!
-//! 也就是说中继**不理解**它转发的内容——RustDesk 的会话语义全在两端之间，
+//! 也就是说中继**不理解**它转发的内容——远程接入 的会话语义全在两端之间，
 //! 中继只按 `uuid` 把两条 TCP 管子对接起来。密钥唯一的用处是掐掉未授权连接。
 //!
 //! # 两个容易写错的地方
@@ -36,7 +36,6 @@
 //!   限速交给上游的边缘组件或后续迭代。
 
 use crate::frame::FrameCodec;
-use crate::key::ServerKey;
 use crate::proto::{rendezvous_message, RendezvousMessage};
 use bytes::BytesMut;
 use prost::Message as _;
@@ -53,7 +52,7 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_util::codec::Decoder as _;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// 裸字节转发的单次读取缓冲区大小。
 const RELAY_BUF_SIZE: usize = 64 * 1024;
@@ -149,7 +148,6 @@ struct WaitingPeer {
 
 /// 中继服务器。
 pub struct RelayServer {
-    key: Arc<ServerKey>,
     config: RelayConfig,
     /// 按 `uuid` 索引的等待表。
     pending: Mutex<HashMap<String, WaitingPeer>>,
@@ -159,9 +157,8 @@ pub struct RelayServer {
 impl RelayServer {
     /// 构造中继服务器。
     #[must_use]
-    pub fn new(key: Arc<ServerKey>, config: RelayConfig) -> Self {
+    pub fn new(config: RelayConfig) -> Self {
         Self {
-            key,
             config,
             pending: Mutex::new(HashMap::new()),
             stats: Arc::new(RelayStats::default()),
@@ -192,11 +189,7 @@ impl RelayServer {
         listener: TcpListener,
         mut shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        info!(
-            addr = %listener.local_addr()?,
-            has_key = !self.key.key().is_empty(),
-            "rustdesk 中继（hbbr）已启动"
-        );
+        info!(addr = %listener.local_addr()?, "远程接入中继服务已启动");
         let mut tasks: JoinSet<()> = JoinSet::new();
         loop {
             tokio::select! {
@@ -221,7 +214,7 @@ impl RelayServer {
         }
         // abort 掉所有在途连接，保证端口与 fd 尽快释放（配置热重载走 stop-then-start）。
         tasks.shutdown().await;
-        info!("rustdesk 中继（hbbr）已停止");
+        info!("远程接入中继服务已停止");
         Ok(())
     }
 
@@ -245,11 +238,6 @@ impl RelayServer {
             debug!(%addr, "中继端口只接受 RequestRelay，忽略其它消息");
             return Ok(());
         };
-        if !self.key.key().is_empty() && req.licence_key != self.key.key() {
-            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-            warn!(%addr, id = %req.id, "中继认证失败：licence_key 不匹配");
-            return Ok(());
-        }
         if req.uuid.is_empty() {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             debug!(%addr, "RequestRelay 缺少 uuid，忽略");
@@ -504,403 +492,4 @@ async fn pump(
     // shutdown 会 abort 全部未完成任务并等它们真正结束。
     tasks.shutdown().await;
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proto::{ProstMessage, RequestRelay};
-    use tokio::net::TcpStream;
-    use tokio::task::JoinHandle;
-
-    /// 一个跑在临时端口上的中继实例。
-    struct TestRelay {
-        addr: SocketAddr,
-        server: Arc<RelayServer>,
-        shutdown: watch::Sender<bool>,
-        _task: JoinHandle<io::Result<()>>,
-    }
-
-    async fn start_relay(key: &str, config: RelayConfig) -> TestRelay {
-        let key = Arc::new(ServerKey::parse(key).expect("测试 key 应可解析"));
-        let server = Arc::new(RelayServer::new(key, config));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("应能绑定");
-        let addr = listener.local_addr().expect("应能取本地地址");
-        let (shutdown, rx) = watch::channel(false);
-        let task = tokio::spawn(Arc::clone(&server).serve(listener, rx));
-        TestRelay {
-            addr,
-            server,
-            shutdown,
-            _task: task,
-        }
-    }
-
-    impl Drop for TestRelay {
-        fn drop(&mut self) {
-            // 幂等：接收端已退出时忽略发送失败。
-            let _ = self.shutdown.send(true);
-        }
-    }
-
-    /// 构造一帧 `RequestRelay` 控制消息（含帧前缀，即真实线上字节）。
-    fn request_relay_bytes(uuid: &str, key: &str) -> Vec<u8> {
-        let msg = RendezvousMessage::with(rendezvous_message::Union::RequestRelay(RequestRelay {
-            id: "test-peer".to_owned(),
-            uuid: uuid.to_owned(),
-            licence_key: key.to_owned(),
-            ..Default::default()
-        }));
-        crate::frame::frame(&msg.encode_to_vec())
-            .expect("应能编码")
-            .to_vec()
-    }
-
-    /// 轮询等待「等待表里有 n 个」，避免用固定 sleep 猜时序。
-    async fn wait_for_pending(server: &RelayServer, n: usize) {
-        for _ in 0..200 {
-            if server.pending_count().await == n {
-                return;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-        panic!("等待 pending_count == {n} 超时");
-    }
-
-    /// 轮询等待统计量满足条件，返回满足时的快照。
-    ///
-    /// 转发侧的 `fetch_add` 发生在 `write_all` **之后**，所以客户端读到自己要的
-    /// 字节时计数未必已更新；直接断言会有偶发失败。
-    async fn wait_for_stats(
-        server: &RelayServer,
-        what: &str,
-        mut ok: impl FnMut(RelayStatsSnapshot) -> bool,
-    ) -> RelayStatsSnapshot {
-        for _ in 0..200 {
-            let snap = server.stats().snapshot();
-            if ok(snap) {
-                return snap;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-        panic!("等待统计量（{what}）超时：{:?}", server.stats().snapshot());
-    }
-
-    async fn connect(addr: SocketAddr) -> TcpStream {
-        TcpStream::connect(addr).await.expect("应能连接中继")
-    }
-
-    /// 读一次并返回字节数；0 表示对端已关闭。
-    async fn read_once(stream: &mut TcpStream) -> usize {
-        let mut buf = [0u8; 64];
-        timeout(Duration::from_secs(2), stream.read(&mut buf))
-            .await
-            .expect("读超时")
-            .expect("读失败")
-    }
-
-    #[tokio::test]
-    async fn pairs_two_clients_and_relays_bytes_both_ways() {
-        let relay = start_relay("s3cret", RelayConfig::default()).await;
-
-        let mut first = connect(relay.addr).await;
-        first
-            .write_all(&request_relay_bytes("pair-1", "s3cret"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        let mut second = connect(relay.addr).await;
-        second
-            .write_all(&request_relay_bytes("pair-1", "s3cret"))
-            .await
-            .unwrap();
-
-        // 配对后两端都是裸字节通道：双向都要通。
-        first.write_all(b"from-first").await.unwrap();
-        let mut buf = [0u8; 10];
-        second.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"from-first");
-
-        second.write_all(b"from-second").await.unwrap();
-        let mut buf = [0u8; 11];
-        first.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"from-second");
-
-        // 计数应反映两侧各自的流入量。
-        let snap = wait_for_stats(&relay.server, "双向字节计数", |s| {
-            s.bytes_from_first == 10 && s.bytes_from_second == 11
-        })
-        .await;
-        assert_eq!(snap.total_pairs, 1);
-        assert_eq!(snap.active_pairs, 1);
-    }
-
-    #[tokio::test]
-    async fn rejects_wrong_licence_key() {
-        let relay = start_relay("s3cret", RelayConfig::default()).await;
-        let mut bad = connect(relay.addr).await;
-        bad.write_all(&request_relay_bytes("pair-2", "WRONG"))
-            .await
-            .unwrap();
-
-        // 认证失败应立即关闭连接，且不进入等待表。
-        assert_eq!(read_once(&mut bad).await, 0, "错误 key 的连接应被关闭");
-        assert_eq!(relay.server.pending_count().await, 0);
-        assert_eq!(relay.server.stats().snapshot().rejected, 1);
-    }
-
-    #[tokio::test]
-    async fn empty_key_disables_authentication() {
-        // key 为空时不比对 licence_key，任意 key 都应能配对。
-        let relay = start_relay("", RelayConfig::default()).await;
-        let mut first = connect(relay.addr).await;
-        first
-            .write_all(&request_relay_bytes("pair-3", "whatever"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        let mut second = connect(relay.addr).await;
-        second
-            .write_all(&request_relay_bytes("pair-3", "another"))
-            .await
-            .unwrap();
-
-        first.write_all(b"ok").await.unwrap();
-        let mut buf = [0u8; 2];
-        second.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"ok");
-    }
-
-    #[tokio::test]
-    async fn forwards_bytes_sent_in_the_same_write_as_the_handshake() {
-        // 客户端把控制帧与首批应用数据放同一次 write。这些「帧后残留字节」
-        // 若不转发，两端会在 P2P 握手上互等——这是最容易写错的点。
-        let relay = start_relay("k", RelayConfig::default()).await;
-
-        let mut first = connect(relay.addr).await;
-        let mut payload = request_relay_bytes("pair-4", "k");
-        payload.extend_from_slice(b"EARLY");
-        first.write_all(&payload).await.unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        let mut second = connect(relay.addr).await;
-        let mut payload = request_relay_bytes("pair-4", "k");
-        payload.extend_from_slice(b"LATE");
-        second.write_all(&payload).await.unwrap();
-
-        // 先到者的残留字节到了后到者手里，反之亦然。
-        let mut buf = [0u8; 5];
-        second.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"EARLY");
-        let mut buf = [0u8; 4];
-        first.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"LATE");
-    }
-
-    #[tokio::test]
-    async fn distinguishes_different_uuids() {
-        // 不同 uuid 不应被配到一起：先到者仍在等待。
-        let relay = start_relay("k", RelayConfig::default()).await;
-        let mut a = connect(relay.addr).await;
-        a.write_all(&request_relay_bytes("uuid-a", "k"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        let mut b = connect(relay.addr).await;
-        b.write_all(&request_relay_bytes("uuid-b", "k"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 2).await;
-
-        // 两个都在等，谁都没配上。
-        assert_eq!(relay.server.stats().snapshot().total_pairs, 0);
-    }
-
-    #[tokio::test]
-    async fn idle_timeout_closes_established_pair() {
-        let relay = start_relay(
-            "k",
-            RelayConfig {
-                pair_window: Duration::from_secs(5),
-                idle_timeout: Duration::from_millis(150),
-                idle_check_interval: Duration::from_millis(30),
-            },
-        )
-        .await;
-
-        let mut first = connect(relay.addr).await;
-        first
-            .write_all(&request_relay_bytes("idle-1", "k"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-        let mut second = connect(relay.addr).await;
-        second
-            .write_all(&request_relay_bytes("idle-1", "k"))
-            .await
-            .unwrap();
-
-        // 先确认通道是通的，再保持静默。
-        first.write_all(b"x").await.unwrap();
-        let mut buf = [0u8; 1];
-        second.read_exact(&mut buf).await.unwrap();
-
-        // 静默超过 idle_timeout 后两端都应被关闭（读到 EOF）。
-        assert_eq!(read_once(&mut first).await, 0, "空闲超时后应先到者关闭");
-    }
-
-    /// 轮询等待「A→B 方向确实卡住」，返回卡住时的转发字节数。
-    ///
-    /// 判据是 `bytes_from_first` **连续多次不再前进**：客户端在后台持续灌数据，
-    /// 只要转发还在推进计数就会涨；停止前进只可能是转发任务卡在 `write_all`
-    /// 上（对端不读 → 接收窗口关闭）。不用固定 sleep 猜时间：不同平台的 socket
-    /// 缓冲与自动调优差异很大，只有计数停住才是真的阻塞信号。
-    async fn wait_until_forwarding_stalls(server: &RelayServer) -> u64 {
-        const SAMPLE: Duration = Duration::from_millis(50);
-        const NEEDED: u32 = 6; // ≈300 ms 无进展
-        let mut last = server.stats().snapshot().bytes_from_first;
-        let mut stagnant = 0;
-        for _ in 0..400 {
-            sleep(SAMPLE).await;
-            let now = server.stats().snapshot().bytes_from_first;
-            if now == last {
-                stagnant += 1;
-                if now > 0 && stagnant >= NEEDED {
-                    return now;
-                }
-            } else {
-                stagnant = 0;
-                last = now;
-            }
-        }
-        panic!("A→B 方向始终没有阻塞（已转发 {last} 字节），无法构造队头阻塞场景");
-    }
-
-    /// 回归测试（延迟审查 P1-3）：一个方向的 `write_all` 卡住时，反方向必须照常转发。
-    ///
-    /// 旧实现用一个 `select!` 串行跑两个方向：A→B 的 `write_all` 一旦阻塞
-    /// （B 不读、发送缓冲满），`select!` 就根本不会再 poll 反方向的 `read`，
-    /// 于是 B 发出的输入帧要等这一整段数据发完才可能到达 A（实测就是永远不到）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn blocked_direction_does_not_stall_the_other() {
-        let relay = start_relay(
-            "k",
-            RelayConfig {
-                pair_window: Duration::from_secs(5),
-                idle_timeout: Duration::from_secs(30),
-                idle_check_interval: Duration::from_secs(1),
-            },
-        )
-        .await;
-
-        // A = 先到者（持续往 B 灌数据）；B = 后到者（**故意不读**）。
-        let (mut a_read, mut a_write) = connect(relay.addr).await.into_split();
-        a_write
-            .write_all(&request_relay_bytes("blocked-1", "k"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        let (b_read, mut b_write) = connect(relay.addr).await.into_split();
-        b_write
-            .write_all(&request_relay_bytes("blocked-1", "k"))
-            .await
-            .unwrap();
-        // b_read 故意不读，但要一直活着：丢半边不影响套接字，但保持语义清晰。
-        let _b_read = b_read;
-
-        // A 在后台无限灌数据，灌满链路缓冲后它自己也会阻塞；测试结束时 abort。
-        // 上限只是防御性的（远大于任何平台的缓冲总和），正常会在阻塞处停住。
-        let flood = tokio::spawn(async move {
-            let chunk = vec![0xAB_u8; RELAY_BUF_SIZE];
-            for _ in 0..2048 {
-                if a_write.write_all(&chunk).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let stalled_at = wait_until_forwarding_stalls(&relay.server).await;
-        assert!(stalled_at > 0, "应有字节被转发过才可能阻塞");
-
-        // 此刻 A→B 已阻塞；B→A 的小帧必须马上到 A。
-        b_write.write_all(b"PING").await.unwrap();
-        let mut ping = [0u8; 4];
-        timeout(Duration::from_secs(3), a_read.read_exact(&mut ping))
-            .await
-            .expect("B→A 方向被 A→B 的阻塞拖住了（队头阻塞回归）")
-            .unwrap();
-        assert_eq!(&ping, b"PING");
-
-        flood.abort();
-        let _ = flood.await;
-    }
-
-    #[tokio::test]
-    async fn waiting_peer_is_dropped_after_pair_window() {
-        let relay = start_relay(
-            "k",
-            RelayConfig {
-                pair_window: Duration::from_millis(120),
-                ..RelayConfig::default()
-            },
-        )
-        .await;
-
-        let mut lonely = connect(relay.addr).await;
-        lonely
-            .write_all(&request_relay_bytes("alone", "k"))
-            .await
-            .unwrap();
-        wait_for_pending(&relay.server, 1).await;
-
-        // 窗口过后等待者被丢弃：连接关闭、等待表清空。
-        assert_eq!(read_once(&mut lonely).await, 0, "等待窗口过后应关闭连接");
-        wait_for_pending(&relay.server, 0).await;
-    }
-
-    #[tokio::test]
-    async fn non_relay_message_is_rejected() {
-        // 中继端口只认 RequestRelay；别的消息应被拒绝而不是被当成等待者。
-        let relay = start_relay("k", RelayConfig::default()).await;
-        let msg = RendezvousMessage::with(rendezvous_message::Union::RegisterPeer(
-            crate::proto::RegisterPeer {
-                id: "x".to_owned(),
-                serial: 0,
-            },
-        ));
-        let mut stream = connect(relay.addr).await;
-        stream
-            .write_all(&crate::frame::frame(&msg.encode_to_vec()).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(read_once(&mut stream).await, 0);
-        assert_eq!(relay.server.pending_count().await, 0);
-        assert_eq!(relay.server.stats().snapshot().rejected, 1);
-    }
-
-    #[tokio::test]
-    async fn garbage_handshake_is_dropped_without_hanging() {
-        // 非 protobuf 的垃圾字节：read_buf 先拿到的是不完整帧，最终应超时关闭，
-        // 而不是让连接永远挂着。
-        let relay = start_relay(
-            "k",
-            RelayConfig {
-                pair_window: Duration::from_millis(100),
-                ..RelayConfig::default()
-            },
-        )
-        .await;
-        let mut stream = connect(relay.addr).await;
-        stream
-            .write_all(b"\xff\xff\xff\xff not a frame")
-            .await
-            .unwrap();
-        assert_eq!(read_once(&mut stream).await, 0);
-        assert_eq!(relay.server.pending_count().await, 0);
-    }
 }

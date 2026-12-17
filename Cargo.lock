@@ -8447,7 +8447,7 @@ dependencies = [
  "rust-tunnel-common",
  "rust-tunnel-protocols",
  "rust-tunnel-remote",
- "rust-tunnel-rustdesk",
+ "rust-tunnel-remote-access",
  "rust-tunnel-server",
  "rustls",
  "serde_json",
@@ -8839,7 +8839,7 @@ dependencies = [
  "hmac 0.12.1",
  "rand 0.8.8",
  "rust-tunnel-common",
- "rust-tunnel-rustdesk",
+ "rust-tunnel-remote-access",
  "rust-tunnel-win-video",
  "serde",
  "sha2 0.10.9",
@@ -8855,15 +8855,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-tunnel-rustdesk"
+name = "rust-tunnel-remote-access"
 version = "0.4.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
- "ed25519-dalek",
- "futures-util",
  "prost",
- "rand 0.8.8",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -8914,7 +8910,7 @@ dependencies = [
  "rust-tunnel-pki",
  "rust-tunnel-protocols",
  "rust-tunnel-rag",
- "rust-tunnel-rustdesk",
+ "rust-tunnel-remote-access",
  "rust-tunnel-stats",
  "rustls",
  "rustls-native-certs",

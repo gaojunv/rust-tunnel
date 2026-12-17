@@ -1,12 +1,12 @@
 //! 数据面传输抽象：把「建立一条双向字节流」与「会话跑在这条流上」解耦。
 //!
-//! 建立策略是**三条路径**（[`crate::signaling::RustDeskTransport`] 实现）：
-//! **跨 NAT UDP 打洞**（优先，`Punch`）→ **同内网 TCP 直连**（`Direct`）→ **hbbr 中继兜底**
+//! 建立策略是**三条路径**（[`crate::signaling::RemoteAccessTransport`] 实现）：
+//! **跨 NAT UDP 打洞**（优先，`Punch`）→ **同内网 TCP 直连**（`Direct`）→ **relay_server 中继兜底**
 //! （`Relay`，所有 NAT 场景可用）。测试用 `tokio::io::duplex` 注入内存替身。
 //!
 //! # 建立契约（务必遵守）
 //!
-//! - 中继路径：TCP 连 hbbr 后**恰好发一帧** `RequestRelay`，之后立即裸字节；**没有 ack**，
+//! - 中继路径：TCP 连 relay_server 后**恰好发一帧** `RequestRelay`，之后立即裸字节；**没有 ack**，
 //!   不要等待任何应答。
 //! - 控制器的 `Hello` 帧（[`crate::session::ControllerHandshake::hello_frame`]）由建立方
 //!   在 `RequestRelay` **之后、同一次 write** 里一并写出（流水线，省一个 RTT）；被控端
@@ -39,11 +39,11 @@ pub type BoxDuplex = Box<dyn Duplex>;
 /// 谎报成打洞或直连。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportPath {
-    /// 同内网 TCP 直连：hbbs 判定双方同内网后回目标端的内网监听地址，控制器 `TcpStream::connect`。
+    /// 同内网 TCP 直连：signal_server 判定双方同内网后回目标端的内网监听地址，控制器 `TcpStream::connect`。
     Direct,
-    /// hbbr 中继：跨 NAT 或打洞/直连不可用时的兜底（所有 NAT 场景可用）。
+    /// relay_server 中继：跨 NAT 或打洞/直连不可用时的兜底（所有 NAT 场景可用）。
     Relay,
-    /// 跨 NAT UDP 打洞成功：经 hbbs 交换双方公网 UDP 映射后对打，走 [`crate::reliable`] 可靠层。
+    /// 跨 NAT UDP 打洞成功：经 signal_server 交换双方公网 UDP 映射后对打，走 [`crate::reliable`] 可靠层。
     ///
     /// **必须**只在打洞握手（`SYN`/`SYN|ACK` 双向可达）真正成功后回报；打洞失败回退中继时
     /// 必须报 [`TransportPath::Relay`]。
@@ -87,10 +87,10 @@ pub enum Role {
 pub struct EstablishRequest {
     /// 会话 ID（服务端签发，同时作为中继配对的 `uuid`）。
     pub session_id: String,
-    /// 本端 RustDesk ID。
-    pub local_rd_id: String,
-    /// 对端 RustDesk ID（控制器用于向会合服务器发起中继/打洞信令；被控端可为空）。
-    pub peer_rd_id: String,
+    /// 本端 远程接入 ID。
+    pub local_name: String,
+    /// 对端 远程接入 ID（控制器用于向会合服务器发起中继/打洞信令；被控端可为空）。
+    pub peer_name: String,
     /// 会合/中继参数。
     pub params: RemoteParams,
     /// 是否优先尝试打洞/直连（失败回退中继）。
@@ -101,10 +101,10 @@ pub struct EstablishRequest {
     ///
     /// # 为什么必须有
     ///
-    /// RustDesk 的 `PunchHole` 协议里**没有任何会话标识**——hbbs 只按「请求方地址 ↔ 目标端地址」
+    /// 远程接入 的 `PunchHole` 协议里**没有任何会话标识**——signal_server 只按「请求方地址 ↔ 目标端地址」
     /// 牵线，不携带会话 id。多标签页 / 并发会话下，两端若各自凭地址猜会话就会**串线**。因此打洞
     /// 数据面必须自带一个双方各自算出、且第三方推不出的会话标识：它由服务端经**加密控制通道**
-    /// 下发的一次性 `token` 派生（见 [`crate::punch`]），hbbs 的**明文**会合流量里看不到它。
+    /// 下发的一次性 `token` 派生（见 [`crate::punch`]），signal_server 的**明文**会合流量里看不到它。
     ///
     /// # 为什么是 `[u8; 8]` 而不是 `String`
     ///
@@ -124,10 +124,10 @@ pub struct EstablishRequest {
 pub struct MigrateRequest {
     /// 会话 ID（仅日志/诊断用；迁移不重做会话握手）。
     pub session_id: String,
-    /// 本端 RustDesk ID。
-    pub local_rd_id: String,
-    /// 对端 RustDesk ID（被控端为空）。
-    pub peer_rd_id: String,
+    /// 本端 远程接入 ID。
+    pub local_name: String,
+    /// 对端 远程接入 ID（被控端为空）。
+    pub peer_name: String,
     /// 会合/中继参数。
     pub params: RemoteParams,
     /// 本次尝试的 `conn_id`（大端 8 字节；两端由会话 token + attempt 各自派生）。
@@ -143,7 +143,7 @@ pub struct MigrateRequest {
     /// 不需要额外的应用层证明。直连监听端口对任何能到达它的机器都是敞开的，故必须先证明
     /// 「这条 TCP 连接来自持有会话 token 的对端」才能 `install`（详见 [`crate::punch`]）。
     pub hello_key: [u8; 32],
-    /// 建立预算（含 hbbs 信令与打洞握手）。
+    /// 建立预算（含 signal_server 信令与打洞握手）。
     pub timeout: Duration,
 }
 
@@ -154,28 +154,28 @@ pub trait TransportEstablisher: Send + Sync + 'static {
     ///
     /// # 为什么需要这个钩子（别省掉）
     ///
-    /// 会合服务器 hbbs 对**未登记**的对端是「静默丢弃」的：
+    /// 会合服务器 signal_server 对**未登记**的对端是「静默丢弃」的：
     /// - `RequestRelay` 在目标不在登记表里时只打一条 `debug!` 就丢掉——**不回复、不排队、
-    ///   不重试**（`crates/rustdesk/src/rendezvous.rs` 的 `forward_relay_request`）；
+    ///   不重试**（`crates/remote-access/src/rendezvous.rs` 的 `forward_relay_request`）；
     /// - `PunchHoleRequest` 对不存在的 ID 立刻回 `IdNotExist`，于是控制器的
-    ///   [`crate::signaling::RustDeskTransport`] 会在**一个 RTT 内**就判定「无直连」并转去
+    ///   [`crate::signaling::RemoteAccessTransport`] 会在**一个 RTT 内**就判定「无直连」并转去
     ///   `notify_relay`。
     ///
     /// 而被控端若等到接受 `RemoteSessionIncoming` 之后才构造传输（要解析 DNS、绑套接字、
-    /// 探测本机 IP，还要先等用户/桥接点「接受」），它登记进 hbbs 时控制器的中继请求早已发完
+    /// 探测本机 IP，还要先等用户/桥接点「接受」），它登记进 signal_server 时控制器的中继请求早已发完
     /// 并被丢弃——被控端随后白等一整个等待窗口才超时。**这不是理论上的竞争，是必现的**：
     /// 控制器只需一个 RTT，被控端要等一次人工/桥接确认。
     ///
     /// 因此实现应当在**本端已具备被控能力时提前完成登记**，让两端在会话发起前就都在线。
-    /// 这正是真实 RustDesk 客户端「常驻登记」的做法。
+    /// 这正是真实 远程接入 客户端「常驻登记」的做法。
     ///
     /// 默认实现为空操作：测试替身、以及不需要预登记的实现无需关心。
     ///
     /// # Errors
     /// 解析、绑定、登记失败时返回 [`crate::error::RemoteError`]。调用方只记日志、不中断流程
     /// （真正的会话发起会再走一次 [`Self::establish`]）。
-    async fn prepare(&self, params: &RemoteParams, local_rd_id: &str) -> RemoteResult<()> {
-        let _ = (params, local_rd_id);
+    async fn prepare(&self, params: &RemoteParams, local_name: &str) -> RemoteResult<()> {
+        let _ = (params, local_name);
         Ok(())
     }
 

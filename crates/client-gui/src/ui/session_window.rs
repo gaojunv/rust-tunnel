@@ -1950,7 +1950,6 @@ fn local_rows(
     vec![
         ("对端", dash(&active.peer_name).to_owned(), text),
         ("对端平台", dash(&active.peer_platform).to_owned(), text),
-        ("对端 ID", dash(&active.peer_rd_id).to_owned(), text),
         ("模式", mode_short(active.mode).to_owned(), text),
         ("codec", codec_label(state.codec).to_owned(), text),
         (

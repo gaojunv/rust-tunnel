@@ -80,11 +80,11 @@ pub struct TrojanRuntimeStatus {
     pub shared: bool,
 }
 
-/// RustDesk 运行时状态：会合/中继监听情况。
-/// 由 `rustdesk_runtime` 的启动/停止路径写入，`GET /api/rustdesk` 读取。
+/// 远程接入 运行时状态：会合/中继监听情况。
+/// 由 `remote_access_runtime` 的启动/停止路径写入，`GET /api/remote-access` 读取。
 #[derive(Debug, Clone, Default)]
-pub struct RustdeskRuntimeStatus {
-    /// 会合(hbbs)与中继(hbbr)监听是否都已就绪。
+pub struct RemoteAccessRuntimeStatus {
+    /// 会合(signal_server)与中继(relay_server)监听是否都已就绪。
     pub listening: bool,
     /// 实际生效的会合端口；未运行时为 None。
     pub rendezvous_port: Option<u16>,

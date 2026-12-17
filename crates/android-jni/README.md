@@ -88,7 +88,6 @@ Rust 侧追加的字段（Kotlin 忽略即可）：
 | `latency_ms` | number? | 最近实测延迟 |
 | `codec` | string? | `vp9` / `h264` / `h265` |
 | `session_id` | string? | 当前会话 ID |
-| `self_rd_id` | string | 本端 RustDesk ID（服务端分配） |
 | `capability` | bool | 服务端是否启用远程控制 |
 | `connected` | bool | 控制通道是否已注册（`connection == "connected"` 的布尔形式） |
 
@@ -100,7 +99,6 @@ Rust 侧追加的字段（Kotlin 忽略即可）：
 | `display_name` | string | 服务端下发的展示名（可能是空串） |
 | `client_name` | string | 客户端内部标识（与 `name` 的区别仅在展示名缺失时） |
 | `platform` | string | `windows` / `macos` / `linux` |
-| `rd_id` | string | 服务端分配的 RustDesk ID |
 | `displays` | number | 显示器数量 |
 
 ## 渲染线程设计

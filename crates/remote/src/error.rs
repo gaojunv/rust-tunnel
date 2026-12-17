@@ -30,7 +30,7 @@ pub enum RemoteError {
     /// 操作被取消（UI 一键中断或控制通道断开）。
     #[error("operation cancelled")]
     Cancelled,
-    /// 远程控制不可用（服务端未启用 RustDesk，或被控端未开启）。
+    /// 远程控制不可用（服务端未启用 远程接入，或被控端未开启）。
     #[error("remote control unavailable: {0}")]
     Unavailable(String),
 }

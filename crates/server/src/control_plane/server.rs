@@ -157,7 +157,6 @@ async fn handle_client_connection(
     }
 
     // 首包远程能力通告（内部按 `client_supports_remote` 门控，老客户端收不到任何远程变体）。
-    // `rd_id` 分配失败已在 `push_remote_config` 内回落成未启用，不影响注册。
     let _ = push_remote_config(&state, &entry.name).await;
 
     // 首包更新状态（内部按 `client_supports_update` 门控）。即使「已是最新」也会发一条，

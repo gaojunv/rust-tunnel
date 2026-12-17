@@ -681,23 +681,26 @@ async fn main() -> TunnelResult<()> {
 
     // 绑定地址是基础设施级设置（换网卡/内网隔离），只走静态配置，不进 DB/API；
     // 每次启动覆盖一次，Web UI 保存路径与启动路径因此共用同一地址。
-    // 无条件写入：即使 RustDesk 当前 disabled，后续 API 保存也依赖它。
-    if let Some(addr) = &config.rustdesk_bind_addr {
-        *state.proxy_ports.rustdesk_bind_addr.write().await = addr.clone();
+    // 无条件写入：即使 远程接入 当前 disabled，后续 API 保存也依赖它。
+    if let Some(addr) = &config.remote_access_bind_addr {
+        *state.proxy_ports.remote_access_bind_addr.write().await = addr.clone();
     }
 
-    // Start RustDesk (hbbs rendezvous + hbbr relay) if enabled in dynamic config
+    // Start 远程接入 (signal_server rendezvous + relay_server relay) if enabled in dynamic config
     {
         let rd = {
             let dc = state.dynamic_config.read().await;
-            dc.rustdesk.clone()
+            dc.remote_access.clone()
         };
         if let Some(ref rd) = rd {
             if rd.enabled {
                 if let Err(e) =
-                    rust_tunnel_server::rustdesk_runtime::apply_rustdesk_config(&state, rd).await
+                    rust_tunnel_server::remote_access_runtime::apply_remote_access_config(
+                        &state, rd,
+                    )
+                    .await
                 {
-                    tracing::error!("RustDesk 启动失败: {}", e);
+                    tracing::error!("远程接入 启动失败: {}", e);
                 }
             }
         }

@@ -2,13 +2,13 @@
 //!
 //! # 威胁模型
 //!
-//! hbbs **不做身份认证**——任何客户端都能用一个 ID 注册心跳，ID 可被抢占。因此中继/直连
+//! signal_server **不做身份认证**——任何客户端都能用一个 ID 注册心跳，ID 可被抢占。因此中继/直连
 //! 建立后不能只凭「对端自称是谁」就接受会话。服务端在签发会话时，经**加密控制通道**给
 //! 双方各下发一个一次性 `token`；控制器在数据面握手时证明自己持有该 token。
 //!
 //! # 证明方式
 //!
-//! 控制器发 `HMAC-SHA256(token, session_id ‖ 0x00 ‖ controller_rd_id ‖ 0x00 ‖ nonce)`。
+//! 控制器发 `HMAC-SHA256(token, session_id ‖ 0x00 ‖ controller_name ‖ 0x00 ‖ nonce)`。
 //! 被控端用**挂起 pending 会话里保存的 token** 重算并 `verify_slice`（常数时间比对）。
 //! token 从不直接上数据面，因此中继/任何中间人都无法冒充；nonce 由控制器随机生成，
 //! 保证同一 token 的每次证明都不同（配合一次性语义防重放）。
@@ -69,13 +69,13 @@ fn verify_over(token: &str, parts: &[&[u8]], mac_bytes: &[u8]) -> bool {
 
 /// 计算 `Hello` 的握手 MAC。
 ///
-/// 输入：`session_id ‖ controller_rd_id ‖ nonce ‖ x25519_pub`（均长度前缀）。
+/// 输入：`session_id ‖ controller_name ‖ nonce ‖ x25519_pub`（均长度前缀）。
 /// **把 `x25519_pub` 纳入 MAC** 是关键：否则中间人可替换控制器的临时公钥而不被发现。
 #[must_use]
 pub fn handshake_mac(
     token: &str,
     session_id: &str,
-    controller_rd_id: &str,
+    controller_name: &str,
     nonce: &[u8],
     x25519_pub: &[u8],
 ) -> Vec<u8> {
@@ -83,7 +83,7 @@ pub fn handshake_mac(
         token,
         &[
             session_id.as_bytes(),
-            controller_rd_id.as_bytes(),
+            controller_name.as_bytes(),
             nonce,
             x25519_pub,
         ],
@@ -95,7 +95,7 @@ pub fn handshake_mac(
 pub fn verify_handshake_mac(
     token: &str,
     session_id: &str,
-    controller_rd_id: &str,
+    controller_name: &str,
     nonce: &[u8],
     x25519_pub: &[u8],
     mac_bytes: &[u8],
@@ -104,7 +104,7 @@ pub fn verify_handshake_mac(
         token,
         &[
             session_id.as_bytes(),
-            controller_rd_id.as_bytes(),
+            controller_name.as_bytes(),
             nonce,
             x25519_pub,
         ],
@@ -262,7 +262,7 @@ impl PendingSessions {
     pub fn authorize(
         &self,
         session_id: &str,
-        controller_rd_id: &str,
+        controller_name: &str,
         nonce: &[u8],
         x25519_pub: &[u8],
         mac_bytes: &[u8],
@@ -280,7 +280,7 @@ impl PendingSessions {
         if !verify_handshake_mac(
             &pending.token,
             session_id,
-            controller_rd_id,
+            controller_name,
             nonce,
             x25519_pub,
             mac_bytes,

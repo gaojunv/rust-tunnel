@@ -58,7 +58,7 @@ const statsSummaryResponse = {
     proxy: entitySummary,
     shadowsocks: entitySummary,
     trojan: entitySummary,
-    rustdesk: entitySummary,
+    remote_access: entitySummary,
   },
   status: 200,
   statusText: 'OK',

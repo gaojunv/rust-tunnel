@@ -26,8 +26,8 @@ export interface TrojanConfig {
   shared?: boolean;
 }
 
-// 内置 RustDesk 会合/中继服务器配置
-export interface RustdeskConfig {
+// 内置远程接入（会合/中继）服务配置
+export interface RemoteAccessConfig {
   enabled: boolean;
   rendezvous_port?: number;
   relay_port?: number;
@@ -36,8 +36,6 @@ export interface RustdeskConfig {
   always_use_relay?: boolean;
   local_ip?: string;
   mask?: string;
-  /** 是否已设置服务端密钥（密钥明文永不回传，同 SS/Trojan 的密码约定）。 */
-  key_set?: boolean;
   running?: boolean;
   /** NAT 测试端口，服务端按 `rendezvous_port - 1` 计算。 */
   nat_test_port?: number;
@@ -52,14 +50,12 @@ export interface RustdeskConfig {
   rejected_total?: number;
 }
 
-/** `POST /api/rustdesk` 成功响应。`generate_key: true` 时一次性回传新密钥。 */
-export interface RustdeskUpdateResponse {
+/** `POST /api/remote-access` 成功响应。 */
+export interface RemoteAccessUpdateResponse {
   status?: string;
   enabled?: boolean;
   rendezvous_port?: number;
   relay_port?: number;
-  /** 仅在请求携带 `generate_key: true` 时出现（用于与客户端配置对齐）。 */
-  key?: string;
 }
 
 // Log entry
@@ -317,7 +313,7 @@ export interface DnsSettings {
 // === Unified Stats ===
 
 export interface StatsSnapshot {
-  entity_type: 'client' | 'proxy' | 'shadowsocks' | 'trojan' | 'rustdesk';
+  entity_type: 'client' | 'proxy' | 'shadowsocks' | 'trojan' | 'remote_access';
   entity_id: string;
   timestamp: string;
   bytes_in: number;
@@ -341,7 +337,7 @@ export interface StatsSummary {
   proxy: EntitySummary;
   shadowsocks: EntitySummary;
   trojan: EntitySummary;
-  rustdesk: EntitySummary;
+  remote_access: EntitySummary;
 }
 
 // === LLM Gateway ===

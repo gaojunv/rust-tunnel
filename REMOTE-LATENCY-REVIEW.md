@@ -2,7 +2,7 @@
 
 > 日期：2026-11-16
 > 范围：`crates/remote`（会话/传输/QoS/补丁）、`crates/win-video`（采集/编解码）、
-> `crates/client-gui/src/remote`（平台实现/上屏）、`crates/rustdesk/src/relay.rs`（中继）。
+> `crates/client-gui/src/remote`（平台实现/上屏）、`crates/remote-access/src/relay.rs`（中继）。
 > 结论基于代码阅读与仓库内既有真机实测记录；未做新的端到端实测。
 
 ## 0. 总体结论
@@ -98,7 +98,7 @@ RTO min 200 ms，一帧最后一个段丢失不会产生 3 个 dup ack，只能�
 
 ### P1-3 中继 `pump` 用单任务串行双向转发
 
-`crates/rustdesk/src/relay.rs` 的 `pump` 在 `write_all` 期间不读另一方向；64 KiB 写不
+`crates/remote-access/src/relay.rs` 的 `pump` 在 `write_all` 期间不读另一方向；64 KiB 写不
 出去时，反方向的输入帧也读不了。
 
 **建议**：`split` 后两条独立转发任务（或 `copy_bidirectional`）。
@@ -156,7 +156,7 @@ RTO min 200 ms，一帧最后一个段丢失不会产生 3 个 dup ack，只能�
 | P0-2 周期 IDR + 大帧 pacing | `remote/controlled.rs`、`remote/session.rs` | 已完成 |
 | P1-5 解码队列 16 → 4 + 时间戳老化 | `remote/controller.rs` | 已完成 |
 | P1-2 可靠层尾部丢包探测（TLP） | `remote/reliable.rs` | 已完成 |
-| P1-3 中继双向独立转发 | `rustdesk/relay.rs` | 已完成 |
+| P1-3 中继双向独立转发 | `remote_access/relay.rs` | 已完成 |
 | P0-4 D3D11 multithread protection | `win-video/d3d11.rs`、`mft_encoder/device.rs` | 已完成 |
 
 **未纳入本轮**：P0-3（软件 H.264 回退）、P1-2 的 pacing/FEC、P2 列表。
@@ -166,10 +166,10 @@ P0-3 是 Windows→Windows 体验悬崖，建议下一轮优先。
 
 | 命令 | 结果 |
 |---|---|
-| `cargo check -p rust-tunnel-remote -p rust-tunnel-rustdesk -p rust-tunnel-win-video --all-targets` | 通过 |
+| `cargo check -p rust-tunnel-remote -p rust-tunnel-remote-access -p rust-tunnel-win-video --all-targets` | 通过 |
 | `cargo check -p rust-tunnel-client-gui` | 通过 |
-| `cargo clippy -p rust-tunnel-remote -p rust-tunnel-rustdesk -p rust-tunnel-win-video --all-targets -- -D warnings` | 通过（0 warning） |
-| `cargo test -p rust-tunnel-rustdesk --lib` | **98 passed**（含「单方向阻塞不拖住另一方向」回归） |
+| `cargo clippy -p rust-tunnel-remote -p rust-tunnel-remote-access -p rust-tunnel-win-video --all-targets -- -D warnings` | 通过（0 warning） |
+| `cargo test -p rust-tunnel-remote-access --lib` | **98 passed**（含「单方向阻塞不拖住另一方向」回归） |
 | `cargo test -p rust-tunnel-win-video --lib` | **128 passed, 3 ignored** |
 | `cargo test -p rust-tunnel-remote --lib`（MSVC + pthread 垫片） | **320 passed, 2 failed, 1 ignored** |
 

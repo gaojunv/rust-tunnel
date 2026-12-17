@@ -22,7 +22,7 @@
 所以 **「以管理员身份运行」无效**：Administrators 既不在 Winlogon 桌面的 ACL 名单上，
 完整性级别（High）也低于 System。
 
-**唯一正路**是像 RustDesk / TeamViewer 那样：装一个 **SYSTEM 服务**，由它把工作进程
+**唯一正路**是像 远程接入 / TeamViewer 那样：装一个 **SYSTEM 服务**，由它把工作进程
 拉进**控制台会话**，让那个进程自己 `OpenInputDesktop` + `SetThreadDesktop` 挂到当时的
 输入桌面上。
 
@@ -503,4 +503,4 @@ rust-tunnel-client-service.exe --uninstall
 - `crates/win-video/src/bin/capture_probe.rs` —— `win-video-capture-probe`（第 4 趟的
   独立探针；打印进程身份/桌面并落盘报告）。
 - `CLAUDE.md` —— 架构总览中「Windows 无人值守被控端」一节。
-- `RUSTDESK.md` —— RustDesk 兼容服务（会合/中继）的部署与验证，与本功能相邻但独立。
+- `REMOTE-ACCESS.md` —— 远程接入服务（会合/中继）的部署与验证，与本功能相邻但独立。

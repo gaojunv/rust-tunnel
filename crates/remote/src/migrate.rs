@@ -341,10 +341,10 @@ pub(crate) struct MigrateRuntime {
     pub params: RemoteParams,
     /// 会话 ID（仅日志/统计）。
     pub session_id: String,
-    /// 本端 RustDesk ID。
-    pub local_rd_id: String,
-    /// 对端 RustDesk ID（被控端为空）。
-    pub peer_rd_id: String,
+    /// 本端 远程接入 ID。
+    pub local_name: String,
+    /// 对端 远程接入 ID（被控端为空）。
+    pub peer_name: String,
     /// 会话一次性 token（派生迁移 `conn_id`）。被控端在 `authorize` 之后才能填。
     pub token: std::sync::OnceLock<Arc<str>>,
     /// 建立时的实际路径（只有 `Relay` 才值得尝试迁移）。
@@ -785,8 +785,8 @@ pub(crate) async fn run_establish(
     let conn_id = conn_id_for_migration(&token, attempt);
     let request = MigrateRequest {
         session_id: rt.session_id.clone(),
-        local_rd_id: rt.local_rd_id.clone(),
-        peer_rd_id: rt.peer_rd_id.clone(),
+        local_name: rt.local_name.clone(),
+        peer_name: rt.peer_name.clone(),
         params: rt.params.clone(),
         punch_cookie: conn_id.to_be_bytes(),
         attempt,

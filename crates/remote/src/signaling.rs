@@ -1,12 +1,12 @@
-//! 客户端侧的 RustDesk 会合/中继编排（数据面建立）。
+//! 客户端侧的 远程接入 会合/中继编排（数据面建立）。
 //!
-//! 复用 `rust-tunnel-rustdesk` 的 `frame`/`proto`/`addr`，只实现**客户端**行为：
+//! 复用 `rust-tunnel-remote-access` 的 `frame`/`proto`/`addr`，只实现**客户端**行为：
 //!
-//! # 服务端语义（照抄 `crates/rustdesk`，不要凭记忆改）
+//! # 服务端语义（照抄 `crates/remote-access`，不要凭记忆改）
 //!
-//! - 心跳 `RegisterPeer` 与 `RegisterPk` **只走 UDP** 到 hbbs 主端口（`rendezvous_port`）。
+//! - 心跳 `RegisterPeer` 与 `RegisterPk` **只走 UDP** 到 signal_server 主端口（`rendezvous_port`）。
 //! - 打洞/中继信令走主端口 **TCP**；`OnlineRequest` 只在主端口 **-1** 受理。
-//! - hbbr：两端各自 TCP 连中继端口，各发**恰好一帧** `RequestRelay{id, uuid, licence_key}`，
+//! - 中继服务：两端各自 TCP 连中继端口，各发**恰好一帧** `RequestRelay{id, uuid}`，
 //!   之后立即裸字节；**没有任何 ack**；按 **uuid 相同**配对；`pair_window`/`idle_timeout`
 //!   都是 30s。第一到者最多在等待表里停 30s，期间其「帧后残留字节」会被缓存并在配对时
 //!   补给对端——因此把 `RequestRelay` 与会话 `Hello` 写在**同一次 write** 可以省一个 RTT。
@@ -28,15 +28,10 @@
 //! 简单的地方，也是本实现让 NAT 探测、demux、可靠层发送**共用同一个 UDP 套接字**的原因
 //! （换了套接字，映射就对不上）。
 //!
-//! # `licence_key` 与 `IdPk` 验签
+//! # 鉴权
 //!
-//! `licence_key` 取自控制通道下发的 [`RemoteParams::public_key`]（服务端已归一化为公钥
-//! 字符串或共享口令），填进 `PunchHoleRequest` / `RequestRelay` 供 hbbs/hbbr 明文比对。
-//!
-//! 服务端还会用私钥对 `ID ‖ 公钥`（`IdPk`）签名下发，供客户端在安全模式下验签以防
-//! 会合服务器替换对端公钥。**阶段 1 不校验该签名**：本实现的数据面身份由服务端签发的一次性
-//! `token` 的 HMAC 证明（见 [`crate::auth`]），对端公钥不参与任何信任决策，因此验签不是
-//! 必需的。接入非本项目客户端或引入基于公钥的信任时需要补上（`rustdesk::key::ServerKey::verify_id_pk`）。
+//! 不依赖任何服务端密钥或公钥签名：会话授权由控制通道下发的一次性 token 承担，
+//! 两端在数据面握手时以 token 做 HMAC 证明（见 [`crate::auth`]）。
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::nat::{classify, NatCache, NatClass, NAT_PROBE_TIMEOUT};
@@ -49,13 +44,13 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use hmac::{Hmac, Mac};
 use rust_tunnel_common::protocol::RemoteParams;
-use rust_tunnel_rustdesk::addr;
-use rust_tunnel_rustdesk::frame::{frame, FrameCodec};
-use rust_tunnel_rustdesk::proto::punch_hole_response;
-use rust_tunnel_rustdesk::proto::rendezvous_message::Union;
-use rust_tunnel_rustdesk::proto::{
-    FetchLocalAddr, LocalAddr, ProstMessage, PunchHole, PunchHoleRequest, PunchHoleSent,
-    RegisterPeer, RegisterPk, RendezvousMessage, RequestRelay, TestNatRequest,
+use rust_tunnel_remote_access::addr;
+use rust_tunnel_remote_access::frame::{frame, FrameCodec};
+use rust_tunnel_remote_access::proto::punch_hole_response;
+use rust_tunnel_remote_access::proto::rendezvous_message::Union;
+use rust_tunnel_remote_access::proto::{
+    decode_datagram, encode_datagram, FetchLocalAddr, LocalAddr, ProstMessage, PunchHole,
+    PunchHoleRequest, PunchHoleSent, RegisterPeer, RendezvousMessage, RequestRelay, TestNatRequest,
 };
 use sha2::Sha256;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -74,13 +69,13 @@ use tracing::{debug, warn};
 /// 客户端版本串（非空即可；服务端据此决定是否对 `ID ‖ 公钥` 签名）。
 const CLIENT_VERSION: &str = "1.2.2";
 
-/// 心跳间隔；必须小于 hbbs 的 `REG_TIMEOUT`（30s）。
+/// 心跳间隔；必须小于 signal_server 的 `REG_TIMEOUT`（30s）。
 const REGISTER_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 刷新「服务端观测到的公网 UDP 端口」的间隔。
 ///
 /// 构造期只探测一次；但 NAT 映射会随 **休眠唤醒 / 换网 / 路由器重拨 / NAT 超时** 变化。
-/// 被控端自己的地址由 hbbs 的 `RegisterPeer` 心跳每 15s 刷新，控制器填进
+/// 被控端自己的地址由 signal_server 的 `RegisterPeer` 心跳每 15s 刷新，控制器填进
 /// `PunchHoleRequest.udp_port` 的却不能用启动时的旧值——否则对端会往一个已经不存在的
 /// NAT 映射端口反向打洞，本端过滤窗口也只对错误端口开放，打洞必失败（典型现象：同一台
 /// 机器做被控端能 P2P、做控制器就不行，直到重启客户端）。故每 5s 从同一个套接字发一次
@@ -119,7 +114,7 @@ type HmacSha256 = Hmac<Sha256>;
 ///
 /// # 它覆盖的是什么
 ///
-/// 无论同内网还是跨 NAT，hbbs 都会回一条 `PunchHoleResponse`——只是路径不同：
+/// 无论同内网还是跨 NAT，signal_server 都会回一条 `PunchHoleResponse`——只是路径不同：
 ///
 /// - 同内网：`PunchHoleRequest` → 服务端推 `FetchLocalAddr` → 目标端回 `LocalAddr` → 服务端把
 ///   内网地址转成 `PunchHoleResponse{IsLocal(true)}` 回给请求方；
@@ -130,7 +125,7 @@ type HmacSha256 = Hmac<Sha256>;
 ///
 /// # 为什么必须远小于 `RELAY_WAIT`
 ///
-/// 若这里沿用 `RELAY_WAIT`(25s)，而 hbbs 因网络故障/对端未登记而**真的**不回（例如
+/// 若这里沿用 `RELAY_WAIT`(25s)，而 signal_server 因网络故障/对端未登记而**真的**不回（例如
 /// `PunchHoleRequest` 落到一个静默的服务端），控制器要空等 25s 才去发中继信令，而被控端的
 /// `wait_relay_push(RELAY_WAIT)` 几乎同时超时 → **会话直接失败**，用户看到的是「卡在连接中」
 /// 25 秒。故给它一个短窗口：拿不到就立刻回退中继。
@@ -139,16 +134,14 @@ type HmacSha256 = Hmac<Sha256>;
 ///
 /// 控制器最坏耗时 = `DIRECT_SIGNAL_TIMEOUT`(3s) + [`PUNCH_BUDGET`](3s) = **6s**，必须 **≪**
 /// 被控端 `RELAY_WAIT`(25s)，否则会出现「控制器还在打洞、被控端已放弃转中继」的错位。
-/// 配 `try_direct_gives_up_quickly_when_hbbs_never_answers` 锁定。
+/// 配 `try_direct_gives_up_quickly_when_signal_server_never_answers` 锁定。
 const DIRECT_SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 会合/中继客户端配置。
 #[derive(Debug, Clone)]
 pub struct SignalingConfig {
-    /// 本端 RustDesk ID。
-    pub rd_id: String,
-    /// 服务端密钥（`licence_key` 明文比对；空串表示服务端不校验）。
-    pub licence_key: String,
+    /// 本端客户端名。
+    pub self_name: String,
     /// 会合服务器主机（由控制通道下发的 `RemoteParams.rendezvous_host` 补齐）。
     pub host: String,
     /// 会合主端口。
@@ -162,17 +155,16 @@ pub struct SignalingConfig {
 }
 
 impl SignalingConfig {
-    /// 从控制通道下发的 [`RemoteParams`] 与本端信息构造。
+    /// 从控制通道下发的 [`RemoteParams`] 与本端客户端名构造。
     #[must_use]
-    pub fn from_params(params: &RemoteParams, rd_id: String, local_host: &str) -> Self {
+    pub fn from_params(params: &RemoteParams, self_name: String, local_host: &str) -> Self {
         let host = if params.rendezvous_host.is_empty() {
             local_host.to_owned()
         } else {
             params.rendezvous_host.clone()
         };
         Self {
-            rd_id,
-            licence_key: params.public_key.clone(),
+            self_name,
             host,
             rendezvous_port: params.rendezvous_port,
             relay_port: params.relay_port,
@@ -191,7 +183,7 @@ fn encode_message(msg: &RendezvousMessage) -> RemoteResult<BytesMut> {
 /// 剥掉 `host` 里可能带的端口，只留主机部分。
 ///
 /// GUI 传进来的 `server_host` 就是 `config.server`，即 `host:port`；而这里的端口由
-/// [`RemoteParams`] 单独给出。若不剥离，`getaddrinfo` 会把 `"hbbs.example:8080"`
+/// [`RemoteParams`] 单独给出。若不剥离，`getaddrinfo` 会把 `"signal_server.example:8080"`
 /// 整个当成主机名而解析失败，会话永远建不起来。
 ///
 /// 同时处理 IPv6 字面量：`[::1]:8080` → `::1`；裸 `::1` 有多个冒号、右侧不是端口，
@@ -209,7 +201,7 @@ fn strip_port(host: &str) -> &str {
 /// 从一次 DNS 解析结果里挑地址：**优先 IPv4**。
 ///
 /// 会合/中继服务端只暴露 IPv4 公网（[`SignalingConfig`] 的 host/relay 均按此部署）。
-/// 双栈域名的解析顺序由系统决定，若首条是 AAAA，直接取首条会让 hbbs/hbbr 连接打到不可达
+/// 双栈域名的解析顺序由系统决定，若首条是 AAAA，直接取首条会让 signal_server/relay_server 连接打到不可达
 /// 的 IPv6 地址上；因此这里显式优先 IPv4，只有纯 IPv6 部署（无 A 记录）才退回 IPv6。
 fn prefer_ipv4(mut addrs: Vec<SocketAddr>) -> Option<SocketAddr> {
     if let Some(pos) = addrs.iter().position(SocketAddr::is_ipv4) {
@@ -337,7 +329,7 @@ fn discover_local_ipv6() -> LocalIpv6 {
 
 /// 双栈 UDP 发送器：按目标地址族选套接字。
 ///
-/// IPv4 套接字同时承担 hbbs 登记/探测；IPv6 套接字只用于 IPv6 P2P 数据报。打洞可靠层一条
+/// IPv4 套接字同时承担 signal_server 登记/探测；IPv6 套接字只用于 IPv6 P2P 数据报。打洞可靠层一条
 /// 连接可能从任一族收到对端 SYN（被控端 `accept` 尤其如此），回包必须走同一族的套接字，
 /// 因此 [`reliable::connect`]/[`reliable::accept`] 都拿这个发送器而不是单个 `UdpSocket`。
 struct DualStackLink {
@@ -406,7 +398,7 @@ async fn bind_ipv6_endpoints() -> (
     (udp_v6, p2p_v6_addr, listener_v6, direct_addr_v6)
 }
 
-/// 读一条带长度前缀帧的会合消息（复用 `rustdesk::frame::FrameCodec` 的可变长头部解析）。
+/// 读一条带长度前缀帧的会合消息（复用 `remote_access::frame::FrameCodec` 的可变长头部解析）。
 async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> RemoteResult<RendezvousMessage> {
     let mut codec = FrameCodec::new();
     let mut buf = BytesMut::with_capacity(1024);
@@ -449,7 +441,7 @@ enum Candidate {
     Punch(ReliableStream),
     /// TCP 直连接入成功。
     Direct(TcpStream),
-    /// 中继推送到达（后续再连 hbbr）。
+    /// 中继推送到达（后续再连 relay_server）。
     Relay,
 }
 
@@ -575,13 +567,13 @@ async fn exchange_migration_hello(
     }
 }
 
-/// RustDesk 客户端传输建立器。
-pub struct RustDeskTransport {
+/// 远程接入 客户端传输建立器。
+pub struct RemoteAccessTransport {
     /// 配置。
     cfg: SignalingConfig,
-    /// hbbs 主端口地址（TCP 信令 + UDP 心跳）。
-    hbbs: SocketAddr,
-    /// hbbr 中继地址。
+    /// signal_server 主端口地址（TCP 信令 + UDP 心跳）。
+    signal_server: SocketAddr,
+    /// relay_server 中继地址。
     relay_addr: SocketAddr,
     /// 本端直连监听地址（IPv4，同内网优化用）。
     direct_addr: SocketAddr,
@@ -594,14 +586,14 @@ pub struct RustDeskTransport {
     /// 对外宣告的 IPv6 P2P 候选（全局单播 IPv6 + v6 UDP 本地端口）。
     ///
     /// 中继服务端只有 IPv4 公网，观测不到本端的 IPv6 源地址；因此 IPv6 候选由本端
-    /// 经 `socket_addr_v6` 自报，服务端只做透传（见 `crates/rustdesk/src/rendezvous.rs`）。
+    /// 经 `socket_addr_v6` 自报，服务端只做透传（见 `crates/remote-access/src/rendezvous.rs`）。
     p2p_v6_addr: Option<SocketAddr>,
     /// 服务端观测到的**公网** UDP 源端口（0 = 尚无样本）。构造期探测初值，之后由 demux
     /// 周期刷新（见 [`PUBLIC_PORT_REFRESH_INTERVAL`]）。见 [`Self::udp_port_for_peer`]。
     public_udp_port: Arc<AtomicU16>,
     /// 本端 NAT 类型（`new()` 里预判一次）。
     nat_class: NatClass,
-    /// 打洞失败缓存（按对端 `rd_id` 索引；仅控制器侧使用，见 `establish`）。
+    /// 打洞失败缓存（按对端 `self_name` 索引；仅控制器侧使用，见 `establish`）。
     nat_cache: NatCache,
     /// 打洞会话的 `conn_id` → 数据报投递端（demux 据此路由）。
     punch_registry: Arc<PunchRegistry>,
@@ -621,11 +613,11 @@ pub struct RustDeskTransport {
     _acceptor_v6: Option<JoinHandle<()>>,
 }
 
-impl std::fmt::Debug for RustDeskTransport {
+impl std::fmt::Debug for RemoteAccessTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RustDeskTransport")
-            .field("rd_id", &self.cfg.rd_id)
-            .field("hbbs", &self.hbbs)
+        f.debug_struct("RemoteAccessTransport")
+            .field("self_name", &self.cfg.self_name)
+            .field("signal_server", &self.signal_server)
             .field("relay", &self.relay_addr)
             .field("direct", &self.direct_addr)
             .field("direct_v6", &self.direct_addr_v6)
@@ -634,13 +626,13 @@ impl std::fmt::Debug for RustDeskTransport {
     }
 }
 
-impl Drop for RustDeskTransport {
+impl Drop for RemoteAccessTransport {
     fn drop(&mut self) {
         // 析构即取消后台登记任务与直连接受任务。
         //
-        // 为什么必须有：`RustDeskTransport::new` 会 spawn 一个登记任务（UDP 心跳 + 推送处理）和
+        // 为什么必须有：`RemoteAccessTransport::new` 会 spawn 一个登记任务（UDP 心跳 + 推送处理）和
         // 一个直连 accept 任务（监听 0.0.0.0:0）。若无人取消它们，`LazyTransport::transport_for`
-        // 在 `rd_id` 变化时重建、或建立阶段被取消而丢弃传输时，旧任务与那个 `TcpListener` 就会
+        // 在 `self_name` 变化时重建、或建立阶段被取消而丢弃传输时，旧任务与那个 `TcpListener` 就会
         // **永久泄漏**——绑定的端口不释放、心跳也一直往外发。
         //
         // 这里的 `JoinHandle` 不 join（join 会要求 `Drop` 里阻塞等待，语义也过度），随结构体一起
@@ -649,13 +641,13 @@ impl Drop for RustDeskTransport {
     }
 }
 
-impl RustDeskTransport {
+impl RemoteAccessTransport {
     /// 构造并启动后台登记/直连监听任务。
     ///
     /// # Errors
     /// 主机解析、套接字绑定失败时返回 [`RemoteError::Signaling`] / [`RemoteError::Io`]。
     pub async fn new(cfg: SignalingConfig) -> RemoteResult<std::sync::Arc<Self>> {
-        let hbbs = resolve(&cfg.host, cfg.rendezvous_port).await?;
+        let signal_server = resolve(&cfg.host, cfg.rendezvous_port).await?;
         let relay_host = if cfg.relay_server.is_empty() {
             cfg.host.clone()
         } else {
@@ -679,7 +671,7 @@ impl RustDeskTransport {
             .local_addr()
             .map_err(|err| RemoteError::Signaling(format!("取监听地址失败: {err}")))?
             .port();
-        let local_ip = probe_local_ip(hbbs).await;
+        let local_ip = probe_local_ip(signal_server).await;
         let direct_addr = SocketAddr::new(local_ip, listen_port);
 
         // IPv6 资源尽力绑定；系统禁用 IPv6 时各项为 None，IPv4 路径完全不受影响。
@@ -691,7 +683,8 @@ impl RustDeskTransport {
 
         // NAT 预判**必须在 spawn demux 之前**做完：demux 是 UDP 套接字唯一的 `recv_from` 读者，
         // 两条读路径会互相偷走数据报（这里偷走心跳应答、那里偷走探测应答）。见 `probe_nat`。
-        let (nat_class, public_udp_port) = probe_nat(&udp, hbbs, cfg.rendezvous_port).await;
+        let (nat_class, public_udp_port) =
+            probe_nat(&udp, signal_server, cfg.rendezvous_port).await;
         let public_udp_port = Arc::new(AtomicU16::new(public_udp_port.unwrap_or(0)));
 
         let (push_tx, push_rx) = mpsc::unbounded_channel();
@@ -702,7 +695,7 @@ impl RustDeskTransport {
         let registration = tokio::spawn(udp_demux_task(
             Arc::clone(&udp),
             cfg.clone(),
-            hbbs,
+            signal_server,
             direct_addr,
             direct_addr_v6,
             p2p_v6_addr,
@@ -725,7 +718,7 @@ impl RustDeskTransport {
 
         Ok(std::sync::Arc::new(Self {
             cfg,
-            hbbs,
+            signal_server,
             relay_addr,
             direct_addr,
             direct_addr_v6,
@@ -806,13 +799,12 @@ impl RustDeskTransport {
         rx
     }
 
-    /// 向 hbbs 发一帧 `RequestRelay`（`id` = 目标端），让服务端把请求推给目标端。
-    async fn notify_relay(&self, peer_rd_id: &str, uuid: &str) -> RemoteResult<()> {
-        let mut stream = TcpStream::connect(self.hbbs).await?;
+    /// 向 signal_server 发一帧 `RequestRelay`（`id` = 目标端），让服务端把请求推给目标端。
+    async fn notify_relay(&self, peer_name: &str, uuid: &str) -> RemoteResult<()> {
+        let mut stream = TcpStream::connect(self.signal_server).await?;
         let msg = RendezvousMessage::with(Union::RequestRelay(RequestRelay {
-            id: peer_rd_id.to_owned(),
+            id: peer_name.to_owned(),
             uuid: uuid.to_owned(),
-            licence_key: self.cfg.licence_key.clone(),
             ..Default::default()
         }));
         stream.write_all(&encode_message(&msg)?).await?;
@@ -821,14 +813,13 @@ impl RustDeskTransport {
         Ok(())
     }
 
-    /// 连接 hbbr 并写出 `RequestRelay` + 前置字节，返回裸字节流。
+    /// 连接 relay_server 并写出 `RequestRelay` + 前置字节，返回裸字节流。
     async fn connect_relay(&self, uuid: &str, early: &[u8]) -> RemoteResult<TcpStream> {
         let mut stream = TcpStream::connect(self.relay_addr).await?;
         let _ = stream.set_nodelay(true);
         let msg = RendezvousMessage::with(Union::RequestRelay(RequestRelay {
-            id: self.cfg.rd_id.clone(),
+            id: self.cfg.self_name.clone(),
             uuid: uuid.to_owned(),
-            licence_key: self.cfg.licence_key.clone(),
             ..Default::default()
         }));
         let mut wire = encode_message(&msg)?;
@@ -869,12 +860,12 @@ impl RustDeskTransport {
             .ok_or_else(|| RemoteError::Signaling("直连监听已关闭".to_owned()))
     }
 
-    /// 打洞信令：向 hbbs 发 `PunchHoleRequest`，等 `PunchHoleResponse` 并按 oneof 分流。
+    /// 打洞信令：向 signal_server 发 `PunchHoleRequest`，等 `PunchHoleResponse` 并按 oneof 分流。
     ///
     /// # 为什么这条 TCP 连接必须保持打开直到读到应答
     ///
-    /// hbbs 靠这条连接的**源地址**在 `sinks` 表里找回路由（`push_to_connection`）：目标端的
-    /// `PunchHoleSent` 经 hbbs 转成 `PunchHoleResponse` 后，正是推回**发起请求的那条连接**。若
+    /// signal_server 靠这条连接的**源地址**在 `sinks` 表里找回路由（`push_to_connection`）：目标端的
+    /// `PunchHoleSent` 经 signal_server 转成 `PunchHoleResponse` 后，正是推回**发起请求的那条连接**。若
     /// 提前关闭，应答就找不到路由（静默丢弃），控制器只会看到超时。读完再关。
     ///
     /// # 关键分流
@@ -887,8 +878,8 @@ impl RustDeskTransport {
     ///   [`DIRECT_CONNECT_TIMEOUT`] 才去尝试打洞。
     ///
     /// `failure != 0`、地址解不出、超时、连接失败一律返回 `None`（调用方回退中继）。
-    async fn signal_punch(&self, peer_rd_id: &str) -> Option<PunchSignal> {
-        let mut stream = match TcpStream::connect(self.hbbs).await {
+    async fn signal_punch(&self, peer_name: &str) -> Option<PunchSignal> {
+        let mut stream = match TcpStream::connect(self.signal_server).await {
             Ok(s) => s,
             Err(err) => {
                 debug!(error = %err, "连接会合服务器失败");
@@ -896,8 +887,7 @@ impl RustDeskTransport {
             }
         };
         let msg = RendezvousMessage::with(Union::PunchHoleRequest(PunchHoleRequest {
-            id: peer_rd_id.to_owned(),
-            licence_key: self.cfg.licence_key.clone(),
+            id: peer_name.to_owned(),
             version: CLIENT_VERSION.to_owned(),
             // 公网观测端口（见 `udp_port_for_peer`），不是本地端口。
             udp_port: self.udp_port_for_peer(),
@@ -957,20 +947,20 @@ impl RustDeskTransport {
     async fn try_punch(
         &self,
         cookie: [u8; 8],
-        peer_rd_id: &str,
+        peer_name: &str,
         target: SocketAddr,
     ) -> Option<ReliableStream> {
-        if !self.nat_cache.should_punch(peer_rd_id, self.nat_class) {
-            debug!(%peer_rd_id, "NAT 预判/失败缓存判定不打洞，直接回退中继");
+        if !self.nat_cache.should_punch(peer_name, self.nat_class) {
+            debug!(%peer_name, "NAT 预判/失败缓存判定不打洞，直接回退中继");
             return None;
         }
         match self.connect_punch(cookie, target).await {
             Ok(stream) => {
-                self.nat_cache.record_success(peer_rd_id);
+                self.nat_cache.record_success(peer_name);
                 Some(stream)
             }
             Err(err) => {
-                self.nat_cache.record_failure(peer_rd_id);
+                self.nat_cache.record_failure(peer_name);
                 debug!(error = %err, %target, "UDP 打洞失败，回退中继");
                 None
             }
@@ -979,13 +969,13 @@ impl RustDeskTransport {
 
     /// IPv6 UDP 打洞。
     ///
-    /// **不过 IPv4 NAT 分类门禁**：`nat_class` 是对 hbbs 的 IPv4 探测结论，只描述 IPv4 NAT；
+    /// **不过 IPv4 NAT 分类门禁**：`nat_class` 是对 signal_server 的 IPv4 探测结论，只描述 IPv4 NAT；
     /// 原生 IPv6 通常没有 NAT66，即使本端 IPv4 是对称 NAT，IPv6 仍可能直通。
     /// 失败不写 `NatCache`（避免把「v6 不通」扩散成「v4 也不打」）。
     async fn try_punch_v6(
         &self,
         cookie: [u8; 8],
-        peer_rd_id: &str,
+        peer_name: &str,
         target: SocketAddr,
     ) -> Option<ReliableStream> {
         // 本端没有可用的全局 IPv6 时直接跳过：否则会白等满 `PUNCH_BUDGET` 才回退 IPv4。
@@ -994,7 +984,7 @@ impl RustDeskTransport {
         }
         match self.connect_punch(cookie, target).await {
             Ok(stream) => {
-                self.nat_cache.record_success(peer_rd_id);
+                self.nat_cache.record_success(peer_name);
                 Some(stream)
             }
             Err(err) => {
@@ -1046,7 +1036,7 @@ impl RustDeskTransport {
     ///
     /// # 为什么单独一套逻辑、不复用 [`Self::establish`]
     ///
-    /// `establish` 会在打洞/直连失败时发 `RequestRelay` 并连 hbbr——但迁移的**语义前提**是
+    /// `establish` 会在打洞/直连失败时发 `RequestRelay` 并连 relay_server——但迁移的**语义前提**是
     /// 「当前会话本来就在中继上，现在试着换到更好的路径」，回退中继等于什么都没做（白写一帧
     /// 信令、还可能与既有中继连接抢配对 uuid）。故这里只接受 `PunchHoleResponse` 的两条
     /// 非中继分支：[`PunchSignal::Punch`]（UDP 打洞）与 [`PunchSignal::Local`]（同内网 TCP）。
@@ -1064,7 +1054,7 @@ impl RustDeskTransport {
     /// 会话。所以迁移与这张表完全隔离：查不查它、写不写它，都不在本函数的职责里。
     async fn migrate_controller(&self, req: &MigrateRequest) -> RemoteResult<EstablishedStream> {
         self.migration_guard()?;
-        match self.signal_punch(&req.peer_rd_id).await {
+        match self.signal_punch(&req.peer_name).await {
             Some(PunchSignal::Punch(candidates)) => {
                 // 优先 IPv6 打洞（不过 IPv4 NAT 分类门禁：NAT66 罕见，v4 对称不影响 v6 直通）。
                 if let Some(v6) = candidates.v6 {
@@ -1148,7 +1138,7 @@ impl RustDeskTransport {
     ///
     /// 与 [`Self::migrate_controller`] 对称：**绝不**走 [`Self::establish_controlled`]——那条路
     /// 会并发等中继推送，迁移必须只有「打洞/直连成功」与「失败」两种结局。同样不碰
-    /// [`crate::nat::NatCache`]（被控端 `peer_rd_id` 为空串，用空串当 key 会抑制所有对端）。
+    /// [`crate::nat::NatCache`]（被控端 `peer_name` 为空串，用空串当 key 会抑制所有对端）。
     ///
     /// # 直连候选为什么要循环
     ///
@@ -1268,8 +1258,8 @@ impl RustDeskTransport {
         // 打洞只在 `prefer_direct` 且本端**不是**对称 NAT 时启用：本端对称 NAT 下打洞无望，
         // 省下 3 秒预算与无用的反向探测。
         //
-        // 被控端**不用** `nat_cache` 的失败缓存：`EstablishRequest.peer_rd_id` 在被控端是空串
-        // （`RemoteSessionIncoming` 不带 `from_rd_id`），拿空串当 key 会把「所有对端」一起抑制
+        // 被控端**不用** `nat_cache` 的失败缓存：`EstablishRequest.peer_name` 在被控端是空串
+        // （`RemoteSessionIncoming` 不带对方 ID），拿空串当 key 会把「所有对端」一起抑制
         // 10 分钟。
         let punch_enabled = request.prefer_direct
             && (self.p2p_v6_addr.is_some() || self.nat_class != NatClass::Symmetric);
@@ -1349,7 +1339,7 @@ impl RustDeskTransport {
 }
 
 #[async_trait]
-impl TransportEstablisher for RustDeskTransport {
+impl TransportEstablisher for RemoteAccessTransport {
     async fn establish(
         &self,
         request: EstablishRequest,
@@ -1357,10 +1347,10 @@ impl TransportEstablisher for RustDeskTransport {
     ) -> RemoteResult<EstablishedStream> {
         match role {
             Role::Controller => {
-                // 三条路径按优先级尝试：UDP 打洞 → 同内网 TCP 直连 → hbbr 中继兜底。
+                // 三条路径按优先级尝试：UDP 打洞 → 同内网 TCP 直连 → relay_server 中继兜底。
                 // 打洞与直连内部均优先 IPv6 候选，失败再回退 IPv4；中继始终走 IPv4（服务端只暴露 IPv4 公网）。
                 if request.prefer_direct && !self.cfg.always_use_relay {
-                    match self.signal_punch(&request.peer_rd_id).await {
+                    match self.signal_punch(&request.peer_name).await {
                         Some(PunchSignal::Local(candidates)) => {
                             if let Ok(mut stream) = connect_direct_prefer_v6(
                                 candidates.v6,
@@ -1385,13 +1375,13 @@ impl TransportEstablisher for RustDeskTransport {
                             let mut punched = None;
                             if let Some(v6) = candidates.v6 {
                                 punched = self
-                                    .try_punch_v6(request.punch_cookie, &request.peer_rd_id, v6)
+                                    .try_punch_v6(request.punch_cookie, &request.peer_name, v6)
                                     .await;
                             }
                             if punched.is_none() {
                                 if let Some(v4) = candidates.v4 {
                                     punched = self
-                                        .try_punch(request.punch_cookie, &request.peer_rd_id, v4)
+                                        .try_punch(request.punch_cookie, &request.peer_name, v4)
                                         .await;
                                 }
                             }
@@ -1413,7 +1403,7 @@ impl TransportEstablisher for RustDeskTransport {
                         None => {}
                     }
                 }
-                self.notify_relay(&request.peer_rd_id, &request.session_id)
+                self.notify_relay(&request.peer_name, &request.session_id)
                     .await?;
                 let stream = self
                     .connect_relay(&request.session_id, &request.early)
@@ -1516,7 +1506,7 @@ async fn probe_local_ip(remote: SocketAddr) -> std::net::IpAddr {
 async fn udp_demux_task(
     udp: Arc<UdpSocket>,
     cfg: SignalingConfig,
-    hbbs: SocketAddr,
+    signal_server: SocketAddr,
     direct_addr: SocketAddr,
     direct_addr_v6: Option<SocketAddr>,
     p2p_v6_addr: Option<SocketAddr>,
@@ -1526,10 +1516,6 @@ async fn udp_demux_task(
     public_udp_port: Arc<AtomicU16>,
     cancel: CancellationToken,
 ) {
-    let device_uuid = uuid::Uuid::new_v4().into_bytes().to_vec();
-    let mut pk = vec![0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut pk);
-
     let mut ticker = interval(REGISTER_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // 公网端口刷新：首拍跳过（构造期的 `probe_nat` 刚探过一次），之后每 5s 一次。
@@ -1545,19 +1531,19 @@ async fn udp_demux_task(
             _ = ticker.tick() => {
                 serial = serial.wrapping_add(1);
                 let msg = RendezvousMessage::with(Union::RegisterPeer(RegisterPeer {
-                    id: cfg.rd_id.clone(),
+                    id: cfg.self_name.clone(),
                     serial,
                 }));
-                if udp.send_to(&msg.encode_to_vec(), hbbs).await.is_err() {
+                if udp.send_to(&encode_datagram(&msg), signal_server).await.is_err() {
                     debug!("心跳发送失败");
                 }
             }
             _ = nat_refresh.tick() => {
-                // 从同一个登记套接字发探测，hbbs 回报它此刻看到的源端口。
+                // 从同一个登记套接字发探测，signal_server 回报它此刻看到的源端口。
                 let msg = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest {
                     serial: 0,
                 }));
-                if udp.send_to(&msg.encode_to_vec(), hbbs).await.is_err() {
+                if udp.send_to(&encode_datagram(&msg), signal_server).await.is_err() {
                     debug!("公网端口刷新探测发送失败");
                 }
             }
@@ -1572,25 +1558,15 @@ async fn udp_demux_task(
                     }
                 }
 
-                // 2/3) protobuf 路径（与接线前逐字节一致）。
-                let Ok(msg) = RendezvousMessage::decode(payload) else { continue };
+                // 2/3) 控制消息路径（魔数 + 版本 + 消息体）。
+                let Some(msg) = decode_datagram(payload) else { continue };
                 match msg.union.clone() {
-                    Some(Union::RegisterPeerResponse(resp)) if resp.request_pk => {
-                        let rk = RendezvousMessage::with(Union::RegisterPk(RegisterPk {
-                            id: cfg.rd_id.clone(),
-                            uuid: device_uuid.clone(),
-                            pk: pk.clone(),
-                            ..Default::default()
-                        }));
-                        if udp.send_to(&rk.encode_to_vec(), hbbs).await.is_err() {
-                            debug!("公钥登记发送失败");
-                        }
-                    }
+                    Some(Union::RegisterPeerResponse(_)) => {}
                     Some(Union::FetchLocalAddr(fla)) => {
                         // 同内网直连：回报本端监听地址（IPv4 + IPv6 候选，供对端优先 v6）。
                         tokio::spawn(reply_local_addr(
-                            hbbs,
-                            cfg.rd_id.clone(),
+                            signal_server,
+                            cfg.self_name.clone(),
                             direct_addr,
                             direct_addr_v6,
                             fla,
@@ -1603,8 +1579,8 @@ async fn udp_demux_task(
                             debug!("中继推送无人接收，丢弃");
                         }
                     }
-                    Some(Union::TestNatResponse(resp)) if from == hbbs => {
-                        // 周期刷新的观测端口：只认 hbbs 主端口的应答，防伪造改写本端对外
+                    Some(Union::TestNatResponse(resp)) if from == signal_server => {
+                        // 周期刷新的观测端口：只认 signal_server 主端口的应答，防伪造改写本端对外
                         // 宣告的打洞端口（旧值保留到下一次成功样本，不因单次丢包清空）。
                         if let Ok(port) = u16::try_from(resp.port) {
                             if port != 0 {
@@ -1614,8 +1590,8 @@ async fn udp_demux_task(
                     }
                     Some(Union::PunchHole(ph)) => {
                         spawn_punch_hole_reply(
-                            hbbs,
-                            cfg.rd_id.clone(),
+                            signal_server,
+                            cfg.self_name.clone(),
                             p2p_v6_addr,
                             Arc::clone(&link),
                             &ph,
@@ -1635,13 +1611,18 @@ async fn udp_demux_task(
 /// IPv6 失败回退 IPv4 时本端没开窗，打洞必失败。`udp_port` 必须是**合法非零**端口才对 IPv4
 /// 反向打：0 是老请求方没报端口，负数/超界是恶意或损坏的 `PunchHole`。
 fn spawn_punch_hole_reply(
-    hbbs: SocketAddr,
-    rd_id: String,
+    signal_server: SocketAddr,
+    self_name: String,
     p2p_v6_addr: Option<SocketAddr>,
     link: Arc<DualStackLink>,
     ph: &PunchHole,
 ) {
-    tokio::spawn(reply_punch_hole_sent(hbbs, rd_id, p2p_v6_addr, ph.clone()));
+    tokio::spawn(reply_punch_hole_sent(
+        signal_server,
+        self_name,
+        p2p_v6_addr,
+        ph.clone(),
+    ));
     let link: Arc<dyn DatagramSender> = link as _;
     if let Some(v6) = addr::decode(&ph.socket_addr_v6).filter(SocketAddr::is_ipv6) {
         tokio::spawn(punch::punch_back(Arc::clone(&link), v6, PUNCH_BUDGET));
@@ -1656,26 +1637,26 @@ fn spawn_punch_hole_reply(
     }
 }
 
-/// 回应 `PunchHole`：把本端 ID 与**原样回显的请求方地址**经 TCP 回报给 hbbs。
+/// 回应 `PunchHole`：把本端 ID 与**原样回显的请求方地址**经 TCP 回报给 signal_server。
 ///
-/// **`socket_addr` 必须原样回显 `ph.socket_addr`**：hbbs 的 `forward_punch_result` 靠解码它去
+/// **`socket_addr` 必须原样回显 `ph.socket_addr`**：signal_server 的 `forward_punch_result` 靠解码它去
 /// `sinks` 表（按信令 TCP 源地址索引）里找请求方那条连接。填错/填空就找不到路由，请求方永远
 /// 收不到 `PunchHoleResponse`，于是白等满 [`DIRECT_SIGNAL_TIMEOUT`] 才回退中继。
 ///
-/// 形状照抄既有 [`reply_local_addr`]：新建一条 TCP 连 hbbs、发一帧、不管应答。
+/// 形状照抄既有 [`reply_local_addr`]：新建一条 TCP 连 signal_server、发一帧、不管应答。
 async fn reply_punch_hole_sent(
-    hbbs: SocketAddr,
-    rd_id: String,
+    signal_server: SocketAddr,
+    self_name: String,
     p2p_v6_addr: Option<SocketAddr>,
     ph: PunchHole,
 ) {
-    let Ok(mut stream) = TcpStream::connect(hbbs).await else {
+    let Ok(mut stream) = TcpStream::connect(signal_server).await else {
         debug!("回报打洞结果时连接失败");
         return;
     };
     let msg = RendezvousMessage::with(Union::PunchHoleSent(PunchHoleSent {
         socket_addr: ph.socket_addr,
-        id: rd_id,
+        id: self_name,
         version: CLIENT_VERSION.to_owned(),
         socket_addr_v6: p2p_v6_addr.map_or_else(Vec::new, addr::encode),
         ..Default::default()
@@ -1687,7 +1668,7 @@ async fn reply_punch_hole_sent(
     }
 }
 
-/// NAT 预判：**并发**向 hbbs 主端口与 NAT 探测端口（主端口 − 1）各发一条 `TestNatRequest`，
+/// NAT 预判：**并发**向 signal_server 主端口与 NAT 探测端口（主端口 − 1）各发一条 `TestNatRequest`，
 /// 再比对服务端观测到的源端口。
 ///
 /// 返回 `(分类, 公网观测端口)`；观测端口取**主端口那次**应答（cone 下两次相同；对称 NAT 本来就
@@ -1708,7 +1689,7 @@ async fn reply_punch_hole_sent(
 /// 超时 → [`NatClass::Unknown`] → **fail-open**，照打一次洞（见 [`crate::nat`]）。
 async fn probe_nat(
     udp: &UdpSocket,
-    hbbs: SocketAddr,
+    signal_server: SocketAddr,
     rendezvous_port: u16,
 ) -> (NatClass, Option<u16>) {
     // `rendezvous_port - 1` 下溢保护：端口 0/1 时无法探测。
@@ -1716,14 +1697,17 @@ async fn probe_nat(
         return (NatClass::Unknown, None);
     }
     let nat_port = rendezvous_port - 1;
-    let nat_addr = SocketAddr::new(hbbs.ip(), nat_port);
+    let nat_addr = SocketAddr::new(signal_server.ip(), nat_port);
 
     // 两条探测**并发**发出（同一套接字、两个不同目的端口——这是分类成立的前提，见 `nat`）。
-    let req_main = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 1 }))
-        .encode_to_vec();
-    let req_nat = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest { serial: 2 }))
-        .encode_to_vec();
-    if udp.send_to(&req_main, hbbs).await.is_err() || udp.send_to(&req_nat, nat_addr).await.is_err()
+    let req_main = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
+        TestNatRequest { serial: 1 },
+    )));
+    let req_nat = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
+        TestNatRequest { serial: 2 },
+    )));
+    if udp.send_to(&req_main, signal_server).await.is_err()
+        || udp.send_to(&req_nat, nat_addr).await.is_err()
     {
         return (NatClass::Unknown, None);
     }
@@ -1740,11 +1724,11 @@ async fn probe_nat(
         let Ok(Ok((len, from))) = timeout(remaining, udp.recv_from(&mut buf)).await else {
             break;
         };
-        // 只接受来自 hbbs 主机的应答（挡掉无关流量）。
-        if from.ip() != hbbs.ip() {
+        // 只接受来自 signal_server 主机的应答（挡掉无关流量）。
+        if from.ip() != signal_server.ip() {
             continue;
         }
-        let Ok(msg) = RendezvousMessage::decode(&buf[..len]) else {
+        let Some(msg) = decode_datagram(&buf[..len]) else {
             continue;
         };
         let Some(Union::TestNatResponse(resp)) = msg.union else {
@@ -1752,7 +1736,7 @@ async fn probe_nat(
         };
         // 应答的**源端口**等于我们探测的目的端口，据此把两条应答对上两个目的地。
         let observed = u16::try_from(resp.port).ok();
-        if from.port() == hbbs.port() {
+        if from.port() == signal_server.port() {
             port_main = observed;
         } else if from.port() == nat_port {
             port_nat = observed;
@@ -1761,22 +1745,22 @@ async fn probe_nat(
     (classify(port_main, port_nat), port_main)
 }
 
-/// 回应 `FetchLocalAddr`：把本端内网监听地址经 TCP 回报给 hbbs。
+/// 回应 `FetchLocalAddr`：把本端内网监听地址经 TCP 回报给 signal_server。
 async fn reply_local_addr(
-    hbbs: SocketAddr,
-    rd_id: String,
+    signal_server: SocketAddr,
+    self_name: String,
     direct_addr: SocketAddr,
     direct_addr_v6: Option<SocketAddr>,
     fla: FetchLocalAddr,
 ) {
-    let Ok(mut stream) = TcpStream::connect(hbbs).await else {
+    let Ok(mut stream) = TcpStream::connect(signal_server).await else {
         debug!("回报内网地址时连接失败");
         return;
     };
     let msg = RendezvousMessage::with(Union::LocalAddr(LocalAddr {
         socket_addr: fla.socket_addr,
         local_addr: addr::encode(direct_addr),
-        id: rd_id,
+        id: self_name,
         version: CLIENT_VERSION.to_owned(),
         socket_addr_v6: direct_addr_v6.map_or_else(Vec::new, addr::encode),
         ..Default::default()
@@ -1788,9 +1772,9 @@ async fn reply_local_addr(
     }
 }
 
-/// IPv6 UDP 打洞数据报分发任务：只做可靠层 `conn_id` 路由，不参与 hbbs 登记。
+/// IPv6 UDP 打洞数据报分发任务：只做可靠层 `conn_id` 路由，不参与 signal_server 登记。
 ///
-/// hbbs 信令/心跳始终走 IPv4 套接字（中继服务端只暴露 IPv4 公网）。IPv6 套接字上只会收到
+/// signal_server 信令/心跳始终走 IPv4 套接字（中继服务端只暴露 IPv4 公网）。IPv6 套接字上只会收到
 /// 对端的 P2P 打洞数据报；未命中登记表的包一律静默丢弃（反反射，与 v4 路径一致）。
 async fn udp_demux_v6_task(
     udp: Arc<UdpSocket>,
@@ -1843,19 +1827,19 @@ async fn accept_task(
     debug!("直连接受任务结束");
 }
 
-/// 延迟构造的 [`RustDeskTransport`]。
+/// 延迟构造的 [`RemoteAccessTransport`]。
 ///
 /// [`RemoteManager`](crate::RemoteManager) 构造时就需要 `Arc<dyn TransportEstablisher>`，而
-/// [`RustDeskTransport::new`] 依赖 [`RemoteParams`]（会合/中继地址、`licence_key`）——它要等
+/// [`RemoteAccessTransport::new`] 依赖 [`RemoteParams`]（会合/中继地址）——它要等
 /// 控制通道下发 `RemoteCapability` 才有。本类型把构造推迟到参数到手，并在拿到参数时**立即**
 /// 构造（见 [`TransportEstablisher::prepare`] 的文档），让本端提前登记到会合服务器。
 ///
-/// 按本端 `rd_id` 缓存：`rd_id` 变化（重新注册、换服务端）时重建。
+/// 按本端 `self_name` 缓存：`self_name` 变化（重新注册、换服务端）时重建。
 pub struct LazyTransport {
     /// 本机服务端 `host:port`（`params.rendezvous_host` 留空时补齐）。
     server_host: String,
-    /// 已构造的传输及其对应的本端 `rd_id`。
-    inner: Mutex<Option<(String, std::sync::Arc<RustDeskTransport>)>>,
+    /// 已构造的传输及其对应的本端 `self_name`。
+    inner: Mutex<Option<(String, std::sync::Arc<RemoteAccessTransport>)>>,
     /// 内层传输最近一次上报的迁移能力。
     ///
     /// `migration_supported()` 是**同步**方法，不能去锁 `inner`（`tokio::sync::Mutex` 需要
@@ -1876,32 +1860,31 @@ impl LazyTransport {
         }
     }
 
-    /// 取（必要时构造并缓存）`local_rd_id` 对应的传输。
+    /// 取（必要时构造并缓存）`local_name` 对应的传输。
     ///
-    /// [`RustDeskTransport::new`] 构造时即向会合服务器登记，因此「构造」就等于「上线」。
+    /// [`RemoteAccessTransport::new`] 构造时即向会合服务器登记，因此「构造」就等于「上线」。
     ///
     /// # Errors
     /// 参数无法解析出地址、或套接字绑定失败时返回 [`RemoteError`]。
     async fn transport_for(
         &self,
         params: &RemoteParams,
-        local_rd_id: &str,
-    ) -> RemoteResult<std::sync::Arc<RustDeskTransport>> {
+        local_name: &str,
+    ) -> RemoteResult<std::sync::Arc<RemoteAccessTransport>> {
         let mut guard = self.inner.lock().await;
-        if let Some((cached_rd_id, transport)) = guard.as_ref() {
-            if cached_rd_id == local_rd_id {
+        if let Some((cached_name, transport)) = guard.as_ref() {
+            if cached_name == local_name {
                 return Ok(std::sync::Arc::clone(transport));
             }
         }
-        let config =
-            SignalingConfig::from_params(params, local_rd_id.to_owned(), &self.server_host);
-        let transport = RustDeskTransport::new(config).await?;
+        let config = SignalingConfig::from_params(params, local_name.to_owned(), &self.server_host);
+        let transport = RemoteAccessTransport::new(config).await?;
         // 缓存内层的迁移能力（同步 `migration_supported` 不能锁 `inner`，见字段文档）。
         self.migration_ok.store(
             transport.migration_supported(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        *guard = Some((local_rd_id.to_owned(), std::sync::Arc::clone(&transport)));
+        *guard = Some((local_name.to_owned(), std::sync::Arc::clone(&transport)));
         Ok(transport)
     }
 }
@@ -1910,13 +1893,13 @@ impl LazyTransport {
 impl TransportEstablisher for LazyTransport {
     /// 提前构造传输 = 提前向会合服务器登记。
     ///
-    /// **必须做**：hbbs 对未登记的对端会静默丢弃中继请求，而控制器的中继请求往往在目标登记
+    /// **必须做**：signal_server 对未登记的对端会静默丢弃中继请求，而控制器的中继请求往往在目标登记
     /// 之前就发出（详见 [`TransportEstablisher::prepare`]）。管理器在收到 `RemoteCapability`
     /// 与打开「允许被远程控制」开关时都会调用本方法。
-    async fn prepare(&self, params: &RemoteParams, local_rd_id: &str) -> RemoteResult<()> {
-        let transport = self.transport_for(params, local_rd_id).await?;
+    async fn prepare(&self, params: &RemoteParams, local_name: &str) -> RemoteResult<()> {
+        let transport = self.transport_for(params, local_name).await?;
         debug!(
-            rd_id = %local_rd_id,
+            self_name = %local_name,
             direct = %transport.direct_addr(),
             "远程数据面已预登记到会合服务器"
         );
@@ -1929,7 +1912,7 @@ impl TransportEstablisher for LazyTransport {
         role: Role,
     ) -> RemoteResult<EstablishedStream> {
         let transport = self
-            .transport_for(&request.params, &request.local_rd_id)
+            .transport_for(&request.params, &request.local_name)
             .await?;
         transport.establish(request, role).await
     }
@@ -1948,7 +1931,7 @@ impl TransportEstablisher for LazyTransport {
         role: Role,
     ) -> RemoteResult<EstablishedStream> {
         let transport = self
-            .transport_for(&request.params, &request.local_rd_id)
+            .transport_for(&request.params, &request.local_name)
             .await?;
         transport.migrate(request, role).await
     }
@@ -1960,7 +1943,7 @@ mod tests {
     use crate::punch::{conn_id_from_token, peek_conn_id};
     use crate::reliable::{self, DatagramSender, SEGMENT_HEADER_LEN};
     use bytes::Bytes;
-    use rust_tunnel_rustdesk::proto::{PunchHoleResponse, TestNatResponse};
+    use rust_tunnel_remote_access::proto::{PunchHoleResponse, TestNatResponse};
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::Mutex as StdMutex;
 
@@ -1971,27 +1954,24 @@ mod tests {
             rendezvous_port: 21116,
             relay_port: 21117,
             relay_server: String::new(),
-            public_key: "key".into(),
             always_use_relay: false,
         };
         let cfg = SignalingConfig::from_params(&params, "123456789".into(), "tunnel.example:8080");
         assert_eq!(cfg.host, "tunnel.example:8080");
-        assert_eq!(cfg.licence_key, "key");
         assert_eq!(cfg.rendezvous_port, 21116);
     }
 
     #[test]
     fn signaling_config_prefers_params_host() {
         let params = RemoteParams {
-            rendezvous_host: "hbbs.example".into(),
+            rendezvous_host: "signal_server.example".into(),
             rendezvous_port: 21116,
             relay_port: 21117,
             relay_server: "relay.example".into(),
-            public_key: String::new(),
             always_use_relay: true,
         };
         let cfg = SignalingConfig::from_params(&params, "x".into(), "ignored");
-        assert_eq!(cfg.host, "hbbs.example");
+        assert_eq!(cfg.host, "signal_server.example");
         assert_eq!(cfg.relay_server, "relay.example");
         assert!(cfg.always_use_relay);
     }
@@ -2010,9 +1990,12 @@ mod tests {
 
     #[test]
     fn strip_port_handles_hosts_and_ipv6() {
-        assert_eq!(strip_port("hbbs.example:8080"), "hbbs.example");
+        assert_eq!(
+            strip_port("signal_server.example:8080"),
+            "signal_server.example"
+        );
         assert_eq!(strip_port("127.0.0.1:3000"), "127.0.0.1");
-        assert_eq!(strip_port("hbbs.example"), "hbbs.example");
+        assert_eq!(strip_port("signal_server.example"), "signal_server.example");
         assert_eq!(strip_port("127.0.0.1"), "127.0.0.1");
         // 裸 IPv6 的冒号不是端口分隔符，不能误剥。
         assert_eq!(strip_port("::1"), "::1");
@@ -2054,7 +2037,7 @@ mod tests {
         let wire = encode_message(&msg).unwrap();
         // 首字节低 2 位是头宽标记；载荷应能被解回同一消息。
         let mut buf = BytesMut::from(&wire[..]);
-        let mut codec = rust_tunnel_rustdesk::frame::FrameCodec::new();
+        let mut codec = rust_tunnel_remote_access::frame::FrameCodec::new();
         let payload = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(
             RendezvousMessage::decode(&payload[..]).unwrap(),
@@ -2063,17 +2046,17 @@ mod tests {
         );
     }
 
-    /// hbbs **永不回** `PunchHoleResponse`（网络故障 / 静默服务端）：`signal_punch` 必须在**短窗口**
+    /// signal_server **永不回** `PunchHoleResponse`（网络故障 / 静默服务端）：`signal_punch` 必须在**短窗口**
     /// 内放弃并回退中继。
     ///
     /// 回归用例：若沿用 `RELAY_WAIT`(25s)，控制器要空等 25s 才去发中继信令，而被控端的
     /// `wait_relay_push(RELAY_WAIT)` 几乎同时超时——跨 NAT（最常见的部署形态）下会话**必现失败**，
     /// 用户看到的是「卡在连接中」25 秒。
     #[tokio::test]
-    async fn try_direct_gives_up_quickly_when_hbbs_never_answers() {
-        // 假 hbbs：接受 TCP 连接后保持沉默。
+    async fn try_direct_gives_up_quickly_when_signal_server_never_answers() {
+        // 假 signal_server：接受 TCP 连接后保持沉默。
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hbbs_port = listener.local_addr().unwrap().port();
+        let signal_port = listener.local_addr().unwrap().port();
         let held = tokio::spawn(async move {
             let mut keep = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
@@ -2082,12 +2065,11 @@ mod tests {
             }
         });
 
-        let transport = RustDeskTransport::new(SignalingConfig {
-            rd_id: "111111111".into(),
-            licence_key: String::new(),
+        let transport = RemoteAccessTransport::new(SignalingConfig {
+            self_name: "111111111".into(),
             host: "127.0.0.1".into(),
-            rendezvous_port: hbbs_port,
-            relay_port: hbbs_port,
+            rendezvous_port: signal_port,
+            relay_port: signal_port,
             relay_server: String::new(),
             always_use_relay: false,
         })
@@ -2110,11 +2092,11 @@ mod tests {
         );
     }
 
-    // ─────────────── 假 hbbs / 假 hbbr / 假对端（真实 UDP+TCP，本地回环） ───────────────
+    // ─────────────── 假 signal_server / 假 relay_server / 假对端（真实 UDP+TCP，本地回环） ───────────────
 
-    /// 假 hbbs 的共享状态。
+    /// 假 signal_server 的共享状态。
     #[derive(Default)]
-    struct HbbsState {
+    struct SignalServerState {
         /// 收到的全部 TCP 会合消息（断言用）。
         received: StdMutex<Vec<RendezvousMessage>>,
         /// 最近一次 NAT 探测的观测源（= 客户端 UDP 套接字地址）。
@@ -2129,19 +2111,19 @@ mod tests {
         main_bump: AtomicI32,
     }
 
-    /// 假 hbbs（UDP 主端口 + UDP NAT 端口 + TCP 信令端口）+ 假 hbbr（TCP 中继端口）。
-    struct FakeHbbs {
+    /// 假 signal_server（UDP 主端口 + UDP NAT 端口 + TCP 信令端口）+ 假 relay_server（TCP 中继端口）。
+    struct FakeRendezvous {
         /// 会合主端口（= UDP 主端口 = TCP 信令端口）。
         main_port: u16,
-        /// 假 hbbr 中继端口。
+        /// 假 relay_server 中继端口。
         relay_port: u16,
         /// 共享状态。
-        state: Arc<HbbsState>,
+        state: Arc<SignalServerState>,
         /// 后台任务（`Drop` 时全部 abort）。
         tasks: Vec<JoinHandle<()>>,
     }
 
-    impl Drop for FakeHbbs {
+    impl Drop for FakeRendezvous {
         fn drop(&mut self) {
             for task in &self.tasks {
                 task.abort();
@@ -2149,14 +2131,14 @@ mod tests {
         }
     }
 
-    impl FakeHbbs {
+    impl FakeRendezvous {
         async fn start() -> Self {
             // NAT 探测端口必须 = 主端口 − 1（`probe_nat` 的硬约束），故先绑主端口再绑 main−1。
             let (udp_main, udp_nat, main_port) = bind_udp_pair().await;
             let tcp = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
-            let hbbr = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let relay_port = hbbr.local_addr().unwrap().port();
-            let state = Arc::new(HbbsState::default());
+            let relay_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay_port = relay_server.local_addr().unwrap().port();
+            let state = Arc::new(SignalServerState::default());
 
             let mut tasks = Vec::new();
             tasks.push(tokio::spawn(nat_responder(udp_main, Arc::clone(&state), 0)));
@@ -2164,9 +2146,9 @@ mod tests {
             tasks.push(tokio::spawn(nat_responder(udp_nat, Arc::clone(&state), 1)));
             tasks.push(tokio::spawn(tcp_handler(tcp, Arc::clone(&state))));
             tasks.push(tokio::spawn(async move {
-                // 假 hbbr：接受连接后拿着不放（中继路径只需 TCP 连上）。
+                // 假 relay_server：接受连接后拿着不放（中继路径只需 TCP 连上）。
                 let mut keep = Vec::new();
-                while let Ok((stream, _)) = hbbr.accept().await {
+                while let Ok((stream, _)) = relay_server.accept().await {
                     keep.push(stream);
                 }
             }));
@@ -2180,8 +2162,7 @@ mod tests {
 
         fn make_config(&self, always_use_relay: bool) -> SignalingConfig {
             SignalingConfig {
-                rd_id: "111111111".into(),
-                licence_key: String::new(),
+                self_name: "111111111".into(),
                 host: "127.0.0.1".into(),
                 rendezvous_port: self.main_port,
                 relay_port: self.relay_port,
@@ -2190,12 +2171,12 @@ mod tests {
             }
         }
 
-        async fn make_transport(&self) -> Arc<RustDeskTransport> {
+        async fn make_transport(&self) -> Arc<RemoteAccessTransport> {
             self.make_transport_with(false).await
         }
 
-        async fn make_transport_with(&self, always_use_relay: bool) -> Arc<RustDeskTransport> {
-            RustDeskTransport::new(self.make_config(always_use_relay))
+        async fn make_transport_with(&self, always_use_relay: bool) -> Arc<RemoteAccessTransport> {
+            RemoteAccessTransport::new(self.make_config(always_use_relay))
                 .await
                 .unwrap()
         }
@@ -2249,13 +2230,13 @@ mod tests {
     }
 
     /// NAT 探测应答器：回 `from.port() + bump`（`symmetric_nat` 下两个端口 bump 不同）。
-    async fn nat_responder(udp: UdpSocket, state: Arc<HbbsState>, delta: i32) {
+    async fn nat_responder(udp: UdpSocket, state: Arc<SignalServerState>, delta: i32) {
         let mut buf = vec![0u8; 2048];
         loop {
             let Ok((len, from)) = udp.recv_from(&mut buf).await else {
                 continue;
             };
-            let Ok(msg) = RendezvousMessage::decode(&buf[..len]) else {
+            let Some(msg) = decode_datagram(&buf[..len]) else {
                 continue;
             };
             if !matches!(msg.union, Some(Union::TestNatRequest(_))) {
@@ -2280,12 +2261,12 @@ mod tests {
                 port,
                 ..Default::default()
             }));
-            let _ = udp.send_to(&resp.encode_to_vec(), from).await;
+            let _ = udp.send_to(&encode_datagram(&resp), from).await;
         }
     }
 
-    /// 假 hbbs 的 TCP 信令处理：记录消息；`PunchHoleRequest` 时按配置回一条应答。
-    async fn tcp_handler(listener: TcpListener, state: Arc<HbbsState>) {
+    /// 假 signal_server 的 TCP 信令处理：记录消息；`PunchHoleRequest` 时按配置回一条应答。
+    async fn tcp_handler(listener: TcpListener, state: Arc<SignalServerState>) {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 continue;
@@ -2399,20 +2380,19 @@ mod tests {
 
     fn dummy_request(
         session_id: &str,
-        peer_rd_id: &str,
+        peer_name: &str,
         cookie: [u8; 8],
         early: Vec<u8>,
     ) -> EstablishRequest {
         EstablishRequest {
             session_id: session_id.to_owned(),
-            local_rd_id: "111111111".to_owned(),
-            peer_rd_id: peer_rd_id.to_owned(),
+            local_name: "111111111".to_owned(),
+            peer_name: peer_name.to_owned(),
             params: RemoteParams {
                 rendezvous_host: "127.0.0.1".into(),
                 rendezvous_port: 21116,
                 relay_port: 21117,
                 relay_server: String::new(),
-                public_key: String::new(),
                 always_use_relay: false,
             },
             prefer_direct: true,
@@ -2426,12 +2406,12 @@ mod tests {
     /// **最重要的一条**：控制器打洞成功 → `TransportPath::Punch`，且流上双向字节真的通。
     #[tokio::test]
     async fn punch_succeeds_end_to_end_on_controller_side() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
         let conn_id = conn_id_from_token("session-token-abc");
         let (peer_addr, peer_handle) = spawn_fake_acceptor(conn_id).await;
         // union: None → socket_addr 是目标端已登记的 UDP 映射。
-        hbbs.set_punch_response(peer_addr, None);
-        let transport = hbbs.make_transport().await;
+        signal_server.set_punch_response(peer_addr, None);
+        let transport = signal_server.make_transport().await;
 
         let established = transport
             .establish(
@@ -2472,10 +2452,12 @@ mod tests {
     /// 被控端角色：假对端跑 `connect`，被控端 `establish` 走打洞 `accept`。
     #[tokio::test]
     async fn punch_succeeds_end_to_end_on_controlled_side() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
         let conn_id = conn_id_from_token("token-controlled");
-        let transport = hbbs.make_transport().await;
-        let udp_addr = hbbs.client_udp().expect("NAT 探测应已记录客户端 UDP 地址");
+        let transport = signal_server.make_transport().await;
+        let udp_addr = signal_server
+            .client_udp()
+            .expect("NAT 探测应已记录客户端 UDP 地址");
         let (_peer_addr, peer_handle) = spawn_fake_connector(conn_id, udp_addr).await;
 
         let established = transport
@@ -2507,12 +2489,13 @@ mod tests {
     /// `IsLocal(true)` → 该地址是内网 TCP 监听地址 → 走 TCP 直连，**不是**打洞。
     #[tokio::test]
     async fn is_local_response_takes_tcp_direct_path() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let direct_addr = listener.local_addr().unwrap();
         let accepted = tokio::spawn(async move { listener.accept().await.map(|(s, _)| s) });
-        hbbs.set_punch_response(direct_addr, Some(punch_hole_response::Union::IsLocal(true)));
-        let transport = hbbs.make_transport().await;
+        signal_server
+            .set_punch_response(direct_addr, Some(punch_hole_response::Union::IsLocal(true)));
+        let transport = signal_server.make_transport().await;
 
         let established = transport
             .establish(
@@ -2546,13 +2529,13 @@ mod tests {
         let v4_addr = listener_v4.local_addr().unwrap();
         let mut accepted_v4 = tokio::spawn(async move { listener_v4.accept().await.is_ok() });
 
-        let hbbs = FakeHbbs::start().await;
-        hbbs.set_punch_response_v6(
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.set_punch_response_v6(
             Some(v4_addr),
             Some(v6_addr),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
-        let transport = hbbs.make_transport().await;
+        let transport = signal_server.make_transport().await;
         let established = transport
             .establish(
                 dummy_request(
@@ -2588,13 +2571,13 @@ mod tests {
         let v4_addr = listener_v4.local_addr().unwrap();
         let accepted_v4 = tokio::spawn(async move { listener_v4.accept().await.is_ok() });
 
-        let hbbs = FakeHbbs::start().await;
-        hbbs.set_punch_response_v6(
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.set_punch_response_v6(
             Some(v4_addr),
             Some(dead_v6),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
-        let transport = hbbs.make_transport().await;
+        let transport = signal_server.make_transport().await;
         let established = transport
             .establish(
                 dummy_request(
@@ -2618,14 +2601,14 @@ mod tests {
     /// 跨网打洞：同时带 IPv4 与 IPv6 候选时**优先 IPv6**（IPv4 acceptor 收不到 SYN）。
     #[tokio::test]
     async fn punch_prefers_ipv6_candidate() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
         let conn_id = conn_id_from_token("token-v6-punch");
         let Some((peer_v6, peer_handle)) = spawn_fake_acceptor_on("[::1]:0", conn_id).await else {
             return;
         };
         let (peer_v4, peer_v4_handle) = spawn_fake_acceptor(conn_id).await;
-        hbbs.set_punch_response_v6(Some(peer_v4), Some(peer_v6), None);
-        let transport = hbbs.make_transport().await;
+        signal_server.set_punch_response_v6(Some(peer_v4), Some(peer_v6), None);
+        let transport = signal_server.make_transport().await;
         if transport.p2p_v6_addr.is_none() {
             // 运行环境没有全局 IPv6 地址：本端会直接跳过 IPv6 候选，用例不适用。
             peer_v4_handle.abort();
@@ -2651,13 +2634,15 @@ mod tests {
     /// 被控端回报的 `LocalAddr` / `PunchHoleSent` 必须携带 IPv6 候选字段（服务端据此透传）。
     #[tokio::test]
     async fn controlled_replies_carry_ipv6_candidates() {
-        let hbbs = FakeHbbs::start().await;
-        let tcp_hbbs: SocketAddr = format!("127.0.0.1:{}", hbbs.main_port).parse().unwrap();
+        let signal_server = FakeRendezvous::start().await;
+        let tcp_signal_server: SocketAddr = format!("127.0.0.1:{}", signal_server.main_port)
+            .parse()
+            .unwrap();
         let v6: SocketAddr = "[2001:db8::7]:40000".parse().unwrap();
         let requester: SocketAddr = "1.2.3.4:1234".parse().unwrap();
 
         reply_local_addr(
-            tcp_hbbs,
+            tcp_signal_server,
             "111111111".into(),
             "192.168.1.5:5000".parse().unwrap(),
             Some(v6),
@@ -2668,7 +2653,7 @@ mod tests {
         )
         .await;
         reply_punch_hole_sent(
-            tcp_hbbs,
+            tcp_signal_server,
             "111111111".into(),
             Some(v6),
             PunchHole {
@@ -2680,7 +2665,7 @@ mod tests {
         .await;
 
         let got = wait_for(&|| {
-            let received = hbbs.received();
+            let received = signal_server.received();
             let local = received.iter().find_map(|m| match &m.union {
                 Some(Union::LocalAddr(la)) => Some(la.socket_addr_v6.clone()),
                 _ => None,
@@ -2700,12 +2685,12 @@ mod tests {
     /// 打洞失败必须在预算内**如实**回退中继（不谎报 `Punch`，也不拖到更久/报错）。
     #[tokio::test]
     async fn punch_failure_falls_back_to_relay_within_budget() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
         // 一个没人回应的 UDP 地址（绑住但不读不回，避免 ICMP 干扰）。
         let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead.local_addr().unwrap();
-        hbbs.set_punch_response(dead_addr, None);
-        let transport = hbbs.make_transport().await;
+        signal_server.set_punch_response(dead_addr, None);
+        let transport = signal_server.make_transport().await;
 
         let started = Instant::now();
         let established = transport
@@ -2735,13 +2720,13 @@ mod tests {
 
     // ───────────────────────────── 反向打洞 ─────────────────────────────
 
-    /// 收到 `PunchHole` 必须：① 回 `PunchHoleSent`（地址原样回显、id = 本端 rd_id）；
+    /// 收到 `PunchHole` 必须：① 回 `PunchHoleSent`（地址原样回显、id = 本端 self_name）；
     /// ② 向请求方地址反向发裸探测段（27 字节、magic `RTP1`、`conn_id == 0`）。
     #[tokio::test]
     async fn punch_hole_triggers_reverse_punch_and_punch_hole_sent() {
-        let hbbs = FakeHbbs::start().await;
-        let _transport = hbbs.make_transport().await;
-        let client_udp = hbbs.client_udp().expect("应记录客户端 UDP 地址");
+        let signal_server = FakeRendezvous::start().await;
+        let _transport = signal_server.make_transport().await;
+        let client_udp = signal_server.client_udp().expect("应记录客户端 UDP 地址");
 
         // 假请求方：一个 UDP 套接字（收反向探测）。
         let requester = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2750,20 +2735,22 @@ mod tests {
 
         // 往 transport 的 UDP 套接字推一条 PunchHole。
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let ph = RendezvousMessage::with(Union::PunchHole(PunchHole {
+        let ph = encode_datagram(&RendezvousMessage::with(Union::PunchHole(PunchHole {
             socket_addr: ph_socket_addr.clone(),
             udp_port: i32::from(requester_addr.port()),
             ..Default::default()
-        }))
-        .encode_to_vec();
+        })));
         sender.send_to(&ph, client_udp).await.unwrap();
 
-        // (a) 假 hbbs 应收到 PunchHoleSent。
+        // (a) 假 signal_server 应收到 PunchHoleSent。
         let sent = wait_for(&|| {
-            hbbs.received().iter().find_map(|m| match &m.union {
-                Some(Union::PunchHoleSent(s)) => Some(s.clone()),
-                _ => None,
-            })
+            signal_server
+                .received()
+                .iter()
+                .find_map(|m| match &m.union {
+                    Some(Union::PunchHoleSent(s)) => Some(s.clone()),
+                    _ => None,
+                })
         })
         .await
         .expect("收到 PunchHole 后应回 PunchHoleSent");
@@ -2771,7 +2758,7 @@ mod tests {
             sent.socket_addr, ph_socket_addr,
             "socket_addr 必须原样回显请求方地址"
         );
-        assert_eq!(sent.id, "111111111", "id 必须是本端 rd_id");
+        assert_eq!(sent.id, "111111111", "id 必须是本端 self_name");
 
         // (b) 假请求方应收到反向探测。
         let mut buf = vec![0u8; 64];
@@ -2792,24 +2779,24 @@ mod tests {
     /// `udp_port == 0`（老请求方没报端口）时**不**反向打洞（仍回 `PunchHoleSent`）。
     #[tokio::test]
     async fn punch_hole_with_zero_udp_port_does_not_reverse_punch() {
-        let hbbs = FakeHbbs::start().await;
-        let _transport = hbbs.make_transport().await;
-        let client_udp = hbbs.client_udp().unwrap();
+        let signal_server = FakeRendezvous::start().await;
+        let _transport = signal_server.make_transport().await;
+        let client_udp = signal_server.client_udp().unwrap();
         let requester = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let requester_addr = requester.local_addr().unwrap();
 
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let ph = RendezvousMessage::with(Union::PunchHole(PunchHole {
+        let ph = encode_datagram(&RendezvousMessage::with(Union::PunchHole(PunchHole {
             socket_addr: addr::encode(requester_addr),
             udp_port: 0,
             ..Default::default()
-        }))
-        .encode_to_vec();
+        })));
         sender.send_to(&ph, client_udp).await.unwrap();
 
         assert!(
             wait_for(&|| {
-                hbbs.received()
+                signal_server
+                    .received()
                     .iter()
                     .any(|m| matches!(m.union, Some(Union::PunchHoleSent(_))))
                     .then_some(())
@@ -2831,9 +2818,9 @@ mod tests {
     /// **反反射**：合法格式但 `conn_id` 未登记的段，必须静默丢弃、绝不回复。
     #[tokio::test]
     async fn unregistered_conn_id_never_gets_a_reply() {
-        let hbbs = FakeHbbs::start().await;
-        let _transport = hbbs.make_transport().await;
-        let client_udp = hbbs.client_udp().unwrap();
+        let signal_server = FakeRendezvous::start().await;
+        let _transport = signal_server.make_transport().await;
+        let client_udp = signal_server.client_udp().unwrap();
 
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seg = reliable::SegmentHeader {
@@ -2862,30 +2849,33 @@ mod tests {
     /// 两个目的端口观测到**相同**源端口 → `Cone`，且记下公网观测端口并填进 `PunchHoleRequest`。
     #[tokio::test]
     async fn nat_probe_classifies_cone_and_fills_observed_port() {
-        let hbbs = FakeHbbs::start().await;
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        let transport = signal_server.make_transport().await;
         assert_eq!(
             transport.nat_class_for_test(),
             NatClass::Cone,
             "两个目的端口观测一致应判为 cone"
         );
-        let observed = hbbs.client_udp().unwrap().port();
+        let observed = signal_server.client_udp().unwrap().port();
         assert_eq!(
             transport.public_udp_port_for_test(),
             Some(observed),
             "应记下服务端观测到的源端口"
         );
 
-        hbbs.set_punch_response(
+        signal_server.set_punch_response(
             "127.0.0.1:1".parse().unwrap(),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
-            hbbs.received().iter().find_map(|m| match &m.union {
-                Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
-                _ => None,
-            })
+            signal_server
+                .received()
+                .iter()
+                .find_map(|m| match &m.union {
+                    Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
+                    _ => None,
+                })
         })
         .await
         .expect("应收到 PunchHoleRequest");
@@ -2899,39 +2889,45 @@ mod tests {
     /// 两个目的端口观测到**不同**源端口 → `Symmetric`（打洞无望）。
     #[tokio::test]
     async fn nat_probe_detects_symmetric_nat() {
-        let hbbs = FakeHbbs::start().await;
-        hbbs.state.symmetric_nat.store(true, Ordering::SeqCst);
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        signal_server
+            .state
+            .symmetric_nat
+            .store(true, Ordering::SeqCst);
+        let transport = signal_server.make_transport().await;
         assert_eq!(
             transport.nat_class_for_test(),
             NatClass::Symmetric,
             "两个目的端口观测不同应判为对称 NAT"
         );
 
-        hbbs.set_punch_response(
+        signal_server.set_punch_response(
             "127.0.0.1:1".parse().unwrap(),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
-            hbbs.received().iter().find_map(|m| match &m.union {
-                Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
-                _ => None,
-            })
+            signal_server
+                .received()
+                .iter()
+                .find_map(|m| match &m.union {
+                    Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
+                    _ => None,
+                })
         })
         .await
         .expect("应收到 PunchHoleRequest");
         // 本机无 NAT：观测端口 == 本地端口，故此处等价于「兜底本地端口」。
-        let local = hbbs.client_udp().unwrap().port();
+        let local = signal_server.client_udp().unwrap().port();
         assert_eq!(req.udp_port, i32::from(local));
     }
 
     /// 探测**无应答** → `Unknown`（fail-open），`udp_port` 兜底本地端口。
     #[tokio::test]
     async fn nat_probe_is_unknown_without_response() {
-        let hbbs = FakeHbbs::start().await;
-        hbbs.state.silent_nat.store(true, Ordering::SeqCst);
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.state.silent_nat.store(true, Ordering::SeqCst);
+        let transport = signal_server.make_transport().await;
         assert_eq!(
             transport.nat_class_for_test(),
             NatClass::Unknown,
@@ -2939,20 +2935,23 @@ mod tests {
         );
         assert_eq!(transport.public_udp_port_for_test(), None, "无观测值");
 
-        hbbs.set_punch_response(
+        signal_server.set_punch_response(
             "127.0.0.1:1".parse().unwrap(),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
-            hbbs.received().iter().find_map(|m| match &m.union {
-                Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
-                _ => None,
-            })
+            signal_server
+                .received()
+                .iter()
+                .find_map(|m| match &m.union {
+                    Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
+                    _ => None,
+                })
         })
         .await
         .expect("应收到 PunchHoleRequest");
-        let local = hbbs.client_udp().unwrap().port();
+        let local = signal_server.client_udp().unwrap().port();
         assert_eq!(
             req.udp_port,
             i32::from(local),
@@ -2964,15 +2963,15 @@ mod tests {
     /// 的 `udp_port` 必须跟着刷新，不能钉在构造期的旧值上。
     #[tokio::test]
     async fn public_udp_port_refreshes_after_nat_rebinding() {
-        let hbbs = FakeHbbs::start().await;
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        let transport = signal_server.make_transport().await;
         let first = transport
             .public_udp_port_for_test()
             .expect("构造期应有观测值");
-        assert_eq!(first, hbbs.client_udp().unwrap().port());
+        assert_eq!(first, signal_server.client_udp().unwrap().port());
 
-        // 模拟 NAT 端口重绑：hbbs 此后观测到的源端口整体偏移 +7。
-        hbbs.state.main_bump.store(7, Ordering::SeqCst);
+        // 模拟 NAT 端口重绑：signal_server 此后观测到的源端口整体偏移 +7。
+        signal_server.state.main_bump.store(7, Ordering::SeqCst);
         let refreshed = wait_for(&|| {
             transport
                 .public_udp_port_for_test()
@@ -2985,16 +2984,19 @@ mod tests {
             "周期刷新应把 PunchHoleRequest.udp_port 更新到新映射端口"
         );
 
-        hbbs.set_punch_response(
+        signal_server.set_punch_response(
             "127.0.0.1:1".parse().unwrap(),
             Some(punch_hole_response::Union::IsLocal(true)),
         );
         let _ = transport.signal_punch("222222222").await;
         let req = wait_for(&|| {
-            hbbs.received().iter().find_map(|m| match &m.union {
-                Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
-                _ => None,
-            })
+            signal_server
+                .received()
+                .iter()
+                .find_map(|m| match &m.union {
+                    Some(Union::PunchHoleRequest(r)) => Some(r.clone()),
+                    _ => None,
+                })
         })
         .await
         .expect("应收到 PunchHoleRequest");
@@ -3009,13 +3011,16 @@ mod tests {
     /// 服务端真正观测到的公网端口。
     #[tokio::test]
     async fn public_udp_port_recovers_after_silent_startup_probe() {
-        let hbbs = FakeHbbs::start().await;
-        hbbs.state.silent_nat.store(true, Ordering::SeqCst);
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.state.silent_nat.store(true, Ordering::SeqCst);
+        let transport = signal_server.make_transport().await;
         assert_eq!(transport.public_udp_port_for_test(), None);
 
-        hbbs.state.silent_nat.store(false, Ordering::SeqCst);
-        let local = hbbs.client_udp().unwrap().port();
+        signal_server
+            .state
+            .silent_nat
+            .store(false, Ordering::SeqCst);
+        let local = signal_server.client_udp().unwrap().port();
         let recovered = wait_for(&|| transport.public_udp_port_for_test()).await;
         assert_eq!(
             recovered,
@@ -3029,9 +3034,9 @@ mod tests {
     /// `always_use_relay` 控制器侧：直接走中继，**不**发 `PunchHoleRequest`。
     #[tokio::test]
     async fn always_use_relay_skips_punch_on_controller_side() {
-        let hbbs = FakeHbbs::start().await;
-        hbbs.set_punch_response("127.0.0.1:1".parse().unwrap(), None);
-        let transport = hbbs.make_transport_with(true).await;
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.set_punch_response("127.0.0.1:1".parse().unwrap(), None);
+        let transport = signal_server.make_transport_with(true).await;
 
         let established = transport
             .establish(
@@ -3051,7 +3056,7 @@ mod tests {
             "always_use_relay 应直接走中继"
         );
         assert!(
-            !hbbs
+            !signal_server
                 .received()
                 .iter()
                 .any(|m| matches!(m.union, Some(Union::PunchHoleRequest(_)))),
@@ -3061,17 +3066,16 @@ mod tests {
 
     // ───────────────────────────── 会话内迁移（v12） ─────────────────────────────
 
-    fn dummy_migrate_request(peer_rd_id: &str, timeout: Duration) -> MigrateRequest {
+    fn dummy_migrate_request(peer_name: &str, timeout: Duration) -> MigrateRequest {
         MigrateRequest {
             session_id: "sess-migrate".to_owned(),
-            local_rd_id: "111111111".to_owned(),
-            peer_rd_id: peer_rd_id.to_owned(),
+            local_name: "111111111".to_owned(),
+            peer_name: peer_name.to_owned(),
             params: RemoteParams {
                 rendezvous_host: "127.0.0.1".into(),
                 rendezvous_port: 21116,
                 relay_port: 21117,
                 relay_server: String::new(),
-                public_key: String::new(),
                 always_use_relay: false,
             },
             punch_cookie: conn_id_from_token("migrate-token").to_be_bytes(),
@@ -3084,24 +3088,27 @@ mod tests {
     /// `migration_supported` 只受强制中继（kill switch）约束；对称 NAT 不再一票否决。
     #[tokio::test]
     async fn migration_supported_only_gated_by_always_use_relay() {
-        let hbbs = FakeHbbs::start().await;
+        let signal_server = FakeRendezvous::start().await;
 
-        let normal = hbbs.make_transport().await;
+        let normal = signal_server.make_transport().await;
         assert!(normal.migration_supported(), "默认（cone NAT）应支持迁移");
 
-        let forced_relay = hbbs.make_transport_with(true).await;
+        let forced_relay = signal_server.make_transport_with(true).await;
         assert!(
             !forced_relay.migration_supported(),
             "always_use_relay 时不应尝试迁移（两侧 kill switch）"
         );
 
         // 对称 NAT 由构造期的 `probe_nat` 判定，故必须在 `make_transport` 之前设置。
-        hbbs.state.symmetric_nat.store(true, Ordering::SeqCst);
-        let symmetric = hbbs.make_transport().await;
+        signal_server
+            .state
+            .symmetric_nat
+            .store(true, Ordering::SeqCst);
+        let symmetric = signal_server.make_transport().await;
         assert_eq!(
             symmetric.nat_class_for_test(),
             NatClass::Symmetric,
-            "前置条件：假 hbbs 应让本端被判为对称 NAT"
+            "前置条件：假 signal_server 应让本端被判为对称 NAT"
         );
         assert!(
             symmetric.migration_supported(),
@@ -3167,13 +3174,13 @@ mod tests {
         assert!(!verify_migration_hello(&peer, &key, 3, Role::Controller));
     }
 
-    /// 假 hbbs **永不回** `PunchHoleResponse` 时，迁移必须在有界时间内失败，且**绝不**回退到
+    /// 假 signal_server **永不回** `PunchHoleResponse` 时，迁移必须在有界时间内失败，且**绝不**回退到
     /// 中继（不消费 `wait_relay_push`、不发 `RequestRelay`）。
     #[tokio::test]
     async fn migrate_controller_without_punch_signal_fails_fast() {
-        let hbbs = FakeHbbs::start().await;
-        // 默认 `punch_response = None` → 假 hbbs 对 `PunchHoleRequest` 保持沉默。
-        let transport = hbbs.make_transport().await;
+        let signal_server = FakeRendezvous::start().await;
+        // 默认 `punch_response = None` → 假 signal_server 对 `PunchHoleRequest` 保持沉默。
+        let transport = signal_server.make_transport().await;
 
         let started = Instant::now();
         let result = tokio::time::timeout(
@@ -3201,7 +3208,7 @@ mod tests {
             "绝不能等满中继窗口 RELAY_WAIT({RELAY_WAIT:?})，实测 {elapsed:?}"
         );
         assert!(
-            !hbbs
+            !signal_server
                 .received()
                 .iter()
                 .any(|m| matches!(m.union, Some(Union::RequestRelay(_)))),
@@ -3212,9 +3219,9 @@ mod tests {
     /// `always_use_relay` 被控端侧：也直接走中继（旧实现忽略它，规则不对称）。
     #[tokio::test]
     async fn always_use_relay_skips_punch_on_controlled_side() {
-        let hbbs = FakeHbbs::start().await;
-        let transport = hbbs.make_transport_with(true).await;
-        let client_udp = hbbs.client_udp().unwrap();
+        let signal_server = FakeRendezvous::start().await;
+        let transport = signal_server.make_transport_with(true).await;
+        let client_udp = signal_server.client_udp().unwrap();
         let session_id = "sess-relay";
 
         // 并发：establish 等中继推送；从旁发一条 UDP RequestRelay 把它唤醒。
@@ -3223,12 +3230,13 @@ mod tests {
             Role::Controlled,
         );
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let push = RendezvousMessage::with(Union::RequestRelay(RequestRelay {
-            id: "111111111".into(),
-            uuid: session_id.into(),
-            ..Default::default()
-        }))
-        .encode_to_vec();
+        let push = encode_datagram(&RendezvousMessage::with(Union::RequestRelay(
+            RequestRelay {
+                id: "111111111".into(),
+                uuid: session_id.into(),
+                ..Default::default()
+            },
+        )));
         tokio::time::sleep(Duration::from_millis(100)).await;
         sender.send_to(&push, client_udp).await.unwrap();
 

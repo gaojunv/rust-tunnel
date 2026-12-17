@@ -17,8 +17,8 @@
 //!
 //! # 保活与延迟探测
 //!
-//! [`HEARTBEAT_INTERVAL`] = 1s，硬性小于 hbbr 中继的 `idle_timeout`（30s，见
-//! `crates/rustdesk/src/relay.rs`）。**静止画面也必须发心跳**，否则中继按空闲断开。
+//! [`HEARTBEAT_INTERVAL`] = 1s，硬性小于 relay_server 中继的 `idle_timeout`（30s，见
+//! `crates/remote-access/src/relay.rs`）。**静止画面也必须发心跳**，否则中继按空闲断开。
 //!
 //! 心跳同时充当**延迟探测**：1s 一次往返，RTT 读数最快也就 1s 一个样本，足够 QoS 闭环按秒
 //! 决策。可信上限是 [`TRUSTED_RTT_MAX`]（10s）——超过它的读数只可能是迟到 ack 与新的心跳
@@ -154,7 +154,7 @@ pub const SESSION_PROTO_VERSION: u16 = 13;
 /// 单帧载荷上限（16 MiB）。
 pub const MAX_SESSION_FRAME: usize = 16 * 1024 * 1024;
 
-/// 心跳间隔。**必须小于 hbbr 的 30s idle_timeout**（由单测断言）。
+/// 心跳间隔。**必须小于 relay_server 的 30s idle_timeout**（由单测断言）。
 ///
 /// 心跳同时是延迟探测：1s 一次的零载荷往返让 QoS 闭环每秒都能拿到一个 RTT 样本。**复用既有
 /// 心搏变体、不新增数据面变体**——`SessionMessage` 的硬相等版本校验会让混合版本的一端 bincode
@@ -165,7 +165,7 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// 存活超时：连续这么久收不到对端 `HeartbeatAck` 就判定链路已断。
 ///
 /// = 4 × [`HEARTBEAT_INTERVAL`]。**必须 ≥ 2 个心跳周期**，否则一次调度抖动或一个迟到的 ack
-/// 就会误杀健康会话；又必须**远小于 hbbr 中继的 30s `idle_timeout`**——链路半开（中继停转发
+/// 就会误杀健康会话；又必须**远小于 relay_server 中继的 30s `idle_timeout`**——链路半开（中继停转发
 /// 但 TCP 不断、接收方零窗口）时中继本身不会报任何错，只能靠这个上界把「会话永久冻结、UI 仍
 /// 显示在线」变成一次明确的断线结束（`deliberate: false`，从而触发自动重连）。
 ///
@@ -331,11 +331,11 @@ pub enum SessionMessage {
         session_id: String,
         /// 协议版本。
         proto_version: u16,
-        /// 控制器 RustDesk ID。
-        controller_rd_id: String,
+        /// 控制器 远程接入 ID。
+        controller_name: String,
         /// 随机 nonce（防重放）。
         nonce: Vec<u8>,
-        /// `HMAC-SHA256(token, session_id ‖ controller_rd_id ‖ nonce)`。
+        /// `HMAC-SHA256(token, session_id ‖ controller_name ‖ nonce)`。
         hmac: Vec<u8>,
         /// 控制器的 X25519 临时公钥（32 字节）。
         x25519_pub: Vec<u8>,
@@ -1059,17 +1059,17 @@ impl std::fmt::Debug for ControllerHandshake {
 pub fn plan_controller_handshake(
     session_id: &str,
     token: &str,
-    controller_rd_id: &str,
+    controller_name: &str,
 ) -> RemoteResult<ControllerHandshake> {
     let keypair = EphemeralKeyPair::generate();
     let nonce = random_nonce().to_vec();
     let x25519_pub = keypair.public_bytes().to_vec();
     // MAC 覆盖临时公钥：否则中继方可替换它而不被发现。
-    let hmac = handshake_mac(token, session_id, controller_rd_id, &nonce, &x25519_pub);
+    let hmac = handshake_mac(token, session_id, controller_name, &nonce, &x25519_pub);
     let message = SessionMessage::Hello {
         session_id: session_id.to_owned(),
         proto_version: SESSION_PROTO_VERSION,
-        controller_rd_id: controller_rd_id.to_owned(),
+        controller_name: controller_name.to_owned(),
         nonce: nonce.clone(),
         hmac,
         x25519_pub,
@@ -1094,7 +1094,7 @@ mod tests {
         // 判别式 Hello = 0
         0, 0, 0, 0, // session_id "sess-1"
         6, 0, 0, 0, 0, 0, 0, 0, b's', b'e', b's', b's', b'-', b'1', // proto_version = 3
-        3, 0, // controller_rd_id "111111111"
+        3, 0, // controller_name "111111111"
         9, 0, 0, 0, 0, 0, 0, 0, b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1',
         // nonce [1, 2, 3, 4]
         4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, // hmac [7; 32]
@@ -1129,7 +1129,7 @@ mod tests {
 
     #[test]
     fn heartbeat_interval_is_below_relay_idle_timeout() {
-        // hbbr 的 idle_timeout 是 30s（relay.rs::RelayConfig::default）。
+        // relay_server 的 idle_timeout 是 30s（relay.rs::RelayConfig::default）。
         assert!(
             HEARTBEAT_INTERVAL < Duration::from_secs(30),
             "心跳间隔必须严格小于中继空闲超时，否则静止会话会被断开"
@@ -1175,7 +1175,7 @@ mod tests {
                 SessionMessage::Hello {
                     session_id: "s1".into(),
                     proto_version: SESSION_PROTO_VERSION,
-                    controller_rd_id: "123456789".into(),
+                    controller_name: "123456789".into(),
                     nonce: vec![1, 2, 3],
                     hmac: vec![9; 32],
                     x25519_pub: vec![7; 32],
@@ -1326,7 +1326,7 @@ mod tests {
                 SessionMessage::Hello {
                     session_id: "s1".into(),
                     proto_version: SESSION_PROTO_VERSION,
-                    controller_rd_id: "123456789".into(),
+                    controller_name: "123456789".into(),
                     nonce: vec![1, 2, 3],
                     hmac: vec![9; 32],
                     x25519_pub: vec![7; 32],
@@ -1755,7 +1755,7 @@ mod tests {
         SessionMessage::Hello {
             session_id: "sess-1".into(),
             proto_version: 3,
-            controller_rd_id: "111111111".into(),
+            controller_name: "111111111".into(),
             nonce: vec![1, 2, 3, 4],
             hmac: vec![7u8; 32],
             x25519_pub: vec![9u8; 32],
@@ -2318,13 +2318,13 @@ mod tests {
             SessionMessage::Hello {
                 session_id,
                 proto_version,
-                controller_rd_id,
+                controller_name,
                 x25519_pub,
                 ..
             } => {
                 assert_eq!(session_id, "sess-1");
                 assert_eq!(proto_version, SESSION_PROTO_VERSION);
-                assert_eq!(controller_rd_id, "123456789");
+                assert_eq!(controller_name, "123456789");
                 assert_eq!(x25519_pub.len(), 32);
             }
             other => panic!("应为 Hello，实得 {other:?}"),

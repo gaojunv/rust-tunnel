@@ -113,7 +113,7 @@
     "reverseProxy": "反向代理",
     "shadowsocks": "Shadowsocks",
     "trojan": "Trojan",
-    "rustdesk": "RustDesk",
+    "remoteAccess": "远程控制",
     "acmeCerts": "ACME 证书",
     "ai": "AI",
     "llmGateway": "LLM 网关",
@@ -146,7 +146,7 @@
       "reverseProxy": "反向代理",
       "shadowsocks": "Shadowsocks",
       "trojan": "Trojan",
-      "rustdesk": "RustDesk",
+      "remoteAccess": "远程控制",
       "connections": "{{count}} 个连接 · {{entities}} 个实体"
     },
     "connectedClients": "已连接客户端",
@@ -159,7 +159,7 @@
       "proxy": "代理",
       "shadowsocks": "Shadowsocks",
       "trojan": "Trojan",
-      "rustdesk": "RustDesk"
+      "remote_access": "远程控制"
     },
     "noTraffic": "无 {{type}} 流量",
     "clientList": {
@@ -406,9 +406,9 @@
       }
     }
   },
-  "rustdesk": {
-    "title": "RustDesk 服务器",
-    "description": "监控内置的 RustDesk 会合与中继服务器",
+  "remoteAccess": {
+    "title": "远程控制",
+    "description": "监控并配置内置的远程接入会合与中继服务（自有客户端按名称直连或中继）",
     "stats": {
       "status": "服务状态",
       "onlinePeers": "在线对端",
@@ -423,7 +423,7 @@
       "empty": "暂无吞吐量数据"
     },
     "config": {
-      "title": "RustDesk 服务器",
+      "title": "远程接入服务",
       "enable": "启用",
       "rendezvousPort": "会合端口",
       "natTestPortHint": "NAT 测试端口：{{port}}（会合端口 − 1）",
@@ -436,17 +436,6 @@
       "maskHint": "视为本地网络的 CIDR 范围，例如 192.168.0.0/16。",
       "alwaysUseRelay": "始终使用中继",
       "alwaysUseRelayHint": "强制所有会话走中继，而不使用直连 P2P。",
-      "key": "服务端密钥",
-      "keyPlaceholder": "服务端密钥",
-      "keyHint": {
-        "enabled": "留空则保持当前密钥不变",
-        "disabled": "尚未设置密钥——请生成一个供客户端连接使用"
-      },
-      "generateKey": "生成密钥",
-      "generatedKey": {
-        "title": "新的服务端密钥（仅显示一次）",
-        "hint": "请立即复制——客户端必须配置完全相同的密钥才能连接。"
-      },
       "lastError": {
         "message": "上次应用配置失败：{{error}}——请修正后重新保存。"
       },
@@ -466,7 +455,7 @@
         "relayTotalPairs": "累计 {{count}} 对中继",
         "rejectedTotal": "累计拒绝 {{count}} 次"
       },
-      "save": "保存 RustDesk 配置"
+      "save": "保存远程接入配置"
     }
   },
   "acme": {

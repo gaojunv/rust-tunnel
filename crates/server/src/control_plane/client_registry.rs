@@ -71,8 +71,6 @@ pub struct RemoteCaps {
     pub platform: String,
     /// 显示器数量。
     pub displays: u32,
-    /// 服务端分配的稳定 RustDesk ID；空串 = 未分配。
-    pub rd_id: String,
 }
 
 /// 单个在线客户端的注册项。
@@ -97,7 +95,7 @@ pub struct ClientEntry {
     /// Pending agent exec requests, keyed by request_id; resolved by
     /// `deliver_agent_response` when the client's AgentExecResponse arrives.
     pub agent_pending: Mutex<HashMap<String, oneshot::Sender<rust_tunnel_common::AgentResult>>>,
-    /// 远程控制能力（被控开关/平台/显示器数/RustDesk ID）。临界区极短且无 await，
+    /// 远程控制能力（被控开关/平台/显示器数/远程接入 ID）。临界区极短且无 await，
     /// 用 `std::sync::Mutex` 避免把读快照也染成 async。
     remote_caps: std::sync::Mutex<RemoteCaps>,
     /// 客户端自更新传输是否进行中。
@@ -114,17 +112,12 @@ impl ClientEntry {
         self.active_connections.lock().await.len()
     }
 
-    /// 覆盖被控开关/平台/显示器数（保留已分配的 `rd_id`）。由 `RemoteAnnounce` 调用。
+    /// 覆盖被控开关/平台/显示器数。由 `RemoteAnnounce` 调用。
     pub fn set_remote_caps(&self, enabled: bool, platform: String, displays: u32) {
         let mut caps = self.lock_caps();
         caps.enabled = enabled;
         caps.platform = platform;
         caps.displays = displays;
-    }
-
-    /// 写入服务端分配的 RustDesk ID。
-    pub fn set_rd_id(&self, rd_id: String) {
-        self.lock_caps().rd_id = rd_id;
     }
 
     /// 返回远程控制能力快照（只读克隆）。
@@ -251,7 +244,6 @@ impl ClientRegistry {
     }
 
     /// 列出「可被远程控制」的在线客户端：已开启被控且版本支持远程控制。
-    /// `rd_id` 是否已分配由调用方（`build_remote_peer_list`）进一步过滤。
     #[must_use]
     pub async fn list_remote_peers(&self) -> Vec<Arc<ClientEntry>> {
         self.entries

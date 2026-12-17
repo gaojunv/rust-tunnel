@@ -15,7 +15,7 @@ use rust_tunnel_common::ControlMessage;
 
 use super::acme_config::{AcmeConfigInfo, AcmeFullConfig};
 use super::port_info::{
-    ClientInfo, PortInfo as ServerPortInfo, RustdeskRuntimeStatus, TrojanRuntimeStatus,
+    ClientInfo, PortInfo as ServerPortInfo, RemoteAccessRuntimeStatus, TrojanRuntimeStatus,
 };
 use super::remote::RemoteSessionTable;
 
@@ -79,15 +79,15 @@ pub struct ProxyPortsState {
     pub trojan_listener_abort: Arc<RwLock<Option<tokio::sync::watch::Sender<bool>>>>,
     /// Trojan 运行时状态（证书来源、共享模式）
     pub trojan_runtime: Arc<RwLock<TrojanRuntimeStatus>>,
-    /// RustDesk 会合/中继监听器 abort handle（hbbs + hbbr 共用同一开关）
-    pub rustdesk_abort: Arc<RwLock<Option<tokio::sync::watch::Sender<bool>>>>,
-    /// RustDesk 运行时状态（监听端口、最近错误）
-    pub rustdesk_runtime: Arc<RwLock<RustdeskRuntimeStatus>>,
-    /// RustDesk 四个运行时任务的句柄（会合 TCP/UDP、NAT 探测、中继、统计轮询）。
+    /// 远程接入 会合/中继监听器 abort handle（signal_server + relay_server 共用同一开关）
+    pub remote_access_abort: Arc<RwLock<Option<tokio::sync::watch::Sender<bool>>>>,
+    /// 远程接入 运行时状态（监听端口、最近错误）
+    pub remote_access_runtime: Arc<RwLock<RemoteAccessRuntimeStatus>>,
+    /// 远程接入 四个运行时任务的句柄（会合 TCP/UDP、NAT 探测、中继、统计轮询）。
     /// 停旧时逐个有界 await，确保旧监听真正释放、旧 poller 的收尾（幻影连接数释放）已完成。
-    pub rustdesk_tasks: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>,
-    /// RustDesk 监听绑定地址（静态配置，启动时由 bin/server.rs 写入一次；空串按 "0.0.0.0" 处理）。
-    pub rustdesk_bind_addr: Arc<RwLock<String>>,
+    pub remote_access_tasks: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>,
+    /// 远程接入 监听绑定地址（静态配置，启动时由 bin/server.rs 写入一次；空串按 "0.0.0.0" 处理）。
+    pub remote_access_bind_addr: Arc<RwLock<String>>,
 }
 
 impl ProxyPortsState {
@@ -298,7 +298,7 @@ impl ServerState {
                 llm_request_logging: true,
                 ss: None,
                 trojan: None,
-                rustdesk: None,
+                remote_access: None,
                 reverse_proxy: crate::dynamic_config::ReverseProxySettings {
                     max_connections: 10000,
                     connection_timeout_secs: 30,
@@ -345,7 +345,7 @@ impl ServerState {
                 llm_request_logging: true,
                 ss: None,
                 trojan: None,
-                rustdesk: None,
+                remote_access: None,
                 reverse_proxy: crate::dynamic_config::ReverseProxySettings {
                     max_connections: 10000,
                     connection_timeout_secs: 30,

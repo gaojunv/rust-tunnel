@@ -157,7 +157,6 @@ fn seed_remote(app_state: &AppState, mode: &str) {
         s.connected = true;
         s.capability = true;
         s.enabled = true;
-        "193 064 595".clone_into(&mut s.rd_id);
         "windows".clone_into(&mut s.self_platform);
         s.approval_policy = ApprovalPolicy::Confirm;
         s.auto_lock_on_disconnect = true;
@@ -177,7 +176,6 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     role: SessionRole::Controlled,
                     peer_name: "office-pc".to_owned(),
                     peer_platform: "windows".to_owned(),
-                    peer_rd_id: "572 918 304".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
                     started_at_ms: now_ms.saturating_sub(420_000),
@@ -194,7 +192,6 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     role: SessionRole::Controller,
                     peer_name: "HOME-NAS".to_owned(),
                     peer_platform: "windows".to_owned(),
-                    peer_rd_id: "123 456 789".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
                     started_at_ms: now_ms.saturating_sub(95_000),
@@ -221,14 +218,12 @@ fn demo_peers() -> Vec<rust_tunnel_common::protocol::RemotePeerInfo> {
             display_name: "HOME-NAS".to_owned(),
             platform: "windows".to_owned(),
             displays: 2,
-            rd_id: "123 456 789".to_owned(),
         },
         RemotePeerInfo {
             client_name: "mac-mini".to_owned(),
             display_name: "Mac mini".to_owned(),
             platform: "macos".to_owned(),
             displays: 1,
-            rd_id: "987 654 321".to_owned(),
         },
     ]
 }
@@ -305,11 +300,7 @@ fn demo_logs() -> Vec<ClientLogEntry> {
             "rust_tunnel_client::control",
             "控制通道已连接，协议版本 9",
         ),
-        (
-            "INFO",
-            "rust_tunnel_client::control",
-            "注册成功：home-nas（rd_id 418923077）",
-        ),
+        ("INFO", "rust_tunnel_client::control", "注册成功：home-nas"),
         (
             "INFO",
             "rust_tunnel_client::proxy",

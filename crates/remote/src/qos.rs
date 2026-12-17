@@ -142,7 +142,7 @@
 //!   时 1080p 解码远低于 37 ms，故此阈值平时不触发——它是弱控制器 / 显式 4K 路径的安全阀。
 //! - [`QosParams::min_bitrate_kbps`] = 200：1080p 静止帧只需几十字节到几 KB，200 kbps 在
 //!   15 fps 下仍有 ~13 KB/帧预算，够日常桌面；再低画面就不可用了，故作为地板。
-//! - [`QosParams::min_fps`] = 15：低于 15 fps 交互已明显顿挫。早先照搬 RustDesk 的
+//! - [`QosParams::min_fps`] = 15：低于 15 fps 交互已明显顿挫。早先照搬 远程接入 的
 //!   `MIN_AUTO_FPS = 5` 是把「链路真差」的地板当成了常态——被控端硬件编码 30+ fps 完全供得起，
 //!   地板不该成为默认运行点。
 
@@ -1141,11 +1141,11 @@ impl RateController {
             .saturating_sub(queue_ms_est.min(1_600) * 40 / 1_600)
             .max(60);
         let draining = matches!(
-                (sent_kbps, fb.recv_kbps),
-                (Some(sent), recv) if sent >= 100
-                    && recv >= 100
-                    && u64::from(sent) * 100 <= u64::from(recv) * need_ratio_percent
-            );
+            (sent_kbps, fb.recv_kbps),
+            (Some(sent), recv) if sent >= 100
+                && recv >= 100
+                && u64::from(sent) * 100 <= u64::from(recv) * need_ratio_percent
+        );
         // 健康 = RTT 贴着基线（无基线时按绝对阈值）**且**两侧队列都没到积压门槛，**且**解码
         // 未饱和、投递率未恶化。
         // `rtt_ms == 0` 是未知哨兵：既不算拥塞，也绝不能算健康（否则会一边「无样本」一边升码率）。
@@ -1172,16 +1172,18 @@ impl RateController {
             || local_backlog >= self.params.local_backlog_frames;
         // 只要出现过链路侧的压力证据（RTT 抬升 / 投递率差 / 严重拥塞），就说明这条链路
         // 容量有限，之后按实测峰值做保守慢探，不再盲目 ×2。
-        if rtt_over_threshold || delivery_bad || severe_rtt || queue_overrun || local_backlog >= self.params.local_backlog_frames {
+        if rtt_over_threshold
+            || delivery_bad
+            || severe_rtt
+            || queue_overrun
+            || local_backlog >= self.params.local_backlog_frames
+        {
             self.capacity_known = true;
         }
 
         // 决策节流：距上一次码率/帧率决策不足 [`QOS_DECISION_MIN_INTERVAL`] 时只更新
         // streak、不动作（即时反馈用于提前触发**第一次**降档，不允许 150 ms 连砍）。
-        if self
-            .next_decision_at
-            .is_some_and(|deadline| now < deadline)
-        {
+        if self.next_decision_at.is_some_and(|deadline| now < deadline) {
             self.last_action = QosAction::Hold;
             return self.decision(false);
         }
@@ -1352,9 +1354,7 @@ impl RateController {
                 reason = "容量为有界正数，折扣后取整仍落在 u32 内"
             )]
             let drained = (f64::from(measured) * (1.0 - drain)).round() as u32;
-            let cap = drained
-                .max(self.params.min_bitrate_kbps)
-                .max(measured / 2);
+            let cap = drained.max(self.params.min_bitrate_kbps).max(measured / 2);
             target = target.min(cap);
         }
         if target < self.bitrate_kbps {
@@ -1391,8 +1391,7 @@ impl RateController {
                 .delivered_peak_kbps
                 .filter(|peak| *peak > 0)
                 .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
-            let ratio_percent = (u64::from(self.bitrate_kbps) * 100 / u64::from(peak))
-                .min(1000);
+            let ratio_percent = (u64::from(self.bitrate_kbps) * 100 / u64::from(peak)).min(1000);
             // 队列已经开始形成（RTT 比基线高 15 ms 以上、但还没到拥塞阈值）：不再按
             // 探测期的 ×1.5 猛冲，改用接近容量的 +5% 慢探。20 Mbps 链路上 12→18→27
             // 之后若再 ×1.5→40，编码器平均码率会冲到 28 Mbps，一秒钟就堆 400–600 ms
@@ -1408,11 +1407,7 @@ impl RateController {
                 // 越过一半后收小到 ×1.25（→33.75→40）——档位 40 Mbps 时 27→40 会让
                 // 编码器均值码率从 18.9 冲到 28 Mbps，20 Mbps 链路一秒就堆 400–500 ms
                 // 队列；33.75 的均值 23.6 Mbps 只超 18%，一个反馈周期之内就能刹住。
-                if self
-                    .bitrate_kbps
-                    .saturating_mul(2)
-                    >= self.ceiling.target_bitrate_kbps
-                {
+                if self.bitrate_kbps.saturating_mul(2) >= self.ceiling.target_bitrate_kbps {
                     1.25
                 } else {
                     1.5
@@ -1673,7 +1668,11 @@ mod tests {
             .count();
         assert_eq!(decreases, 1, "1.2 s 内的即时反馈只允许一次降档");
         assert_eq!(actions[0], QosAction::Hold);
-        assert_eq!(actions[1], QosAction::Decrease, "第二条即时反馈可提前触发第一次降档");
+        assert_eq!(
+            actions[1],
+            QosAction::Decrease,
+            "第二条即时反馈可提前触发第一次降档"
+        );
         let last = last.unwrap_or_else(|| panic!("应有决策"));
         assert_eq!(last.rates.fps, 45, "只降一档（60 × 3/4），不是 60→45→33→24");
         assert_eq!(last.rates.bitrate_kbps, 40_000, "解码瓶颈路径不动码率");
@@ -1951,7 +1950,8 @@ mod tests {
         // 距上一张整屏帧超过 `ACTIVE_RESUME_QUIET` 就按上次交付峰值封顶。
         c.promote_activity(1000);
         assert_eq!(
-            c.current().bitrate_kbps, 18_000,
+            c.current().bitrate_kbps,
+            18_000,
             "10 Mbps × 1.5 = 15 Mbps，但不得低于 24 Mbps 上限的 3/4（18 Mbps）"
         );
         assert_eq!(c.burst_cap_kbps(), Some(18_000));

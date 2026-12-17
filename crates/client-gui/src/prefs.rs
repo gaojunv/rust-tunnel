@@ -170,7 +170,7 @@ pub struct GuiPrefs {
     pub remote_auto_reconnect: bool,
     /// 中继会话**自动尝试升级到 P2P 打洞**。**默认开启**。
     ///
-    /// 会话跑在 hbbr 中继上时，后台每 30 s 尝试一次打洞；成功后把数据面**无缝**换到 P2P
+    /// 会话跑在 relay_server 中继上时，后台每 30 s 尝试一次打洞；成功后把数据面**无缝**换到 P2P
     /// （协议 v12 的会话内路径迁移）。提交点（`PathFreeze`）之前的失败完全无害——会话照常
     /// 走中继；提交点之后的失败按会话故障处理（走既有自动重连）。关闭后会话一直留在中继。
     #[serde(default = "default_true")]

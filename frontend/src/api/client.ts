@@ -4,8 +4,8 @@ import type {
   LoginResponse,
   ShadowsocksConfig,
   TrojanConfig,
-  RustdeskConfig,
-  RustdeskUpdateResponse,
+  RemoteAccessConfig,
+  RemoteAccessUpdateResponse,
   LogEntry,
   MeshNetworkResponse,
   MeshServiceResponse,
@@ -159,17 +159,17 @@ export const updateTrojanConfig = async (config: Partial<TrojanConfig>): Promise
   return response.data;
 };
 
-// RustDesk API
-export const getRustdeskConfig = async (): Promise<RustdeskConfig> => {
-  const response = await api.get<RustdeskConfig>('/rustdesk');
+// Remote Access API
+export const getRemoteAccessConfig = async (): Promise<RemoteAccessConfig> => {
+  const response = await api.get<RemoteAccessConfig>('/remote-access');
   return response.data;
 };
 
-/** `key` 留空=保持现有密钥；`generate_key: true` 时响应一次性回传新 `key`。 */
-export const updateRustdeskConfig = async (
-  config: Partial<RustdeskConfig> & { generate_key?: boolean },
-): Promise<RustdeskUpdateResponse> => {
-  const response = await api.post<RustdeskUpdateResponse>('/rustdesk', config);
+/** 更新远程接入配置（启停/端口/中继等）。 */
+export const updateRemoteAccessConfig = async (
+  config: Partial<RemoteAccessConfig>,
+): Promise<RemoteAccessUpdateResponse> => {
+  const response = await api.post<RemoteAccessUpdateResponse>('/remote-access', config);
   return response.data;
 };
 

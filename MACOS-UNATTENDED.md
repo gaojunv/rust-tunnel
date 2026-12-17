@@ -242,8 +242,8 @@ PPPC 载荷本身：`com.apple.TCC.configuration-profile-policy`，**supervision
 
 | 产品 | 登录窗口画面 | 登录窗口输入 | 机制 / 依赖 | 依据 |
 |---|---|---|---|---|
-| **RustDesk**（开源） | **不支持**（登录窗口） | 不支持 | macOS 端有 root service 与 agent，但维护者与社区讨论表明：只能在「已登录用户的锁屏」上工作；logout 后的登录窗口连不上。root service 单独跑也无法注册/连接 | C（discussions #7762） |
-| **AnyDesk** | **支持**（官方称可连接「locked or logged-out devices」，Windows/macOS） | 支持（社区实测登录窗口可用） | 开机只有 `AnyDesk --service`（root）一个进程；推测是 root daemon + LoginWindow agent + entitlement（D） | B（unattended access 文档）+ C（RustDesk 讨论里的对照观察） |
+| **远程接入**（开源） | **不支持**（登录窗口） | 不支持 | macOS 端有 root service 与 agent，但维护者与社区讨论表明：只能在「已登录用户的锁屏」上工作；logout 后的登录窗口连不上。root service 单独跑也无法注册/连接 | C（discussions #7762） |
+| **AnyDesk** | **支持**（官方称可连接「locked or logged-out devices」，Windows/macOS） | 支持（社区实测登录窗口可用） | 开机只有 `AnyDesk --service`（root）一个进程；推测是 root daemon + LoginWindow agent + entitlement（D） | B（unattended access 文档）+ C（远程接入 讨论里的对照观察） |
 | **TeamViewer** | 支持（Host），但历史上长期有「登录窗口卡住/转圈」问题 | 支持（不稳定） | TeamViewer Host 以系统组件方式安装，需要 Screen Recording + Accessibility；社区多次建议改用 macOS 自带屏幕共享兜底 | B/C（社区 thread 69116） |
 | **Jump Desktop Connect** | 支持 | 支持（含 Passwordless「仅当无人登录时」） | **已持有 `persistent-content-capture`**（显示为「远程桌面」权限），官方称可消除每月重新授权；Connect 在登录前即可运行（后台项） | B（Sequoia 政策文、Passwordless Logins、reboot 文） |
 | **Screens（Edovia）** | 支持 | 支持 | **App Store 应用，自己不做采集/注入**：依赖 macOS 自带「屏幕共享 / 远程管理」服务，自己只做可达性；登录窗口行为由 Apple 的服务决定 | B（Edovia 支持文档）+ C（aetherdesk 的对照结论） |
@@ -490,8 +490,8 @@ PPPC 载荷本身：`com.apple.TCC.configuration-profile-policy`，**supervision
     https://github.com/auroval/remote/issues/28
 36. aetherdesk — Spike: log in at the login window through macOS Screen Sharing（RFB type 30 成功）  
     https://github.com/auroval/remote/issues/72
-37. RustDesk Discussion #7762 — How to make macOS RustDesk client starts at boot (on login screen)?（RustDesk 不支持登录窗口；AnyDesk 对照）  
-    https://github.com/rustdesk/rustdesk/discussions/7762
+37. 远程接入 Discussion #7762 — How to make macOS 远程接入 client starts at boot (on login screen)?（远程接入 不支持登录窗口；AnyDesk 对照）  
+    https://github.com/remote_access/remote_access/discussions/7762
 38. TeamViewer Community — And again the login window on macOS stucks…（登录窗口不稳定；自带屏幕共享兜底）  
     https://community.teamviewer.com/English/discussion/69116/and-again-the-login-window-on-macos-stucks/p1
 39. Michael Tsai — Sequoia Screen Recording Prompts and the Persistent Content Capture Entitlement  

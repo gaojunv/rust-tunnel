@@ -673,7 +673,7 @@ impl OutboundQueues {
 /// **panic**（`spawn_blocking` 的 `JoinHandle` 被丢弃，panic 被吞掉）或**永久挂住**（Wayland
 /// 的 xcap portal 无响应），结果就永远不会回传，采集在途标记会一直亮着、差分器也随之丢失，
 /// 表现为「会话还活着、输入与心跳都正常，但画面永久冻结且毫无报错」——比修复前（在循环里同步
-/// 采集，卡住会让心跳停摆，hbbr 的 30s 空闲超时把会话踢掉）更难诊断。
+/// 采集，卡住会让心跳停摆，relay_server 的 30s 空闲超时把会话踢掉）更难诊断。
 ///
 /// 故给在途采集设一个远大于正常采集耗时的看门狗：正常 1080p 整帧编码是几十毫秒量级，即使
 /// Wayland 路径「可能数秒」也远小于这个值。
@@ -2326,8 +2326,8 @@ impl ScreenSendMeter {
 pub struct ControlledConfig {
     /// 会话 ID。
     pub session_id: String,
-    /// 本端（被控端）RustDesk ID。
-    pub local_rd_id: String,
+    /// 本端（被控端）远程接入 ID。
+    pub local_name: String,
     /// 会话模式。
     pub mode: RemoteMode,
     /// 挂起会话表（握手鉴权用）。
@@ -2751,7 +2751,7 @@ pub(crate) async fn run_controlled_inner(
     let SessionMessage::Hello {
         session_id,
         proto_version,
-        controller_rd_id,
+        controller_name,
         nonce,
         hmac,
         x25519_pub,
@@ -2775,7 +2775,7 @@ pub(crate) async fn run_controlled_inner(
     let pending =
         match config
             .pending
-            .authorize(&session_id, &controller_rd_id, &nonce, &x25519_pub, &hmac)
+            .authorize(&session_id, &controller_name, &nonce, &x25519_pub, &hmac)
         {
             Ok(pending) => pending,
             Err(err) => {
@@ -6814,7 +6814,7 @@ mod tests {
     ) -> ControlledConfig {
         ControlledConfig {
             session_id: "sess-1".to_owned(),
-            local_rd_id: "222222222".to_owned(),
+            local_name: "222222222".to_owned(),
             mode,
             pending,
             encode: EncodeOptions::default(),
@@ -7491,7 +7491,7 @@ mod tests {
         let bad_hello = SessionMessage::Hello {
             session_id: "sess-1".to_owned(),
             proto_version: version,
-            controller_rd_id: "111111111".to_owned(),
+            controller_name: "111111111".to_owned(),
             nonce: plan.nonce.clone(),
             hmac: vec![0u8; 32],
             x25519_pub: plan.keypair.public_bytes().to_vec(),

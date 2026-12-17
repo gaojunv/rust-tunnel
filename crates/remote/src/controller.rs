@@ -553,8 +553,8 @@ pub struct ControllerConfig {
     /// 服务端下发的一次性会话 token。**同时用于 KDF 认证**（见 [`crate::crypto`] 模块文档），
     /// 必须与被控端持有的那个一致，否则会话密钥不一致、第一帧即认证失败。
     pub token: String,
-    /// 本端（控制器）RustDesk ID。
-    pub local_rd_id: String,
+    /// 本端（控制器）远程接入 ID。
+    pub local_name: String,
     /// 会话模式。
     pub mode: RemoteMode,
     /// 统计数据上报句柄（延迟读数）；无管理端时用 [`SessionStatsReporter::noop`]。
@@ -3168,7 +3168,7 @@ mod tests {
         ControllerConfig {
             session_id: session_id.to_owned(),
             token: token.to_owned(),
-            local_rd_id: "111111111".to_owned(),
+            local_name: "111111111".to_owned(),
             mode: RemoteMode::Control,
             stats: SessionStatsReporter::noop(),
             h264_decoder_factory: None,

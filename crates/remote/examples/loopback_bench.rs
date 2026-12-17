@@ -7,7 +7,7 @@
 //!
 //! # 与真机的差异（**必须知道**）
 //!
-//! - 传输是一条**字节流**链路（`tokio::io::duplex` + 中间的调度管道），不是 RustDesk UDP
+//! - 传输是一条**字节流**链路（`tokio::io::duplex` + 中间的调度管道），不是 远程接入 UDP
 //!   打洞的可靠层。链路可以注入**单向固定延迟**（`--delay-ms`，默认 8 ms，即 RTT≈16 ms）、
 //!   **随机抖动**（`--jitter-ms`）、**周期性停顿**（`--stall-ms`/`--stall-every-ms`）与
 //!   **单向带宽上限**（`--bandwidth-kbps`），三者都按 **8 KiB 字节块**注入（块再小会让
@@ -141,8 +141,7 @@ mod bench {
     use rust_tunnel_win_video::codec::CodecKind as WinCodecKind;
     use rust_tunnel_win_video::d3d11;
     use rust_tunnel_win_video::decode::{
-        DecodePhaseTimings, H264DecodePath, H264HardwarePreference, H264OutputMode,
-        MfVideoDecoder,
+        DecodePhaseTimings, H264DecodePath, H264HardwarePreference, H264OutputMode, MfVideoDecoder,
     };
     use rust_tunnel_win_video::mft_encoder::MftH264Encoder;
     use rust_tunnel_win_video::nvenc::{
@@ -1614,8 +1613,7 @@ mod bench {
             target_bitrate_kbps: u32,
             max_fps: u8,
         ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
-            let api = nvenc_api()
-                .ok_or_else(|| RemoteError::Encode("NVENC 不可用".to_owned()))?;
+            let api = nvenc_api().ok_or_else(|| RemoteError::Encode("NVENC 不可用".to_owned()))?;
             let kind = match self.codec {
                 CodecId::H265 => WinCodecKind::H265,
                 _ => WinCodecKind::H264,
@@ -1624,17 +1622,22 @@ mod bench {
                 let guard = GPU_DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.clone()
             };
-            let device = match device {
-                Some(device) if device.adapter.is_nvidia() => device,
-                _ => Arc::new(
-                    d3d11::create_nvidia()
-                        .map_err(|err| RemoteError::Encode(format!("创建 NVIDIA 设备失败: {err}")))?,
-                ),
-            };
-            let config = EncoderConfig::new(width, height, u32::from(max_fps.max(1)), target_bitrate_kbps)
-                .map_err(|err| RemoteError::Encode(format!("NVENC 参数非法: {err}")))?
-                .with_codec(kind)
-                .with_input_format(InputFormat::Bgra);
+            let device =
+                match device {
+                    Some(device) if device.adapter.is_nvidia() => device,
+                    _ => Arc::new(d3d11::create_nvidia().map_err(|err| {
+                        RemoteError::Encode(format!("创建 NVIDIA 设备失败: {err}"))
+                    })?),
+                };
+            let config = EncoderConfig::new(
+                width,
+                height,
+                u32::from(max_fps.max(1)),
+                target_bitrate_kbps,
+            )
+            .map_err(|err| RemoteError::Encode(format!("NVENC 参数非法: {err}")))?
+            .with_codec(kind)
+            .with_input_format(InputFormat::Bgra);
             let encoder = NvencEncoder::new(api.0, device, config)
                 .map_err(|err| RemoteError::Encode(format!("NVENC 创建失败: {err}")))?;
             println!(
@@ -1844,7 +1847,9 @@ mod bench {
                 H264HardwarePreference::Auto,
                 H264OutputMode::Nv12,
             )
-            .map_err(|err| RemoteError::Encode(format!("{} 解码器初始化失败: {err}", kind.label())))?;
+            .map_err(|err| {
+                RemoteError::Encode(format!("{} 解码器初始化失败: {err}", kind.label()))
+            })?;
             self.info = DecoderInfo {
                 backend: match decoder.path() {
                     H264DecodePath::Dxva => "MF DXVA",
@@ -2851,7 +2856,7 @@ mod bench {
             ControllerConfig {
                 session_id: SESSION_ID.to_owned(),
                 token: TOKEN.to_owned(),
-                local_rd_id: "111111111".to_owned(),
+                local_name: "111111111".to_owned(),
                 mode: RemoteMode::Control,
                 stats: SessionStatsReporter::new(ctrl_stats_tx),
                 h264_decoder_factory: Some(Arc::new(BenchDecoderFactory {
@@ -2878,7 +2883,7 @@ mod bench {
             link.controlled,
             ControlledConfig {
                 session_id: SESSION_ID.to_owned(),
-                local_rd_id: "222222222".to_owned(),
+                local_name: "222222222".to_owned(),
                 mode: RemoteMode::Control,
                 pending,
                 encode: EncodeOptions {

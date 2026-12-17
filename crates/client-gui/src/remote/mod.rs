@@ -10,7 +10,7 @@
 //!   并 `request_repaint`，绝不在该线程做解码/缩放。
 //! - **会话视图状态**：[`RemoteView`] 持有 egui 纹理与输入捕获的边沿状态（上一鼠标位置、
 //!   按键/修饰键状态）。
-//! - **数据面建立**：[`LazyTransport`] 延迟构造 [`RustDeskTransport`]——`RemoteParams` 要等
+//! - **数据面建立**：[`LazyTransport`] 延迟构造 [`RemoteAccessTransport`]——`RemoteParams` 要等
 //!   控制通道下发 `RemoteCapability` 才拿到，而 [`rust_tunnel_remote::RemoteManager`] 在构造时
 //!   就要 `Arc<dyn TransportEstablisher>`。
 
@@ -3271,7 +3271,7 @@ fn exit_combo_pressed(ctx: &egui::Context) -> bool {
 
 // ── 数据面建立（延迟构造）────────────────────────────────────────────
 //
-// 实现在 `rust-tunnel-remote` 的 `signaling::LazyTransport`：它把 `RustDeskTransport` 的构造
+// 实现在 `rust-tunnel-remote` 的 `signaling::LazyTransport`：它把 `RemoteAccessTransport` 的构造
 // 推迟到 `RemoteParams` 到手，并在拿到参数时**立即**构造（= 立即向会合服务器登记），
 // 避免「控制器先发中继请求、被控端还没登记」导致的推送丢失。这里只做转出，便于本模块引用。
 pub use rust_tunnel_remote::signaling::LazyTransport;

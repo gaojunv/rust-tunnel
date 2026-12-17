@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README_EN.md)
 
-基于 Rust 的客户端-服务器内网穿透与边缘代理平台，配有 React/TypeScript 管理界面。服务器运行在公网，通过加密控制通道将流量转发到内网客户端；同时提供 Shadowsocks / Trojan 代理、反向代理（直连与隧道后端）、嵌入式 DNS / Mesh 服务发现、ACME 自动证书、SQLite 持久化、实时可观测性、LLM 网关（含 RAG 知识库）、AI Agent 工作台，以及跨平台**远程桌面控制**与内置 **RustDesk 兼容会合/中继服务**。
+基于 Rust 的客户端-服务器内网穿透与边缘代理平台，配有 React/TypeScript 管理界面。服务器运行在公网，通过加密控制通道将流量转发到内网客户端；同时提供 Shadowsocks / Trojan 代理、反向代理（直连与隧道后端）、嵌入式 DNS / Mesh 服务发现、ACME 自动证书、SQLite 持久化、实时可观测性、LLM 网关（含 RAG 知识库）、AI Agent 工作台，以及跨平台**远程桌面控制**与内置**远程接入会合/中继服务**（自有协议，仅服务本项目的 GUI/Android 客户端）。
 
 ## 功能特性
 
@@ -15,7 +15,7 @@
   - **Windows 被控端**：WGC/DXGI 采集 → GPU 零拷贝 → NVENC / Media Foundation 硬件编码，WASAPI loopback + Opus 音频；无人值守 SYSTEM 服务（`rust-tunnel-client-service`）支持锁屏/登录界面与提权窗口
   - **macOS 被控端**（14+）：ScreenCaptureKit 采集/补丁/光标、VideoToolbox 编解码、系统音频 + AudioQueue + Opus；登录窗口只读 LaunchAgent（macOS 14.4+）
   - **Android 平板控制端**：`android/`（Kotlin/Compose）+ JNI/EGL 渲染 + MediaCodec 硬解，只控制不被控
-- **内置 RustDesk 兼容服务**：同一进程内置 hbbs 会合（21115/21116 TCP+UDP）与 hbbr 中继（21117 TCP），独立协议实现，原生 RustDesk 客户端可直接接入
+- **内置远程接入服务**：同一进程内置会合（21116 TCP+UDP，NAT 探测 21115）与中继（21117 TCP）服务，自有协议与魔数帧，客户端按客户端名寻址（无远程 ID / 服务端密钥）
 - **客户端自更新**：经控制通道下发版本与 256 KiB 分片，SHA-256 校验，支持 GUI 与无人值守服务成对更新
 - **LLM 网关**：OpenAI / Anthropic / Responses 三协议入口，provider / model / api-key / 用量 / model-groups（故障转移与熔断）管理，compat 工具调用改写
 - **统一知识容器**：多格式提取（PDF/Word/Excel/PPT→Markdown）→ 分块 → 远端 embedding → qdrant-edge 向量 + 页面图谱双索引；后台摄入、重建、检索预览与跨源搜索
@@ -37,7 +37,7 @@
 | `crates/client-gui` | 桌面托盘客户端（eframe/egui）+ 远程控制平台适配 + 自更新 + 无人值守实例 + macOS 登录 agent |
 | `crates/server` | 服务端装配层（`control_plane` / `mgmt` / `net` / `config` / runtime），bins：`rust-tunnel-server`、`checkdb` |
 | `crates/remote` | 远程控制协议 + 引擎（会话/加密/鉴权/信令/打洞/可靠层/QoS/补丁/文件传输/路径迁移），无平台或 UI 依赖 |
-| `crates/rustdesk` | 内置 RustDesk 兼容 hbbs/hbbr 独立协议库（不依赖本仓其他 crate） |
+| `crates/remote-access` | 内置远程接入会合/中继独立协议库（不依赖本仓其他 crate） |
 | `crates/controller-core` | Android 无头控制器宿主（重连/引擎驱动/状态聚合） |
 | `crates/android-jni` / `android-video` | Android JNI 桥 + EGL/GLES 渲染 / MediaCodec 硬解 |
 | `crates/win-platform` / `win-service` | Windows 平台层（Win32 裸 FFI）/ 无人值守 SYSTEM 服务 bin（`rust-tunnel-client-service`） |
@@ -65,9 +65,9 @@
 
 **远程控制**
 
-1. 服务端按客户端名分配并持久化 9 位 `rd_id`，经加密控制通道下发 `RemoteCapability`（带版本门控）
+1. 服务端启用远程接入后经加密控制通道下发 `RemoteCapability`（按版本门控）
 2. 控制器发起请求 → 服务端签发 `session_id` + 一次性 `token`（TTL 60s）并同时通知两端 → 被控端按接入确认策略批准/拒绝
-3. 数据面经 RustDesk 兼容会合/中继建立：**P2P 打洞 → 同内网直连 → 中继兜底**，会话内可自动从 hbbr 中继迁移到打洞/直连
+3. 数据面经内置远程接入会合/中继建立：**P2P 打洞 → 同内网直连 → 中继兜底**，会话内可自动从中继迁移到打洞/直连
 4. 会话帧按 `Lane{Control,Screen,File,Audio}` 多路复用，`Hello` 标准明文握手后进入 X25519 + ChaCha20-Poly1305 加密
 
 ## 安装 Rust
@@ -114,8 +114,8 @@ cargo run -p rust-tunnel-server --features rag -- --bind 0.0.0.0:8080
   --trojan-enabled true --trojan-port 443 --trojan-password <pwd> --trojan-fallback 127.0.0.1:80 \
   --dns-enabled true --dns-bind 0.0.0.0:53
 
-# 启用内置 RustDesk 兼容会合/中继（默认端口 21115/21116/21117；建议在 Web 页生成密钥）
-./rust-tunnel-server --rustdesk-enabled true
+# 启用内置远程接入会合/中继（默认端口 21116/21117，NAT 探测 21116-1）
+./rust-tunnel-server --remote-access-enabled true
 ```
 
 常用参数（完整见 `--help`）：
@@ -129,7 +129,7 @@ cargo run -p rust-tunnel-server --features rag -- --bind 0.0.0.0:8080
 - `--client-dist-dir / --wiki-dist-dir` — 归档只读目录（CI 落盘，下载页与客户端自更新消费）
 - `--ss-enabled / --ss-port / --ss-cipher / --ss-password`
 - `--trojan-enabled / --trojan-port / --trojan-password / --trojan-fallback`
-- `--rustdesk-enabled / --rustdesk-rendezvous-port / --rustdesk-relay-port / --rustdesk-key / --rustdesk-relay-server / --rustdesk-always-use-relay / --rustdesk-bind-addr`
+- `--remote-access-enabled / --remote-access-rendezvous-port / --remote-access-relay-port / --remote-access-relay-server / --remote-access-always-use-relay / --remote-access-bind-addr`
 - `--dns-enabled / --dns-bind / --dns-tunnel-domain / --dns-mesh-domain`
 - `--reverse-proxy-enabled / --reverse-proxy-max-connections / --reverse-proxy-connection-timeout / --reverse-proxy-buffer-size`
 - `--api-tls / --api-domain`
@@ -196,9 +196,9 @@ bash scripts/build-android-apk.sh          # cargo ndk 编译 libandroid_jni.so 
 bash scripts/android-adb-test.sh help      # 真机安装/日志/性能采集辅助
 ```
 
-### 内置 RustDesk 兼容服务
+### 内置远程接入服务
 
-在服务端启用 `rustdesk_enabled`（或在 Web 的 RustDesk 页打开）后，原生 RustDesk 客户端可将 ID/中继服务器指向本机使用；同一个服务还支撑 rust-tunnel GUI 客户端之间的互控（用户无需接触任何 ID/公钥）。端口 21115/21116/21117（21116 UDP 是打洞关键），密钥由服务端生成并持久化。完整说明见 [`RUSTDESK.md`](RUSTDESK.md)。
+在服务端启用 `remote_access_enabled`（或在 Web 的「远程控制」页打开）后，本项目 GUI/Android 客户端可按客户端名互相远程控制（用户无需接触任何 ID/公钥/密钥）。默认端口 21116/21117（NAT 探测 21116-1，21116 UDP 是打洞关键），配置持久化在 `remote_access_config` 表。该服务为自有协议，不兼容第三方远程桌面客户端。完整说明见 [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md)。
 
 ### Wiki 桌面端
 
@@ -206,18 +206,18 @@ bash scripts/android-adb-test.sh help      # 真机安装/日志/性能采集辅
 
 ## 配置
 
-三级优先级：**CLI > 环境变量 > TOML 配置文件 > 默认值**（RustDesk 配置一旦落库即以 DB 为准，配置文件只做首次 seed）。
+三级优先级：**CLI > 环境变量 > TOML 配置文件 > 默认值**（远程接入配置一旦落库即以 DB 为准，配置文件只做首次 seed）。
 
 - 服务端 TOML 参考：[`config/server.example.toml`](config/server.example.toml)
 - 客户端 TOML 参考：[`config/client.example.toml`](config/client.example.toml)
 - 环境变量示例：[`.env.example`](.env.example)
 - 部署模板：[`contrib/config.toml.template`](contrib/config.toml.template)
 
-服务端环境变量映射（节选）：`CONTROL_ADDR`/`API_BIND`/`ADMIN_PASSWORD`/`JWT_SECRET`/`CLIENT_AUTH_TOKEN`/`TLS`/`TLS_CERT`/`TLS_KEY`/`LOG_LEVEL`/`DB_PATH`/`CLIENT_DIST_DIR`/`WIKI_DIST_DIR`/`DNS_ENABLED`/`DNS_BIND`/`DNS_TUNNEL_DOMAIN`/`DNS_MESH_DOMAIN`/`TROJAN_ENABLED`/`TROJAN_PORT`/`TROJAN_PASSWORD`/`TROJAN_FALLBACK`/`RUSTDESK_ENABLED`/`RUSTDESK_RENDEZVOUS_PORT`/`RUSTDESK_RELAY_PORT`/`RUSTDESK_KEY` 等，完整见 `config/server.example.toml` 与 `--help`。
+服务端环境变量映射（节选）：`CONTROL_ADDR`/`API_BIND`/`ADMIN_PASSWORD`/`JWT_SECRET`/`CLIENT_AUTH_TOKEN`/`TLS`/`TLS_CERT`/`TLS_KEY`/`LOG_LEVEL`/`DB_PATH`/`CLIENT_DIST_DIR`/`WIKI_DIST_DIR`/`DNS_ENABLED`/`DNS_BIND`/`DNS_TUNNEL_DOMAIN`/`DNS_MESH_DOMAIN`/`TROJAN_ENABLED`/`TROJAN_PORT`/`TROJAN_PASSWORD`/`TROJAN_FALLBACK`/`REMOTE_ACCESS_ENABLED`/`REMOTE_ACCESS_RENDEZVOUS_PORT`/`REMOTE_ACCESS_RELAY_PORT` 等，完整见 `config/server.example.toml` 与 `--help`。
 
 客户端环境变量：`SERVER_ADDR`/`PASSWORD`/`NAME`/`TLS`/`TLS_SERVER_NAME`/`TLS_INSECURE`/`MESH_ID`/`MESH_NAME`/`MESH_SERVICES`（逗号分隔）/`LOG_LEVEL`。
 
-数据库（SQLite，WAL）：`--db-path`（默认 `./data/rust-tunnel.db`）。表：`port_traffic`/`traffic_buckets`/`client_sessions`/`connection_quality_history`/`shadowsocks_config`/`trojan_config`/`rustdesk_config`/`log_entries`/`clients`/`server_auth`/`knowledge_sources`/`knowledge_docs`/`knowledge_doc_index`/`knowledge_chunks`/`knowledge_pages`/`knowledge_page_edges`/`agent_workspaces`/`agent_sessions`/`agent_messages`/`agent_roles` 等；向量本体位于 `<db_parent>/rag/<source_id>/`，文档原文位于 `<db_parent>/knowledge_docs/<source_id>/`；向量索引仅随 `rag` feature 编译。
+数据库（SQLite，WAL）：`--db-path`（默认 `./data/rust-tunnel.db`）。表：`port_traffic`/`traffic_buckets`/`client_sessions`/`connection_quality_history`/`shadowsocks_config`/`trojan_config`/`remote_access_config`/`log_entries`/`clients`/`server_auth`/`knowledge_sources`/`knowledge_docs`/`knowledge_doc_index`/`knowledge_chunks`/`knowledge_pages`/`knowledge_page_edges`/`agent_workspaces`/`agent_sessions`/`agent_messages`/`agent_roles` 等；向量本体位于 `<db_parent>/rag/<source_id>/`，文档原文位于 `<db_parent>/knowledge_docs/<source_id>/`；向量索引仅随 `rag` feature 编译。
 
 ## Web 管理界面
 
@@ -226,7 +226,7 @@ bash scripts/android-adb-test.sh help      # 真机安装/日志/性能采集辅
 - Dashboard / Mesh / DNS / Clients（含详情与踢下线）/ Shadowsocks / Trojan / 反向代理 / ACME / 日志 / 设置
 - LLM 网关（`LLMPage`）与统一知识容器（`KnowledgePage`，向量与页面双索引）
 - AI Agent 工作台（`AgentPage`，会话列表/消息流/审批弹层/@文件引用/workspace 管理与 ACP 引擎配置）
-- RustDesk（`RustdeskPage`，会合/中继开关、端口、密钥生成与运行状态）
+- 远程控制（`RemoteAccessPage`，远程接入会合/中继开关、端口与运行状态）
 - 下载页（客户端二进制与 Wiki 桌面安装包，分区展示，只读归档目录）
 
 技术栈：`react-router-dom v6`（`createBrowserRouter` + `ProtectedRoute`，路由级 lazy）、`@tanstack/react-query v5`、Vite（`/api` 代理到 `localhost:3000`）、`Tailwind CSS`/`Radix UI`/`Recharts`/`CodeMirror 6`/`xterm.js`/`streamdown` 等；共享组件在 `frontend/src/components/shared/`，页面在 `frontend/src/pages/`，类型在 `frontend/src/types/index.ts`，API 客户端在 `frontend/src/api/client.ts`（Axios + JWT 拦截）。
@@ -237,8 +237,7 @@ bash scripts/android-adb-test.sh help      # 真机安装/日志/性能采集辅
 - 客户端默认 TOFU（`--tls-insecure true`）接受自签名；可经 `--tls-server-name` 指定 SNI
 - API TLS 与 ACME（`instant-acme` + `hickory-proto`）支持自动续签与 80 端口重定向
 - Web JWT 认证（`--admin-password` 启用时）、客户端接入 Token（`--client-auth-token` / `server_auth` 表）、下载端点的 `?token=` 查询参数校验
-- 远程控制：服务端签发一次性 `session_id` + `token`（TTL 60s）并进入密钥派生，被控端默认 `Confirm` 接入确认；会话鉴权不依赖 hbbs
-- RustDesk 服务密钥持久化在 DB，管理 API 只回 `key_set` 布尔，明文永不回传
+- 远程控制：服务端签发一次性 `session_id` + `token`（TTL 60s）并进入密钥派生，被控端默认 `Confirm` 接入确认；会话鉴权不依赖会合服务器
 
 ## 可观测性
 
@@ -298,7 +297,7 @@ Lint 基线（`[workspace.lints]`）：`clippy::pedantic = deny`（`doc_markdown
 完整路由见 [`crates/server/src/mgmt/api/mod.rs`](crates/server/src/mgmt/api/mod.rs)。
 
 - 公开：`POST /api/login`、`GET /api/health`、`GET /api/knowledge/events`（SSE，`?token=`）、`GET /api/stats/stream`、`GET /api/logs/stream`、`GET /api/agent/ws`、`GET /api/preferences` 等；下载：`GET /api/client-downloads/:version/:file`、`GET /api/wiki-downloads/:version/:file`（`?token=` 校验）
-- 受保护（设置密码时需 JWT）：`POST /api/logout`、`/api/clients`、`/api/server-auth`、`/api/stats/query`、`/api/stats/summary`、`/api/shadowsocks/*`、`/api/trojan/*`、`/api/rustdesk`、`/api/mesh/*`、`/api/dns/*`、`/api/logs/*`、`/api/proxy/rules`、`/api/acme/*`、`/api/llm/*`、`/api/knowledge/*`、`/api/agent/*`、`/api/preferences`、`/api/settings` 等
+- 受保护（设置密码时需 JWT）：`POST /api/logout`、`/api/clients`、`/api/server-auth`、`/api/stats/query`、`/api/stats/summary`、`/api/shadowsocks/*`、`/api/trojan/*`、`/api/remote-access`、`/api/mesh/*`、`/api/dns/*`、`/api/logs/*`、`/api/proxy/rules`、`/api/acme/*`、`/api/llm/*`、`/api/knowledge/*`、`/api/agent/*`、`/api/preferences`、`/api/settings` 等
 - LLM：`/api/llm/gateway`、`/api/llm/providers`、`/api/llm/providers/:provider_id/models`、`/api/llm/models`、`/api/llm/api-keys`、`/api/llm/usage/*`、`/api/llm/model-groups/*`，以及 `POST /v1/chat/completions`、`POST /v1/messages`、`POST /v1/responses`
 - 知识容器：`/api/knowledge` CRUD、`/api/knowledge/:id/docs`、`/api/knowledge/:id/query`、`/api/knowledge/:id/pages|graph|search`、`/api/knowledge/search`
 - Agent：`/api/agent/workspaces`、`/api/agent/workspaces/:id/files|fs/*|git/*|github/*|sessions`、`/api/agent/sessions/:id`（含 `/model`、`/role`、`/archive`、`/messages`、`/export`）、`/api/agent/roles`、`/api/agent/default-model`
@@ -319,7 +318,7 @@ GitHub Actions（见 [`.github/workflows/`](.github/workflows/)）：
 
 ## 相关文档
 
-- [`RUSTDESK.md`](RUSTDESK.md) — 内置 RustDesk 兼容服务（端口/防火墙/密钥/客户端互控）
+- [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) — 内置远程接入服务（端口/防火墙/客户端互控与安全模型）
 - [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) — Windows 无人值守被控端（SYSTEM 服务 + 安全桌面）
 - [`MACOS-REMOTE.md`](MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md) — macOS 远程控制与登录窗口 agent
 - [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) — Android 平板控制器

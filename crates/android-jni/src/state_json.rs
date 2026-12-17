@@ -6,7 +6,7 @@
 //! # 字段口径
 //!
 //! 除契约 §5 的最小字段集外，本模块还追加了 `peers`（在线客户端列表，含 `name`/`platform`/
-//! `rd_id`）、`quality`、`latency_ms`、`codec`、`session_id`、`self_rd_id`、`capability`、
+//! `quality`、`latency_ms`、`codec`、`session_id`、`capability`、
 //! `connected`。
 //!
 //! **压测监控字段**（2026-12）：控制器侧解码/端到端读数与被控端编码侧读数一并序列化，供
@@ -104,7 +104,6 @@ pub(crate) fn state_json(
                 "display_name": peer.display_name,
                 "client_name": peer.client_name,
                 "platform": peer.platform,
-                "rd_id": peer.rd_id,
                 "displays": peer.displays,
             })
         })
@@ -155,7 +154,6 @@ pub(crate) fn state_json(
         "latency_ms": snap.latency_ms,
         "codec": snap.codec.map(codec_str),
         "session_id": session_id,
-        "self_rd_id": snap.rd_id,
         "capability": snap.capability,
         "connected": snap.is_connected(),
         // ── 压测监控（控制器侧） ──
@@ -305,7 +303,6 @@ mod tests {
             frame_rate: 30,
             latency_ms: None,
             self_platform: "android".into(),
-            rd_id: "123456789".into(),
             capability: true,
             transport: None,
             codec: None,
@@ -348,7 +345,6 @@ mod tests {
         assert_eq!(v["peers"].as_array().expect("peers 数组").len(), 0);
         // 追加字段
         assert_eq!(v["quality"], "balanced");
-        assert_eq!(v["self_rd_id"], "123456789");
         assert_eq!(v["capability"], true);
         assert_eq!(v["connected"], true);
     }
@@ -361,7 +357,6 @@ mod tests {
             role: SessionRole::Controller,
             peer_name: "office-pc".into(),
             peer_platform: "windows".into(),
-            peer_rd_id: "987654321".into(),
             mode: RemoteMode::Control,
             state: SessionState::Active,
             started_at_ms: 1,
@@ -503,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn peers_include_name_platform_and_rd_id() {
+    fn peers_include_name_and_platform() {
         let mut snap = snapshot_default();
         snap.peers = vec![
             RemotePeerInfo {
@@ -511,14 +506,12 @@ mod tests {
                 display_name: "Home NAS".into(),
                 platform: "linux".into(),
                 displays: 1,
-                rd_id: "111222333".into(),
             },
             RemotePeerInfo {
                 client_name: "bare".into(),
                 display_name: String::new(),
                 platform: "windows".into(),
                 displays: 2,
-                rd_id: "444555666".into(),
             },
         ];
         let v = parse(&state_json(
@@ -531,7 +524,6 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0]["name"], "Home NAS");
         assert_eq!(peers[0]["platform"], "linux");
-        assert_eq!(peers[0]["rd_id"], "111222333");
         // 展示名为空时回落到客户端名。
         assert_eq!(peers[1]["name"], "bare");
         assert_eq!(peers[1]["displays"], 2);

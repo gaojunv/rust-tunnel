@@ -455,13 +455,10 @@ pub enum ControlMessage {
     // ── 远程控制（GUI 客户端互控；新增变体一律追加在末尾以保持 bincode 序数稳定）──
     /// 服务端下发的远程控制能力通告（server -> client，注册后按版本门控下发一次）。
     ///
-    /// `params` 为 `None` 表示服务端未启用 RustDesk，客户端应隐藏远程功能并提示；
-    /// 此时 `rd_id` 为空串。
+    /// `params` 为 `None` 表示服务端未启用远程接入服务，客户端应隐藏远程功能并提示。
     RemoteCapability {
-        /// RustDesk 会合/中继运行参数。
+        /// 远程接入会合/中继运行参数。
         params: Option<RemoteParams>,
-        /// 服务端为本客户端分配的稳定 RustDesk ID（9 位数字）。
-        rd_id: String,
     },
     /// 客户端上报被控能力与开关状态（client -> server）。
     ///
@@ -483,7 +480,7 @@ pub enum ControlMessage {
     },
     /// 控制器请求连接某个客户端（client -> server）。
     RemoteConnectRequest {
-        /// 目标客户端名（rust-tunnel 内部名，非 RustDesk ID）。
+        /// 目标客户端名（rust-tunnel 内部名，非 远程接入 ID）。
         target_client: String,
         /// 会话模式。
         mode: RemoteMode,
@@ -494,8 +491,8 @@ pub enum ControlMessage {
         session_id: String,
         /// 一次性鉴权 token（被控端在数据面握手时校验）。
         token: String,
-        /// 目标端的 RustDesk ID。
-        target_rd_id: String,
+        /// 目标客户端名（按名称寻址，无独立数字 ID）。
+        target_client: String,
         /// 目标平台标识。
         target_platform: String,
         /// 会合/中继参数。
@@ -603,7 +600,7 @@ pub struct ClientUpdateFile {
     pub sha256: String,
 }
 
-/// RustDesk 会合/中继运行参数（服务端生效配置，经控制通道下发给客户端）。
+/// 远程接入会合/中继运行参数（服务端生效配置，经控制通道下发给客户端）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteParams {
     /// 会合服务器主机名。
@@ -611,14 +608,12 @@ pub struct RemoteParams {
     /// 服务端不知道自己的公网域名，故此处**留空**，由客户端用自身 `config.server`
     /// 的 host 段补齐（两端连的是同一个服务端，填出来必然一致）。
     pub rendezvous_host: String,
-    /// 会合端口（hbbs 主端口；NAT 探测端口 = 此值 - 1）。
+    /// 会合端口（NAT 探测端口 = 此值 - 1）。
     pub rendezvous_port: u16,
-    /// 中继端口（hbbr）。
+    /// 中继端口。
     pub relay_port: u16,
     /// 中继地址覆盖；空串 = 用 `rendezvous_host`。
     pub relay_server: String,
-    /// 服务端公钥（licence_key）；空串 = 不校验（仅调试可用，客户端应告警）。
-    pub public_key: String,
     /// 是否强制走中继（跳过打洞尝试）。
     pub always_use_relay: bool,
 }
@@ -634,8 +629,6 @@ pub struct RemotePeerInfo {
     pub platform: String,
     /// 显示器数量。
     pub displays: u32,
-    /// 服务端分配的 RustDesk ID。
-    pub rd_id: String,
 }
 
 /// 远程会话模式。
@@ -1753,18 +1746,13 @@ mod tests {
             rendezvous_port: 21116,
             relay_port: 21117,
             relay_server: String::new(),
-            public_key: "abc".into(),
             always_use_relay: false,
         };
         let variants = vec![
             ControlMessage::RemoteCapability {
                 params: Some(params.clone()),
-                rd_id: "123456789".into(),
             },
-            ControlMessage::RemoteCapability {
-                params: None,
-                rd_id: String::new(),
-            },
+            ControlMessage::RemoteCapability { params: None },
             ControlMessage::RemoteAnnounce {
                 enabled: true,
                 platform: "macos".into(),
@@ -1777,7 +1765,6 @@ mod tests {
                     display_name: "nas.local".into(),
                     platform: "linux".into(),
                     displays: 1,
-                    rd_id: "123456789".into(),
                 }],
             },
             ControlMessage::RemoteConnectRequest {
@@ -1787,7 +1774,7 @@ mod tests {
             ControlMessage::RemoteConnectGrant {
                 session_id: "sid".into(),
                 token: "tok".into(),
-                target_rd_id: "123456789".into(),
+                target_client: "peer-a".into(),
                 target_platform: "linux".into(),
                 params,
             },
@@ -1837,10 +1824,7 @@ mod tests {
         })
         .unwrap();
         let appended: Vec<ControlMessage> = vec![
-            ControlMessage::RemoteCapability {
-                params: None,
-                rd_id: String::new(),
-            },
+            ControlMessage::RemoteCapability { params: None },
             ControlMessage::RemoteAnnounce {
                 enabled: false,
                 platform: String::new(),

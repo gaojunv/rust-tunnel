@@ -19,7 +19,7 @@ use std::time::Duration;
 /// 当成未知会话丢弃，控制器只能一路等到 [`APPROVAL_WAIT_TIMEOUT`] 才报超时（用户看到的
 /// 是「卡住」而非「被拒」）。45s 留出 15s 余量，**不要**把它抬到 60s 或更高。
 ///
-/// 注意被控端一旦接受，数据面建立（最长约 30s 的 hbbr 配对窗口）就与服务端会话表无关了：
+/// 注意被控端一旦接受，数据面建立（最长约 30s 的 relay_server 配对窗口）就与服务端会话表无关了：
 /// token 已由两端各自持有，服务端不再回查，故建立耗时不吃这段 TTL。
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 

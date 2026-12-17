@@ -6,7 +6,7 @@ description = "A simple intranet penetration tool with server and client"
 license = "MIT OR Apache-2.0"
 
 [workspace]
-members = ["crates/agent", "crates/android-jni", "crates/android-video", "crates/client", "crates/client-gui", "crates/common", "crates/controller-core", "crates/llm", "crates/mac-audio", "crates/mac-capture", "crates/mac-video", "crates/persistence", "crates/pki", "crates/protocols", "crates/rag", "crates/remote", "crates/rustdesk", "crates/server", "crates/stats", "crates/win-audio", "crates/win-platform", "crates/win-service", "crates/win-video", "crates/wiki-core", "crates/wiki-serve"]
+members = ["crates/agent", "crates/android-jni", "crates/android-video", "crates/client", "crates/client-gui", "crates/common", "crates/controller-core", "crates/llm", "crates/mac-audio", "crates/mac-capture", "crates/mac-video", "crates/persistence", "crates/pki", "crates/protocols", "crates/rag", "crates/remote", "crates/remote-access", "crates/server", "crates/stats", "crates/win-audio", "crates/win-platform", "crates/win-service", "crates/win-video", "crates/wiki-core", "crates/wiki-serve"]
 
 # ── vendor 的第三方 crate ────────────────────────────────────────────
 # shiguredo_libvpx 2026.1.0 表达不了 VP9 profile 1（8-bit 4:4:4）——wrapper 无
@@ -138,7 +138,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# ── 内置 RustDesk 兼容服务（crates/rustdesk）────────────────────────
+# ── 内置 远程接入 兼容服务（crates/remote-access）────────────────────────
 # prost 手写 derive 声明消息体，不经 protoc：仓库无需 protoc 构建依赖，
 # 且消息定义与上游 rendezvous.proto 的字段号逐一对齐（互操作只依赖字段号）。
 prost = { version = "0.14", features = ["derive"] }
@@ -171,10 +171,10 @@ rust-tunnel-common = { path = "crates/common" }
 rust-tunnel-client = { path = "crates/client" }
 rust-tunnel-server = { path = "crates/server", features = ["rag"] }
 rust-tunnel-protocols = { path = "crates/protocols" }
-# e2e 远程控制数据面测试直接用引擎 crate（真实 RustDeskTransport + 两个 RemoteManager）
+# e2e 远程控制数据面测试直接用引擎 crate（真实 RemoteAccessTransport + 两个 RemoteManager）
 rust-tunnel-remote = { path = "crates/remote" }
 # e2e 直接用协议库的 frame/proto/addr 驱动真实监听端口（不重复实现线上格式）
-rust-tunnel-rustdesk = { path = "crates/rustdesk" }
+rust-tunnel-remote-access = { path = "crates/remote-access" }
 tokio.workspace = true
 bytes.workspace = true
 serde_json.workspace = true

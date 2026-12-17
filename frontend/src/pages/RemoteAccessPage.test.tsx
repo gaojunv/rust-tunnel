@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
-import Renderer from './RustdeskPage';
+import Renderer from './RemoteAccessPage';
 import { PreferencesProvider } from '@/preferences/PreferencesProvider';
-import type { RustdeskConfig } from '@/types';
+import type { RemoteAccessConfig } from '@/types';
 
 // PreferencesProvider 会拉取 /preferences；按 DashboardPage.test 的既有做法 mock 掉。
 vi.mock('@/api/preferences', () => ({
@@ -19,13 +19,13 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/api/hooks', () => ({
-  useRustdeskConfig: () => mocks.config(),
-  useUpdateRustdeskConfig: () => ({ mutate: vi.fn(), isPending: false }),
+  useRemoteAccessConfig: () => mocks.config(),
+  useUpdateRemoteAccessConfig: () => ({ mutate: vi.fn(), isPending: false }),
   useStatsSummary: () => mocks.summary(),
   useStatsQuery: () => mocks.query(),
 }));
 
-const baseConfig: RustdeskConfig = {
+const baseConfig: RemoteAccessConfig = {
   enabled: true,
   rendezvous_port: 21116,
   relay_port: 21117,
@@ -33,7 +33,6 @@ const baseConfig: RustdeskConfig = {
   always_use_relay: false,
   local_ip: '192.168.1.10',
   mask: '192.168.0.0/16',
-  key_set: true,
   running: true,
   nat_test_port: 21115,
   online_peers: 3,
@@ -68,7 +67,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('RustdeskPage', () => {
+describe('RemoteAccessPage', () => {
   it('渲染 5 张统计卡，含 known_peers', () => {
     render(
       <PreferencesProvider>

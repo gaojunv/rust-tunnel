@@ -349,10 +349,7 @@ fn show_approval_policy(ui: &mut Ui, state: &RemoteUiState, actions: &mut Remote
     }
 }
 
-/// 本机元信息：三枚状态胶囊（控制通道 / 服务端能力 / 平台）+ 本机 ID（可复制）+ 最近错误。
-///
-/// 原先四行 key-value 列表与页头徽标重复、且把「本机 ID」这种要紧信息埋在末尾；改成
-/// 胶囊 + 等宽 ID 一行后一屏扫完。
+/// 本机元信息：三枚状态胶囊（控制通道 / 服务端能力 / 平台）+ 最近错误。
 fn show_local_meta(ui: &mut Ui, state: &RemoteUiState) {
     let p = palette(ui.style());
     ui.horizontal_wrapped(|ui| {
@@ -400,21 +397,6 @@ fn show_local_meta(ui: &mut Ui, state: &RemoteUiState) {
             Some(Icon::Monitor),
         );
     });
-    if !state.rd_id.is_empty() {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("本机 ID").size(12.0).color(p.text_weak));
-            ui.label(
-                RichText::new(state.rd_id.as_str())
-                    .monospace()
-                    .size(13.5)
-                    .color(p.text),
-            );
-            if widgets::icon_button(ui, Icon::Copy, "复制本机 ID").clicked() {
-                ui.ctx().copy_text(state.rd_id.clone());
-            }
-        });
-    }
     if let Some(err) = &state.last_error {
         ui.add_space(6.0);
         widgets::info_bar(ui, Tone::Err, None, &format!("最近错误：{err}"));
@@ -978,7 +960,7 @@ fn show_peers(
             widgets::empty_state(
                 ui,
                 Icon::Server,
-                "服务端未启用远程控制（RustDesk）",
+                "服务端未启用远程控制",
                 "启用后会在这里列出可连接的在线客户端。",
             );
             return;
@@ -1061,13 +1043,10 @@ fn peer_row(
         });
 }
 
-/// 客户端副信息行：平台 · 显示器数 · 远程 ID（空字段省略）。
+/// 客户端副信息行：平台 · 显示器数。
 fn peer_meta(peer: &RemotePeerInfo) -> String {
     let mut parts = vec![format!("平台 {}", platform_label(&peer.platform))];
     parts.push(format!("{} 个显示器", peer.displays));
-    if !peer.rd_id.is_empty() {
-        parts.push(format!("ID {}", peer.rd_id));
-    }
     parts.join(" · ")
 }
 

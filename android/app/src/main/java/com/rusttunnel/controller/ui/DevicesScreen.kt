@@ -477,12 +477,6 @@ private fun PeerDetailPanel(
             // 关键信息砖
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DetailTile(
-                    label = "远程 ID",
-                    value = peer.rdId.ifBlank { "—" },
-                    mono = true,
-                    modifier = Modifier.weight(1f),
-                )
-                DetailTile(
                     label = "平台",
                     value = platformLabel(peer.platform).ifBlank { "—" },
                     modifier = Modifier.weight(1f),
@@ -609,7 +603,7 @@ private fun PlatformAvatar(peer: PeerInfo, size: Dp = 46.dp) {
     }
 }
 
-/** 设备副信息行：平台胶囊 + 显示器数 + 远程 ID。 */
+/** 设备副信息行：平台胶囊 + 显示器数。 */
 @Composable
 private fun PeerMetaRow(
     peer: PeerInfo,
@@ -639,7 +633,6 @@ private fun PeerMetaRow(
 
 private fun peerMetaText(peer: PeerInfo): String = buildList {
     add("${peer.displays} 个显示器")
-    if (peer.rdId.isNotBlank()) add("ID ${peer.rdId}")
 }.joinToString(" · ")
 
 /** 行为召唤小胶囊：可连接时用主色浅底，不可用时降为中性底色。 */
@@ -699,7 +692,6 @@ private fun ConnectionHero(
     val meta = buildList {
         prefs.server.takeIf { it.isNotBlank() }?.let { add("服务器 $it") }
         prefs.clientName.takeIf { it.isNotBlank() }?.let { add("本机 $it") }
-        state.selfRdId?.takeIf { it.isNotBlank() }?.let { add("ID $it") }
     }.joinToString("  ·  ")
 
     val error = state.error ?: state.reason?.takeIf { state.connection == "disconnected" || state.connection == "rejected" }

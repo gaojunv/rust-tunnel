@@ -1,6 +1,6 @@
 //! 远程控制控制面：会话授权表、可远程列表构建与能力下发。
 //!
-//! 数据面（P2P 屏幕/输入流）跑在仓库内置的 hbbs 会合 + hbbr 中继上；本模块只负责
+//! 数据面（P2P 屏幕/输入流）跑在仓库内置的 signal_server 会合 + relay_server 中继上；本模块只负责
 //! 控制面——谁可以被远程、谁能连谁、会话授权与生命周期。
 //!
 //! 会话条目分两段生命周期：**待应答**（已签发、等被控端拍板）与**已接受**。
@@ -21,7 +21,6 @@ use tracing::{debug, warn};
 
 use crate::agent::runner::client_supports_remote;
 use rust_tunnel_common::{ControlMessage, RemoteMode, RemoteParams, RemotePeerInfo};
-use rust_tunnel_rustdesk::key::ServerKey;
 
 use super::client_registry::ClientEntry;
 use super::state::ServerState;
@@ -196,56 +195,37 @@ fn random_token() -> String {
 
 // ── 能力下发与可远程列表 ─────────────────────────────────────────
 
-/// 由服务端当前 RustDesk 动态配置构造会合/中继参数。
+/// 由服务端当前远程接入动态配置构造会合/中继参数。
 ///
-/// 服务端未启用（`rustdesk` 为 `None` 或 `enabled == false`）时返回 `None`。
+/// 服务端未启用（`remote_access` 为 `None` 或 `enabled == false`）时返回 `None`。
 /// `rendezvous_host` 一律留空串——服务端不知道自己的公网域名，由客户端用自身
 /// `config.server` 的 host 段补齐。
-///
-/// **密钥必须过 [`ServerKey::parse`] 归一化后再下发，绝不能直接送 DB 里的原始列。**
-/// Web UI 的「生成」按钮把 64 字节 NaCl **私钥**写进该列（`to_secret_base64`），直接
-/// 下发等于把服务端签名私钥泄露给每一个 GUI 客户端；且 hbbs 侧比对的是
-/// `ServerKey::key()`（归一化后的**公钥**字符串，见 `rendezvous.rs` 的
-/// `licence_key` 校验），送原始列会让 `licence_key` 永远比对失败、所有会话都建不起来。
-/// 归一化后：私钥列 → 公钥字符串，公钥列/共享口令 → 原样。密钥无法解析时视为未启用。
 pub async fn remote_params(state: &ServerState) -> Option<RemoteParams> {
     let cfg = state.dynamic_config.read().await;
-    let rd = cfg.rustdesk.as_ref()?;
-    if !rd.enabled {
+    let ra = cfg.remote_access.as_ref()?;
+    if !ra.enabled {
         return None;
     }
-    let server_key = match ServerKey::parse(&rd.key) {
-        Ok(sk) => sk.key().to_owned(),
-        Err(e) => {
-            warn!("RustDesk 密钥无法解析，远程控制参数不可用：{e}");
-            return None;
-        }
-    };
     Some(RemoteParams {
         rendezvous_host: String::new(),
-        rendezvous_port: rd.rendezvous_port,
-        relay_port: rd.relay_port,
-        relay_server: rd.relay_server.clone(),
-        public_key: server_key,
-        always_use_relay: rd.always_use_relay,
+        rendezvous_port: ra.rendezvous_port,
+        relay_port: ra.relay_port,
+        relay_server: ra.relay_server.clone(),
+        always_use_relay: ra.always_use_relay,
     })
 }
 
-/// 服务端 RustDesk 是否启用（不看密钥能否解析，只做「要不要广播」的廉价判断）。
-///
-/// 刻意不调 [`remote_params`]：那条路径在密钥损坏时会 `warn!`，而本函数会被
-/// 「每次客户端断开」触发，用它会让日志被同一条告警刷屏。
-async fn rustdesk_enabled(state: &ServerState) -> bool {
+async fn remote_access_enabled(state: &ServerState) -> bool {
     state
         .dynamic_config
         .read()
         .await
-        .rustdesk
+        .remote_access
         .as_ref()
-        .is_some_and(|rd| rd.enabled)
+        .is_some_and(|ra| ra.enabled)
 }
 
-/// 构建可远程客户端列表：只含已开启被控、在线、版本支持且已分配 RustDesk ID 的客户端。
+/// 构建可远程客户端列表：只含已开启被控、在线、版本支持的客户端（按客户端名寻址）。
 ///
 /// `exclude` 为收件人自身的客户端名——必须排除，否则「自己也开了被控」的客户端会在
 /// 自己的列表里看到自己，点一下就是连自己（会自建一条到本机的回环会话）。
@@ -265,9 +245,6 @@ pub async fn build_remote_peer_list(
                 return None;
             }
             let caps = entry.remote_caps();
-            if caps.rd_id.is_empty() {
-                return None;
-            }
             Some(RemotePeerInfo {
                 client_name: entry.name.clone(),
                 display_name: entry
@@ -277,7 +254,6 @@ pub async fn build_remote_peer_list(
                     .unwrap_or_else(|| entry.name.clone()),
                 platform: caps.platform,
                 displays: caps.displays,
-                rd_id: caps.rd_id,
             })
         })
         .collect()
@@ -291,8 +267,8 @@ pub async fn broadcast_remote_peer_list(state: &ServerState) {
     let Some(registry) = state.client_registry.as_ref() else {
         return;
     };
-    // RustDesk 未启用时谁都不可能成为可远程对端，广播空列表只是噪音。
-    if !rustdesk_enabled(state).await {
+    // 未启用远程接入时谁都不可能成为可远程对端，广播空列表只是噪音。
+    if !remote_access_enabled(state).await {
         return;
     }
     for entry in registry.list_online().await {
@@ -308,9 +284,8 @@ pub async fn broadcast_remote_peer_list(state: &ServerState) {
 /// 向单个客户端推送远程能力通告 `RemoteCapability`（注册后首包 / 配置变更后）。
 ///
 /// 客户端离线或版本不支持时静默返回 `false`。
-/// - 服务端 RustDesk 未启用 → `params: None, rd_id: ""`（客户端据此隐藏远程功能）。
-/// - 已启用 → 分配（或复用）稳定 `rd_id` 并写入注册项，`params: Some(...)`。
-/// - `rd_id` 分配失败不拒绝注册：记 `warn!` 并回落成 `params: None`。
+/// - 服务端未启用 → `params: None`（客户端据此隐藏远程功能）。
+/// - 已启用 → `params: Some(...)`。
 pub async fn push_remote_config(state: &ServerState, client_name: &str) -> bool {
     let Some(registry) = state.client_registry.as_ref() else {
         return false;
@@ -321,30 +296,8 @@ pub async fn push_remote_config(state: &ServerState, client_name: &str) -> bool 
     if !client_supports_remote(entry.client_version.as_deref()) {
         return false;
     }
-    let msg = match remote_params(state).await {
-        Some(params) => match registry.db().allocate_remote_id(client_name).await {
-            Ok(rd_id) => {
-                entry.set_rd_id(rd_id.clone());
-                ControlMessage::RemoteCapability {
-                    params: Some(params),
-                    rd_id,
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "为客户端 '{}' 分配 remote_id 失败，回落为未启用远程: {}",
-                    client_name, e
-                );
-                ControlMessage::RemoteCapability {
-                    params: None,
-                    rd_id: String::new(),
-                }
-            }
-        },
-        None => ControlMessage::RemoteCapability {
-            params: None,
-            rd_id: String::new(),
-        },
+    let msg = ControlMessage::RemoteCapability {
+        params: remote_params(state).await,
     };
     entry.control_sender.send(msg).await.is_ok()
 }
@@ -402,16 +355,8 @@ pub async fn handle_remote_connect_request(
         .await;
         return;
     }
-    if caps.rd_id.is_empty() {
-        deny_connect(
-            controller,
-            format!("目标客户端 '{target_client}' 缺少 RustDesk ID"),
-        )
-        .await;
-        return;
-    }
     let Some(params) = remote_params(state).await else {
-        deny_connect(controller, "服务端未启用 RustDesk".to_string()).await;
+        deny_connect(controller, "服务端未启用远程接入服务".to_string()).await;
         return;
     };
 
@@ -439,7 +384,7 @@ pub async fn handle_remote_connect_request(
     let grant = ControlMessage::RemoteConnectGrant {
         session_id: session_id.clone(),
         token,
-        target_rd_id: caps.rd_id,
+        target_client: target_client.to_owned(),
         target_platform: caps.platform,
         params,
     };
@@ -570,7 +515,7 @@ async fn notify_end(state: &ServerState, client: &str, session_id: &str, reason:
 mod tests {
     use super::*;
     use crate::db::Database;
-    use crate::mgmt::dynamic_config::{DynamicConfig, RustdeskDynamicConfig};
+    use crate::mgmt::dynamic_config::{DynamicConfig, RemoteAccessConfig};
     use rust_tunnel_common::ControlMessage;
     use tokio::sync::mpsc;
 
@@ -663,9 +608,9 @@ mod tests {
         assert!(table.take(&c).await.is_some());
     }
 
-    // ── 服务端集成：门控 / 列表 / rd_id ──
+    // ── 服务端集成：门控 / 列表 / 客户端名 ──
 
-    async fn state_with_rustdesk(enabled: bool) -> ServerState {
+    async fn state_with_remote_access(enabled: bool) -> ServerState {
         let db = Database::new(":memory:").await.unwrap();
         db.save_server_auth("secret").await.unwrap();
         let state = ServerState::with_db(db);
@@ -675,11 +620,10 @@ mod tests {
                 llm_request_logging: true,
                 ss: None,
                 trojan: None,
-                rustdesk: Some(RustdeskDynamicConfig {
+                remote_access: Some(RemoteAccessConfig {
                     enabled,
                     rendezvous_port: 21116,
                     relay_port: 21117,
-                    key: "pubkey".to_string(),
                     relay_server: String::new(),
                     always_use_relay: false,
                     local_ip: String::new(),
@@ -718,7 +662,7 @@ mod tests {
     #[tokio::test]
     async fn test_old_client_receives_no_remote_variants() {
         // 版本门控：0.9.0 老客户端收不到任何远程变体（否则 bincode 反序列化失败断连）。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let mut rx = register(&state, "old", "0.9.0").await;
 
         assert!(!push_remote_config(&state, "old").await);
@@ -730,66 +674,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_push_remote_config_enabled_carries_params_and_rd_id() {
-        let state = state_with_rustdesk(true).await;
+    async fn test_push_remote_config_enabled_carries_params() {
+        let state = state_with_remote_access(true).await;
         let mut rx = register(&state, "nas", "0.10.0").await;
 
         assert!(push_remote_config(&state, "nas").await);
         let msg = rx.recv().await.expect("should receive RemoteCapability");
         match msg {
-            ControlMessage::RemoteCapability { params, rd_id } => {
-                let p = params.expect("rustdesk enabled → params present");
+            ControlMessage::RemoteCapability { params } => {
+                let p = params.expect("remote_access enabled → params present");
                 assert_eq!(p.rendezvous_host, "");
                 assert_eq!(p.rendezvous_port, 21116);
                 assert_eq!(p.relay_port, 21117);
-                assert_eq!(p.public_key, "pubkey");
-                assert_eq!(rd_id.len(), 9);
-                assert!(rd_id.chars().all(|c| c.is_ascii_digit()));
             }
             other => panic!("expected RemoteCapability, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn test_rd_id_allocation_is_idempotent() {
-        // 两次推送应复用同一 rd_id（persistence 侧幂等，端到端验证）。
-        let state = state_with_rustdesk(true).await;
-        let mut rx = register(&state, "nas", "0.10.0").await;
-
-        assert!(push_remote_config(&state, "nas").await);
-        let first = match rx.recv().await.unwrap() {
-            ControlMessage::RemoteCapability { rd_id, .. } => rd_id,
-            other => panic!("expected RemoteCapability, got {other:?}"),
-        };
-        assert!(push_remote_config(&state, "nas").await);
-        let second = match rx.recv().await.unwrap() {
-            ControlMessage::RemoteCapability { rd_id, .. } => rd_id,
-            other => panic!("expected RemoteCapability, got {other:?}"),
-        };
-        assert_eq!(first, second, "rd_id 分配应幂等");
-        assert_eq!(
-            state
-                .client_registry
-                .as_ref()
-                .unwrap()
-                .db()
-                .get_remote_id("nas")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(first.as_str())
-        );
-    }
-
-    #[tokio::test]
     async fn test_push_remote_config_disabled_is_params_none() {
-        let state = state_with_rustdesk(false).await;
+        let state = state_with_remote_access(false).await;
         let mut rx = register(&state, "nas", "0.10.0").await;
         assert!(push_remote_config(&state, "nas").await);
         match rx.recv().await.unwrap() {
-            ControlMessage::RemoteCapability { params, rd_id } => {
+            ControlMessage::RemoteCapability { params } => {
                 assert!(params.is_none());
-                assert_eq!(rd_id, "");
             }
             other => panic!("expected RemoteCapability, got {other:?}"),
         }
@@ -797,27 +706,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_remote_peer_list_only_enabled_online() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
 
         let _rx_a = register(&state, "a", "0.10.0").await;
         let _rx_b = register(&state, "b", "0.10.0").await;
         let _rx_old = register(&state, "old", "0.9.0").await;
 
-        // a 开启被控并分配 rd_id；b 未开启；old 版本不支持
+        // a 开启被控并分配 客户端名；b 未开启；old 版本不支持
         let a = registry.get("a").await.unwrap();
         a.set_remote_caps(true, "macos".to_string(), 2);
-        a.set_rd_id("123456789".to_string());
         let b = registry.get("b").await.unwrap();
         b.set_remote_caps(false, "linux".to_string(), 1);
-        b.set_rd_id("987654321".to_string());
 
         let peers = build_remote_peer_list(&state, None).await;
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].client_name, "a");
         assert_eq!(peers[0].platform, "macos");
         assert_eq!(peers[0].displays, 2);
-        assert_eq!(peers[0].rd_id, "123456789");
         // hostname 缺失 → display_name 回落客户端名
         assert_eq!(peers[0].display_name, "a");
 
@@ -828,20 +734,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_broadcast_reaches_supported_clients_only() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_new = register(&state, "new", "0.10.0").await;
         let _rx_peer = register(&state, "peer", "0.10.0").await;
         let mut rx_old = register(&state, "old", "0.9.0").await;
 
         // new 与 peer 都开启被控；new 广播后应只看到 peer（自己被排除）。
-        for (name, platform, rd_id) in [
+        for (name, platform, 客户端名) in [
             ("new", "windows", "111222333"),
             ("peer", "macos", "444555666"),
         ] {
             let e = registry.get(name).await.unwrap();
             e.set_remote_caps(true, platform.to_string(), 1);
-            e.set_rd_id(rd_id.to_string());
         }
 
         broadcast_remote_peer_list(&state).await;
@@ -862,18 +767,17 @@ mod tests {
     async fn test_disconnect_removes_peer_from_broadcast() {
         // 客户端离线后别人的「可远程」列表必须跟着更新，否则列表里会一直挂着一个
         // 点不动的条目（点下去只有「目标客户端不在线」）。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_new = register(&state, "new", "0.10.0").await;
         let _rx_peer = register(&state, "peer", "0.10.0").await;
 
-        for (name, platform, rd_id) in [
+        for (name, platform, 客户端名) in [
             ("new", "windows", "111222333"),
             ("peer", "macos", "444555666"),
         ] {
             let e = registry.get(name).await.unwrap();
             e.set_remote_caps(true, platform.to_string(), 1);
-            e.set_rd_id(rd_id.to_string());
         }
 
         broadcast_remote_peer_list(&state).await;
@@ -894,54 +798,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_broadcast_skipped_when_rustdesk_disabled() {
-        // 未启用 RustDesk 时谁都不可能成为可远程对端，广播空列表只是噪音。
-        let state = state_with_rustdesk(false).await;
+    async fn test_broadcast_skipped_when_remote_access_disabled() {
+        // 未启用 远程接入 时谁都不可能成为可远程对端，广播空列表只是噪音。
+        let state = state_with_remote_access(false).await;
         let mut rx = register(&state, "new", "0.10.0").await;
         broadcast_remote_peer_list(&state).await;
         let got = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
-        assert!(got.is_err(), "未启用 RustDesk 时不应广播 RemotePeerList");
-    }
-
-    #[tokio::test]
-    async fn test_remote_params_normalizes_secret_key_to_public() {
-        // 回归防线：DB 里的 key 列可能是 Web UI「生成」写入的 64 字节 NaCl 私钥。
-        // 下发给客户端的必须是归一化后的**公钥字符串**——送私钥既是泄露，也会让
-        // hbbs 侧的 licence_key 比对永远失败。
-        let state = state_with_rustdesk(true).await;
-        let sk = ServerKey::generate();
-        let secret = sk.to_secret_base64().expect("generated key can sign");
-        let public = sk.key().to_owned();
-        assert_ne!(secret, public, "私钥与公钥字符串必须不同");
-
-        let mut cfg = state.dynamic_config.read().await.clone();
-        cfg.rustdesk.as_mut().unwrap().key = secret;
-        state.set_dynamic_config(cfg).await;
-
-        let params = remote_params(&state).await.expect("enabled → params");
-        assert_eq!(params.public_key, public, "应下发公钥字符串");
-        assert_ne!(
-            params.public_key.len(),
-            88,
-            "绝不能下发 64 字节私钥的 base64"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_remote_params_none_when_key_unparsable() {
-        // base64 可解但长度非法（既非 32 也非 64）→ ServerKey::parse 报错 →
-        // 视为不可用，而不是把坏 key 透传给客户端。
-        let state = state_with_rustdesk(true).await;
-        let mut cfg = state.dynamic_config.read().await.clone();
-        cfg.rustdesk.as_mut().unwrap().key = "AAAA".to_string(); // base64 → 3 字节
-        state.set_dynamic_config(cfg).await;
-
-        assert!(remote_params(&state).await.is_none());
+        assert!(got.is_err(), "未启用 远程接入 时不应广播 RemotePeerList");
     }
 
     #[tokio::test]
     async fn test_connect_request_denied_when_target_offline() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let ctrl = registry.get("ctrl").await.unwrap();
@@ -962,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_request_denied_when_target_not_enabled() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
@@ -982,13 +850,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_request_grant_and_incoming() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let mut rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "macos".to_string(), 1);
-        target.set_rd_id("555666777".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::ViewOnly).await;
@@ -1012,13 +879,13 @@ mod tests {
             ControlMessage::RemoteConnectGrant {
                 session_id,
                 token: grant_token,
-                target_rd_id,
+                target_client,
                 target_platform,
                 params,
             } => {
                 assert_eq!(session_id, sid);
                 assert_eq!(grant_token, token);
-                assert_eq!(target_rd_id, "555666777");
+                assert_eq!(target_client, "target");
                 assert_eq!(target_platform, "macos");
                 assert_eq!(params.rendezvous_port, 21116);
             }
@@ -1029,13 +896,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_response_forwarded_and_denial_cleans_up() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("444555666".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1063,13 +929,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_response_accept_keeps_session() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("444555666".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1095,13 +960,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_client_disconnected_ends_sessions_and_notifies_peer() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("777888999".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1124,13 +988,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_end_notifies_peer_and_cleans_up() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let mut rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("222333444".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1203,13 +1066,12 @@ mod tests {
     async fn test_accepted_session_end_still_forwards_after_ttl_elapsed() {
         // 端到端复现原症状：接受后即使过了 TTL，端侧发起 End 仍要能转发给对端
         // （旧行为是条目已被回收 → 对端收不到 End → 端侧「卡住」）。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let mut rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("123123123".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1246,14 +1108,13 @@ mod tests {
     #[tokio::test]
     async fn test_session_response_from_non_target_is_dropped() {
         // 只有该会话的被控端有权应答：第三方应答既不转发给控制器、也不清会话。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
         let _rx_intruder = register(&state, "intruder", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("321321321".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1272,14 +1133,13 @@ mod tests {
     #[tokio::test]
     async fn test_session_end_from_non_participant_is_dropped() {
         // 非参与方的 End 被丢弃（会话仍在、无人被通知）；参与方（控制器）的正常结束仍转发。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let _rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let mut rx_target = register(&state, "target", "0.10.0").await;
         let _rx_intruder = register(&state, "intruder", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("456456456".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1312,13 +1172,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_request_denied_when_target_version_unsupported() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.9.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("111000111".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1335,37 +1194,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_request_denied_when_target_lacks_rd_id() {
-        let state = state_with_rustdesk(true).await;
-        let registry = state.client_registry.as_ref().unwrap();
-        let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
-        let _rx_target = register(&state, "target", "0.10.0").await;
-        let target = registry.get("target").await.unwrap();
-        target.set_remote_caps(true, "linux".to_string(), 1); // 刻意不给 rd_id
-        let ctrl = registry.get("ctrl").await.unwrap();
-
-        handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
-        match rx_ctrl.recv().await.unwrap() {
-            ControlMessage::RemoteSessionResponse {
-                accepted, reason, ..
-            } => {
-                assert!(!accepted);
-                assert!(reason.unwrap_or_default().contains("ID"));
-            }
-            other => panic!("expected RemoteSessionResponse, got {other:?}"),
-        }
-        assert_eq!(state.remote_sessions.session_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn test_connect_request_denied_when_rustdesk_disabled() {
-        let state = state_with_rustdesk(false).await;
+    async fn test_connect_request_denied_when_remote_access_disabled() {
+        let state = state_with_remote_access(false).await;
         let registry = state.client_registry.as_ref().unwrap();
         let mut rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let _rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("222222222".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         handle_remote_connect_request(&state, &ctrl, "target", RemoteMode::Control).await;
@@ -1387,13 +1222,12 @@ mod tests {
     async fn test_grant_failure_cleans_up_session_and_notifies_target() {
         // 控制器下发 Grant 失败时不能把会话条目与被控端手里的 token 白留到回收：
         // 条目必须清掉，且尽力告知被控端「控制器已离线」，别让它干等一个不会来的拨入。
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         let registry = state.client_registry.as_ref().unwrap();
         let rx_ctrl = register(&state, "ctrl", "0.10.0").await;
         let mut rx_target = register(&state, "target", "0.10.0").await;
         let target = registry.get("target").await.unwrap();
         target.set_remote_caps(true, "linux".to_string(), 1);
-        target.set_rd_id("999888777".to_string());
         let ctrl = registry.get("ctrl").await.unwrap();
 
         // drop 控制器接收端 → 后续 send 返回 Err（模拟控制通道已断）。
@@ -1414,7 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_push_remote_config_false_for_unknown_or_offline() {
-        let state = state_with_rustdesk(true).await;
+        let state = state_with_remote_access(true).await;
         // 从未注册。
         assert!(!push_remote_config(&state, "ghost").await);
         // 注册后离线。

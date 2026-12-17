@@ -10,7 +10,7 @@
 //! | A（自持） | [`crate::token::current_process_token`] → `DuplicateTokenEx` → `SetTokenInformation(TokenSessionId)` | 令牌缺 `SeTcbPrivilege` 的**启用**时会失败（SYSTEM 默认持有但未必启用，故要先 [`crate::token::enable_privilege`]） |
 //! | B（借道） | 复制**`winlogon.exe` 的令牌**（它本来就在控制台会话里、且是 SYSTEM） | 拿不到 winlogon 的进程句柄（权限不足），或目标会话里没有 winlogon（纯 RDP 会话） |
 //!
-//! B 路更稳（RustDesk/TeamViewer 都是这么做的），A 路不需要依赖任何别的进程。
+//! B 路更稳（远程接入/TeamViewer 都是这么做的），A 路不需要依赖任何别的进程。
 //! 探针把两条都跑一遍，就是为了**用真机数据**决定阶段 1 走哪条。
 //!
 //! # 作业对象（job object）
@@ -338,7 +338,7 @@ pub struct InstanceToken {
 
 /// 决定用哪条路的令牌把实例拉进控制台会话：先 B（winlogon），不行再 A（自持 + 会话）。
 ///
-/// B 优先是因为 winlogon 的令牌天然就在控制台会话里（RustDesk/TeamViewer 的做法），
+/// B 优先是因为 winlogon 的令牌天然就在控制台会话里（远程接入/TeamViewer 的做法），
 /// 少一次 `SetTokenInformation`；A 的价值是**不依赖任何别的进程**。
 /// 两条都失败时 `token` 为 `None`，原因已写进返回的结构。
 ///

@@ -96,8 +96,6 @@ pub struct ControllerSnapshot {
     pub latency_ms: Option<u32>,
     /// 本端平台（恒为 `android`）。
     pub self_platform: String,
-    /// 服务端分配的本端 RustDesk ID。
-    pub rd_id: String,
     /// 服务端是否启用了远程控制。
     pub capability: bool,
     /// 当前会话的数据面路径。
@@ -124,7 +122,6 @@ impl ControllerSnapshot {
             frame_rate: remote.frame_rate,
             latency_ms: remote.latency_ms,
             self_platform: remote.self_platform.clone(),
-            rd_id: remote.rd_id.clone(),
             capability: remote.capability,
             transport: remote.transport,
             codec: remote.codec,
@@ -281,7 +278,6 @@ mod tests {
             role: SessionRole::Controller,
             peer_name: "home-pc".into(),
             peer_platform: "windows".into(),
-            peer_rd_id: "123456789".into(),
             mode: rust_tunnel_common::RemoteMode::Control,
             state,
             started_at_ms: 1,

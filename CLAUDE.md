@@ -64,7 +64,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `crates/client`（`rust-tunnel-client`）— 客户端 lib + bin
 - `crates/client-gui`（`rust-tunnel-client-gui`）— 桌面托盘客户端（eframe/egui + winit + tray-icon），「状态/映射/设置/日志/远程」五个 Tab
 - `crates/server`（`rust-tunnel-server`）— 服务端 lib + bins（server、checkdb）
-- `crates/rustdesk`（`rust-tunnel-rustdesk`）— 内置 RustDesk 兼容服务（hbbs 会合 + hbbr 中继）的**独立协议库**（`frame`/`proto`/`addr`/`key`/`peer`/`relay`/`rendezvous`）
+- `crates/remote-access`（`rust-tunnel-remote-access`）— 内置 远程接入服务（会合服务 + 中继服务）的**独立协议库**（`frame`/`proto`/`addr`/`key`/`peer`/`relay`/`rendezvous`）
 - `crates/remote`（`rust-tunnel-remote`）— GUI 客户端互相远程控制的**协议 + 引擎**（会话协议/端到端加密/信令/会话循环/VP9 4:4:4 软件编码/H.264·H.265 4:2:0 硬件编解码抽象与协商/文件传输），**无平台或 UI 依赖**（但含 vendored 的便携 C 编解码器 `vendor/shiguredo_libvpx`）
 - `crates/win-platform`（`rust-tunnel-win-platform`）— Windows 无人值守被控端的**平台层**：可移植模块（`error`/`pixels`/`report`/`session`/`desktop`/`monitor`/`inject`/`token`/`sysinfo`，纯 std、macOS 上全量单测）+ 仅在 Windows 编译的裸 FFI 模块（`capture`/`handle`/`service`/`probe`/`process`）。用 `windows-sys`（无 wrapper、无 libvpx），故本机可 `--target x86_64-pc-windows-gnu` 做**类型**检查
 - `crates/win-service`（`rust-tunnel-client-service`）— Windows 无人值守被控端的 **SYSTEM 服务** bin（哑监督者：SCM 注册/安装卸载/启停、把无头实例拉进控制台会话、随会话变化重启）。`--run` 是本体（监督 `rust-tunnel-client-gui.exe --instance`）；`--install` 把两个 exe 复制到 `%ProgramFiles%\rust-tunnel\` 并加固 DACL（**服务以 SYSTEM 运行，exe 放在任何用户可写的目录里 = 替换 exe 即拿到 SYSTEM**），可选 `--host-config <准备好的 host.toml>`（安装时落盘）与 `--start`（装完即启动）；`--probe`/`--probe-in-service`/`--probe-instance` 是阶段 0 的真机探针，保留
@@ -73,7 +73,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `crates/mac-video`（`rust-tunnel-mac-video`）— macOS 远程控制**硬件编解码**：VideoToolbox `VTCompressionSession`/`VTDecompressionSession`（H.264/H.265 4:2:0、BT.709 limited、AVCC↔Annex B、在线改码率/帧率不插 IDR、`MaxAllowedFrameQP=20`），以及纯逻辑（Annex B/颜色/320×180 变化检测/脏矩形）。**不依赖 `remote`**；纯逻辑在所有平台编译可单测，Apple API 仅在 macOS 下编译。真机探针 `mac-video-probe`
 - `crates/mac-capture`（`rust-tunnel-mac-capture`）— macOS **采集层**：ScreenCaptureKit（macOS 14+）`SCStream` 持续采集 BGRA、变化检测、脏矩形补丁（NV12）、`NSCursor` 远端光标形状。依赖 `mac-video` 的纯逻辑；**不依赖 `remote`**。真机探针 `capture-probe`
 - `crates/mac-audio`（`rust-tunnel-mac-audio`）— macOS **音频数据面**：ScreenCaptureKit 系统声音（排除本进程）+ AudioQueue 播放（抖动缓冲 60–120 ms + PLC）+ Opus 48 kHz 立体声 20 ms 96 kbps（`audiopus_sys` 的 vendored libopus，CMake 构建；`opus` feature 默认开）。**不依赖 `remote`**。真机探针 `mac-audio-probe capture|rt|tone`
-- 依赖单向：`common ← client`、`common ← server`、`common ← remote ← client-gui`；`rustdesk` **不依赖任何本仓 crate**（只依赖 prost/ed25519-dalek/bytes/tokio）；`win-platform ← win-service`、`win-video ← client-gui`、`win-audio ← client-gui`、`mac-video ← mac-capture ← client-gui`、`mac-audio ← client-gui`。`win-platform` **不得**依赖 `remote`（否则 libvpx 会被拖进服务 exe），`win-video`/`win-audio`/`mac-video`/`mac-capture`/`mac-audio` **也不得**依赖 `remote`（否则会话协议与 libvpx 会拖进硬件/音频层，MSVC/独立测试会受影响）
+- 依赖单向：`common ← client`、`common ← server`、`common ← remote ← client-gui`；`remote-access` **不依赖任何本仓 crate**（只依赖 prost/ed25519-dalek/bytes/tokio）；`win-platform ← win-service`、`win-video ← client-gui`、`win-audio ← client-gui`、`mac-video ← mac-capture ← client-gui`、`mac-audio ← client-gui`。`win-platform` **不得**依赖 `remote`（否则 libvpx 会被拖进服务 exe），`win-video`/`win-audio`/`mac-video`/`mac-capture`/`mac-audio` **也不得**依赖 `remote`（否则会话协议与 libvpx 会拖进硬件/音频层，MSVC/独立测试会受影响）
 - **Windows 锁屏/登录界面为什么必须走服务**：`WinSta0\Winlogon` 桌面的 ACL 只放行 LocalSystem（Administrators 不在名单里）+ UIPI（LogonUI 是 System 完整性）+ 会话隔离（服务在会话 0）。**管理员身份运行无效**。详见根目录 `WINDOWS-SECURE-DESKTOP.md`（含架构、部署、真机验收清单与探针闸门）
 - **`rag` 为非默认 feature**（门控 qdrant-edge 与知识容器的向量索引侧）；完整服务需 `--features rag`，CI 构建用 `--features rag,embed-frontend`
 
@@ -110,7 +110,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `net/` — 网络基建（listener/dns/mesh）
 - `agent/` — AI agent 工作台：`runner`（自研 agent 循环/回合，作为未配置 agent_type 的 workspace 的回退运行时路径；ACP 为主路径）、`tools`（工具 schema：shell/read_file/read_file_range/write_file/patch_file/list_dir/search/git_*/code_outline/read_symbol，工具经隧道在内网客户端执行）、`executor`（命令执行）、`approval`（审批矩阵：危险工具挂起等待用户批准，支持"本会话记住"）、`session`/`title`/`compact`（会话管理、自动标题、上下文压缩）、`sse`（WebSocket 事件流）、`spawner`（ACP 路径：经控制通道 negotiate AgentSpawnRequest/AgentLlmProxyStart，在客户端 spawn agent 进程）、`acp_bridge`（ACP 路径：管理 ACP session 生命周期、stdio pump、idle reaper、断线恢复）、`acp_events`（ACP `SessionUpdate` → 现有 WS 帧映射）、`llm_bridge`（AgentLlmProxyRequest → 服务端 LLM 网关转发，服务端注入认证）、`roles`（多角色子代理：`agent_roles` 表定义角色 persona——系统提示词/工具白名单黑名单/模型覆盖/mode=subagent|primary|all/scope 仿 agent_skills；task 工具 `agent` 参数调度子代理角色，主会话可经 session.role_id 或 `@role-name` 前缀切换 primary 角色；工具过滤叠加顺序 = 角色过滤 ∩ plan 模式裁剪，子 agent 强制剔除 task/todo_write；内置角色 general/explore 启动时 seed）。`AgentState` 挂在 `ServerState` 上，含 per-workspace 执行锁（git 状态安全）和 per-session 回合锁（多标签页/重连防并发写库）
 - `config/` — 服务器配置（Clap + figment（TOML）+ 环境变量，三级优先级）
-- `rustdesk_runtime.rs` — RustDesk 会合/中继运行时：`apply_rustdesk_config`（停旧→绑 4 个监听→起 4 个任务）、`nat_test_port()`；端口由本模块绑定（协议库只做协议处理）
+- `remote_access_runtime.rs` — 远程接入会合/中继运行时：`apply_remote_access_config`（停旧→绑 4 个监听→起 4 个任务）、`nat_test_port()`；端口由本模块绑定（协议库只做协议处理）
 
 **`crates/client/src/`** — 客户端实现（零配置范式的端侧）
 - `control.rs` — 建立控制连接、TLS、密码认证、`Register{protocol_version:2, name, password, version}`、`ClientState`（pending→active 连接管理）、分发 `OpenTunnel`/`Data`/`Close`/`Disconnect`
@@ -118,30 +118,30 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `config.rs` — 同上三级配置优先级，但只保留 `server/password/name/tls*` 和 `mesh*`，删除 `forwards`
 - `logs.rs` — 客户端日志收集
 
-**`crates/rustdesk/src/`** — 内置 RustDesk 兼容服务（hbbs 会合 + hbbr 中继）的**独立协议库**
-- 独立实现线上协议（上游 `rustdesk-server` 是 AGPL，本项目 MIT/Apache；只对齐字段号/端口/帧格式，代码自有）；不引 libsodium C 依赖，Ed25519 走 `ed25519-dalek`（与 NaCl 私钥布局逐字节兼容）
-- `frame.rs` — 长度前缀帧编解码（可变长头部；配对成功后切裸字节模式）；`proto.rs` — 手写 `prost` derive 的消息定义（无需 protoc）；`addr.rs` — 地址 `AddrMangle` 编解码；`key.rs` — `ServerKey`（Ed25519 签 `IdPk` 绑定 + `licence_key` 明文比对）；`peer.rs` — 在线对端登记表（含 per-ID / per-IP 限流）；`relay.rs` — hbbr 中继；`rendezvous.rs` — hbbs 会合（注册/心跳/打洞协调/中继调度）
-- **不依赖 `stats`、不参与 `PortRegistry`/SNI 路由**：端口是固定的 21115/21116/21117，既不随反代规则分配、也不进 SS/Trojan 的端口表，故不登记端口；运行时胶水（绑定监听、统计轮询）在 `crates/server/src/rustdesk_runtime.rs`，管理面在 `crates/server/src/mgmt/api/rustdesk.rs`
+**`crates/remote-access/src/`** — 内置 远程接入服务（会合服务 + 中继服务）的**独立协议库**
+- 独立实现线上协议（上游 `remote_access-server` 是 AGPL，本项目 MIT/Apache；只对齐字段号/端口/帧格式，代码自有）；不引 libsodium C 依赖，Ed25519 走 `ed25519-dalek`（与 NaCl 私钥布局逐字节兼容）
+- `frame.rs` — 长度前缀帧编解码（可变长头部；配对成功后切裸字节模式）；`proto.rs` — 手写 `prost` derive 的消息定义（无需 protoc）；`addr.rs` — 地址 `AddrMangle` 编解码；`peer.rs` — 在线对端登记表（含 per-ID / per-IP 限流）；`relay.rs` — 中继服务；`rendezvous.rs` — 会合服务（注册/心跳/打洞协调/中继调度）
+- **不依赖 `stats`、不参与 `PortRegistry`/SNI 路由**：端口是固定的 21115/21116/21117，既不随反代规则分配、也不进 SS/Trojan 的端口表，故不登记端口；运行时胶水（绑定监听、统计轮询）在 `crates/server/src/remote_access_runtime.rs`，管理面在 `crates/server/src/mgmt/api/remote-access.rs`
 - 端口表（改主端口即整体平移；NAT 探测 = 会合端口 - 1）：
 
 | 端口 | 组件 | 传输 | 用途 |
 |---|---|---|---|
-| 21115 | hbbs | **TCP + UDP** | NAT 类型探测（= `rendezvous_port - 1`；UDP 半边供客户端自判 NAT 映射类型） |
-| 21116 | hbbs | **TCP + UDP** | 注册/心跳/打洞协调/NAT 探测（UDP 半边是打洞成功的关键） |
-| 21117 | hbbr | TCP | 中继数据面（裸字节转发） |
+| 21115 | 会合服务 | **TCP + UDP** | NAT 类型探测（= `rendezvous_port - 1`；UDP 半边供客户端自判 NAT 映射类型） |
+| 21116 | 会合服务 | **TCP + UDP** | 注册/心跳/打洞协调/NAT 探测（UDP 半边是打洞成功的关键） |
+| 21117 | 中继服务 | TCP | 中继数据面（裸字节转发） |
 
 - 有意未实现：WebSocket 端口 21118/21119（Web 客户端不可用，原生桌面端不受影响）、WebRTC 通道、`KeyExchange`/`kx_version` 前向安全升级
-- 部署/防火墙/密钥/真机验证清单见根目录 `RUSTDESK.md`（`docs/` 被 gitignore，不放交付文档）
+- 部署/防火墙/密钥/真机验证清单见根目录 `REMOTE-ACCESS.md`（`docs/` 被 gitignore，不放交付文档）
 
 **`crates/remote/src/`** — GUI 客户端互相远程控制的协议 + 引擎（**无平台/UI 依赖**；但含内联的便携 C 编解码器 `vendor/shiguredo_libvpx`，见下）
 - `session.rs` — 会话帧（4 字节大端长度前缀 + bincode，上限 16 MiB——屏幕帧远大于 `common::protocol` 的 1 MiB）+ `Lane{Control,Screen,File,Audio}` 多路复用车道（`File` 文件传输，`Audio` 音频）。**`SESSION_PROTO_VERSION` 已到 12**（v12 追加会话内路径迁移：`PathMigratePrepare`/`PathMigrateReady`/`PathFreeze`/`PathFrozen`/`PathCommit`/`PathAbort` 六个 Control 车道变体，把中继会话无缝换到打洞/直连路径且不重建 AEAD；v11 追加音频转发：`Lane::Audio` 与 `AudioStatus`/`AudioPacket`/`SetAudioEnabled`；v10 追加 `CodecId::H265` 与 `CodecOffer.h265`，协商优先 H.265/HEVC，建编码器失败时运行时回退 H.264→VP9；v8 追加 `HostStats` 遥测、心跳时间戳与采集时间戳；v9 追加 `CursorShape` 远端光标形状；阶段 5 引入 `CodecOffer`/`CodecSelect` 协商与 `CodecId::H264`；v4 追加控制端可选的 `SetFrameRate { fps }` 帧率上限；v5 把键盘输入改为**键位码注入**——可打印键不再发送 Unicode 文本，改由被控端的键盘布局与输入法解成字符），两端靠 `Hello.proto_version` 硬相等实现「混合版本明文干净拒绝」——`Hello`(判别式 0)/`HelloAck`(1) 与内嵌的 `DisplayInfo` **逐字节冻结**（`discriminant_golden` + `hello_and_helloack_wire_bytes_are_frozen` 两条机械锁），新变体一律追加在末尾
 - `crypto.rs` — X25519 临时密钥交换 + ChaCha20-Poly1305，双向独立密钥与 nonce 计数器。**一次性 token 进 KDF（别去掉）**：裸 ECDH 挡不住中继方——`Hello`/`HelloAck` 都是明文，它可替换两端临时公钥做完整 MITM；token 经加密控制通道下发且从不上数据面，攻击者不知道它就算不出密钥 → 两端密钥必然不一致 → 首帧 AEAD 认证失败。另拒绝低阶点（`was_contributory`）
 - `auth.rs` — 握手 HMAC-SHA256，字段用 **8 字节长度前缀**（`nonce`/公钥是二进制，固定分隔符会有拼接歧义）；`Hello` 的 MAC 覆盖控制器临时公钥，`HelloAck` 的 `hmac_ack` 绑定被控端临时公钥，控制器**真正校验**它；挂起会话 TTL 60s、鉴权成功即消费（重放被拒）、MAC 失败保留以允许重试
-- `signaling.rs` — RustDesk 会合/中继客户端（注册/心跳/打洞/中继请求）；`RustDeskTransport` 是真实数据面建立的唯一实现，`LazyTransport` 把它的构造推迟到 `RemoteParams` 到手（GUI 与 e2e 共用）
+- `signaling.rs` — 远程接入会合/中继客户端（注册/心跳/打洞/中继请求）；`RemoteAccessTransport` 是真实数据面建立的唯一实现，`LazyTransport` 把它的构造推迟到 `RemoteParams` 到手（GUI 与 e2e 共用）
 - `transport.rs` — 数据面传输抽象（`BoxDuplex`/`EstablishRequest`/`TransportEstablisher`），把「建立一条双向字节流」与「会话跑在这条流上」解耦；**建立契约**写在模块文档里（中继路径只发一帧 `RequestRelay` 后转裸字节、不等应答，并把 `early` 与之合并写出）。`TransportPath{Direct, Relay, Punch}` 的硬契约是「**必须如实上报实际走的路径**」——中继兜底绝不能报成 `Punch`（UI 据此告诉用户字节有没有过服务器）；`EstablishRequest.punch_cookie: [u8; 8]` 是打洞会话标识，**Rust 内部类型、不上线**
 - `reliable.rs` — **用户态可靠层**（UDP 打洞路径专用）：最小 TCP 式 ARQ over datagrams。27 字节段头（`magic "RTP1"` / `conn_id` 固定在**偏移 4**——demux 只读前 12 字节即可路由，配机械锁防日后挪位 / `seq` 段序号 / 累计 `ack` + 16 位位图 / `flags` / `window` / `len`）、保序重组、延迟确认 50ms、Jacobson/Karels RTO（min 200ms / max 2s / 指数退避）、**3-dup-ack 快速重传必须早于 RTO**、AIMD cwnd、接收窗口流控、FIN/RST。载荷上限 **1200 B**（`27+1200 = 1227` ≤ IPv6 最小 MTU 预算，**任何情况下不触发 IP 分片**）。返回 `tokio::io::duplex()` 的一半 → 天然 `AsyncRead+AsyncWrite+Unpin+Send`，可直接塞进 `BoxDuplex`，且**背压是自动的**（应用不读 → 协议任务写不动 → 停止确认 → 对端窗口填满）。**为什么不用动 `session.rs`**：会话帧自带长度前缀、AEAD 又是**逐帧**的，帧边界由长度前缀恢复，所以可靠层只需提供**纯字节流**、不必保留 write 边界。**拥塞控制只做「保守地板」**——码率主控是 `qos.rs` 的应用层闭环，别让传输层跟它抢方向盘。测试用内存链路替身 + `start_paused` 虚拟时钟（dev-dep 需 `tokio/test-util`）
-- `punch.rs` — 打洞的会话相关性与分发：`conn_id = HMAC-SHA256(token, b"rt-punch-v1")[..8]`（大端 u64；由一次性 `token` 派生 ⇒ hbbs 的**明文**会合流量里看不到它，第三方注入不进会话、也抢占不了打洞路径）；`peek_conn_id` **只读前 12 字节**给 demux 走快速路径；`PunchRegistry` 按 `conn_id` 路由，**未命中一律静默丢弃、绝不回复**（反反射）。`PUNCH_PROBE_INTERVAL = 250ms` / `PUNCH_BUDGET = 3s`。**`punch_back` 是必需的、不是优化**：多数家用路由是**端口受限 cone**（NAT 只放行「本机先发过包的目的地址」来的入站报文），若只有控制器单向打，被控端的 NAT 会丢掉控制器的 `SYN`（被控端从未向它发过任何东西）→ 死锁。故被控端收到 `PunchHole` 后**同时反向发探测**（裸 27 字节段、`conn_id = 0`、`flags = 0`，每 `PUNCH_PROBE_INTERVAL` 一发、共用同一 `PUNCH_BUDGET`）打开本端 NAT 的过滤窗口；控制器侧本来就在持续重发 `SYN`，两侧因此天然对称。`conn_id = 0` 是安全哨兵（demux → 登记表未命中 → protobuf 兜底 → 丢弃，**不回复**）；反向探测的目标端口取 `PunchHole.udp_port`（**服务端观测到的公网端口**，不是本地端口——报错它等于打到一个没有 NAT 映射的端口上），`udp_port == 0` 时不反向打
-- `nat.rs` — 打洞前的 NAT 预判：`classify(a, b)` 是**纯函数**——从**同一个**套接字向**两个不同目的端口**（`21116/udp` 与 `21115/udp`）各探一次，比对观测到的源端口：相等 → cone（放行）、不等 → 对称（**跳过打洞、零额外等待**）、探不到 → `Unknown`（**fail-open，照打一次**）。**必须用两个目的端口、而不是两个本地套接字**：对称 NAT 对每个 `(源IP,源端口,目的)` 三元组独立映射，两个本地套接字本来就必然得到两个不同映射，**根本区分不出来**。**两个端口都必须应答**——`handle_datagram` 原本只认 `RegisterPeer`/`RegisterPk`（`TestNatRequest` 落进兜底被静默丢弃），所以主 UDP 端口也补了 `TestNatRequest` 应答，否则预判永远得到 `Unknown`。残余局限：两个目的端口同 IP，故「地址无关但端口依赖」的映射会被误判成 cone（现实中罕见，由 `NatCache` 兜住）。`NatCache` 按对端 rd_id 缓存失败 10 分钟，**只在进程内**——随传输重建自然失效，刻意不放偏好文件
+- `punch.rs` — 打洞的会话相关性与分发：`conn_id = HMAC-SHA256(token, b"rt-punch-v1")[..8]`（大端 u64；由一次性 `token` 派生 ⇒ 会合服务 的**明文**会合流量里看不到它，第三方注入不进会话、也抢占不了打洞路径）；`peek_conn_id` **只读前 12 字节**给 demux 走快速路径；`PunchRegistry` 按 `conn_id` 路由，**未命中一律静默丢弃、绝不回复**（反反射）。`PUNCH_PROBE_INTERVAL = 250ms` / `PUNCH_BUDGET = 3s`。**`punch_back` 是必需的、不是优化**：多数家用路由是**端口受限 cone**（NAT 只放行「本机先发过包的目的地址」来的入站报文），若只有控制器单向打，被控端的 NAT 会丢掉控制器的 `SYN`（被控端从未向它发过任何东西）→ 死锁。故被控端收到 `PunchHole` 后**同时反向发探测**（裸 27 字节段、`conn_id = 0`、`flags = 0`，每 `PUNCH_PROBE_INTERVAL` 一发、共用同一 `PUNCH_BUDGET`）打开本端 NAT 的过滤窗口；控制器侧本来就在持续重发 `SYN`，两侧因此天然对称。`conn_id = 0` 是安全哨兵（demux → 登记表未命中 → protobuf 兜底 → 丢弃，**不回复**）；反向探测的目标端口取 `PunchHole.udp_port`（**服务端观测到的公网端口**，不是本地端口——报错它等于打到一个没有 NAT 映射的端口上），`udp_port == 0` 时不反向打
+- `nat.rs` — 打洞前的 NAT 预判：`classify(a, b)` 是**纯函数**——从**同一个**套接字向**两个不同目的端口**（`21116/udp` 与 `21115/udp`）各探一次，比对观测到的源端口：相等 → cone（放行）、不等 → 对称（**跳过打洞、零额外等待**）、探不到 → `Unknown`（**fail-open，照打一次**）。**必须用两个目的端口、而不是两个本地套接字**：对称 NAT 对每个 `(源IP,源端口,目的)` 三元组独立映射，两个本地套接字本来就必然得到两个不同映射，**根本区分不出来**。**两个端口都必须应答**——`handle_datagram` 原本只认 `RegisterPeer`（`TestNatRequest` 落进兜底被静默丢弃），所以主 UDP 端口也补了 `TestNatRequest` 应答，否则预判永远得到 `Unknown`。残余局限：两个目的端口同 IP，故「地址无关但端口依赖」的映射会被误判成 cone（现实中罕见，由 `NatCache` 兜住）。`NatCache` 按对端客户端名缓存失败 10 分钟，**只在进程内**——随传输重建自然失效，刻意不放偏好文件
 - `controller.rs`/`controlled.rs` — 两侧会话循环（握手 → 画面/输入/心跳/文件）；控制器把 `Hello` 帧流水线进建立阶段，因此**会话循环不再发 `Hello`，只等 `HelloAck`**。UI 命令统一走 `ControllerCommand`（输入/切显示器/切画质/剪贴板/文件），单通道保证顺序与用户操作一致。**画面流水线**（被控端）：`采集(spawn_blocking) --有界(1)--> 编码任务(spawn_blocking) --有界--> 发送(独占 writer)`，`select!` 循环只留 cancel/心跳/输入/文件/控制。**丢弃策略两端方向相反**：被控端**编码之后绝不丢帧**（时域编码参考链一断就花屏且不自愈），背压出口只能在**编码之前**（队列满就跳过这一帧）；控制器可以丢，但必须按**序号断层**检测到并请求关键帧（`RequestKeyframe`），进入 `awaiting_keyframe` 只等 IDR
 - `screen.rs` — `ScreenSource`/`InputSink`/`FrameSink`/`Clipboard` 平台 trait；`FrameSink::on_frame` 拿到的**一律是整帧** RGBA（瓦片路径已删除），`on_clipboard` / `on_cursor` 默认空实现，控制器侧不必实现 `Clipboard`（它读写的是**本机**剪贴板，由 UI 直接处理）。`CursorShape`（协议 v9）也定义在这里：`ScreenSource::cursor_shape()` 默认 `None`（平台不支持/读不到），被控端每拍采集后采样、变化时经 `SessionMessage::CursorShape` 下发；判别式顺序是线上契约（`cursor_shape_discriminants_are_stable` 机械锁）。剪贴板是**单向按需**的：只有控制器会发 `ClipboardRequest`（被控端只应答），控制器侧收到它是异常，只记日志
 - `video.rs` — VP9 4:4:4 编解码封装 + RGBA↔YUV444 转换（BT.709 **full range**，与编码器补丁 5 设的 `color_space`/`color_range` **严格一致**，两端共用同一份常数）。关键参数：`Profile1`（补丁 1，上游表达不了）、`lag_in_frames = Some(1)`（**必设**，`None` 会让 libvpx 缓冲前 25 帧）、`cpu_used = 8`、`rc_buffer_size_ms ≈ 300`（补丁 4）、`EncodingDeadline::Realtime` + `Cbr`、`tile_columns`（按宽度分档，见 `tile_columns_for`）+ `row_mt`（补丁 7）。**默认编码宽度 ≤ `MAX_ENCODE_WIDTH`（1920）**——4K 解码仍是最贵的一环，只能作显式选项。实测 libvpx 在 realtime+CBR 下**不**按场景切换自动插 IDR（`keyframes_only_at_the_configured_interval` 锁定），故无需 `kf_min_dist` 补丁。`Encoder`/`Decoder` 是 `Send` 非 `Sync`（编译期断言钉住），只能独占移进 `spawn_blocking`。`set_bitrate`/`set_fps` 走**在线重配置**（补丁 6 → `vpx_codec_enc_config_set`），**不重建编码器、不插 IDR**——这是 QoS 闭环的前提，见 `qos.rs`
@@ -200,29 +200,28 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 
 **Windows 10 兼容性（已踩过的坑）**：① `crates/win-video` 的 Media Foundation 入口（`MFStartup`/`MFCreateMediaType`/`MFCreateMemoryBuffer`/`MFCreateSample`）必须**运行期 `dlopen("mfplat.dll")`**——Windows 10 N/LTSC/精简镜像可能缺这个 DLL，直接静态导入会让 GUI 在 `main` 之前加载失败（点开即闪退）；缺 DLL 时工厂探测失败，自动回退 VP9。② GUI 主线程必须在 winit 之前 `OleInitialize(STA)`：winit 创建窗口时也调 `OleInitialize`，若主线程已被初始化成 MTA 会直接 panic（`RPC_E_CHANGED_MODE`）。③ GUI 的启动/panic 日志在 `%LOCALAPPDATA%\rust-tunnel\gui-startup.log`；现场闪退先看它，没有该文件则多半是 loader 失败（看事件查看器缺哪个 DLL）。④ 部分 Windows 10 机器的 OpenGL 驱动不提供 Glow 要求的配置（`Found no glutin configs matching the template`），GUI 会自动以 `RUST_TUNNEL_RENDERER=wgpu` 重启自身并走 wgpu/DX12；启动日志会保留两次尝试（Glow 失败原因 + 最终 renderer）。⑤ MFT 编码/解码的 COM 初始化必须**线程局部**（`CoInitializeEx(MTA)`，`RPC_E_CHANGED_MODE` 视为成功），不要改成进程启动时一次——编码/解码任务可能落在不同的线程池线程上。
 
-**`rd_id` 由服务端分配并持久化**到 `clients.remote_id`（9 位数字，满足 `MIN_PEER_ID_LEN=6`）。同一 NAT 下多个客户端共用一个公网 IP，所以不能由客户端自选；用户全程看不到也不需要配置 ID。
 
-**会话鉴权不依赖 hbbs**（hbbs 按设计不做身份认证，ID 可被抢占）：服务端签发 `session_id` + 一次性 `token`（TTL 60s），经加密控制通道同时下发给控制器与被控端；被控端在 P2P 握手时校验。**没有 token 的第三方即使抢注了 ID 也建不起会话。**
+**会话鉴权不依赖 会合服务**（会合服务 按设计不做身份认证，ID 可被抢占）：服务端签发 `session_id` + 一次性 `token`（TTL 60s），经加密控制通道同时下发给控制器与被控端；被控端在 P2P 握手时校验。**没有 token 的第三方即使抢注了 ID 也建不起会话。**
 
-**接入确认复用既有 `RemoteSessionResponse` 通道，不新增控制消息变体**：服务端本来就无条件把被控端的响应转达给控制器（`handle_session_response` → `notify_controller_response`），所以两端只需各自「延迟应答 / 等待应答」。控制器**必须**等到 `accepted:true` 才 `establish`——若照旧在被授权时立刻建立，用户还在看弹窗时它的中继请求就已经发出去，会撞上 hbbr 的 30s 配对窗口，表现就是「卡在连接中」。`Confirm` 下被控端**不登记 token**，所以即使控制器硬闯也过不了握手鉴权：**拒绝是引擎强制的，弹窗只是表面**。开关语义因此是「允许被请求」而非「永久放行」。
+**接入确认复用既有 `RemoteSessionResponse` 通道，不新增控制消息变体**：服务端本来就无条件把被控端的响应转达给控制器（`handle_session_response` → `notify_controller_response`），所以两端只需各自「延迟应答 / 等待应答」。控制器**必须**等到 `accepted:true` 才 `establish`——若照旧在被授权时立刻建立，用户还在看弹窗时它的中继请求就已经发出去，会撞上 中继服务 的 30s 配对窗口，表现就是「卡在连接中」。`Confirm` 下被控端**不登记 token**，所以即使控制器硬闯也过不了握手鉴权：**拒绝是引擎强制的，弹窗只是表面**。开关语义因此是「允许被请求」而非「永久放行」。
 
 被控端 UI 面（`crates/client-gui`）：确认弹窗由 `ui/remote.rs::approval_modal` 在 `GuiApp::update` 里每帧渲染、**常驻所有 Tab 之上**（与 `controlled_banner` 同理，安全提示不能只在「远程」Tab 可见），并按模式给出不同的风险说明（「完全控制 / 仅观看 / 仅文件传输」三者的后果不同）；策略选择器与「已信任的对端」列表在「远程」Tab。策略经 `GuiPrefs.remote_approval` 持久化（`#[serde(default)]`，缺省 `Confirm`，旧配置文件也落到「每次询问」）；**信任列表只存内存**，退出应用即清空（`RemoteUiState.trusted_peers`，按客户端名索引——`RemoteSessionIncoming` 不带 `from_rd_id`，改名即失效）。请求首次出现时会强制显示并聚焦窗口（用户可能已把窗口隐藏到托盘），托盘 tooltip 同步改为「有远程接入请求待确认」。
 
 **帧 → UI 通道（`crates/client-gui/src/remote/mod.rs::GuiFrameSink`）**：帧通道必须 `request_repaint_of(<会话 viewport>)`（会话窗口是 deferred viewport，与根窗口独立调度；根 ctx 的 `request_repaint()` 只重绘根窗口，曾导致画面被压在 ~2.5 fps）；`embed_viewports()`（后端不能开原生多窗口）时内容真实嵌在根窗口，才退回 `ViewportId::ROOT`。
 
-**数据面三条路径**：**P2P 打洞**（跨 NAT，经 hbbs 交换公网 UDP 映射后对打）→ **P2P 直连**（同内网，`FetchLocalAddr`/`LocalAddr`）→ **hbbr 中继兜底**（所有 NAT 场景可用，`always_use_relay` 可强制）。规则两侧**对称**，故两端对路径的判断一致；`always_use_relay` **两侧都要遵守**（S3 之前被控端分支忽略它，规则不对称、它也就失去了 kill switch 的意义）。
+**数据面三条路径**：**P2P 打洞**（跨 NAT，经 会合服务 交换公网 UDP 映射后对打）→ **P2P 直连**（同内网，`FetchLocalAddr`/`LocalAddr`）→ **中继服务兜底**（所有 NAT 场景可用，`always_use_relay` 可强制）。规则两侧**对称**，故两端对路径的判断一致；`always_use_relay` **两侧都要遵守**（S3 之前被控端分支忽略它，规则不对称、它也就失去了 kill switch 的意义）。
 
-**打洞为什么现在成立**：早先 `forward_punch_result` 回给请求方的是目标端信令 TCP 连接的**源地址**（临时端口，目标端并未在那里监听），所以「拿到地址就直连」在跨 NAT 下必然失败；现在回的是**目标端已登记的 UDP 映射**（`peers.lookup(&phs.id).socket_addr`，由 `RegisterPeer`/`RegisterPk` 维护），而请求方自报的 UDP 端口经 `PunchHole.udp_port`（tag 4）转给目标端。**UDP 打洞不需要端口复用**——从已注册的套接字向对端发一个数据报就建立了 NAT 映射，这正是它比 TCP 同时打开简单的地方。**hbbs 的三处改动必须保持纯加法**：① `PunchHole.socket_addr` **一个字都不能动**——`forward_punch_result` 靠解码目标端回显的 `PunchHoleSent.socket_addr` 去 `sinks` 里找请求方那条 TCP 连接，而 `sinks` 按**信令 TCP 源地址**索引，改了它上游客户端的应答路由就断了（`push_to_connection` 找不到 sink 会静默丢弃）；② `udp_port == 0` 时逐字节退回旧行为；③ NAT 探测端口的 UDP 半边**只应答 `TestNatRequest`**，**不复用 `handle_datagram`**——否则会把「面向 NAT 端口的映射」写进 `peers`，污染打洞用的映射语义。
+**打洞为什么现在成立**：早先 `forward_punch_result` 回给请求方的是目标端信令 TCP 连接的**源地址**（临时端口，目标端并未在那里监听），所以「拿到地址就直连」在跨 NAT 下必然失败；现在回的是**目标端已登记的 UDP 映射**（`peers.lookup(&phs.id).socket_addr`，由 `RegisterPeer` 维护），而请求方自报的 UDP 端口经 `PunchHole.udp_port`（tag 4）转给目标端。**UDP 打洞不需要端口复用**——从已注册的套接字向对端发一个数据报就建立了 NAT 映射，这正是它比 TCP 同时打开简单的地方。**会合服务 的三处改动必须保持纯加法**：① `PunchHole.socket_addr` **一个字都不能动**——`forward_punch_result` 靠解码目标端回显的 `PunchHoleSent.socket_addr` 去 `sinks` 里找请求方那条 TCP 连接，而 `sinks` 按**信令 TCP 源地址**索引，改了它上游客户端的应答路由就断了（`push_to_connection` 找不到 sink 会静默丢弃）；② `udp_port == 0` 时逐字节退回旧行为；③ NAT 探测端口的 UDP 半边**只应答 `TestNatRequest`**，**不复用 `handle_datagram`**——否则会把「面向 NAT 端口的映射」写进 `peers`，污染打洞用的映射语义。
 
-**打洞的两条安全不变量**（配机械锁）：只接受 `magic` 正确且 `conn_id` **命中已登记会话**的数据报，其余**静默丢弃、绝不回复**（反反射）；`Established` 时锁存对端源地址，之后只认该地址（等价于「NAT 重绑后 TCP 断掉」，与中继路径同构，不是新增弱点）。**被控端必须回观测源**而不是回 hbbs 报的地址——hbbs 报的是「对端面向 hbbs 的映射」，对称 NAT 下与「对端面向我的映射」不同。
+**打洞的两条安全不变量**（配机械锁）：只接受 `magic` 正确且 `conn_id` **命中已登记会话**的数据报，其余**静默丢弃、绝不回复**（反反射）；`Established` 时锁存对端源地址，之后只认该地址（等价于「NAT 重绑后 TCP 断掉」，与中继路径同构，不是新增弱点）。**被控端必须回观测源**而不是回 会合服务 报的地址——会合服务 报的是「对端面向 会合服务 的映射」，对称 NAT 下与「对端面向我的映射」不同。
 
-**直连/打洞探测必须用短超时**（`signaling.rs` 的 `DIRECT_SIGNAL_TIMEOUT = 3s`，**不是** `RELAY_WAIT`）：hbbs 只对 `same_intranet` 的 `PunchHoleRequest` 回包，跨 NAT 时它只推一个 `PunchHole` 数据报、**永不回响应**。若沿用 25s，控制器会空等 25s 才去发中继信令，而被控端的 `wait_relay_push(RELAY_WAIT)` 几乎同时超时 → 会话必现「卡在连接中」。**打洞预算的硬不等式**：控制器最坏耗时 = `DIRECT_SIGNAL_TIMEOUT(3s) + PUNCH_BUDGET(3s) = 6s`，必须 **≪ 被控端 `RELAY_WAIT(25s)`**，否则会出现「控制器还在打洞、被控端已放弃转中继」的错位（配断言测试）。`signaling::tests::try_direct_gives_up_quickly_when_hbbs_never_answers` 用假静默 hbbs 锁定这一点。
+**直连/打洞探测必须用短超时**（`signaling.rs` 的 `DIRECT_SIGNAL_TIMEOUT = 3s`，**不是** `RELAY_WAIT`）：会合服务 只对 `same_intranet` 的 `PunchHoleRequest` 回包，跨 NAT 时它只推一个 `PunchHole` 数据报、**永不回响应**。若沿用 25s，控制器会空等 25s 才去发中继信令，而被控端的 `wait_relay_push(RELAY_WAIT)` 几乎同时超时 → 会话必现「卡在连接中」。**打洞预算的硬不等式**：控制器最坏耗时 = `DIRECT_SIGNAL_TIMEOUT(3s) + PUNCH_BUDGET(3s) = 6s`，必须 **≪ 被控端 `RELAY_WAIT(25s)`**，否则会出现「控制器还在打洞、被控端已放弃转中继」的错位（配断言测试）。`signaling::tests::try_direct_gives_up_quickly_when_会合服务_never_answers` 用假静默 会合服务 锁定这一点。
 
 **`udp_demux_task` 是 UDP 套接字唯一的 `recv_from` 读者**，所以它写错会连心跳一起弄坏、客户端被判离线。分派链固定为「可靠层数据报（`peek_conn_id` 命中）→ NAT 探测应答 → 既有 protobuf 路径」，且 **protobuf 路径必须逐字节不变、排在最后**（配 demux 分派测试）。
 
-**数据面必须预登记**：hbbs 对**未登记**的对端是静默丢弃的（`RequestRelay` 只打 debug 就丢、不排队不重试；`PunchHoleRequest` 立刻回 `IdNotExist`，于是控制器一个 RTT 内就转去中继信令）。所以 `TransportEstablisher::prepare` 在收到 `RemoteCapability`、以及打开「允许被远程控制」开关时被调用，两端在会话发起前就已在线。**别把它当成可选优化**——被控端若等到接受 `RemoteSessionIncoming` 才登记，控制器早已发完请求，会话**必现**超时（`tests/remote_session.rs` 的 C 部分用例锁定这一点）。注意 `set_enabled` 由 GUI 的 UI 线程调用，**不在 Tokio 运行时内**，所以预登记走构造时捕获的 `Handle` 而不是 `tokio::spawn`。
+**数据面必须预登记**：会合服务 对**未登记**的对端是静默丢弃的（`RequestRelay` 只打 debug 就丢、不排队不重试；`PunchHoleRequest` 立刻回 `IdNotExist`，于是控制器一个 RTT 内就转去中继信令）。所以 `TransportEstablisher::prepare` 在收到 `RemoteCapability`、以及打开「允许被远程控制」开关时被调用，两端在会话发起前就已在线。**别把它当成可选优化**——被控端若等到接受 `RemoteSessionIncoming` 才登记，控制器早已发完请求，会话**必现**超时（`tests/remote_session.rs` 的 C 部分用例锁定这一点）。注意 `set_enabled` 由 GUI 的 UI 线程调用，**不在 Tokio 运行时内**，所以预登记走构造时捕获的 `Handle` 而不是 `tokio::spawn`。
 
-**中继约束**：hbbr 按 uuid 配对，先发**恰好一个**带帧的 `RequestRelay` 然后转裸字节、**没有 ack**；`pair_window` 与 `idle_timeout` 都是 30s（任何字节都会重置 idle，每 3s 检查一次）。因此会话必须靠应用层心跳保活（`HEARTBEAT_INTERVAL` 低于 30s），**静止画面也不例外**。配对超时不会有任何错误通知，控制器必须自己按窗口超时提示，否则用户看到的是「卡在连接中」。
+**中继约束**：中继服务 按 uuid 配对，先发**恰好一个**带帧的 `RequestRelay` 然后转裸字节、**没有 ack**；`pair_window` 与 `idle_timeout` 都是 30s（任何字节都会重置 idle，每 3s 检查一次）。因此会话必须靠应用层心跳保活（`HEARTBEAT_INTERVAL` 低于 30s），**静止画面也不例外**。配对超时不会有任何错误通知，控制器必须自己按窗口超时提示，否则用户看到的是「卡在连接中」。
 
 #### macOS 远程控制对齐（macOS 14+）
 
@@ -354,12 +353,12 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 
 ### 数据库 (SQLite)
 - 位置：`--db-path` 配置（默认 `./data/rust-tunnel.db`），WAL 模式
-- 表：`port_traffic`（聚合流量）、`traffic_buckets`（分钟级，保留 24h）、`client_sessions`（连接历史）、`connection_quality_history`（质量数据）、`shadowsocks_config`、`trojan_config`、`rustdesk_config`（单行：enabled/端口/key/relay_server/always_use_relay/local_ip/mask）、`log_entries`、`clients`（客户端名录）、`server_auth`（客户端接入 token）、`knowledge_sources`（统一知识容器，`index_vector`/`index_pages` 双索引开关，取代旧 `rag_knowledge_bases`/`agent_wikis`）/ `knowledge_docs`（文档）/ `knowledge_doc_index`（按 `(doc_id, kind)` 记录每侧索引进度）/ `knowledge_chunks`（向量分块）/ `knowledge_pages`（页面）/ `knowledge_page_edges`（页面链接图谱；向量本体存于 `<db_parent>/rag/<source_id>/`，文档原文存于 `<db_parent>/knowledge_docs/<source_id>/`；**向量索引仅随 `rag` feature 编译**）、`agent_workspaces` / `agent_sessions`（含 `role_id`） / `agent_messages` / `agent_roles`（多角色子代理定义）；模型 `extra_config` JSON 支持 `upstream_protocol: "responses"` 声明上游使用 Responses API（与 `agent_context_limit` 并列，缺省 `chat_completions`）
+- 表：`port_traffic`（聚合流量）、`traffic_buckets`（分钟级，保留 24h）、`client_sessions`（连接历史）、`connection_quality_history`（质量数据）、`shadowsocks_config`、`trojan_config`、`remote_access_config`（单行：enabled/端口/key/relay_server/always_use_relay/local_ip/mask）、`log_entries`、`clients`（客户端名录）、`server_auth`（客户端接入 token）、`knowledge_sources`（统一知识容器，`index_vector`/`index_pages` 双索引开关，取代旧 `rag_knowledge_bases`/`agent_wikis`）/ `knowledge_docs`（文档）/ `knowledge_doc_index`（按 `(doc_id, kind)` 记录每侧索引进度）/ `knowledge_chunks`（向量分块）/ `knowledge_pages`（页面）/ `knowledge_page_edges`（页面链接图谱；向量本体存于 `<db_parent>/rag/<source_id>/`，文档原文存于 `<db_parent>/knowledge_docs/<source_id>/`；**向量索引仅随 `rag` feature 编译**）、`agent_workspaces` / `agent_sessions`（含 `role_id`） / `agent_messages` / `agent_roles`（多角色子代理定义）；模型 `extra_config` JSON 支持 `upstream_protocol: "responses"` 声明上游使用 Responses API（与 `agent_context_limit` 并列，缺省 `chat_completions`）
 
 ### API 端点
 - 公开：`POST /api/login`、`GET /api/health`、`GET /api/knowledge/events`（SSE，`?token=` 认证）
 - 受保护（设置密码时需 JWT）：`/api/clients`、`/api/server-auth`、`/api/traffic`、`/api/metrics`、`/api/quality/*`、`/api/shadowsocks/*`、`/api/trojan/*`、`/api/logs/*`、`POST /api/logout`
-- RustDesk（新）：`GET /api/rustdesk`（配置 + 运行状态；密钥只回 `key_set` 布尔，明文永不回传）、`POST /api/rustdesk`（更新并应用；`generate_key: true` 时一次性回传新公钥）
+- 远程接入（新）：`GET /api/remote-access`（配置 + 运行状态；密钥只回 `key_set` 布尔，明文永不回传）、`POST /api/remote-access`（更新并应用；`generate_key: true` 时一次性回传新公钥）
 - 产物归档下载：`GET /api/client-downloads`、`GET /api/wiki-downloads`（列表，需 JWT）；`GET /api/client-downloads/:version/:file`、`GET /api/wiki-downloads/:version/:file`（下载，公开路由自带 `?token=` 校验，因 `<a download>` 不能带 Header）。分别只读 `client_dist_dir` / `wiki_dist_dir`，由 `release-client.yml` + `release-client-gui-windows.yml` / `release-client-gui-macos.yml` / `release-wiki-client.yml` 落盘
 - LLM 网关（既有）：`/api/llm/gateway`、`/api/llm/providers`、`/api/llm/providers/:id`、`/api/llm/providers/:provider_id/models`、`/api/llm/models`、`/api/llm/models/:id`、`/api/llm/api-keys`、`/api/llm/api-keys/:id`、`/api/llm/usage/*`、`POST /v1/responses`（Responses API 入口，与 `/v1/chat/completions` 同域）
 - 统一知识容器（新）：`/api/knowledge`（CRUD）、`/api/knowledge/:id`、`/api/knowledge/:id/docs`、`/api/knowledge/:id/docs/:doc_id`（含 `/reindex`）、`/api/knowledge/test-embedding`、`/api/knowledge/:id/query`（向量检索预览）、`/api/knowledge/:id/pages`、`/api/knowledge/:id/graph`、`/api/knowledge/:id/search`、`/api/knowledge/search`
@@ -392,20 +391,20 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `--name <name>` — 客户端名称（默认系统 hostname）
 - `--tls` / `--tls-insecure` — TLS 连接控制
 
-服务端 RustDesk 配置项（默认关闭；TOML `rustdesk_*` / 环境变量 `RUSTDESK_*` / CLI `--rustdesk-*`，同一条三级优先级）：
-- `rustdesk_enabled` — 总开关（hbbs 会合 + hbbr 中继共用一个开关）
-- `rustdesk_rendezvous_port` / `rustdesk_relay_port` — 会合端口（NAT 探测端口 = 此值 - 1）/ 中继端口
-- `rustdesk_key` — 服务端密钥；这是**密钥对**，推荐由 Web UI 的「生成」按钮产生（服务端持久化私钥、一次性展示公钥）
-- `rustdesk_relay_server` — 下发给客户端的中继地址（空 = 由客户端自定）
-- `rustdesk_always_use_relay` — 强制客户端走中继
-- `rustdesk_local_ip` / `rustdesk_mask` — 内网中继地址 / 内网判定 CIDR（如 `192.168.0.0/16`）
+服务端远程接入配置项（默认关闭；TOML / 环境变量 `REMOTE_ACCESS_*` / CLI `--remote-access-*`）：
+- `remote_access_enabled` — 总开关（会合服务 + 中继服务共用一个开关）
+- `remote_access_rendezvous_port` / `remote_access_relay_port` — 会合端口（NAT 探测端口 = 此值 - 1）/ 中继端口
+- `（已移除）` — 服务端密钥；这是**密钥对**，推荐由 Web UI 的「生成」按钮产生（服务端持久化私钥、一次性展示公钥）
+- `remote_access_relay_server` — 下发给客户端的中继地址（空 = 由客户端自定）
+- `remote_access_always_use_relay` — 强制客户端走中继
+- `remote_access_local_ip` / `remote_access_mask` — 内网中继地址 / 内网判定 CIDR（如 `192.168.0.0/16`）
 
-优先级 default < 配置文件 < 环境变量 < CLI；但**一旦落库（打开过开关）就以 DB 为唯一事实来源**，配置文件只在首次 seed。完整部署/防火墙/密钥/真机验证见根目录 `RUSTDESK.md`。
+优先级 default < 配置文件 < 环境变量 < CLI；但**一旦落库（打开过开关）就以 DB 为唯一事实来源**，配置文件只在首次 seed。完整部署/防火墙/密钥/真机验证见根目录 `REMOTE-ACCESS.md`。
 
 ## 测试
 
 - **单元测试**：位于各 crate 的 `src/` 内（`crates/{common,client,server}/src/`），源文件末尾 `#[cfg(test)] mod tests`（协议专属测试如 shadowsocks/trojan/http2/aliyun 均已合并回各自实现文件）。
-- **集成测试**：位于根元包 `tests/`，以黑盒 API/协议流程为主（`tunnel_basic.rs`、`api_auth.rs`、`stats_*.rs`、`rustdesk_server.rs` 等）。
+- **集成测试**：位于根元包 `tests/`，以黑盒 API/协议流程为主（`tunnel_basic.rs`、`api_auth.rs`、`stats_*.rs`、`remote_access_server.rs` 等）。
 
 ## CI/CD
 

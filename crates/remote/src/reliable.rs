@@ -1462,7 +1462,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex as StdMutex;
 
-    /// 确定性 xorshift64（与 `tests/rustdesk_server.rs` 的 `next_rand` 同款，保持一致）。
+    /// 确定性 xorshift64（与 `tests/remote_access_server.rs` 的 `next_rand` 同款，保持一致）。
     fn next_rand(state: &mut u64) -> u64 {
         let mut x = *state;
         x ^= x << 13;

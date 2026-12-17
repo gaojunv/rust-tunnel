@@ -8,8 +8,8 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ErrorState } from '@/components/shared/ErrorState';
 import { ErrorBanner } from '@/components/shared/ErrorBanner';
-import { useRustdeskConfig, useUpdateRustdeskConfig } from '@/api/hooks';
-import { Info, KeyRound, MonitorSmartphone } from 'lucide-react';
+import { useRemoteAccessConfig, useUpdateRemoteAccessConfig } from '@/api/hooks';
+import { MonitorSmartphone } from 'lucide-react';
 
 const DEFAULT_RENDEZVOUS_PORT = '21116';
 const DEFAULT_RELAY_PORT = '21117';
@@ -28,7 +28,7 @@ function parsePort(value: string): number | null {
 
 /**
  * 校验 `relay_server`，与后端共享校验器
- * （`crates/server/src/config/rustdesk_validation.rs` 的 `RustdeskConfigError::InvalidRelayServer`）
+ * （`crates/server/src/config/remote_access_validation.rs` 的 `RemoteAccessConfigError::InvalidRelayServer`）
  * 严格同源：空串合法；否则须形如 `host:port`，host 非空且端口在 1..=65535。
  */
 function isValidRelayServer(value: string): boolean {
@@ -60,10 +60,10 @@ function isValidMask(value: string): boolean {
   return Number(match[5]) <= 32;
 }
 
-export default function RustdeskConfigCard() {
+export default function RemoteAccessConfigCard() {
   const { t } = useTranslation();
-  const { data: rdConfig, isLoading, isError, refetch } = useRustdeskConfig();
-  const updateRD = useUpdateRustdeskConfig();
+  const { data: rdConfig, isLoading, isError, refetch } = useRemoteAccessConfig();
+  const updateRD = useUpdateRemoteAccessConfig();
 
   const [rdEnabled, setRdEnabled] = useState(false);
   const [rendezvousPort, setRendezvousPort] = useState(DEFAULT_RENDEZVOUS_PORT);
@@ -72,8 +72,6 @@ export default function RustdeskConfigCard() {
   const [alwaysUseRelay, setAlwaysUseRelay] = useState(false);
   const [localIp, setLocalIp] = useState('');
   const [mask, setMask] = useState(DEFAULT_MASK);
-  const [key, setKey] = useState('');
-  const [generatedKey, setGeneratedKey] = useState<string | null>(null);
 
   // initRef：仅在配置首次加载时回填表单。`rdConfig` 是 react-query 缓存对象，
   // 保存成功后 invalidate 引发的 refetch 会换新引用；若不设守卫，那次 refetch
@@ -89,7 +87,6 @@ export default function RustdeskConfigCard() {
     setAlwaysUseRelay(rdConfig.always_use_relay ?? false);
     setLocalIp(rdConfig.local_ip ?? '');
     setMask(rdConfig.mask ?? DEFAULT_MASK);
-    // Key not returned from API for security
   }, [rdConfig]);
 
   // 客户端字段级校验：规则与后端 `parse_update` 严格同源（既不放行后端会拒的值，
@@ -104,22 +101,22 @@ export default function RustdeskConfigCard() {
 
     const rendezvous = parsePort(rendezvousPort);
     if (rendezvous === null || rendezvous < 2 || rendezvous > PORT_MAX) {
-      next.rendezvousPort = t('rustdesk.config.errors.rendezvousPort');
+      next.rendezvousPort = t('remoteAccess.config.errors.rendezvousPort');
     }
 
     const relay = parsePort(relayPort);
     if (relay === null || relay < 1 || relay > PORT_MAX) {
-      next.relayPort = t('rustdesk.config.errors.relayPort');
+      next.relayPort = t('remoteAccess.config.errors.relayPort');
     } else if (rendezvous !== null && (relay === rendezvous || relay === rendezvous - 1)) {
       // 中继端口不得与会合端口、NAT 探测端口（会合端口 − 1）冲突
-      next.relayPort = t('rustdesk.config.errors.relayPortConflict');
+      next.relayPort = t('remoteAccess.config.errors.relayPortConflict');
     }
 
     if (!isValidRelayServer(relayServer.trim())) {
-      next.relayServer = t('rustdesk.config.errors.relayServer');
+      next.relayServer = t('remoteAccess.config.errors.relayServer');
     }
     if (!isValidMask(mask.trim())) {
-      next.mask = t('rustdesk.config.errors.mask');
+      next.mask = t('remoteAccess.config.errors.mask');
     }
     return next;
   }, [rendezvousPort, relayPort, relayServer, mask, t]);
@@ -134,8 +131,6 @@ export default function RustdeskConfigCard() {
     always_use_relay: alwaysUseRelay,
     local_ip: localIp.trim(),
     mask: mask.trim(),
-    // 空 key = 保持现有密钥（同 SS/Trojan 的密码字段约定）
-    ...(key && { key }),
   });
 
   const handleSave = () => {
@@ -143,25 +138,6 @@ export default function RustdeskConfigCard() {
     updateRD.mutate(buildPayload());
   };
 
-  const handleGenerateKey = () => {
-    if (hasErrors) return;
-    // 生成新密钥：服务端仅在本次响应里一次性回传，故本地暂存用于展示；
-    // 该密钥必须与客户端配置保持一致，否则会合认证失败。
-    setGeneratedKey(null);
-    updateRD.mutate(
-      { ...buildPayload(), generate_key: true },
-      {
-        onSuccess: (data) => {
-          if (data.key) setGeneratedKey(data.key);
-        },
-        // 失败提示由全局 MutationCache.onError 统一 toast（App.tsx）；
-        // 这里只负责清掉上一次回显的密钥，避免误以为新密钥已生效。
-        onError: () => {
-          setGeneratedKey(null);
-        },
-      },
-    );
-  };
 
   // NAT 测试端口 = rendezvous_port - 1（服务端同样计算；输入非法时退回配置值）
   const parsedRendezvousPort = Number.parseInt(rendezvousPort, 10);
@@ -177,7 +153,7 @@ export default function RustdeskConfigCard() {
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <MonitorSmartphone className="h-4 w-4" />
             </div>
-            <CardTitle className="text-lg">{t('rustdesk.config.title')}</CardTitle>
+            <CardTitle className="text-lg">{t('remoteAccess.config.title')}</CardTitle>
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -197,7 +173,7 @@ export default function RustdeskConfigCard() {
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <MonitorSmartphone className="h-4 w-4" />
             </div>
-            <CardTitle className="text-lg">{t('rustdesk.config.title')}</CardTitle>
+            <CardTitle className="text-lg">{t('remoteAccess.config.title')}</CardTitle>
           </div>
         </CardHeader>
         <CardContent>
@@ -215,10 +191,10 @@ export default function RustdeskConfigCard() {
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <MonitorSmartphone className="h-4 w-4" />
             </div>
-            <CardTitle className="text-lg">{t('rustdesk.config.title')}</CardTitle>
+            <CardTitle className="text-lg">{t('remoteAccess.config.title')}</CardTitle>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-sm text-muted-foreground">{t('rustdesk.config.enable')}</span>
+            <span className="text-sm text-muted-foreground">{t('remoteAccess.config.enable')}</span>
             <Switch checked={rdEnabled} onCheckedChange={setRdEnabled} />
           </div>
         </div>
@@ -228,7 +204,7 @@ export default function RustdeskConfigCard() {
             与 POST 失败时的全局 toast 区分：此处会一直留在卡片上，直到下次保存成功 */}
         {rdConfig?.last_error && (
           <ErrorBanner
-            message={t('rustdesk.config.lastError.message', { error: rdConfig.last_error })}
+            message={t('remoteAccess.config.lastError.message', { error: rdConfig.last_error })}
           />
         )}
 
@@ -236,31 +212,31 @@ export default function RustdeskConfigCard() {
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant={rdConfig?.running ? 'default' : 'secondary'}>
             {rdConfig?.running
-              ? t('rustdesk.config.status.running')
-              : t('rustdesk.config.status.stopped')}
+              ? t('remoteAccess.config.status.running')
+              : t('remoteAccess.config.status.stopped')}
           </Badge>
           <Badge variant="outline">
-            {t('rustdesk.config.status.onlinePeers', { count: rdConfig?.online_peers ?? 0 })}
+            {t('remoteAccess.config.status.onlinePeers', { count: rdConfig?.online_peers ?? 0 })}
           </Badge>
           <Badge variant="outline">
-            {t('rustdesk.config.status.relayPairs', { count: rdConfig?.relay_pairs ?? 0 })}
+            {t('remoteAccess.config.status.relayPairs', { count: rdConfig?.relay_pairs ?? 0 })}
           </Badge>
           <Badge variant="outline">
-            {t('rustdesk.config.status.knownPeers', { count: rdConfig?.known_peers ?? 0 })}
+            {t('remoteAccess.config.status.knownPeers', { count: rdConfig?.known_peers ?? 0 })}
           </Badge>
           <Badge variant="outline">
-            {t('rustdesk.config.status.relayTotalPairs', {
+            {t('remoteAccess.config.status.relayTotalPairs', {
               count: rdConfig?.relay_total_pairs ?? 0,
             })}
           </Badge>
           <Badge variant="outline">
-            {t('rustdesk.config.status.rejectedTotal', { count: rdConfig?.rejected_total ?? 0 })}
+            {t('remoteAccess.config.status.rejectedTotal', { count: rdConfig?.rejected_total ?? 0 })}
           </Badge>
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.rendezvousPort')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.rendezvousPort')}</label>
             <Input
               type="number"
               value={rendezvousPort}
@@ -274,13 +250,13 @@ export default function RustdeskConfigCard() {
               natTestPort !== undefined &&
               natTestPort > 0 && (
                 <p className="text-xs text-muted-foreground">
-                  {t('rustdesk.config.natTestPortHint', { port: natTestPort })}
+                  {t('remoteAccess.config.natTestPortHint', { port: natTestPort })}
                 </p>
               )
             )}
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.relayPort')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.relayPort')}</label>
             <Input
               type="number"
               value={relayPort}
@@ -291,7 +267,7 @@ export default function RustdeskConfigCard() {
             {errors.relayPort && <p className="text-xs text-destructive">{errors.relayPort}</p>}
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.relayServer')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.relayServer')}</label>
             <Input
               value={relayServer}
               onChange={(e) => setRelayServer(e.target.value)}
@@ -302,21 +278,21 @@ export default function RustdeskConfigCard() {
               <p className="text-xs text-destructive">{errors.relayServer}</p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                {t('rustdesk.config.relayServerHint')}
+                {t('remoteAccess.config.relayServerHint')}
               </p>
             )}
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.localIp')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.localIp')}</label>
             <Input
               value={localIp}
               onChange={(e) => setLocalIp(e.target.value)}
               placeholder="192.168.1.10"
             />
-            <p className="text-xs text-muted-foreground">{t('rustdesk.config.localIpHint')}</p>
+            <p className="text-xs text-muted-foreground">{t('remoteAccess.config.localIpHint')}</p>
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.mask')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.mask')}</label>
             <Input
               value={mask}
               onChange={(e) => setMask(e.target.value)}
@@ -326,64 +302,22 @@ export default function RustdeskConfigCard() {
             {errors.mask ? (
               <p className="text-xs text-destructive">{errors.mask}</p>
             ) : (
-              <p className="text-xs text-muted-foreground">{t('rustdesk.config.maskHint')}</p>
+              <p className="text-xs text-muted-foreground">{t('remoteAccess.config.maskHint')}</p>
             )}
           </div>
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('rustdesk.config.alwaysUseRelay')}</label>
+            <label className="text-sm font-medium">{t('remoteAccess.config.alwaysUseRelay')}</label>
             <div className="flex h-10 items-center">
               <Switch checked={alwaysUseRelay} onCheckedChange={setAlwaysUseRelay} />
             </div>
             <p className="text-xs text-muted-foreground">
-              {t('rustdesk.config.alwaysUseRelayHint')}
+              {t('remoteAccess.config.alwaysUseRelayHint')}
             </p>
           </div>
         </div>
 
-        <div className="space-y-2">
-          <label className="text-sm font-medium">{t('rustdesk.config.key')}</label>
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <Input
-              value={key}
-              onChange={(e) => setKey(e.target.value)}
-              placeholder={rdConfig?.key_set ? '••••••••' : t('rustdesk.config.keyPlaceholder')}
-              className="flex-1"
-              autoComplete="off"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              onClick={handleGenerateKey}
-              disabled={updateRD.isPending || !rdConfig}
-            >
-              <KeyRound className="mr-2 h-4 w-4" />
-              {t('rustdesk.config.generateKey')}
-            </Button>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {rdConfig?.key_set
-              ? t('rustdesk.config.keyHint.enabled')
-              : t('rustdesk.config.keyHint.disabled')}
-          </p>
-        </div>
-
-        {generatedKey && (
-          <div className="flex items-start gap-2 rounded-lg border bg-muted/50 p-3">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-            <div className="min-w-0 text-sm text-muted-foreground">
-              <p className="mb-1 font-medium text-foreground">
-                {t('rustdesk.config.generatedKey.title')}
-              </p>
-              <code className="block break-all rounded bg-background px-2 py-1 font-mono text-xs text-foreground">
-                {generatedKey}
-              </code>
-              <p className="mt-1 text-xs">{t('rustdesk.config.generatedKey.hint')}</p>
-            </div>
-          </div>
-        )}
-
         <Button onClick={handleSave} disabled={updateRD.isPending || !rdConfig || hasErrors}>
-          {updateRD.isPending ? t('common.saving') : t('rustdesk.config.save')}
+          {updateRD.isPending ? t('common.saving') : t('remoteAccess.config.save')}
         </Button>
       </CardContent>
     </Card>

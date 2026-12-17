@@ -13,7 +13,7 @@
 //! 2. **UIPI**：LogonUI 跑在 System 完整性级别，低完整性的进程发不进消息。
 //! 3. **会话隔离**：服务在会话 0，用户在会话 1+；不显式指定会话就永远够不着。
 //!
-//! 唯一正路是像 RustDesk/TeamViewer 那样：一个 **SYSTEM 服务**把进程拉进**控制台会话**，
+//! 唯一正路是像 远程接入/TeamViewer 那样：一个 **SYSTEM 服务**把进程拉进**控制台会话**，
 //! 让该进程自己 `OpenInputDesktop` + `SetThreadDesktop` 挂到当时的输入桌面。
 //!
 //! # 分层（决定了本 crate 能有多少东西在 macOS 上被验证）

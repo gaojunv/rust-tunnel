@@ -12,7 +12,7 @@ workspace = true
 # 本 crate 不使用 common 的 SQLite / 出站 HTTP 工厂；关掉默认 feature，让无头
 # 控制器（`crates/controller-core`）不必为它们付出构建代价。
 rust-tunnel-common = { path = "../common", default-features = false }
-rust-tunnel-rustdesk = { path = "../rustdesk" }
+rust-tunnel-remote-access = { path = "../remote-access" }
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 # `FramedRead::next` / `FramedWrite::send` 需要 StreamExt / SinkExt，故为生产依赖。
