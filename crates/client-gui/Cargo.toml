@@ -43,7 +43,10 @@ name = "rust-tunnel-client-gui"
 #          NVENC 自适应 QP、取消积压隐藏冻结、大帧 pacing 门槛抬高）+ Android 控制端统计
 #          指标口径修正（实测帧率/编码侧 HostStats 回退/上屏耗时）。数据面仍是 v12、线上帧
 #          逐字节不变，0.28.0 ↔ 0.32.0 可互控；四个 crate 同版本一起发。
-version = "0.32.0"
+# 0.32.1 = 修复 controller 的 PunchHoleRequest.udp_port 只取启动期 NAT 探测值、NAT 重绑后
+#          陈旧导致打洞失败（被控端地址由 hbbs 心跳刷新所以仅控制器方向失败）。demux 每
+#          5s 用同一登记套接字刷新公网观测端口；数据面仍是 v12，与 0.32.0 可互控。
+version = "0.32.1"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
