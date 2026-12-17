@@ -129,6 +129,11 @@ impl<T: QueuedMsg> BoundedQueue<T> {
         }
     }
 
+    /// 丢弃所有未处理的画帧/补丁，只保留控制消息（会话切换时清掉上一场的画面残留）。
+    pub(crate) fn discard_media(&mut self) {
+        self.msgs.retain(|msg| msg.kind() == MsgKind::Control);
+    }
+
     /// 取一条消息（不阻塞）；队列为空时返回 `None`（关闭状态由 [`Self::is_closed`] 表达）。
     pub(crate) fn pop_front(&mut self) -> Option<T> {
         self.msgs.pop_front()
@@ -278,6 +283,22 @@ mod tests {
         assert!(outcome.evicted.is_empty());
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.pop_front(), Some(TestMsg::frame(1)));
+        assert_eq!(queue.pop_front(), None);
+    }
+
+    /// 会话切换时丢弃所有画帧/补丁，控制消息原样保留且顺序不变。
+    #[test]
+    fn discard_media_keeps_control_messages_only() {
+        let mut queue = BoundedQueue::new(8, 8);
+        queue.push(TestMsg::control(1));
+        queue.push(TestMsg::frame(2));
+        queue.push(TestMsg::patch(3));
+        queue.push(TestMsg::control(4));
+        queue.push(TestMsg::frame(5));
+        queue.discard_media();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop_front(), Some(TestMsg::control(1)));
+        assert_eq!(queue.pop_front(), Some(TestMsg::control(4)));
         assert_eq!(queue.pop_front(), None);
     }
 }

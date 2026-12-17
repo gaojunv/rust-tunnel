@@ -21,6 +21,8 @@
 #   PACKAGE           Rust 包名（默认 rust-tunnel-android-jni）
 #   LIB_NAME          产物库名（默认 android_jni → libandroid_jni.so）
 #   SKIP_NATIVE       1 = 跳过 cargo-ndk，直接打包已有 .so
+#   ANDROID_ABIS      要编译的 ABI，空格或逗号分隔（默认 "arm64-v8a x86_64"）
+#                     只部署真机平板可设 ANDROID_ABIS=arm64-v8a 省掉模拟器 ABI 构建
 #   NDK_API           cargo-ndk 的 API level（默认 21）
 #   STRIP             1 = 用 NDK 的 llvm-strip 去掉 .so 调试符号（默认 1；
 #                     debug 产物 105 MB/个 → ~19 MB/个，APK 从 220 MB 降到 ~50 MB）
@@ -50,6 +52,9 @@ ANDROID_DIR="$ROOT_DIR/android"
 JNI_DIR="$ANDROID_DIR/app/src/main/jniLibs"
 
 ABIS=(arm64-v8a x86_64)
+if [ -n "${ANDROID_ABIS:-}" ]; then
+  read -r -a ABIS <<< "${ANDROID_ABIS//,/ }"
+fi
 
 abi_to_triple() {
   case "$1" in
@@ -100,7 +105,11 @@ else
     exit 1
   fi
 
-  cargo_args=(ndk -t arm64-v8a -t x86_64 --platform "$NDK_API" build -p "$PACKAGE")
+  cargo_args=(ndk --platform "$NDK_API")
+  for abi in "${ABIS[@]}"; do
+    cargo_args+=(-t "$abi")
+  done
+  cargo_args+=(build -p "$PACKAGE")
   if [ "$PROFILE" = "release" ]; then
     cargo_args+=(--release)
   fi

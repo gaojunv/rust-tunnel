@@ -1142,6 +1142,14 @@ impl Gl {
         Ok(())
     }
 
+    /// 把整屏清成黑色（会话切换时抹掉上一场残留画面）。
+    pub(crate) fn clear_black(&self, surface_size: (i32, i32)) {
+        // SAFETY: 上下文 current（调用方在渲染线程上且有活动 EGL 上下文时调用）。
+        unsafe {
+            self.begin_frame(surface_size);
+        }
+    }
+
     /// 清屏（整屏黑边）并设回整屏视口。
     ///
     /// # Safety

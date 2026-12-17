@@ -326,6 +326,10 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeConnect
     };
     // 新会话：清掉上一场的上屏耗时读数（未出帧前 UI 显示 —，不显示旧值）。
     crate::render::reset_present();
+    // 切到别的电脑时先把上一场的画面状态清干净：丢弃队列里旧帧/补丁、复位几何，
+    // 渲染线程作废 OES/NV12 基底并清黑，等新会话首帧到来才上屏。
+    slot.render.reset_session();
+    slot.frame_info.reset();
     let Some(target) = read_string(&mut env, &target_client) else {
         return;
     };

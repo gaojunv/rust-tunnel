@@ -57,6 +57,12 @@ impl FrameInfo {
         );
     }
 
+    /// 复位几何（会话切换/结束时调用）：新会话首帧即使分辨率与上一场相同，
+    /// 也会重新回调一次 `onFrameInfo`，不会因「尺寸未变」被去重吞掉。
+    pub(crate) fn reset(&self) {
+        *self.lock() = (0, 0, 0, false);
+    }
+
     /// 当前几何（还没出过帧时宽高为 0）。
     pub(crate) fn geometry(&self) -> FrameGeometry {
         let guard = self.lock();
@@ -128,6 +134,10 @@ impl FrameSink for AndroidFrameSink {
     }
 
     fn on_closed(&self, reason: String) {
+        // 会话结束即清场：丢弃队列里上一场残留的帧/补丁并把画面清黑，避免切到下一台
+        // 电脑时先闪一下上一场的最后一帧。
+        self.render.reset_session();
+        self.frame_info.reset();
         self.bridge.session_ended(&reason);
     }
 }

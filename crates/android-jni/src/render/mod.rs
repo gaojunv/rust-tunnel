@@ -89,6 +89,8 @@ const MAX_QUEUED_PATCHES: usize = 32;
 pub(crate) enum RenderMsg {
     /// 设置/清除渲染目标（`None` = `nativeSetSurface(null)` 或窗口销毁）。
     SetSurface(Option<NativeWindow>),
+    /// 会话切换/结束：作废旧画面状态、冲掉解码输出残留并把窗口清黑。
+    ResetSession,
     /// 一帧 Surface 整帧（硬解帧已在 OES 纹理里，这里只带几何与代数）。
     SurfaceFrame {
         /// 编码宽度（像素）。
@@ -132,7 +134,7 @@ pub(crate) enum RenderMsg {
 impl QueuedMsg for RenderMsg {
     fn kind(&self) -> MsgKind {
         match self {
-            Self::SetSurface(_) | Self::Shutdown => MsgKind::Control,
+            Self::SetSurface(_) | Self::ResetSession | Self::Shutdown => MsgKind::Control,
             Self::SurfaceFrame { .. } | Self::FullRgba { .. } | Self::FullNv12 { .. } => {
                 MsgKind::Frame
             }
@@ -193,6 +195,17 @@ impl RenderQueue {
         }
     }
 
+    /// 会话切换：丢弃所有未处理的画帧/补丁，再排队一条 `ResetSession`。
+    fn reset_session(&self) {
+        let mut guard = self.lock();
+        guard.discard_media();
+        let PushOutcome { accepted, .. } = guard.push(RenderMsg::ResetSession);
+        drop(guard);
+        if accepted {
+            self.ready.notify_one();
+        }
+    }
+
     /// 关闭队列并唤醒渲染线程。
     fn close(&self) {
         self.lock().close();
@@ -226,7 +239,7 @@ fn log_evicted(msg: &RenderMsg) {
                 patch.height
             );
         }
-        RenderMsg::SetSurface(_) | RenderMsg::Shutdown => {
+        RenderMsg::SetSurface(_) | RenderMsg::ResetSession | RenderMsg::Shutdown => {
             tracing::warn!("渲染队列丢了控制消息（不应发生：控制消息不参与容量限制）");
         }
     }
@@ -248,6 +261,12 @@ impl RenderHandle {
     /// 设置渲染目标；`None` 表示清除（Surface 被销毁/退后台）。
     pub(crate) fn set_surface(&self, window: Option<NativeWindow>) {
         self.queue.push(RenderMsg::SetSurface(window));
+    }
+
+    /// 会话切换/结束：清掉上一场残留的队列帧与渲染状态，并把画面清黑。
+    pub(crate) fn reset_session(&self) {
+        self.frame_gen.store(0, Ordering::Release);
+        self.queue.reset_session();
     }
 
     /// 投递一帧整帧（队列满时丢最旧帧，不阻塞）。
@@ -364,6 +383,7 @@ fn run(queue: &RenderQueue, slot: Arc<DecoderSurface>, bridge: Arc<JniBridge>) {
         renderer.poll_decoder_housekeeping();
         match msg {
             RenderMsg::SetSurface(window) => renderer.set_surface(window),
+            RenderMsg::ResetSession => renderer.reset_session(),
             RenderMsg::SurfaceFrame {
                 width,
                 height,
@@ -456,6 +476,57 @@ impl Renderer {
             oes_dims: None,
             surface_pipeline: false,
             last_patch_drop: None,
+        }
+    }
+
+    /// 会话切换/结束：作废上一场画面状态、冲掉解码输出残留、把当前窗口清黑。
+    ///
+    /// 不清的话，新会话的 surface 绑定时 `set_surface` 会把 OES 里上一场的最后一帧
+    /// 当「恢复重绘」再贴一遍，直到新会话首帧到达才被覆盖。
+    fn reset_session(&mut self) {
+        self.current_gen = 0;
+        self.composite_gen = None;
+        self.oes_dims = None;
+        self.surface_pipeline = false;
+        self.last_patch_drop = None;
+        if let Some(gl) = self.gl.as_mut() {
+            gl.invalidate_nv12();
+        }
+        // 被丢弃的旧 SurfaceFrame 没归还渲染信用：有显示目标时复位它，否则新会话首帧会一直
+        // 等不到信用；没有显示目标时保持撤销状态（由下次 set_surface 恢复）。
+        if self.egl.as_ref().and_then(egl::Egl::surface_size).is_some() {
+            self.decoder.slot.reset_credit();
+        }
+        // 旧 SurfaceFrame 丢弃前解码器可能已把帧排进 SurfaceTexture 的缓冲队列：
+        // 主动 updateTexImage 一次把它冲掉（只更新纹理，不上屏），避免新会话首帧取到旧缓冲。
+        if self.decoder.live.is_some() {
+            match self.decoder.bridge.vm().get_env() {
+                Ok(mut env) => {
+                    if let Some(live) = self.decoder.live.as_ref() {
+                        let _ = live.st.update_tex_image(&mut env);
+                    }
+                }
+                Err(err) => tracing::warn!("渲染线程获取 JNIEnv 失败：{err}"),
+            }
+        }
+        self.paint_black();
+    }
+
+    /// 把当前窗口清成整屏黑色并交换缓冲（没有渲染目标时为空操作）。
+    fn paint_black(&mut self) {
+        let Some((surface_width, surface_height)) =
+            self.egl.as_ref().and_then(egl::Egl::surface_size)
+        else {
+            return;
+        };
+        let Some(gl) = self.gl.as_ref() else {
+            return;
+        };
+        gl.clear_black((surface_width, surface_height));
+        if let Some(egl) = self.egl.as_ref() {
+            if let Err(err) = egl.swap_buffers() {
+                tracing::debug!("清屏交换缓冲失败：{err}");
+            }
         }
     }
 
