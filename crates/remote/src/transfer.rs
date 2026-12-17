@@ -1176,9 +1176,7 @@ mod tests {
         let local = TempRoot::new("upload-cap");
         let (mut ctrl, _rx) = hub(None, local.0.clone());
         let big = local.0.join("big.bin");
-        let file = std::fs::File::create(&big).unwrap();
-        file.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
-        drop(file);
+        crate::file::create_sparse_file(&big, MAX_TRANSFER_BYTES + 1).unwrap();
 
         let err = ctrl
             .on_command(TransferCommand::Upload {

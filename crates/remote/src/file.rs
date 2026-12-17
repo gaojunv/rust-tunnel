@@ -536,6 +536,42 @@ fn validated_segments(virtual_path: &str) -> RemoteResult<Vec<OsString>> {
         .collect())
 }
 
+/// 测试辅助：创建一个**稀疏**文件，逻辑长度 `len` 但不实际占用磁盘。
+///
+/// Unix 上 `File::set_len` 自动稀疏；Windows NTFS 必须先给文件打上稀疏标记
+/// （`FSCTL_SET_SPARSE`），否则 `SetEndOfFile` 会要求真实分配 `len` 字节的簇，
+/// 在剩余空间不足的卷上直接报「磁盘空间不足」——单测声明 1 TiB 文件因此失败。
+#[cfg(test)]
+pub(crate) fn create_sparse_file(path: &Path, len: u64) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        /// `CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 49, METHOD_BUFFERED=0, FILE_SPECIAL_ACCESS=0)`。
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let mut returned = 0_u32;
+        // SAFETY: `file` 是有效、已打开的句柄；`FSCTL_SET_SPARSE` 不读写输入/输出缓冲，
+        // 传空指针与 0 长度即可。
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    file.set_len(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,10 +921,8 @@ mod tests {
             .await
             .is_err());
 
-        // 稀疏文件：只声明长度，不实际写 1 TiB。
-        let sparse = std::fs::File::create(temp.0.join("sparse.bin")).unwrap();
-        sparse.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
-        drop(sparse);
+        // 稀疏文件：只声明长度，不实际写 1 TiB（Windows 需先打稀疏标记，见辅助函数）。
+        create_sparse_file(&temp.0.join("sparse.bin"), MAX_TRANSFER_BYTES + 1).unwrap();
         assert!(service.open_read("sparse.bin").await.is_err());
     }
 

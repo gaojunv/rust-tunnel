@@ -55,6 +55,7 @@ rust-tunnel-win-video = { path = "../win-video" }
 # 只给压测窗口用（GDI 绘制 + 30 Hz 消息循环 + DPI 感知 + timeBeginPeriod）。
 # feature 是叠加的：workspace 清单已含 Foundation/Gdi/WindowsAndMessaging。
 windows-sys = { workspace = true, features = [
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
     "Win32_Media",
