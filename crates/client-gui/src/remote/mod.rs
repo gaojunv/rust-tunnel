@@ -1854,8 +1854,9 @@ impl FrameSink for GuiFrameSink {
     fn on_closed(&self, reason: String) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.closed = Some(reason);
-            // 合成帧的基底已作废：重连/新会话必须从全帧重新开始。
+            // 画面状态全部作废：重连/新会话必须从新到帧重新开始，不能残留旧帧。
             guard.composite = None;
+            guard.latest = None;
         }
         // 会话窗口要显示「已结束」，根窗口也要更新会话状态（否则它只在 300/600 ms 的定时里刷）。
         self.ctx.request_repaint_of(self.viewport);
@@ -2293,8 +2294,18 @@ impl RemoteView {
         // 配新会话的时钟偏差，算出一个虚假的「采集→上屏」延迟。远端光标形状同理：
         // 新会话在收到第一条 `CursorShape` 之前必须是默认箭头，不能沿用上一场的形状。
         if let Ok(mut guard) = self.shared.lock() {
+            // 跨会话残留的画面必须全部丢弃：旧 `latest`（RGBA/VP9）与旧 `composite`
+            // （NV12/H.264）都会在 `upload()` 里被当成当前帧画出来。否则重连后新会话首帧
+            // 到达前会直接显示上一场最后一帧；若新会话解码/关键帧链异常，旧画面就会一直
+            // 冻在窗口里（鼠标输入仍走独立通道，看起来「能点但画面不动」）。
+            guard.latest = None;
+            guard.composite = None;
+            guard.displays.clear();
+            guard.closed = None;
+            guard.clipboard_in = None;
             guard.last_capture_ts_us = None;
             guard.cursor_shape = None;
+            guard.patch_count = 0;
             // 诊断：`frame_count` 跨会话累计，把上屏基线对齐到当前值，并清掉上一场的到达时刻——
             // 否则新会话首帧会用旧时刻算出一个虚假的「到达 → 上屏」。
             guard.arrived_at = None;
@@ -4331,6 +4342,54 @@ mod tests {
         assert_eq!(view.take_clipboard_read(), Some(Ok("当前会话".to_owned())));
         // 取走即清，第二次取回为空。
         assert_eq!(view.take_clipboard_read(), None);
+    }
+
+    /// 会话复位必须清掉共享槽里的上一场画面（RGBA `latest` 与 NV12 `composite`）：
+    /// 残留会让重连后的新会话首帧到达前显示上次最后一帧；若新会话视频未就绪，画面会
+    /// 一直冻结在旧帧而输入通道仍工作。
+    #[test]
+    fn reset_session_clears_stale_frames() {
+        let mut view = RemoteView::new();
+        if let Ok(mut guard) = view.shared.lock() {
+            guard.latest = Some(DecodedFrame {
+                display: 0,
+                width: 2,
+                height: 2,
+                seq: 7,
+                rgba: vec![9; 16],
+                nv12: None,
+                capture_ts_us: 123,
+            });
+            guard.composite = CompositeFrame::new(
+                2,
+                2,
+                DecodedNv12 {
+                    y: vec![1; 4],
+                    uv: vec![2; 2],
+                },
+            )
+            .map(Arc::new);
+            guard.displays.push(DisplayInfo {
+                id: 0,
+                width: 2,
+                height: 2,
+                name: "old".into(),
+                primary: true,
+            });
+            guard.closed = Some("上一场结束".into());
+            guard.clipboard_in = Some("old".into());
+            guard.patch_count = 3;
+        }
+        view.reset_session();
+        let guard = view.shared.lock().expect("锁");
+        assert!(guard.latest.is_none(), "旧 RGBA 帧不得残留");
+        assert!(guard.composite.is_none(), "旧 NV12 合成帧不得残留");
+        assert!(guard.displays.is_empty(), "旧显示器列表不得残留");
+        assert!(guard.closed.is_none(), "旧关闭原因不得污染新会话");
+        assert!(guard.clipboard_in.is_none());
+        assert_eq!(guard.patch_count, 0);
+        assert!(guard.last_capture_ts_us.is_none());
+        assert!(guard.cursor_shape.is_none());
     }
 
     /// 断线自动重连的判据：开关 + 非主动结束 + **结束的是本端当控制器的那场**。

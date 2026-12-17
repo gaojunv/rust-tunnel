@@ -1797,8 +1797,7 @@ fn apply_rate_budget(queues: &OutboundQueues, rate: &RateController) {
     // 真实慢链路时 QoS 会先把生效码率降下来，这个下限随之下移，不会过度灌满慢链路。
     let budget_kbps = if rate.network_pressure() {
         // 已出现网络压力：按实测交付峰值（×1.0）收紧，避免继续 25% 超发堆排队时延。
-        rate.link_budget_kbps()
-            .min(rate.constrained_budget_kbps())
+        rate.link_budget_kbps().min(rate.constrained_budget_kbps())
     } else {
         // 健康链路：预算不低于当前生效码率 × 1.25，避免「预算限制实测峰值 → 预算更低」
         // 的自我强化低点把 40 Mbps 档位的正常出码连续跳过。
@@ -6231,12 +6230,19 @@ async fn encode_loop(
                 last_encode = Some(Instant::now());
                 // GPU 帧没有 CPU 像素可留作去重基准；置 `None` 让下一帧照常编码。
                 prev_rgba = if is_gpu { None } else { Some(frame.rgba) };
-                // `idr` 为真时本帧必是 IDR、「必须编码一次」也已满足，两类请求一并清掉。
-                pending_keyframe = false;
-                pending_encode = false;
                 if packet.is_empty() {
+                    // 编码器还在缓冲（MFT lookahead / 复用后首包延迟）：空包**没有兑现**
+                    // 关键帧/强制编码请求，必须原样留给下一帧。旧实现在这里就清掉
+                    // `pending_keyframe`，复用编码器重连时首张 IDR 若撞上空包便永远丢失，
+                    // 新控制器一直停在 `awaiting_keyframe`——画面保持上一场最后一帧且冻结，
+                    // 只有输入通道仍工作。
+                    pending_keyframe |= idr;
+                    pending_encode |= force_encode && !idr;
                     continue;
                 }
+                // 已真正产出非空编码包：`idr`/`forced` 的请求现在才算被兑现。
+                pending_keyframe = false;
+                pending_encode = false;
                 seq = seq.wrapping_add(1);
                 let keyframe = packet.keyframe;
                 if keyframe {
@@ -7859,6 +7865,148 @@ mod tests {
                 keyframe: force_keyframe,
             })
         }
+    }
+
+    /// 假编码器工厂：首个强制关键帧调用返回空包（模拟 MFT lookahead / 跨会话复用后的
+    /// 首包延迟），之后正常出包并遵循 `force_keyframe`。
+    #[derive(Debug)]
+    struct EmptyFirstKeyframeFactory;
+    struct EmptyFirstKeyframeEncoder {
+        width: u32,
+        height: u32,
+        emitted: bool,
+    }
+
+    impl VideoEncoderApi for EmptyFirstKeyframeEncoder {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+        fn bitrate_kbps(&self) -> u32 {
+            2000
+        }
+        fn fps(&self) -> u32 {
+            30
+        }
+        fn set_bitrate(&mut self, _kbps: u32) -> RemoteResult<()> {
+            Ok(())
+        }
+        fn set_fps(&mut self, _fps: u8) -> RemoteResult<()> {
+            Ok(())
+        }
+        fn encode(
+            &mut self,
+            _rgba: &[u8],
+            _src_width: u32,
+            _src_height: u32,
+            force_keyframe: bool,
+        ) -> RemoteResult<EncodedVideo> {
+            if !self.emitted {
+                self.emitted = true;
+                return Ok(EncodedVideo {
+                    data: Vec::new(),
+                    keyframe: false,
+                });
+            }
+            Ok(EncodedVideo {
+                data: vec![0, 0, 0, 1, 0x65],
+                keyframe: force_keyframe,
+            })
+        }
+    }
+
+    impl VideoEncoderFactory for EmptyFirstKeyframeFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+        fn create(
+            &self,
+            width: u32,
+            height: u32,
+            _target_bitrate_kbps: u32,
+            _max_fps: u8,
+        ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+            Ok(Box::new(EmptyFirstKeyframeEncoder {
+                width,
+                height,
+                emitted: false,
+            }))
+        }
+    }
+
+    /// **回归锁（重连画面冻结）**：强制关键帧的编码调用返回空包（MFT lookahead / 复用首包
+    /// 延迟）时，`pending_keyframe` 必须保留；下一帧即使作业本身不再带 `force_keyframe`，
+    /// 也必须继续请求 IDR 并产出真正关键帧。旧代码在空包分支提前清掉 pending，复用编码器
+    /// 重连后首张 IDR 永远丢失，新控制器停在 `awaiting_keyframe`，画面只剩上一场最后一帧。
+    #[tokio::test]
+    async fn empty_packet_does_not_consume_forced_keyframe() {
+        let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+        let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(encode_loop(
+            job_rx,
+            out_tx,
+            cancel.clone(),
+            SessionStatsReporter::noop(),
+            CodecId::H264,
+            Arc::new(EmptyFirstKeyframeFactory),
+            Duration::from_secs(3600),
+            Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
+            IdrTracker::new(),
+            no_fallback(CodecId::H264),
+        ));
+        let rates = EncodeRates::ceiling(EncodeOptions::default());
+        let job = |force_keyframe: bool| EncodeJob {
+            display: 0,
+            rates,
+            keyframe_bitrate_kbps: rates.bitrate_kbps,
+            force_keyframe,
+            force_encode: false,
+            capture_us: 0,
+            capture_wait_us: None,
+            capture_ts_us: 0,
+            input_to_capture_us: None,
+            input_to_change_us: None,
+            frame: shaded(0, 64, 48, 1),
+        };
+
+        job_tx.send(job(true)).await.expect("投递首帧强制关键帧");
+        assert!(
+            matches!(
+                out_rx.recv().await,
+                Some(SessionFrame {
+                    message: SessionMessage::ScreenConfig { .. },
+                    ..
+                })
+            ),
+            "首帧前应先下发 ScreenConfig"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
+                .await
+                .is_err(),
+            "空包不应产出 VideoPacket"
+        );
+
+        // 第二帧作业不再带 force_keyframe，且与上一帧像素相同；pending_keyframe 必须
+        // 让编码循环跳过静止/去重闸门并继续产出关键帧。
+        job_tx.send(job(false)).await.expect("投递第二帧");
+        let (flags, ..) = next_video(&mut out_rx).await;
+        assert!(
+            flags & VIDEO_FLAG_KEYFRAME != 0,
+            "空包之后必须保留未兑现的强制关键帧请求并最终产出 IDR"
+        );
+
+        drop(job_tx);
+        let _ = tokio::time::timeout(WAIT, task)
+            .await
+            .expect("编码任务应结束");
     }
 
     /// **关键帧码率不随内容上限收紧**（回归锁）。
