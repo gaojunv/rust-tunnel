@@ -50,6 +50,7 @@ use rust_tunnel_win_video::mft_encoder::{enumerate_encoders, MfVideoEncoder};
 use rust_tunnel_win_video::nvenc::{EncoderConfig, InputFormat, NvencApi, NvencEncoder};
 use rust_tunnel_win_video::pixels::{bgra_to_rgba, scale_bgra_to_rgba, scale_rgba_box};
 use rust_tunnel_win_video::scale::TextureScaler;
+use rust_tunnel_win_video::WinVideoError;
 use tracing::{debug, info, warn};
 
 use super::encoder_reuse::{EncoderKey, EncoderPool, PooledEncoder, ReusableEncoder};
@@ -61,6 +62,57 @@ use super::XcapScreen;
 /// 两者每帧各枚举一次显示器，在老 CPU 上是可测开销。2 秒的迟滞对插拔显示器/
 /// 改分辨率来说足够短，又足以让绝大多数帧走零枚举的快路径。
 const SOURCE_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 采集源重建失败后的首次退避时长（之后指数翻倍，封顶 [`REOPEN_BACKOFF_MAX`]）。
+///
+/// 显示器关屏期间每次 `open_best` 都要等首帧超时（2 秒）才失败；不设退避的话每拍
+/// 采集都会阻塞两秒，采集线程会被彻底拖住，显示器回来后的恢复也会被拖慢。
+const REOPEN_BACKOFF_BASE: Duration = Duration::from_millis(500);
+
+/// 采集源重建退避的上限：显示器重新打开后最迟约 2 秒内会再次尝试打开。
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// 某个显示器采集源重建失败的退避状态。
+#[derive(Debug, Clone, Copy)]
+struct ReopenBackoff {
+    /// 下一次允许尝试重建的时刻。
+    retry_at: Instant,
+    /// 连续失败次数（用于指数退避）。
+    failures: u32,
+}
+
+/// `with_source` 内部的采集失败分类。
+///
+/// 区分两类错误的唯一目的是恢复策略不同：显示链路中断（显示器关屏/拔掉）是
+/// **可恢复**的，必须丢掉失效的采集源、退避重建，期间冻结上一帧且**绝不能**据此
+/// 永久禁用 GPU 路径；其它错误沿用既有处理（回退 CPU / 禁用 GPU）。
+enum SourceError {
+    /// 显示链路中断 / 显示器不可用（含 WGC 采集停滞）。
+    DisplayLost(String),
+    /// 其它硬件采集失败。
+    Other(String),
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DisplayLost(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// 把 win-video 的采集错误分成「显示链路中断（可恢复）」与「其它故障」。
+///
+/// [`WinVideoError::DisplayStalled`] 是 WGC 连续 1.5 秒拿不到新帧：WGC 在静止桌面上
+/// 也按合成器节奏持续产帧，所以这只可能是显示器关屏/断开或捕获会话失效。
+fn map_source_error(err: WinVideoError, what: &str) -> SourceError {
+    match err {
+        WinVideoError::DisplayStalled(detail) => {
+            SourceError::DisplayLost(format!("{what}停滞: {detail}"))
+        }
+        other => SourceError::Other(format!("{what}失败: {other}")),
+    }
+}
 
 /// 一个已打开的硬件采集源及其对应的显示器几何。
 struct CachedSource {
@@ -263,7 +315,20 @@ pub struct WinVideoScreen {
     /// 把整次采集包在锁里）。`capture_info()` 从 async 心跳里调用，若去读 `sources` 就会
     /// 被一次 10ms 的采集阻塞；这里只在换显示器/重建采集源时更新，读侧永远不等采集。
     identity: Mutex<(String, String)>,
+    /// 每个显示器采集源重建失败的退避状态（见 [`ReopenBackoff`]）。
+    ///
+    /// 独立于 `sources` 的小锁：只在打开/重建失败与成功时访问，不在每帧采集的快路径上。
+    reopen: Mutex<HashMap<u32, ReopenBackoff>>,
+    /// 每个显示器最近一次成功采集的帧（附缓存时刻），供显示链路中断期间冻结复用。
+    ///
+    /// 用途：显示器电源键关屏/断开期间采集源已失效，冻结返回上一帧让控制器画面停在
+    /// 最后一帧（而不是每拍报错刷日志或黑屏）；显示器回来后新采集源出帧自动替换。
+    /// 写入策略见 [`Self::remember_frame`]（GPU 帧克隆只增引用，CPU 帧限频拷贝）。
+    last_frames: Mutex<HashMap<u32, (Instant, RawFrame)>>,
 }
+
+/// CPU 帧冻结快照的刷新间隔（见 [`WinVideoScreen::remember_frame`]）。
+const CPU_FRAME_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 impl WinVideoScreen {
     /// 构造采集源（不预打开任何设备）。
@@ -278,6 +343,88 @@ impl WinVideoScreen {
             open_fallbacks: AtomicU64::new(0),
             last_capture_was_gpu: AtomicBool::new(false),
             identity: Mutex::new((String::new(), String::new())),
+            reopen: Mutex::new(HashMap::new()),
+            last_frames: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 显示器 `display_id` 当前是否允许尝试打开/重建采集源（退避期内返回 `false`）。
+    fn reopen_allowed(&self, display_id: u32) -> bool {
+        let map = self.reopen.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(&display_id)
+            .is_none_or(|state| Instant::now() >= state.retry_at)
+    }
+
+    /// 记一次采集源重建失败并推进退避（返回本次退避时长）。
+    fn note_reopen_failure(&self, display_id: u32) {
+        let mut map = self.reopen.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = map.entry(display_id).or_insert(ReopenBackoff {
+            retry_at: Instant::now(),
+            failures: 0,
+        });
+        state.failures = state.failures.saturating_add(1);
+        let shift = state.failures.saturating_sub(1).min(4);
+        let delay = REOPEN_BACKOFF_BASE
+            .saturating_mul(1_u32 << shift)
+            .min(REOPEN_BACKOFF_MAX);
+        state.retry_at = Instant::now() + delay;
+    }
+
+    /// 采集源成功打开：清掉该显示器的重建退避。
+    fn clear_reopen_failure(&self, display_id: u32) {
+        self.reopen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&display_id);
+    }
+
+    /// 记住最近一帧成功采集的画面，供显示链路中断期间冻结复用。
+    ///
+    /// GPU 帧克隆只是多一个 `Arc` 引用（纹理 + 租约），每帧都可以更新；CPU 帧克隆
+    /// 会复制整块 `rgba`（1080p 约 8 MB），按 [`CPU_FRAME_SNAPSHOT_INTERVAL`] 限频刷新，
+    /// 避免正常采集路径上每帧多一次无谓的大内存拷贝。
+    fn remember_frame(&self, display_id: u32, frame: &RawFrame) {
+        let mut frames = self
+            .last_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let refresh = match frames.get(&display_id) {
+            None => true,
+            Some((at, cached)) => {
+                frame.gpu.is_some()
+                    || cached.gpu.is_some()
+                    || at.elapsed() >= CPU_FRAME_SNAPSHOT_INTERVAL
+            }
+        };
+        if refresh {
+            frames.insert(display_id, (Instant::now(), frame.clone()));
+        }
+    }
+
+    /// 显示链路中断期间的冻结帧：上一帧的克隆，但标记 `changed = false`，
+    /// 编码循环据此跳过本拍（控制器画面停在最后一帧），值不变本身也会被去重。
+    fn stale_frame(&self, display_id: u32) -> Option<RawFrame> {
+        let frames = self
+            .last_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        frames.get(&display_id).map(|(_, frame)| {
+            let mut frozen = frame.clone();
+            frozen.display = display_id;
+            frozen.changed = false;
+            frozen.changed_permille = 0;
+            frozen
+        })
+    }
+
+    /// 显示链路中断时的统一处理：有上一帧就冻结返回，否则报可读错误。
+    ///
+    /// 冻结返回而不是每拍 `Err`：显示器关屏可能持续几分钟，每拍报错会让引擎日志
+    /// 每秒刷几十行；返回 `changed = false` 的上一帧则与静止桌面完全同路径。
+    fn frozen_or_error(&self, display_id: u32, msg: String) -> RemoteResult<RawFrame> {
+        match self.stale_frame(display_id) {
+            Some(frame) => Ok(frame),
+            None => Err(RemoteError::Platform(msg)),
         }
     }
 
@@ -331,15 +478,24 @@ impl WinVideoScreen {
     ///
     /// 采集源缓存命中且校验未过期时**不枚举任何显示器**，直接调用；否则重新
     /// 枚举、比对几何，必要时重建采集源。操作失败会把缓存项移除，下一次调用
-    /// 重新尝试打开（`open_best` 内部按 WGC → DXGI 顺序选择）。
+    /// 重新尝试打开（`open_best` 内部按 WGC → DXGI 顺序选择）；可恢复的显示链路
+    /// 错误（[`SourceError::DisplayLost`]）还会进入退避，避免显示器关屏期间每拍
+    /// 都阻塞在打开/首帧超时上，并保证显示器重新打开后能自动重建采集源。
     fn with_source<R>(
         &self,
         display_id: u32,
-        action: impl FnOnce(&mut dyn CaptureSource) -> RemoteResult<R>,
-    ) -> RemoteResult<R> {
+        action: impl FnOnce(&mut dyn CaptureSource) -> Result<R, SourceError>,
+    ) -> Result<R, SourceError> {
         // 遥测口径是「当前正在采的显示器」：`capture_info()` 没有显示器参数。
         let previous_display = self.last_display.swap(display_id, Ordering::Relaxed);
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let has_source = sources.contains_key(&display_id);
+        if !has_source && !self.reopen_allowed(display_id) {
+            // 显示器还没回来（或采集源刚失效）：退避期内快速失败，不阻塞采集线程。
+            return Err(SourceError::DisplayLost(format!(
+                "显示器 {display_id} 的采集源暂不可用（等待显示器恢复后自动重建）"
+            )));
+        }
         let cache_fresh = sources
             .get(&display_id)
             .is_some_and(|cached| cached.checked_at.elapsed() < SOURCE_RECHECK_INTERVAL);
@@ -355,14 +511,19 @@ impl WinVideoScreen {
         }
         let result = match sources.get_mut(&display_id) {
             Some(cached) => action(cached.source.as_mut()),
-            None => Err(RemoteError::Platform("硬件采集源缓存丢失".to_owned())),
+            None => Err(SourceError::Other("硬件采集源缓存丢失".to_owned())),
         };
         // 先汇出采集源的增量再从缓存里删：错误路径丢掉缓存项时，这段计数不能跟着丢。
         if let Some(cached) = sources.get_mut(&display_id) {
             self.harvest_counters(cached);
         }
-        if result.is_err() {
+        if let Err(err) = &result {
             sources.remove(&display_id);
+            // 显示链路中断（采集停滞/显示器消失）：失效的采集会话已不可用，下次重开
+            // 也走退避，避免每拍都等 2 秒首帧超时；显示器回来后由退避到期的重试恢复。
+            if matches!(err, SourceError::DisplayLost(_)) {
+                self.note_reopen_failure(display_id);
+            }
         }
         result
     }
@@ -391,6 +552,16 @@ impl WinVideoScreen {
         sources.clear();
         self.last_display.store(u32::MAX, Ordering::Relaxed);
         self.last_capture_was_gpu.store(false, Ordering::Relaxed);
+        // 冻结快照属于上一段桌面画面，不跨桌面保留；重建退避也一并复位，回到
+        // Default 后第一拍就能立即尝试打开，而不是等上一轮的退避到期。
+        self.last_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.reopen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// 当前采集源的「后端名 + 采集 D3D11 适配器名」。
@@ -399,11 +570,15 @@ impl WinVideoScreen {
     /// 只能给出回退结论：发生过 xcap 回退就报 `xcap` 且没有适配器可报。
     /// 尝试用硬件后端采集一帧 **CPU RGBA**；失败时由调用方回退 xcap。
     fn capture_hardware(&self, display_id: u32) -> RemoteResult<RawFrame> {
-        let captured = self.with_source(display_id, |source| {
+        let captured = match self.with_source(display_id, |source| {
             source
                 .capture()
-                .map_err(|err| RemoteError::Platform(format!("硬件采集失败: {err}")))
-        })?;
+                .map_err(|err| map_source_error(err, "硬件采集"))
+        }) {
+            Ok(captured) => captured,
+            Err(SourceError::DisplayLost(msg)) => return self.frozen_or_error(display_id, msg),
+            Err(SourceError::Other(msg)) => return Err(RemoteError::Platform(msg)),
+        };
         // **在采集层就按会话上限封顶**：4K 源若原样交给引擎，会先生成 33 MB
         // 的 RGBA、再做一次 memcmp 去重与下采样；这里一步 BGRA→目标尺寸 RGBA
         // 把中间缓冲直接压到上限尺寸（默认 1920×1080，原生分辨率下 3840）。
@@ -423,7 +598,7 @@ impl WinVideoScreen {
             )
             .map_err(|err| RemoteError::Platform(format!("采集下采样失败: {err}")))?
         };
-        Ok(RawFrame {
+        let frame = RawFrame {
             display: display_id,
             width: dst_width,
             height: dst_height,
@@ -433,7 +608,9 @@ impl WinVideoScreen {
             changed: true,
             // 面积未知 = 满帧：CPU 路径不参与按面积收紧码率。
             changed_permille: 1000,
-        })
+        };
+        self.remember_frame(display_id, &frame);
+        Ok(frame)
     }
 
     /// 用硬件后端采集一帧 **GPU 纹理**（不落 CPU）。
@@ -457,11 +634,14 @@ impl WinVideoScreen {
         }
         match self.capture_gpu_frame_inner(display_id) {
             Ok(frame) => Ok(frame),
-            Err(err) => {
+            // 显示器关屏/断开是可恢复的显示链路问题，不是 GPU 路径故障：绝不禁用
+            // GPU，有上一帧就冻结返回，显示器回来后由采集源重建自动恢复出帧。
+            Err(SourceError::DisplayLost(msg)) => self.frozen_or_error(display_id, msg),
+            Err(SourceError::Other(msg)) => {
                 // GUI 会话的既有策略：一次真实失败就把进程级 GPU 路径永久关掉，
                 // 但本会话继续有画面（回退 CPU 采集）。实例混合采集**不走**这里，
                 // 见 `capture_gpu_strict`。
-                gpu_context().disable(&err.to_string());
+                gpu_context().disable(&msg);
                 self.capture(display_id)
             }
         }
@@ -473,15 +653,22 @@ impl WinVideoScreen {
     /// 调用，一次失败（例如恰好跨在桌面切换窗口上）不该把整个进程的 GPU 路径
     /// 永久关掉。回退到 GDI `BitBlt` 由调用方决定（见 `remote::win_hybrid`）。
     pub(crate) fn capture_gpu_strict(&self, display_id: u32) -> RemoteResult<RawFrame> {
-        self.capture_gpu_frame_inner(display_id)
+        match self.capture_gpu_frame_inner(display_id) {
+            Ok(frame) => Ok(frame),
+            // 与 GUI 路径一致：显示链路中断冻结上一帧（实例的 HybridScreen 收到
+            // `Ok` 就不会再回退 BitBlt，避免显示器关屏期间每拍一条失败日志）；
+            // 显示器恢复后由重建的采集源继续出帧。
+            Err(SourceError::DisplayLost(msg)) => self.frozen_or_error(display_id, msg),
+            Err(SourceError::Other(msg)) => Err(RemoteError::Platform(msg)),
+        }
     }
 
     /// GPU 采集的成功路径（不含失败处理）。
-    fn capture_gpu_frame_inner(&self, display_id: u32) -> RemoteResult<RawFrame> {
+    fn capture_gpu_frame_inner(&self, display_id: u32) -> Result<RawFrame, SourceError> {
         let (captured, change) = self.with_source(display_id, |source| {
             source
                 .capture_texture_with_change()
-                .map_err(|err| RemoteError::Platform(format!("GPU 采集失败: {err}")))
+                .map_err(|err| map_source_error(err, "GPU 采集"))
         })?;
         // 这次确实走的是 GPU 纹理路径：角标据此显示「采集 GPU」，而不是仅凭「能力可用」。
         self.last_capture_was_gpu.store(true, Ordering::Relaxed);
@@ -490,7 +677,7 @@ impl WinVideoScreen {
         gpu_context().log_enabled_once(&captured.device.adapter.name);
         let (width, height) =
             encode_dimensions(source_width, source_height, 1.0, self.max_encode_width());
-        Ok(RawFrame {
+        let frame = RawFrame {
             display: display_id,
             width,
             height,
@@ -502,7 +689,9 @@ impl WinVideoScreen {
             })),
             changed: change.changed,
             changed_permille: change.changed_permille,
-        })
+        };
+        self.remember_frame(display_id, &frame);
+        Ok(frame)
     }
 }
 
@@ -515,33 +704,64 @@ impl WinVideoScreen {
 /// 回退次数在这里按「最终后端是不是 DXGI」累计：`open_best` 恒定优先 WGC，
 /// 落到 DXGI 就说明 WGC 打开失败过。
 impl WinVideoScreen {
-    /// 重新校验/重建指定显示器的采集源。
+    /// 重新校验/重建指定显示器的采集源，并维护重建退避。
+    ///
+    /// 成功（含几何未变、无需重建）清掉退避；失败推进退避，下次尝试前先等退避到期。
     fn refresh_cached_source(
         &self,
         sources: &mut HashMap<u32, CachedSource>,
         display_id: u32,
-    ) -> RemoteResult<()> {
+    ) -> Result<(), SourceError> {
+        match self.try_refresh_cached_source(sources, display_id) {
+            Ok(()) => {
+                self.clear_reopen_failure(display_id);
+                Ok(())
+            }
+            Err(err) => {
+                // 校验/重建失败的旧采集源不能再留在缓存里被后续帧直接使用
+                // （否则 `with_source` 会认为缓存还在而绕过退避门禁）。
+                if let Some(mut old) = sources.remove(&display_id) {
+                    self.harvest_counters(&mut old);
+                }
+                self.note_reopen_failure(display_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// [`Self::refresh_cached_source`] 的实际重建逻辑（不含退避记账）。
+    fn try_refresh_cached_source(
+        &self,
+        sources: &mut HashMap<u32, CachedSource>,
+        display_id: u32,
+    ) -> Result<(), SourceError> {
         let monitors = xcap::Monitor::all()
-            .map_err(|err| RemoteError::Platform(format!("枚举显示器失败: {err}")))?;
-        let (index, monitor) = monitors
+            .map_err(|err| SourceError::DisplayLost(format!("枚举显示器失败: {err}")))?;
+        // 目标显示器必须仍在枚举结果里：找不到就是被关屏/拔掉了。**不能**拿第一台
+        // 顶替——多屏时会悄悄串到别的屏幕，单屏时也只会复用一个不存在的目标。
+        let Some((index, monitor)) = monitors
             .iter()
             .enumerate()
             .find(|(_, monitor)| monitor.id().ok() == Some(display_id))
-            .or_else(|| monitors.first().map(|monitor| (0, monitor)))
-            .ok_or_else(|| RemoteError::Platform("无可用显示器".to_owned()))?;
+        else {
+            return Err(SourceError::DisplayLost(format!(
+                "显示器 {display_id} 已关闭或断开（当前枚举到 {} 台显示器）",
+                monitors.len()
+            )));
+        };
         let geometry = Geometry {
             left: monitor
                 .x()
-                .map_err(|err| RemoteError::Platform(format!("读取显示器 X 失败: {err}")))?,
+                .map_err(|err| SourceError::DisplayLost(format!("读取显示器 X 失败: {err}")))?,
             top: monitor
                 .y()
-                .map_err(|err| RemoteError::Platform(format!("读取显示器 Y 失败: {err}")))?,
+                .map_err(|err| SourceError::DisplayLost(format!("读取显示器 Y 失败: {err}")))?,
             width: monitor
                 .width()
-                .map_err(|err| RemoteError::Platform(format!("读取显示器宽度失败: {err}")))?,
+                .map_err(|err| SourceError::DisplayLost(format!("读取显示器宽度失败: {err}")))?,
             height: monitor
                 .height()
-                .map_err(|err| RemoteError::Platform(format!("读取显示器高度失败: {err}")))?,
+                .map_err(|err| SourceError::DisplayLost(format!("读取显示器高度失败: {err}")))?,
         };
 
         // 缓存几何未变：采集源继续可用，只把有效期往后推。
@@ -553,7 +773,7 @@ impl WinVideoScreen {
         }
 
         let hardware = capture::enumerate_monitors()
-            .map_err(|err| RemoteError::Platform(format!("枚举硬件显示器失败: {err}")))?;
+            .map_err(|err| SourceError::DisplayLost(format!("枚举硬件显示器失败: {err}")))?;
         // 两个枚举都来自 EnumDisplayMonitors，顺序一致；几何匹配优先，
         // 顺序索引兜底（DPI 感知模式不同可能让坐标取整略有差异）。
         let target = hardware
@@ -566,7 +786,7 @@ impl WinVideoScreen {
             })
             .or_else(|| hardware.get(index))
             .ok_or_else(|| {
-                RemoteError::Platform(format!("未找到与显示器 {display_id} 匹配的硬件采集目标"))
+                SourceError::DisplayLost(format!("未找到与显示器 {display_id} 匹配的硬件采集目标"))
             })?;
 
         // 旧采集源在被替换前把剩余的「无新帧」增量汇出去，否则重建会把它吞掉。
@@ -574,7 +794,7 @@ impl WinVideoScreen {
             self.harvest_counters(&mut old);
         }
         let source = capture::open_best(target)
-            .map_err(|err| RemoteError::Platform(format!("打开硬件采集源失败: {err}")))?;
+            .map_err(|err| SourceError::DisplayLost(format!("打开硬件采集源失败: {err}")))?;
         // `open_best` 恒定先试 WGC：最终是 DXGI 就说明这一轮发生了 WGC → DXGI 回退。
         if source.backend() == capture::CaptureBackend::Dxgi {
             self.open_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -714,7 +934,7 @@ impl ScreenSource for WinVideoScreen {
         let collected = self.with_source(display_id, |source| {
             source
                 .capture_texture_with_dirty()
-                .map_err(|err| RemoteError::Platform(format!("GPU 补丁采集失败: {err}")))
+                .map_err(|err| map_source_error(err, "GPU 补丁采集"))
         });
         let (captured, report, grid) = match collected {
             Ok(result) => result,
@@ -2489,5 +2709,128 @@ mod tests {
             growth < 16 * 1024 * 1024,
             "复用池应把 11 场会话的 WS 增长压到 16 MB 内，实际增长 {growth} 字节"
         );
+    }
+
+    /// 显示器关屏/断开期间的冻结帧与重建退避（不依赖真实显示器）。
+    mod display_loss_recovery {
+        use rust_tunnel_remote::{GpuFrame, RawFrame};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::super::{WinVideoScreen, CPU_FRAME_SNAPSHOT_INTERVAL, REOPEN_BACKOFF_MAX};
+
+        struct DummyGpu;
+        impl GpuFrame for DummyGpu {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        fn cpu_frame(width: u32, height: u32, fill: u8) -> RawFrame {
+            RawFrame {
+                display: 0,
+                width,
+                height,
+                rgba: vec![fill; (width * height * 4) as usize],
+                gpu: None,
+                changed: true,
+                changed_permille: 1000,
+            }
+        }
+
+        fn gpu_frame(width: u32) -> RawFrame {
+            RawFrame {
+                display: 0,
+                width,
+                height: 2,
+                rgba: Vec::new(),
+                gpu: Some(Arc::new(DummyGpu)),
+                changed: true,
+                changed_permille: 1000,
+            }
+        }
+
+        /// 冻结帧必须是上一帧的像素，但 `changed` 清零：编码循环据此跳过本拍，
+        /// 控制器画面停在最后一帧而不是持续发同一帧。
+        #[test]
+        fn stale_frame_freezes_last_pixels_and_clears_changed() {
+            let screen = WinVideoScreen::new();
+            assert!(screen.stale_frame(1).is_none(), "从未采到帧时没有冻结帧");
+            let frame = cpu_frame(2, 2, 7);
+            screen.remember_frame(1, &frame);
+            let frozen = screen.stale_frame(1).expect("应能取到冻结帧");
+            assert_eq!(frozen.rgba, frame.rgba);
+            assert_eq!(frozen.width, 2);
+            assert_eq!(frozen.display, 1);
+            assert!(!frozen.changed, "冻结帧不得触发编码");
+            assert_eq!(frozen.changed_permille, 0);
+            assert!(screen.stale_frame(2).is_none(), "别的显示器不应串帧");
+        }
+
+        /// GPU 帧克隆只增引用，每拍都刷新快照；CPU 帧克隆会复制整块 rgba，
+        /// 在快照间隔内不得重复拷贝（否则正常采集路径白付一次大内存拷贝）。
+        #[test]
+        fn gpu_snapshots_refresh_every_frame_cpu_is_throttled() {
+            let screen = WinVideoScreen::new();
+            screen.remember_frame(1, &gpu_frame(10));
+            screen.remember_frame(1, &gpu_frame(20));
+            assert_eq!(screen.stale_frame(1).expect("冻结帧").width, 20);
+
+            screen.remember_frame(2, &cpu_frame(2, 2, 7));
+            screen.remember_frame(2, &cpu_frame(2, 2, 9));
+            let frozen = screen.stale_frame(2).expect("冻结帧");
+            assert_eq!(frozen.rgba[0], 7, "快照间隔内的 CPU 帧不应重复拷贝");
+            // 快照过期后应刷新到最新帧。
+            {
+                let mut frames = screen.last_frames.lock().expect("锁");
+                let (at, _) = frames.get_mut(&2).expect("已有快照");
+                *at = Instant::now()
+                    .checked_sub(CPU_FRAME_SNAPSHOT_INTERVAL + Duration::from_millis(1))
+                    .expect("时钟足够新");
+            }
+            screen.remember_frame(2, &cpu_frame(2, 2, 9));
+            assert_eq!(screen.stale_frame(2).expect("冻结帧").rgba[0], 9);
+        }
+
+        /// 重建退避：失败后立即禁止重开，到期后放行；连续失败指数增长但封顶；
+        /// 成功（清除）后立刻恢复可重开。
+        #[test]
+        fn reopen_backoff_grows_caps_and_clears() {
+            let screen = WinVideoScreen::new();
+            let display = 7;
+            assert!(screen.reopen_allowed(display), "初始应允许打开");
+            screen.note_reopen_failure(display);
+            assert!(!screen.reopen_allowed(display), "失败后应进入退避");
+            assert_eq!(
+                screen
+                    .reopen
+                    .lock()
+                    .expect("锁")
+                    .get(&display)
+                    .map(|s| s.failures),
+                Some(1)
+            );
+            for _ in 0..10 {
+                {
+                    let mut map = screen.reopen.lock().expect("锁");
+                    let state = map.get_mut(&display).expect("已有退避");
+                    state.retry_at = Instant::now()
+                        .checked_sub(Duration::from_millis(1))
+                        .expect("时钟足够新");
+                }
+                screen.note_reopen_failure(display);
+            }
+            let map = screen.reopen.lock().expect("锁");
+            let state = map.get(&display).expect("已有退避");
+            assert_eq!(state.failures, 11);
+            let remaining = state.retry_at.saturating_duration_since(Instant::now());
+            assert!(
+                remaining <= REOPEN_BACKOFF_MAX,
+                "退避不得超过上限（实际剩余 {remaining:?}）"
+            );
+            drop(map);
+            screen.clear_reopen_failure(display);
+            assert!(screen.reopen_allowed(display), "清除退避后应恢复可重开");
+        }
     }
 }

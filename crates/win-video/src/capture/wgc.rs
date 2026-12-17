@@ -37,7 +37,7 @@ use super::{
 use crate::d3d11;
 use crate::WinVideoError;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::Interface as _;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -59,6 +59,22 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 /// 8 是留给异常状态（帧池内部补发、调用方长时间没采集）的余量，同时保证排空循环
 /// **绝不会**在帧池持续产帧时变成不设上限的忙循环。
 const MAX_DRAIN_FRAMES: usize = 8;
+
+/// 连续多久拿不到新帧就判定显示链路中断（[`WinVideoError::DisplayStalled`]）。
+///
+/// WGC 在**静止桌面**上也按合成器刷新率持续产帧（实测 30 fps 轮询下 120 次采集
+/// 119 次能拿到新帧），所以「连续一秒多没有新帧」不是画面静止，而是帧池已经不再
+/// 供帧：显示器电源键关屏、显示器热插拔断开、DWM 拓扑变化、驱动重置等。此时若继续
+/// 复用上一帧，控制器会永远停在最后一帧——即使显示器随后重新打开，旧的捕获项也
+/// 已经死了，不会自行恢复。报错让上层丢掉这个采集源并重建是唯一的恢复路径。
+///
+/// 1.5 秒留足了高负载/偶发卡顿的余量（正常刷新率 30–360 Hz，远小于这个阈值）。
+const STALE_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 距离最近一次真实新帧的时间是否已超过停滞阈值（纯函数，供单测）。
+fn is_stalled(since_last_new_frame: Duration) -> bool {
+    since_last_new_frame >= STALE_FRAME_TIMEOUT
+}
 
 // 编译期断言：排空上限必须覆盖帧池的 2 张缓冲，否则一次「池被填满」的采集仍会
 // 留下旧帧，排空就失去了意义。
@@ -88,6 +104,8 @@ struct WgcSource {
     last_texture: Option<CapturedTexture>,
     /// 「超时 / 无新帧 / 复用上一帧」的累计次数（[`CaptureCounters::no_new_frame`]）。
     no_new_frame: u64,
+    /// 最近一次真实拿到新帧（或采集源刚打开）的时刻，用于识别显示链路中断。
+    last_new_frame_at: Instant,
 }
 
 impl CaptureSource for WgcSource {
@@ -102,6 +120,7 @@ impl CaptureSource for WgcSource {
             // 端到端延迟拖后 1–2 个合成器周期（模块文档「排空到最新帧」）。
             if let Some(frame) = self.drain_latest_frame()? {
                 let captured = self.read_frame(&frame)?;
+                self.last_new_frame_at = Instant::now();
                 self.last = Some(captured.clone());
                 return Ok(captured);
             }
@@ -112,12 +131,16 @@ impl CaptureSource for WgcSource {
         }
         match &self.last {
             Some(frame) => {
-                // 超时内没有新帧，复用上一帧：记一次「无新帧」（桌面静止的正常表现）。
+                // 超时内没有新帧：先确认不是显示链路中断，再复用上一帧。
+                self.check_not_stalled()?;
+                // 记一次「无新帧」（桌面短暂静止的正常表现）。
                 self.no_new_frame = self.no_new_frame.saturating_add(1);
                 Ok(frame.clone())
             }
-            None => Err(WinVideoError::Capture(format!(
-                "WGC: {:?} 内没有收到首帧",
+            // 首帧超时与「运行中停滞」同源：显示器关屏/断开时捕获项同样产不出帧。
+            // 报可恢复的 `DisplayStalled`，让上层按显示链路中断退避重建。
+            None => Err(WinVideoError::DisplayStalled(format!(
+                "WGC: {:?} 内没有收到首帧（显示器关闭/断开或捕获会话不可用）",
                 self.capture_timeout()
             ))),
         }
@@ -148,6 +171,7 @@ impl CaptureSource for WgcSource {
                 // 最新帧处理完也要归还缓冲（失败只影响归还时机，不影响已拷贝数据）。
                 close_frame(&frame);
                 let captured = result?;
+                self.last_new_frame_at = Instant::now();
                 // **像素级**变化检测：WGC 在基本静止的桌面上仍按合成器节奏产新帧
                 // （实测 120 次采集 119 次有新帧），所以「有新帧」不等于「有变化」。
                 // 同时拿到脏格点网格，供上层决定是否走补丁模式。
@@ -166,11 +190,12 @@ impl CaptureSource for WgcSource {
             // 复用上一帧时**不能**给网格：它是上一拍的内容，补丁模式拿它去覆盖控制器
             // 画面会让两侧错位。返回 `None` 让上层走全帧。
             Some(texture) => {
+                self.check_not_stalled()?;
                 self.no_new_frame = self.no_new_frame.saturating_add(1);
                 Ok((texture.clone(), ChangeReport::unchanged(), None))
             }
-            None => Err(WinVideoError::Capture(format!(
-                "WGC: {timeout:?} 内没有收到首帧（GPU 纹理）"
+            None => Err(WinVideoError::DisplayStalled(format!(
+                "WGC: {timeout:?} 内没有收到首帧（GPU 纹理；显示器关闭/断开或捕获会话不可用）"
             ))),
         }
     }
@@ -189,6 +214,20 @@ impl CaptureSource for WgcSource {
 }
 
 impl WgcSource {
+    /// 连续 [`STALE_FRAME_TIMEOUT`] 没有新帧则报 [`WinVideoError::DisplayStalled`]。
+    ///
+    /// 报错后调用方会丢弃本采集源并重新 `open_best`；显示器恢复后新会话即可重新产帧。
+    fn check_not_stalled(&self) -> Result<(), WinVideoError> {
+        let idle = self.last_new_frame_at.elapsed();
+        if is_stalled(idle) {
+            return Err(WinVideoError::DisplayStalled(format!(
+                "WGC 已连续 {} ms 未收到新帧（显示器关闭/断开或捕获会话失效）",
+                idle.as_millis()
+            )));
+        }
+        Ok(())
+    }
+
     /// 首帧等 2 秒，之后每次最多等 [`NEXT_FRAME_POLL_TIMEOUT`]（两种路径共用同一策略）。
     fn capture_timeout(&self) -> std::time::Duration {
         if self.last.is_some() || self.last_texture.is_some() {
@@ -427,6 +466,7 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
         change: super::change::TextureChangeTracker::new(),
         last_texture: None,
         no_new_frame: 0,
+        last_new_frame_at: Instant::now(),
     }))
 }
 
@@ -463,8 +503,20 @@ fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, WinVideoError>
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_newest, MAX_DRAIN_FRAMES};
+    use super::{drain_newest, is_stalled, MAX_DRAIN_FRAMES, STALE_FRAME_TIMEOUT};
     use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// 停滞阈值边界：阈值之前照常复用上一帧，达到阈值即判停滞。
+    #[test]
+    fn stall_threshold_boundary() {
+        assert!(!is_stalled(Duration::from_millis(0)));
+        assert!(!is_stalled(
+            STALE_FRAME_TIMEOUT.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(is_stalled(STALE_FRAME_TIMEOUT));
+        assert!(is_stalled(STALE_FRAME_TIMEOUT + Duration::from_secs(5)));
+    }
 
     /// 池里有 3 张就绪帧：只保留最新那张，前两张按取出的顺序立即回收。
     #[test]

@@ -53,6 +53,10 @@ const XCAP_MAP_TTL: Duration = Duration::from_secs(2);
 /// GPU 采集失败日志的限频间隔（失败路径可能每帧触发，不能刷屏）。
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+/// CPU 帧冻结快照的刷新间隔（与 [`WinVideoScreen`] 同策略：GPU 帧每次更新，
+/// CPU 帧限频拷贝，避免每帧复制整块 RGBA）。
+const FRAME_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// 混合采集源（实例模式）。
 pub(super) struct HybridScreen {
     /// 安全桌面 / 所有回退场景的 GDI `BitBlt` 采集源。
@@ -63,6 +67,9 @@ pub(super) struct HybridScreen {
     gpu: WinVideoScreen,
     /// 会话锁存、桌面切换与 id 映射缓存。
     state: Mutex<HybridState>,
+    /// 每个实例显示器最近一次成功采集的帧（附缓存时刻），供显示器关屏/断开期间
+    /// 冻结返回。独立于 `state` 的锁：只在采集成功/失败兜底路径上访问。
+    frames: Mutex<HashMap<u32, (Instant, RawFrame)>>,
 }
 
 /// 跨采集调用的可变状态（`gpu` 本身的方法都只要 `&self`）。
@@ -116,6 +123,7 @@ pub(super) fn screen(io: Arc<Shared>) -> Arc<dyn ScreenSource> {
         io,
         gpu: super::win_video::screen(),
         state: Mutex::new(HybridState::default()),
+        frames: Mutex::new(HashMap::new()),
     })
 }
 
@@ -180,10 +188,48 @@ impl HybridScreen {
     /// worker 卡住时最长等 8 s），持锁会让 1 Hz 心搏里的 `capture_info()` 一起卡住。
     /// 锁只在写 `last_source` 时短暂持有——此时记的是「最近一个**完成**的帧」，
     /// 语义仍然正确。
+    ///
+    /// 显示器关屏/断开时 BitBlt 也会失败（worker 枚举不到显示器，报「显示器 N 不存在」）：
+    /// 有上一帧就冻结返回（控制器停在最后一帧，不刷失败日志），显示器回来后采集
+    /// 自动恢复（WGC/DXGI 采集源由 [`WinVideoScreen`] 自行重建）。
     fn blit(&self, display: u32) -> RemoteResult<RawFrame> {
-        let result = self.bitblt.capture(display);
-        self.lock().last_source = LastSource::BitBlt;
-        result.map(clamp_bitblt_frame)
+        match self.bitblt.capture(display) {
+            Ok(frame) => {
+                let frame = clamp_bitblt_frame(frame);
+                self.lock().last_source = LastSource::BitBlt;
+                self.remember_frame(display, &frame);
+                Ok(frame)
+            }
+            Err(err) => self.frozen_frame(display).ok_or(err),
+        }
+    }
+
+    /// 记住最近一帧成功采集的画面（GPU 帧每次更新，CPU 帧限频拷贝）。
+    fn remember_frame(&self, display_id: u32, frame: &RawFrame) {
+        let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let refresh = match frames.get(&display_id) {
+            None => true,
+            Some((at, cached)) => {
+                frame.gpu.is_some()
+                    || cached.gpu.is_some()
+                    || at.elapsed() >= FRAME_SNAPSHOT_INTERVAL
+            }
+        };
+        if refresh {
+            frames.insert(display_id, (Instant::now(), frame.clone()));
+        }
+    }
+
+    /// 显示器不可用期间的冻结帧（`changed = false`，编码循环跳过本拍）。
+    fn frozen_frame(&self, display_id: u32) -> Option<RawFrame> {
+        let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        frames.get(&display_id).map(|(_, frame)| {
+            let mut frozen = frame.clone();
+            frozen.display = display_id;
+            frozen.changed = false;
+            frozen.changed_permille = 0;
+            frozen
+        })
     }
 
     /// 实例显示器 id → xcap id（带缓存）。
@@ -353,6 +399,7 @@ impl ScreenSource for HybridScreen {
                 // 对引擎必须始终是实例 id（输入/关键帧请求都用它）。
                 frame.display = display_id;
                 self.lock().last_source = LastSource::GpuSource;
+                self.remember_frame(display_id, &frame);
                 Ok(frame)
             }
             Err(err) => {
@@ -471,6 +518,7 @@ impl ScreenSource for HybridScreen {
         match self.gpu.capture_gpu_strict(mapped) {
             Ok(mut frame) => {
                 frame.display = display_id;
+                self.remember_frame(display_id, &frame);
                 let mut state = self.lock();
                 state.session.on_gpu_success();
                 state.retry.note_success();

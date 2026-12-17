@@ -121,6 +121,12 @@ pub enum WinVideoError {
     /// 屏幕采集错误。
     #[error("采集: {0}")]
     Capture(String),
+    /// 采集源持续收不到新帧（显示器被关闭/拔掉、捕获会话失效）。
+    ///
+    /// 与普通 [`WinVideoError::Capture`] 的区别在于**可恢复**：调用方应丢弃当前
+    /// 采集源（下次采集重新打开），期间可复用上一帧；绝不能据此永久禁用 GPU 路径。
+    #[error("采集停滞: {0}")]
+    DisplayStalled(String),
     /// 配置/参数错误（不是驱动或系统调用失败）。
     #[error("配置: {0}")]
     Config(String),
