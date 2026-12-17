@@ -87,7 +87,8 @@ Kotlin 侧必须自己 `runOnUiThread`。
   "remote_width": 1920,
   "remote_height": 1080,
   "display": 28510623,
-  "fps": 30,
+  "fps": 24,
+  "target_fps": 30,
   "kbps": 2400,
   "path": "relay|direct|punch",
   "audio_available": false,
@@ -99,6 +100,9 @@ Kotlin 侧必须自己 `runOnUiThread`。
   contain 渲染几何；输入坐标必须按 `onDisplays` 的显示器尺寸换算（见 §6）。
 - `display` 是当前显示器的不透明 id（与 `onDisplays` 同一套）。**会话初期可能是 0**
   （引擎默认值、尚未选择），Kotlin 必须以 `onDisplays` 为准，不要用不在列表里的 id 查尺寸。
+- `fps` 是**实测上屏更新帧率**（本秒解码完成交给 sink 的整帧数 + 已应用补丁批数，帧/秒；
+  无样本为 0），不是控制器设置的帧率上限；后者单独放在 `target_fps`（30 / 60）。工具条
+  帧率选中态必须用 `target_fps` 同步，不能用会在每一秒跳动的实测 `fps`。
 
 ## 5.1 音频（控制器播放被控端声音）
 

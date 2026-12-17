@@ -157,7 +157,7 @@ SERIAL=adb-XXXXXX-YYYYYY._adb-tls-connect._tcp bash scripts/android-adb-test.sh 
 | 键盘 | 显示 / 隐藏软键盘（被控端输入法模式：平板输入法只逐字出英文字符，按原始按键发给远端，由被控端输入法组合上屏） |
 | 剪贴板 | 下拉菜单：发送本机剪贴板到远端 / 拉取远端剪贴板到本机 |
 | 锁屏 | 锁定远端屏幕（需二次确认；GUI 被控端锁屏后可能无法继续采集画面） |
-| 统计 | 开合统计 HUD（首屏延迟 / 实测帧率 / 码率三块指标砖 + 右对齐摘要行，可展开链路 / 被控端 / 解码详细遥测） |
+| 统计 | 开合统计 HUD（首屏延迟 / 实测帧率 / 码率三块指标砖 + 右对齐摘要行，可展开链路 / 被控端 / 解码详细遥测）；实测帧率 = 本秒解出的整帧 + 已应用补丁批，不是工具条设置的帧率上限（上限显示在「本端 / 解码」的「帧率上限」行） |
 | 更多 | 输入灵敏度（0.7× / 1.0× / 1.4×）、重置缩放（缩放 > 100% 时可点）、性能记录（每秒写一行 CSV 到应用外部私有目录，见 §5.4）、操作手势说明 |
 
 统计 HUD（右上角玻璃卡片，点标题栏折叠 / 展开）：头部图标 + 记录中徽标 + 会话时长；
@@ -324,16 +324,24 @@ bash scripts/android-adb-test.sh all                 # install + launch + screen
 /sdcard/Android/data/com.rusttunnel.controller/files/stats/session-<时间戳>.csv
 ```
 
-列定义（顺序固定）：
+列定义（前 8 列顺序固定，压力测试字段追加在后）：
 
 ```
-timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
+timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode,...（压测列见 StatsRecorder.kt）
 ```
 
 - `timestamp_iso`：本机时间（ISO-8601）。
+- `fps`：**实测上屏更新帧率**（本秒解码完成交给 sink 的整帧数 `decode_frames` + 已应用
+  补丁批数 `decode_patches`，帧/秒）。控制器设置的帧率上限单独记在末尾 `target_fps`。
+- `kbps`：本秒收到的画面载荷码率（全帧 + 补丁，kbps）。
+- `latency_ms`：心跳 RTT（EMA 平滑），不是端到端延迟；端到端见 `e2e_ms`。
 - `path`：`direct` / `punch` / `relay`。
 - `codec`：`vp9` / `h264` / `h265`。
 - `input_mode`：`touch` / `trackpad` / `lock`。
+- 后段压测列：`decode_*` 为本端解码侧（`decode_frames` / `decode_patches` 都是每秒计数，
+  `decode_dropped` 为因队列满/等 IDR 丢弃的帧数）；`host_*` 为被控端整机遥测；`encode_*`
+  在被控端编码事件不可用时从 `host_*` 回退填充（Android 控制器总是走回退），`present_ms`
+  为最近一帧/补丁「投递给 sink → swap 返回」耗时。
 
 拉取：`bash scripts/android-adb-test.sh stats`（落到 `./android-stats/`），或手工
 `adb pull /sdcard/Android/data/com.rusttunnel.controller/files/stats/ ./android-stats/`。
@@ -424,6 +432,9 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
 2026-12-13T13:09:33.627Z,30,5887,6,direct,h264,0,touch
 2026-12-13T13:09:34.629Z,30,5755,7,direct,h264,0,touch
 ```
+
+> 注：此次历史记录的 `fps` 列仍为控制器设定的帧率上限（30）；现行版本该列改为实测上屏
+> 更新帧率，设定上限移到 `target_fps` 列。
 
 结论：30 fps 稳定，5.7–6.7 Mbps，端到端 6–12 ms；主机侧 `encode_width=1920`、
 `encode_ms≈4`、出站队列深度 0。

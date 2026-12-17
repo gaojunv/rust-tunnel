@@ -545,8 +545,11 @@ object HostController {
         if (qualityPreset != null && _quality.value != qualityPreset) {
             _quality.value = qualityPreset
         }
-        if (parsed.fps in 15..120 && _frameRate.value != parsed.fps) {
-            _frameRate.value = parsed.fps
+        // 工具条选中的是「帧率上限」：必须读 target_fps（引擎的 frame_rate），不能用实测 fps
+        // （实测帧率随时间变化，拿它同步会把选项选成 30/60 之外甚至乱跳）。
+        val targetFps = parsed.targetFps
+        if (targetFps != null && targetFps in 15..120 && _frameRate.value != targetFps) {
+            _frameRate.value = targetFps
         }
         // 只接受**列表里存在**的显示器 id：快照的 `selected_display` 在会话初期是 0
         // （引擎默认值），拿它覆盖会破坏输入坐标与显示器尺寸的匹配。

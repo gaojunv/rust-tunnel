@@ -24,12 +24,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * decode_ms,e2e_ms,jitter_ms,decode_dropped,decode_packets,decode_patches,decode_backlog,
  * decode_hw,decode_backend,encode_ms,capture_us,encode_fps,encode_kbps,keyframes,idr_bytes,
  * changed_permille,encode_w,encode_h,transport_rto,transport_fast_retransmit,transport_ooo,
- * ...,present_ms
+ * ...,present_ms,target_fps,decode_frames
  * ```
  *
  * 前 8 列保持契约原样（既有分析脚本不受影响）；后面是压测用的分阶段读数：
  * `latency_ms` 是心跳 RTT，`e2e_ms` 才是「采集完成 → 本端解码完成」，`decode_ms` /
  * `encode_ms` / `capture_us` 用来判断慢在采集、编码还是解码。
+ *
+ * **`fps` 是实测上屏更新帧率**（解码整帧 + 已应用补丁批，帧/秒）；控制器设置的帧率上限
+ * 单独记在末尾 `target_fps`。`decode_frames` 是本秒解出的整帧数（补丁批见 `decode_patches`）。
+ * `encode_*` 来自被控端 `HostStats`（控制器没有本地 Encode 事件时由状态 JSON 回退填充）。
  *
  * 采样在独立 daemon 线程进行；写文件失败只停止记录并打一条 `Log.w`，
  * 绝不影响会话本身。取文件：`adb pull /sdcard/Android/data/com.rusttunnel.controller/files/stats/`。
@@ -181,7 +185,9 @@ class StatsRecorder {
             append(state.hostOutQueueSkips ?: "").append(',')
             append(state.hostDisplayWidth).append(',')
             append(state.hostDisplayHeight).append(',')
-            append(state.presentMs ?: "")
+            append(state.presentMs ?: "").append(',')
+            append(state.targetFps ?: "").append(',')
+            append(state.decodeFrames ?: "")
         }
         writer.write(line)
         writer.newLine()
@@ -217,7 +223,8 @@ class StatsRecorder {
                 "host_capture,host_encoder,host_gpu_cap,host_gpu_enc,host_native," +
                 "host_capture_us,host_encode_ms,host_fps,host_sent_kbps,host_bitrate_kbps," +
                 "host_skipped,host_keyframes,host_idr_bytes,host_changed_permille,host_patch," +
-                "host_out_q,host_out_skips,host_display_w,host_display_h,present_ms"
+                "host_out_q,host_out_skips,host_display_w,host_display_h,present_ms," +
+                "target_fps,decode_frames"
 
         private val fileNameFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
         private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {

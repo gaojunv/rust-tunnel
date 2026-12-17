@@ -960,8 +960,8 @@ fun SessionStatsCard(
                         )
                         MetricTile(
                             label = "实测帧率",
-                            value = if (state.fps > 0) "${state.fps}" else UNKNOWN_VALUE,
-                            unit = if (state.fps > 0) "fps" else "",
+                            value = if (state.isActiveSession) "${state.fps}" else UNKNOWN_VALUE,
+                            unit = if (state.isActiveSession) "fps" else "",
                             valueColor = Color.White,
                             modifier = Modifier.weight(1f),
                         )
@@ -1289,6 +1289,7 @@ private fun linkTelemetryRows(state: ControllerState): List<Pair<String, String>
         "解码" to msText(state.decodeMs),
         "端到端" to msText(state.e2eMs),
         "上屏" to msText(state.presentMs),
+        "解出帧" to perSecText(state.decodeFrames),
         "丢帧" to perSecText(state.decodeDropped),
         "收包" to perSecText(state.decodePackets),
         "补丁" to perSecText(state.decodePatches),
@@ -1315,8 +1316,8 @@ private fun hostTelemetryRows(state: ControllerState): List<Pair<String, String>
                 ?: UNKNOWN_VALUE
             ),
         "编码耗时" to msText(state.hostEncodeMs),
-        "实测帧率" to (state.hostFps?.let { "$it fps" } ?: UNKNOWN_VALUE),
-        "发送码率" to kbpsText(state.hostSentKbps),
+        "编码帧率" to (state.hostFps?.let { "$it fps" } ?: UNKNOWN_VALUE),
+        "出码码率" to kbpsText(state.hostSentKbps),
         "目标码率" to kbpsText(state.hostBitrateKbps),
         "关键帧" to perSecText(state.hostKeyframes),
         "变化面积" to (
@@ -1342,6 +1343,7 @@ private fun localTelemetryRows(
 ): List<Pair<String, String>> = listOf(
     "解码后端" to textOrDash(state.decodeBackend),
     "硬件解码" to yesNoText(state.decodeHardware),
+    "帧率上限" to (state.targetFps?.let { "$it fps" } ?: UNKNOWN_VALUE),
     "编码帧" to if (frameWidth > 0) "${frameWidth}×${frameHeight}" else UNKNOWN_VALUE,
     "显示尺寸" to if (displayWidth > 0) "${displayWidth}×${displayHeight}" else UNKNOWN_VALUE,
     "缩放" to "${(zoom * 100).toInt()}%",
@@ -1359,7 +1361,9 @@ private fun localTelemetryRows(
 private fun statusLine(state: ControllerState): String = buildString {
     append(if (state.isActiveSession) "已连接" else connectionText(state))
     state.path?.let { append(" · ").append(pathText(it)) }
-    if (state.fps > 0) append(" · ").append(state.fps).append(" fps")
+    if (state.isActiveSession || state.fps > 0) {
+        append(" · ").append(state.fps).append(" fps")
+    }
     state.latencyMs?.let { append(" · ").append(it).append(" ms") }
 }
 

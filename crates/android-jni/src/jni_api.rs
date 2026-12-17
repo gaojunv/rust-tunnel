@@ -324,6 +324,8 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeConnect
     let Some(slot) = lookup(handle) else {
         return;
     };
+    // 新会话：清掉上一场的上屏耗时读数（未出帧前 UI 显示 —，不显示旧值）。
+    crate::render::reset_present();
     let Some(target) = read_string(&mut env, &target_client) else {
         return;
     };

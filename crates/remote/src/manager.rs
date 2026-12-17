@@ -219,6 +219,11 @@ pub struct RemoteUiState {
     pub decode_ms: Option<u32>,
     /// 控制器最近上报的**接收码率**（kbps）。仅控制器填。
     pub recv_kbps: Option<u32>,
+    /// 控制器最近一秒**解码完成并交给 `FrameSink`** 的整帧数（帧/秒）。仅控制器填。
+    ///
+    /// 与 [`Self::decode_packets`]（收到的视频包数，含丢弃）区分；加上
+    /// [`Self::decode_patches`] 即「实测上屏更新帧率」，用于 Android HUD 的实测帧率。
+    pub decode_frames: Option<u32>,
     /// 控制器最近一秒收到的视频包数。仅控制器填。
     pub decode_packets: Option<u32>,
     /// 控制器最近一秒因解码队列满/等待 IDR 而丢弃的视频包数。仅控制器填。
@@ -314,6 +319,7 @@ impl RemoteUiState {
         self.keyframe_requests = [0; 7];
         self.decode_ms = None;
         self.recv_kbps = None;
+        self.decode_frames = None;
         self.decode_packets = None;
         self.decode_dropped = None;
         self.decode_patches = None;
@@ -2495,6 +2501,7 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
         SessionStats::Decode {
             decode_ms,
             recv_kbps,
+            frames,
             packets,
             dropped,
             patches,
@@ -2506,6 +2513,7 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
             mgr.update_ui(|s| {
                 s.decode_ms = Some(decode_ms);
                 s.recv_kbps = Some(recv_kbps);
+                s.decode_frames = Some(frames);
                 s.decode_packets = Some(packets);
                 s.decode_dropped = Some(dropped);
                 s.decode_patches = Some(patches);
@@ -3556,6 +3564,10 @@ mod tests {
     /// `Ok(deliberate:false)` 与 `Err(_)` → `false`（连接是断的/失败的）。`false` 是断线自动
     /// 重连的唯一判据，判错会让「用户主动挂断」被当成断线而自动重连回来。
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "会话收尾要逐项断言所有会话级读数被清零，拆开反而容易漏测"
+    )]
     async fn finish_session_records_end_and_deliberate_flag() {
         let cases = [
             (
@@ -3607,6 +3619,7 @@ mod tests {
                 s.encode_changed_permille = Some(30);
                 s.decode_ms = Some(11);
                 s.recv_kbps = Some(3800);
+                s.decode_frames = Some(55);
                 s.decode_packets = Some(400);
                 s.decode_dropped = Some(3);
                 // v8 新增的会话级读数同样必须被清（否则角标会显示上一场的「对端平台/编码器」）。
@@ -3640,6 +3653,7 @@ mod tests {
             assert_eq!(snap.encode_changed_permille, None, "变化面积读数应清零");
             assert_eq!(snap.decode_ms, None, "解码耗时读数应清零");
             assert_eq!(snap.recv_kbps, None, "收码率读数应清零");
+            assert_eq!(snap.decode_frames, None, "解码帧数读数应清零");
             assert_eq!(snap.decode_packets, None, "收包数读数应清零");
             assert_eq!(snap.decode_dropped, None, "丢包数读数应清零");
             assert_eq!(snap.codec, None, "codec 读数应清零");

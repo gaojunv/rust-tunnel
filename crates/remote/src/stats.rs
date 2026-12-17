@@ -158,6 +158,12 @@ pub enum SessionStats {
         decode_ms: u32,
         /// 最近一秒的接收码率（kbps）。
         recv_kbps: u32,
+        /// 本窗口**解码完成并交给 `FrameSink`** 的整帧数（帧/秒）。
+        ///
+        /// 与 `packets` 的区别：`packets` 是**收到**的 `VideoPacket` 数（含随后被队列/等 IDR
+        /// 丢弃的）；本字段只计真正解出来并呈现的整帧，是「实测显示帧率」的整帧部分
+        /// （补丁批见 `patches`，两者相加即上屏更新率）。
+        frames: u32,
         /// 本窗口收到的 `VideoPacket` 数（含随后被解码队列丢弃的）。
         packets: u32,
         /// 本窗口因解码队列满而丢弃的包数（含等待 IDR 期间主动丢弃的 P 帧）。

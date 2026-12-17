@@ -14,6 +14,16 @@
 //! 无法区分是采集/编码慢、链路排队、还是本机解码慢。字段全部为 `Option`，无会话时为 `null`，
 //! 不影响既有 UI（Kotlin 侧按契约忽略未知字段）。
 //!
+//! **`fps` 的口径**：`fps` 是**实测上屏更新率**（本秒解码完成交给 sink 的整帧数
+//! `decode_frames` + 已应用补丁批数 `decode_patches`），不是控制器设置的帧率上限；后者单独
+//! 放在 `target_fps`（来自 `snap.frame_rate`）。旧实现把 `fps` 直接填成 `frame_rate`，Android
+//! HUD 的「实测帧率」因此永远显示 30/60。
+//!
+//! **`encode_*` 的回退**：Android 控制器不会收到进程内的 `SessionStats::Encode`（那只有被控端
+//! 本机 UI 有），编码侧读数实际来自线上 `HostStats`。因此 `encode_ms` / `capture_us` /
+//! `encode_fps` / `encode_kbps` / `keyframes` / `idr_bytes` / `changed_permille` 在
+//! `remote.encode_*` 为空时回退到 `host.*`，避免 Android 状态 JSON 与 CSV 的 `encode_*` 列恒空。
+//!
 //! # 与原型的差异（有意为之）
 //!
 //! - `session` 取 `none|awaiting_approval|connecting|active|ended`。控制器内部的
@@ -55,6 +65,10 @@ pub(crate) struct FrameGeometry {
 /// - `remote`：引擎原始状态（补 `selected_display`、`recv_kbps`、`audio_available` 等快照外的读数）；
 /// - `frame`：最近一帧远端画面的尺寸（`onFrameInfo` 的同一份数据）；
 /// - `target`：最近一次 `nativeConnect` 的目标客户端名（无活动会话时用作 `target`）。
+#[expect(
+    clippy::too_many_lines,
+    reason = "状态 JSON 一次性序列化契约字段与压测监控字段；拆成多个构造函数反而会让字段口径分散"
+)]
 #[must_use]
 pub(crate) fn state_json(
     snap: &ControllerSnapshot,
@@ -99,6 +113,27 @@ pub(crate) fn state_json(
     // 被控端整机遥测（协议 v8 的 `HostStats`）：控制器侧收到的唯一一份「主机侧」读数，
     // 压测时用它判断「帧率上不去」是采集/编码慢、还是出站队列背压。
     let host = remote.host.as_ref();
+    // 实测上屏更新率 = 解出并交给 sink 的整帧数 + 已应用补丁批数（补丁模式下几乎全是后者）。
+    let measured_fps = remote
+        .decode_frames
+        .unwrap_or(0)
+        .saturating_add(remote.decode_patches.unwrap_or(0));
+    // 上屏耗时：0 = 尚无样本（新会话已 reset）。真值毫秒为 0（亚毫秒 swap）时仍输出 0。
+    let raw_present = last_present_us();
+    let present_ms = (raw_present > 0).then_some(raw_present / 1000);
+    // 编码侧读数：被控端本机 UI 走 SessionStats::Encode；Android 控制器只有 HostStats，故回退。
+    let encode_ms = remote.encode_ms.or(host.map(|h| h.encode_ms));
+    let capture_us = remote.encode_capture_us.or(host.map(|h| h.capture_us));
+    let encode_fps = remote.encode_fps.or(host.map(|h| h.fps));
+    let encode_kbps = remote.encode_kbps.or(host.map(|h| h.bitrate_kbps));
+    let keyframes = remote.encode_keyframes.or(host.map(|h| h.keyframes));
+    let idr_bytes = remote.encode_idr_bytes.or(host.map(|h| h.idr_bytes));
+    let changed_permille = remote
+        .encode_changed_permille
+        .or(host.map(|h| h.changed_permille));
+    let encode_dims = remote
+        .encode_dims
+        .or_else(|| host.map(|h| (h.encode_width, h.encode_height)));
     let value = json!({
         "connection": connection_str(&snap.connection),
         "session": session_str(snap.phase),
@@ -107,7 +142,10 @@ pub(crate) fn state_json(
         "remote_width": width,
         "remote_height": height,
         "display": remote.selected_display,
-        "fps": snap.frame_rate,
+        // 实测上屏更新帧率（整帧 + 补丁批）；控制器设置的帧率上限见 target_fps。
+        "fps": measured_fps,
+        // 控制器设置的帧率上限（30 / 60），与实测 fps 区分，工具条选中态用它同步。
+        "target_fps": snap.frame_rate,
         "kbps": remote.recv_kbps.unwrap_or(0),
         "path": snap.transport.map(path_str),
         "audio_available": remote.audio_available,
@@ -121,11 +159,14 @@ pub(crate) fn state_json(
         "capability": snap.capability,
         "connected": snap.is_connected(),
         // ── 压测监控（控制器侧） ──
-        "decode_ms": remote.decode_ms,
-        "e2e_ms": remote.e2e_ms,
-        // 解码完成 → EGL swap 返回（Android 渲染线程写入；非 Surface 路径可能为 0/旧值）。
-        "present_ms": last_present_us() / 1000,
+        // 解码耗时 / 端到端用 0 表示「尚无样本 / 时钟偏差未知」，JSON 里转成 null 让 UI 显示 —
+        // 而非「0 ms」。
+        "decode_ms": remote.decode_ms.filter(|ms| *ms > 0),
+        "e2e_ms": remote.e2e_ms.filter(|ms| *ms > 0),
+        // 解码完成 → EGL swap 返回（各渲染路径都在 swap 后写入；无样本为 null）。
+        "present_ms": present_ms,
         "jitter_ms": remote.jitter_ms,
+        "decode_frames": remote.decode_frames,
         "decode_dropped": remote.decode_dropped,
         "decode_packets": remote.decode_packets,
         "decode_patches": remote.decode_patches,
@@ -133,16 +174,16 @@ pub(crate) fn state_json(
         "decode_hardware": remote.decode_hardware,
         "decode_backend": remote.decode_backend,
         "clock_offset_us": remote.clock_offset_us,
-        // ── 压测监控（被控端编码侧，经 HostStats/Encode 上报） ──
-        "encode_width": remote.encode_dims.map(|(w, _)| w),
-        "encode_height": remote.encode_dims.map(|(_, h)| h),
-        "encode_ms": remote.encode_ms,
-        "capture_us": remote.encode_capture_us,
-        "encode_fps": remote.encode_fps,
-        "encode_kbps": remote.encode_kbps,
-        "keyframes": remote.encode_keyframes,
-        "idr_bytes": remote.encode_idr_bytes,
-        "changed_permille": remote.encode_changed_permille,
+        // ── 压测监控（被控端编码侧；Encode 事件优先，控制器侧回退到 HostStats） ──
+        "encode_width": encode_dims.map(|(w, _)| w),
+        "encode_height": encode_dims.map(|(_, h)| h),
+        "encode_ms": encode_ms,
+        "capture_us": capture_us,
+        "encode_fps": encode_fps,
+        "encode_kbps": encode_kbps,
+        "keyframes": keyframes,
+        "idr_bytes": idr_bytes,
+        "changed_permille": changed_permille,
         // ── 压测监控（可靠层，仅 UDP 打洞路径有值） ──
         "transport_rto": remote.transport_stats.as_ref().map(|s| s.rto),
         "transport_fast_retransmit": remote.transport_stats.as_ref().map(|s| s.fast_retransmit),
@@ -298,7 +339,8 @@ mod tests {
         assert_eq!(v["remote_width"], 0);
         assert_eq!(v["remote_height"], 0);
         assert_eq!(v["display"], 0);
-        assert_eq!(v["fps"], 30);
+        assert_eq!(v["fps"], 0, "无解码/补丁样本时实测帧率为 0");
+        assert_eq!(v["target_fps"], 30, "target_fps 才是控制器设置的帧率上限");
         assert_eq!(v["kbps"], 0);
         assert!(v["path"].is_null());
         assert_eq!(v["audio_available"], false);
@@ -522,6 +564,67 @@ mod tests {
         assert_eq!(list[1]["height"], 1440);
         assert_eq!(list[1]["primary"], false);
         assert_eq!(displays_json(&[]), "[]");
+    }
+
+    #[test]
+    fn measured_fps_combines_decoded_frames_and_patches() {
+        let snap = snapshot_default();
+        let remote = RemoteUiState {
+            decode_frames: Some(58),
+            decode_patches: Some(2),
+            ..RemoteUiState::default()
+        };
+        let v = parse(&state_json(&snap, &remote, FrameGeometry::default(), "pc"));
+        assert_eq!(v["fps"], 60);
+        assert_eq!(v["target_fps"], 30);
+        assert_eq!(v["decode_frames"], 58);
+        assert_eq!(v["decode_patches"], 2);
+
+        // 补丁模式下整帧很少，实测帧率来自补丁批数。
+        let patch_only = RemoteUiState {
+            decode_frames: Some(0),
+            decode_patches: Some(7),
+            ..RemoteUiState::default()
+        };
+        let v = parse(&state_json(
+            &snap,
+            &patch_only,
+            FrameGeometry::default(),
+            "pc",
+        ));
+        assert_eq!(v["fps"], 7);
+    }
+
+    #[test]
+    fn encode_fields_fall_back_to_host_stats_on_controller() {
+        let snap = snapshot_default();
+        let host = rust_tunnel_remote::HostStats {
+            capture_us: 1_234,
+            encode_ms: 5,
+            fps: 42,
+            bitrate_kbps: 6_000,
+            keyframes: 3,
+            idr_bytes: 99_000,
+            changed_permille: 250,
+            encode_width: 2560,
+            encode_height: 1440,
+            ..rust_tunnel_remote::HostStats::default()
+        };
+        let remote = RemoteUiState {
+            host: Some(host),
+            ..RemoteUiState::default()
+        };
+        let v = parse(&state_json(&snap, &remote, FrameGeometry::default(), "pc"));
+        assert_eq!(v["encode_ms"], 5);
+        assert_eq!(v["capture_us"], 1_234);
+        assert_eq!(v["encode_fps"], 42);
+        assert_eq!(v["encode_kbps"], 6_000);
+        assert_eq!(v["keyframes"], 3);
+        assert_eq!(v["idr_bytes"], 99_000);
+        assert_eq!(v["changed_permille"], 250);
+        assert_eq!(v["encode_width"], 2560);
+        assert_eq!(v["encode_height"], 1440);
+        assert_eq!(v["host_fps"], 42);
     }
 
     #[test]

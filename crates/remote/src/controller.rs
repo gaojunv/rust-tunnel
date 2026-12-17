@@ -471,6 +471,9 @@ impl DecodeQueue {
 struct DecodeShared {
     /// 最近一帧的解码耗时（毫秒）。
     decode_ms: Arc<AtomicU32>,
+    /// 解码任务**已解码并交给 `FrameSink`** 的整帧数（主循环每秒 `swap(0)` 取走，填进
+    /// [`SessionStats::Decode`] 的 `frames` 字段；与 `applied_patches` 相加即实测上屏更新率）。
+    decoded_frames: Arc<AtomicU32>,
     /// 解码任务**已应用**到合成帧的补丁批数（主循环每秒 `swap(0)` 取走，填进
     /// [`SessionStats::Decode`] 的 `patches` 字段）。
     ///
@@ -491,6 +494,7 @@ impl DecodeShared {
     fn new() -> Self {
         Self {
             decode_ms: Arc::new(AtomicU32::new(0)),
+            decoded_frames: Arc::new(AtomicU32::new(0)),
             applied_patches: Arc::new(AtomicU32::new(0)),
             clock_offset_us: Arc::new(AtomicI64::new(UNKNOWN_OFFSET)),
             e2e_ms: Arc::new(AtomicU32::new(0)),
@@ -1141,6 +1145,7 @@ pub(crate) async fn run_controller_inner(
                 config.stats.report(SessionStats::Decode {
                     decode_ms,
                     recv_kbps: window_recv_kbps,
+                    frames: decode_shared.decoded_frames.swap(0, Ordering::Relaxed),
                     packets: window_packets,
                     dropped: window_dropped,
                     patches: decode_shared.applied_patches.swap(0, Ordering::Relaxed),
@@ -2858,6 +2863,7 @@ async fn decode_loop(
                 // 每解码一帧都交给 sink。H.264/H.265 的 P 帧线性参考不能跳解码，而
                 // 「解码了却隐藏」只会让屏幕冻结到积压追平（见 `DECODE_QUEUE` 注释）；
                 // 渲染侧按自身节拍取最新帧，天然合并过期帧。
+                decode_shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
                 sink.on_frame(out_frame);
             }
             // 本批无输出（理论路径；`lag_in_frames = 1` 下每次都有）。

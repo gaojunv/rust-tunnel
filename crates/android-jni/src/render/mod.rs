@@ -58,6 +58,20 @@ pub(crate) fn last_present_us() -> u32 {
     LAST_PRESENT_US.load(Ordering::Relaxed)
 }
 
+/// 新会话开始时清掉上一场的上屏读数（避免未出帧前显示旧值）。
+pub(crate) fn reset_present() {
+    LAST_PRESENT_US.store(0, Ordering::Relaxed);
+}
+
+/// 记录一帧/一批补丁「投递给 sink → `eglSwapBuffers` 返回」的耗时。
+fn record_present(decode_done_us: u64) {
+    let present_us = rust_tunnel_remote::clock::now_us().saturating_sub(decode_done_us);
+    LAST_PRESENT_US.store(
+        u32::try_from(present_us).unwrap_or(u32::MAX),
+        Ordering::Relaxed,
+    );
+}
+
 /// 整帧队列上限（契约 §6）。
 ///
 /// 16 帧在 60 fps 下约 270 ms：渲染线程偶尔被驱动/合成器卡住时仍能平滑追上，又不会让
@@ -89,15 +103,27 @@ pub(crate) enum RenderMsg {
         decode_done_us: u64,
     },
     /// 一帧已解码的 RGBA 整帧（VP9）。
-    FullRgba(Box<DecodedFrame>),
+    FullRgba {
+        /// 解码结果。
+        frame: Box<DecodedFrame>,
+        /// 引擎投递给 sink 的时刻（微秒）；上屏耗时 `present_us` 的起点。
+        decode_done_us: u64,
+    },
     /// 一帧已解码的 NV12 整帧（H.264/H.265 回退通路）。
-    FullNv12(Box<DecodedFrame>),
+    FullNv12 {
+        /// 解码结果。
+        frame: Box<DecodedFrame>,
+        /// 引擎投递给 sink 的时刻（微秒）。
+        decode_done_us: u64,
+    },
     /// 一批脏矩形补丁（协议 v6 `RegionUpdate`，已解压为 NV12）。
     Patch {
         /// 该批补丁所依赖的整帧代数（`push_patch` 时 `frame_gen` 的当前值）。
         base_gen: u64,
         /// 补丁本体。
         patch: Box<DecodedPatch>,
+        /// 引擎投递给 sink 的时刻（微秒）。
+        decode_done_us: u64,
     },
     /// 退出渲染线程并释放全部 EGL/GL 资源。
     Shutdown,
@@ -107,7 +133,9 @@ impl QueuedMsg for RenderMsg {
     fn kind(&self) -> MsgKind {
         match self {
             Self::SetSurface(_) | Self::Shutdown => MsgKind::Control,
-            Self::SurfaceFrame { .. } | Self::FullRgba(_) | Self::FullNv12(_) => MsgKind::Frame,
+            Self::SurfaceFrame { .. } | Self::FullRgba { .. } | Self::FullNv12 { .. } => {
+                MsgKind::Frame
+            }
             Self::Patch { .. } => MsgKind::Patch,
         }
     }
@@ -177,7 +205,7 @@ impl RenderQueue {
 /// 补丁丢失会让画面短暂缺块（下一个整帧自愈），所以要能看见；整帧只有新旧之别，降为 trace。
 fn log_evicted(msg: &RenderMsg) {
     match msg {
-        RenderMsg::FullRgba(frame) | RenderMsg::FullNv12(frame) => {
+        RenderMsg::FullRgba { frame, .. } | RenderMsg::FullNv12 { frame, .. } => {
             tracing::trace!(
                 "渲染队列已满，丢弃旧整帧 seq={}（{}x{}）",
                 frame.seq,
@@ -227,6 +255,7 @@ impl RenderHandle {
     /// 零拷贝占位帧（[`DecodedFrame::is_surface_frame`]）分配一个新的帧代数，转成不带像素的
     /// [`RenderMsg::SurfaceFrame`]；否则按 `nv12` 字段选择 NV12 / RGBA 回退路径。
     pub(crate) fn push_frame(&self, frame: DecodedFrame) {
+        let decode_done_us = rust_tunnel_remote::clock::now_us();
         let msg = if frame.is_surface_frame() {
             let gen = self.frame_gen.fetch_add(1, Ordering::AcqRel) + 1;
             RenderMsg::SurfaceFrame {
@@ -234,12 +263,18 @@ impl RenderHandle {
                 height: frame.height,
                 gen,
                 fresh: true,
-                decode_done_us: rust_tunnel_remote::clock::now_us(),
+                decode_done_us,
             }
         } else if frame.nv12.is_some() {
-            RenderMsg::FullNv12(Box::new(frame))
+            RenderMsg::FullNv12 {
+                frame: Box::new(frame),
+                decode_done_us,
+            }
         } else {
-            RenderMsg::FullRgba(Box::new(frame))
+            RenderMsg::FullRgba {
+                frame: Box::new(frame),
+                decode_done_us,
+            }
         };
         self.queue.push(msg);
     }
@@ -272,6 +307,7 @@ impl RenderHandle {
         self.queue.push(RenderMsg::Patch {
             base_gen,
             patch: Box::new(patch),
+            decode_done_us: rust_tunnel_remote::clock::now_us(),
         });
     }
 
@@ -337,10 +373,21 @@ fn run(queue: &RenderQueue, slot: Arc<DecoderSurface>, bridge: Arc<JniBridge>) {
             } => {
                 renderer.draw_surface_frame(width, height, gen, fresh, decode_done_us);
             }
-            RenderMsg::FullRgba(frame) | RenderMsg::FullNv12(frame) => {
-                renderer.draw_frame(&frame);
+            RenderMsg::FullRgba {
+                frame,
+                decode_done_us,
             }
-            RenderMsg::Patch { base_gen, patch } => renderer.draw_patch(base_gen, &patch),
+            | RenderMsg::FullNv12 {
+                frame,
+                decode_done_us,
+            } => {
+                renderer.draw_frame(&frame, decode_done_us);
+            }
+            RenderMsg::Patch {
+                base_gen,
+                patch,
+                decode_done_us,
+            } => renderer.draw_patch(base_gen, &patch, decode_done_us),
             RenderMsg::Shutdown => break,
         }
     }
@@ -668,17 +715,13 @@ impl Renderer {
             tracing::debug!("交换缓冲失败：{err}");
         } else {
             // 上屏耗时：投递 → swap 返回（含 updateTexImage、绘制与等待 vsync）。
-            let present_us = rust_tunnel_remote::clock::now_us().saturating_sub(decode_done_us);
-            LAST_PRESENT_US.store(
-                u32::try_from(present_us).unwrap_or(u32::MAX),
-                Ordering::Relaxed,
-            );
+            record_present(decode_done_us);
         }
     }
 
     /// 绘制一帧 CPU 整帧（VP9 RGBA 或硬解 ByteBuffer 回退的 NV12；没有 surface / 管线未就绪 /
     /// 帧不可用时静默跳过）。
-    fn draw_frame(&mut self, frame: &DecodedFrame) {
+    fn draw_frame(&mut self, frame: &DecodedFrame, decode_done_us: u64) {
         // CPU 整帧意味着最近整帧不在 OES 纹理里：补丁改走 NV12 持久缓冲（回退路径等价）。
         self.surface_pipeline = false;
         let (Some(egl), Some(gl)) = (self.egl.as_ref(), self.gl.as_mut()) else {
@@ -717,6 +760,8 @@ impl Renderer {
         if let Err(err) = egl.swap_buffers() {
             // 退后台/切 Surface 时 swap 失败是正常的，降级为 debug。
             tracing::debug!("交换缓冲失败：{err}");
+        } else {
+            record_present(decode_done_us);
         }
     }
 
@@ -725,9 +770,9 @@ impl Renderer {
     /// - Surface 管线（最近整帧来自 `SurfaceFrame`）：先校验 `base_gen == current_gen`，再
     ///   惰性把 OES 快照进合成纹理、写入矩形并上屏；
     /// - CPU 管线（VP9 / ByteBuffer 回退）：沿用 NV12 持久缓冲（I6 回退等价）。
-    fn draw_patch(&mut self, base_gen: u64, patch: &DecodedPatch) {
+    fn draw_patch(&mut self, base_gen: u64, patch: &DecodedPatch, decode_done_us: u64) {
         if !self.surface_pipeline {
-            self.draw_nv12_patch(patch);
+            self.draw_nv12_patch(patch, decode_done_us);
             return;
         }
         // I2：代数匹配才应用。`base_gen == 0` 表示从未有过 Surface 整帧（无基底）；
@@ -816,12 +861,14 @@ impl Renderer {
         if let Some(egl) = self.egl.as_ref() {
             if let Err(err) = egl.swap_buffers() {
                 tracing::debug!("交换缓冲失败：{err}");
+            } else {
+                record_present(decode_done_us);
             }
         }
     }
 
     /// 把一批补丁叠进持久 NV12 缓冲并重绘（CPU 整帧管线：回退路径与 VP9）。
-    fn draw_nv12_patch(&mut self, patch: &DecodedPatch) {
+    fn draw_nv12_patch(&mut self, patch: &DecodedPatch, decode_done_us: u64) {
         let Some(outcome) = self.gl.as_mut().map(|gl| gl.apply_nv12_patches(patch)) else {
             return;
         };
@@ -859,6 +906,8 @@ impl Renderer {
         if let Some(egl) = self.egl.as_ref() {
             if let Err(err) = egl.swap_buffers() {
                 tracing::debug!("交换缓冲失败：{err}");
+            } else {
+                record_present(decode_done_us);
             }
         }
     }

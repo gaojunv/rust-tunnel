@@ -50,7 +50,10 @@ data class ControllerState(
     val remoteWidth: Int = 0,
     val remoteHeight: Int = 0,
     val display: Int = 0,
+    /** 实测上屏更新帧率（解码整帧 + 已应用补丁批，帧/秒）；不是控制器设置的帧率上限。 */
     val fps: Int = 0,
+    /** 控制器设置的帧率上限（30 / 60）；与实测 [fps] 区分，用于工具条选中态同步。 */
+    val targetFps: Int? = null,
     val kbps: Int = 0,
     val path: String? = null,
     val audioAvailable: Boolean = false,
@@ -63,6 +66,7 @@ data class ControllerState(
     // ── 压测监控（控制器侧；无样本时为 null） ─────────────────────────────
     val decodeMs: Int? = null,
     val e2eMs: Int? = null,
+    val decodeFrames: Int? = null,
     val presentMs: Int? = null,
     val jitterMs: Int? = null,
     val decodeDropped: Int? = null,
@@ -135,6 +139,7 @@ object StateParser {
             remoteHeight = obj.intOr("remote_height", previous.remoteHeight),
             display = obj.intOr("display", previous.display),
             fps = obj.intOr("fps", previous.fps),
+            targetFps = obj.nullableInt("target_fps", previous.targetFps),
             kbps = obj.intOr("kbps", previous.kbps),
             path = obj.nullableString("path", previous.path),
             audioAvailable = obj.boolOr("audio_available", previous.audioAvailable),
@@ -146,6 +151,7 @@ object StateParser {
             capability = obj.nullableBoolean("capability", previous.capability),
             decodeMs = obj.nullableInt("decode_ms", previous.decodeMs),
             e2eMs = obj.nullableInt("e2e_ms", previous.e2eMs),
+            decodeFrames = obj.nullableInt("decode_frames", previous.decodeFrames),
             presentMs = obj.nullableInt("present_ms", previous.presentMs),
             jitterMs = obj.nullableInt("jitter_ms", previous.jitterMs),
             decodeDropped = obj.nullableInt("decode_dropped", previous.decodeDropped),
