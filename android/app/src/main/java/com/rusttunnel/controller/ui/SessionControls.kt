@@ -211,9 +211,11 @@ fun RecordingBadge(modifier: Modifier = Modifier) {
     }
 }
 
-/** 工具栏隐藏时浮现的小胶囊：连接状态点 + 「显示工具栏」，点一下唤出顶部/底部工具条。 */
+/** 工具栏隐藏时浮现的小胶囊：连接状态点 + 延迟 + 实测帧率，点一下唤出顶部/底部工具条。 */
 @Composable
 fun ChromeRevealPill(
+    latencyMs: Int?,
+    fps: Int,
     onReveal: () -> Unit,
     modifier: Modifier = Modifier,
     statusColor: Color = Color.White,
@@ -230,22 +232,16 @@ fun ChromeRevealPill(
         shadowElevation = 8.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 12.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusDot(statusColor, size = 5.dp)
-            Spacer(Modifier.width(3.dp))
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = "显示工具栏",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.86f),
-            )
-            Spacer(Modifier.width(2.dp))
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowUp,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier.size(18.dp),
+                text = "${latencyMs?.let { "$it ms" } ?: UNKNOWN_VALUE} · $fps fps",
+                style = MaterialTheme.typography.labelMedium.merge(TabularNums),
+                color = Color.White.copy(alpha = 0.9f),
+                maxLines = 1,
             )
         }
     }
@@ -1358,13 +1354,14 @@ private fun localTelemetryRows(
 
 // ── 文案 / 格式化 ───────────────────────────────────────────────────────────
 
-private fun statusLine(state: ControllerState): String = buildString {
-    append(if (state.isActiveSession) "已连接" else connectionText(state))
-    state.path?.let { append(" · ").append(pathText(it)) }
-    if (state.isActiveSession || state.fps > 0) {
-        append(" · ").append(state.fps).append(" fps")
-    }
-    state.latencyMs?.let { append(" · ").append(it).append(" ms") }
+private fun statusLine(state: ControllerState): String {
+    val parts = mutableListOf<String>()
+    if (!state.isActiveSession) parts.add(connectionText(state))
+    state.path?.let { parts.add(pathText(it)) }
+    if (state.isActiveSession || state.fps > 0) parts.add("${state.fps} fps")
+    state.latencyMs?.let { parts.add("$it ms") }
+    if (state.isActiveSession || state.kbps > 0) parts.add(kbpsText(state.kbps))
+    return parts.joinToString(" · ")
 }
 
 private fun inputModeText(mode: InputMode): String = when (mode) {

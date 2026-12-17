@@ -717,9 +717,9 @@ fun codecText(codec: String?): String = when (codec) {
 
 /** 路径的中文名。 */
 fun pathText(path: String?): String = when (path) {
-    "punch" -> "P2P 打洞"
-    "direct" -> "局域网直连"
-    "relay" -> "服务器中继"
+    "punch" -> "P2P"
+    "direct" -> "直连"
+    "relay" -> "中继"
     null, "" -> "—"
     else -> path
 }

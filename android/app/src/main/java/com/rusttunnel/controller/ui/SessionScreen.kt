@@ -544,6 +544,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     .pointerInput(Unit) { detectTapGestures { pokeChrome() } },
             )
             ChromeRevealPill(
+                latencyMs = state.latencyMs,
+                fps = state.fps,
                 onReveal = { pokeChrome() },
                 statusColor = if (state.isActiveSession) rt.success else connectionColor(state),
                 modifier = Modifier
