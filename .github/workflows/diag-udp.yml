@@ -1,0 +1,318 @@
+name: Diag UDP Inbound
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Probe home UDP reachability from GitHub runner
+        env:
+          DIAG_HOME: HOME-PC
+        run: |
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """外部网络视角诊断：向会合服务登记一个临时客户端，请求与 HOME-PC 打洞，
+          观察 (1) 服务端是否下发 HOME-PC 的登记地址 (2) 家里反向探测是否到达本端
+          (3) 本端主动向家里登记地址发 UDP 时家里是否响应（验证家里 NAT 入站）。"""
+          import http.client
+          import os
+          import socket
+          import ssl
+          import struct
+          import sys
+          import threading
+          import time
+
+          HOST = "8.219.52.65"
+          RPORT = 21116
+          HOME = os.environ.get("DIAG_HOME", "HOME-PC")
+          MY = os.environ.get("DIAG_NAME", "diag-ext-" + os.urandom(3).hex())
+
+
+          def varint(n):
+              n &= (1 << 64) - 1
+              out = b""
+              while True:
+                  b = n & 0x7F
+                  n >>= 7
+                  if n:
+                      out += bytes([b | 0x80])
+                  else:
+                      return out + bytes([b])
+
+
+          def pv(b, i):
+              sh = 0
+              val = 0
+              while True:
+                  c = b[i]
+                  i += 1
+                  val |= (c & 0x7F) << sh
+                  if not c & 0x80:
+                      return val, i
+                  sh += 7
+
+
+          def pb_bytes(f, d):
+              return varint((f << 3) | 2) + varint(len(d)) + d
+
+
+          def pb_varint(f, v):
+              return varint((f << 3) | 0) + varint(v)
+
+
+          def pfields(data):
+              i = 0
+              out = {}
+              while i < len(data):
+                  t, i = pv(data, i)
+                  f = t >> 3
+                  w = t & 7
+                  if w == 0:
+                      v, i = pv(data, i)
+                      out.setdefault(f, []).append(v)
+                  elif w == 2:
+                      ln, i = pv(data, i)
+                      out.setdefault(f, []).append(data[i:i + ln])
+                      i += ln
+                  elif w == 1:
+                      out.setdefault(f, []).append(data[i:i + 8])
+                      i += 8
+                  elif w == 5:
+                      out.setdefault(f, []).append(data[i:i + 4])
+                      i += 4
+                  else:
+                      break
+              return out
+
+
+          def dgram(payload):
+              return b"RTRA\x01" + payload
+
+
+          def frame(payload):
+              n = len(payload)
+              if n <= 0x3F:
+                  hdr = bytes([n << 2])
+              elif n <= 0x3FFF:
+                  hdr = struct.pack("<H", (n << 2) | 1)
+              else:
+                  hdr = struct.pack("<I", (n << 2) | 3)
+              return b"RTRA\x01" + hdr + payload
+
+
+          def enc_addr(ip, port):
+              stamp = (time.time_ns() // 1000) & 0xFFFFFFFF
+              ip_u = int.from_bytes(socket.inet_aton(ip), "little")
+              val = (((ip_u + stamp) << 49) | (stamp << 17) | (port + (stamp & 0xFFFF))) & ((1 << 128) - 1)
+              b = val.to_bytes(16, "little")
+              keep = 16
+              while keep > 0 and b[keep - 1] == 0:
+                  keep -= 1
+              return b[:keep]
+
+
+          def dec_addr(b):
+              if not b:
+                  return None
+              if len(b) > 16:
+                  if len(b) != 18:
+                      return None
+                  ip = socket.inet_ntop(socket.AF_INET6, b[:16])
+                  port = int.from_bytes(b[16:18], "little")
+                  return (ip, port)
+              pad = b + b"\x00" * (16 - len(b))
+              num = int.from_bytes(pad, "little")
+              st = (num >> 17) & 0xFFFFFFFF
+              ipv = ((num >> 49) - st) & 0xFFFFFFFF
+              port = ((num & 0xFFFFFF) - (st & 0xFFFF)) & 0xFFFF
+              ip = socket.inet_ntoa(ipv.to_bytes(4, "little"))
+              return (ip, port)
+
+
+          def recv_frame(s):
+              buf = b""
+              while len(buf) < 6:
+                  c = s.recv(4096)
+                  if not c:
+                      return None
+                  buf += c
+              if buf[:5] != b"RTRA\x01":
+                  raise RuntimeError("bad magic %r" % buf[:6])
+              hl = (buf[5] & 3) + 1
+              while len(buf) < 5 + hl:
+                  c = s.recv(4096)
+                  if not c:
+                      return None
+                  buf += c
+              h = buf[5]
+              for k in range(1, hl):
+                  h |= buf[5 + k] << (8 * k)
+              ln = h >> 2
+              while len(buf) < 5 + hl + ln:
+                  c = s.recv(4096)
+                  if not c:
+                      return None
+                  buf += c
+              return buf[5 + hl:5 + hl + ln]
+
+
+          def main():
+              udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              udp.bind(("0.0.0.0", 0))
+              udp.settimeout(0.2)
+              local_port = udp.getsockname()[1]
+              rx = []
+              lock = threading.Lock()
+              stop = threading.Event()
+
+              def reader():
+                  while not stop.is_set():
+                      try:
+                          d, a = udp.recvfrom(4096)
+                          with lock:
+                              rx.append((time.time(), a, d))
+                      except socket.timeout:
+                          pass
+                      except OSError:
+                          break
+
+              threading.Thread(target=reader, daemon=True).start()
+
+              def heartbeat():
+                  ser = 0
+                  while not stop.is_set():
+                      ser += 1
+                      m = pb_bytes(6, pb_bytes(1, MY.encode()) + pb_varint(2, ser))
+                      try:
+                          udp.sendto(dgram(m), (HOST, RPORT))
+                      except OSError:
+                          pass
+                      time.sleep(2.0)
+
+              threading.Thread(target=heartbeat, daemon=True).start()
+              time.sleep(0.6)
+
+              pos = [0]
+
+              def new_events():
+                  with lock:
+                      items = rx[pos[0]:]
+                  pos[0] = len(rx)
+                  return items
+
+              def collect(seconds, label):
+                  t_end = time.time() + seconds
+                  while time.time() < t_end:
+                      time.sleep(0.1)
+                  items = new_events()
+                  probes = [it for it in items if len(it[2]) >= 27 and it[2][:4] == b"RTP1"]
+                  if probes:
+                      srcs = sorted({f"{it[1][0]}:{it[1][1]}" for it in probes})
+                      print(f"[{label}] 收到反向探测 {len(probes)} 个，来源 {srcs}", flush=True)
+                  else:
+                      print(f"[{label}] 未收到反向探测（期间收到其他 {len(items)} 包）", flush=True)
+                  for t, a, d in items:
+                      if len(d) >= 5 and d[:4] == b"RTRA":
+                          print(f"[{label}] 其他 RTRA 包 from {a}: {pfields(d[5:])}", flush=True)
+                  return probes
+
+              # 1) NAT 探测：拿服务端观测到的本端端口
+              obs = None
+              for _ in range(4):
+                  udp.sendto(dgram(pb_bytes(20, pb_varint(1, 1))), (HOST, RPORT))
+                  t_end = time.time() + 1.2
+                  while time.time() < t_end and obs is None:
+                      for _, a, d in new_events():
+                          if len(d) >= 5 and d[:5] == b"RTRA\x01":
+                              f = pfields(d[5:])
+                              if 21 in f:
+                                  inner = pfields(f[21][0])
+                                  obs = inner.get(1, [None])[0]
+                      time.sleep(0.05)
+                  if obs:
+                      break
+              print(f"[nat] local_port={local_port} observed_port={obs} name={MY}", flush=True)
+
+              # 2) PunchHoleRequest（带 requester_id，模拟新控制器）
+              udp_port = obs if obs else local_port
+              inner = (
+                  pb_bytes(1, HOME.encode())
+                  + pb_varint(2, 1)
+                  + pb_bytes(6, b"diag")
+                  + pb_varint(7, udp_port)
+                  + pb_varint(8, 0)
+                  + pb_bytes(11, MY.encode())
+              )
+              s = socket.socket()
+              s.settimeout(8.0)
+              s.connect((HOST, RPORT))
+              s.sendall(frame(pb_bytes(8, inner)))
+              home_addr = None
+              home_v6 = None
+              try:
+                  payload = recv_frame(s)
+              except socket.timeout:
+                  payload = None
+                  print("[sig] 等 PunchHoleResponse 超时", flush=True)
+              finally:
+                  s.close()
+              if payload:
+                  f = pfields(payload)
+                  print("[sig] 收到消息字段:", {k: (len(v[0]) if isinstance(v[0], bytes) else v[0]) for k, v in f.items()}, flush=True)
+                  if 11 in f:
+                      resp = pfields(f[11][0])
+                      home_addr = dec_addr(resp.get(1, [b""])[0])
+                      home_v6 = dec_addr(resp.get(11, [b""])[0]) if 11 in resp else None
+                      print(f"[sig] PunchHoleResponse: home={home_addr} v6={home_v6} fields={ {k: v[0] for k, v in resp.items() if k not in (1, 11)} }", flush=True)
+              new_events()
+              collect(3.8, "real-punch")
+
+              # 3) 换源测试：从本端 UDP 套接字直接向 HOME 登记公网映射发 forged PunchHole
+              if not home_addr:
+                  print("[inbound] 拿不到 HOME 登记地址，跳过", flush=True)
+                  return 1
+              pubip = None
+              import subprocess
+              for cmd in (
+                  ["curl", "-4", "-s", "--max-time", "8", "https://api.ipify.org"],
+                  ["curl", "-4", "-s", "--max-time", "8", "http://ifconfig.me/ip"],
+              ):
+                  try:
+                      out = subprocess.check_output(cmd, timeout=10).decode().strip()
+                      if out and ":" not in out and out.count(".") == 3:
+                          pubip = out
+                          break
+                  except Exception:  # noqa: BLE001
+                      continue
+              if not pubip:
+                  print("[inbound] 获取 IPv4 出口 IP 失败", flush=True)
+                  return 1
+              print(f"[inbound] runner egress ip={pubip} udp_port={udp_port}", flush=True)
+              enc = enc_addr(pubip, udp_port)
+              ph_inner = (
+                  pb_bytes(1, enc)
+                  + pb_varint(3, 1)
+                  + pb_varint(4, udp_port)
+                  + pb_bytes(8, enc)
+              )
+              msg = pb_bytes(9, ph_inner)
+              new_events()
+              for _ in range(3):
+                  udp.sendto(dgram(msg), (home_addr[0], home_addr[1]))
+                  time.sleep(0.3)
+              probes = collect(3.5, "forged-punch")
+              print("[inbound] RESULT:", "HOME_REACHABLE_FROM_EXTERNAL" if probes else "NO_RESPONSE_FROM_HOME", flush=True)
+              stop.set()
+              return 0 if probes else 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
