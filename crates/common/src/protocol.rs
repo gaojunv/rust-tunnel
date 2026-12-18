@@ -579,6 +579,26 @@ pub enum ControlMessage {
         /// 失败原因。
         message: String,
     },
+    /// 以「仅控制端」身份注册（client -> server）。
+    ///
+    /// 无人值守服务实例占用本机客户端身份（`client_name`）时，桌面 GUI 仍要能作为
+    /// 控制端在线、接收在线列表并远程其他机器。这条注册**不占用客户端名、不写入客户端
+    /// 表、不广播自身为可被控对象**：服务端为它分配一个内部会话路由名，只在控制面内存
+    /// 里存活，连接断开即消失。`display_name` 是真实客户端名，仅用于被控端接入请求里
+    /// 展示「谁在连我」。
+    ///
+    /// 追加在枚举末尾以保持既有变体的 bincode 序数稳定；服务端按 `Register` 的
+    /// `protocol_version` 校验照旧，回应仍是 [`Self::RegisterResponse`]。
+    RegisterController {
+        /// 协议版本（与 [`Self::Register`] 同口径，当前为 2）。
+        protocol_version: u32,
+        /// 鉴权密码/token。
+        password: String,
+        /// 客户端版本号（服务端据此做远程能力门控）。
+        client_version: String,
+        /// 真实客户端名（仅用于展示，不参与注册表寻址）。
+        display_name: String,
+    },
 }
 
 /// 可自动替换的客户端 GUI 主程序产物。

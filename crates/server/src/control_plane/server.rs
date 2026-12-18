@@ -63,7 +63,9 @@ async fn handle_client_connection(
         .await?
         .ok_or_else(|| TunnelError::Protocol("connection closed before Register".into()))?;
 
-    let (client_name, hostname, client_version, password) = match first {
+    // 第一条消息：普通客户端注册，或「仅控制端」注册（无人值守服务占用身份时的桌面 GUI）。
+    // `controller_display` 为 `Some` 表示后者，它不占用客户端名、不写客户端表。
+    let (client_name, hostname, client_version, password, controller_display) = match first {
         ControlMessage::Register {
             protocol_version,
             client_name,
@@ -78,7 +80,35 @@ async fn handle_client_connection(
                 let _ = resp.write_to_stream(&mut writer).await;
                 return Err(TunnelError::Protocol("protocol version mismatch".into()));
             }
-            (client_name, None::<String>, Some(client_version), password)
+            (
+                client_name,
+                None::<String>,
+                Some(client_version),
+                password,
+                None,
+            )
+        }
+        ControlMessage::RegisterController {
+            protocol_version,
+            password,
+            client_version,
+            display_name,
+        } => {
+            if protocol_version != 2 {
+                let resp = ControlMessage::RegisterResponse {
+                    success: false,
+                    message: format!("unsupported protocol_version {protocol_version}, want 2"),
+                };
+                let _ = resp.write_to_stream(&mut writer).await;
+                return Err(TunnelError::Protocol("protocol version mismatch".into()));
+            }
+            (
+                String::new(),
+                None::<String>,
+                Some(client_version),
+                password,
+                Some(display_name),
+            )
         }
         other => {
             return Err(TunnelError::Protocol(format!(
@@ -91,16 +121,25 @@ async fn handle_client_connection(
     let (send_tx, mut send_rx) = mpsc::channel::<ControlMessage>(32);
 
     // Try to register with the ClientRegistry
-    let entry = match registry
-        .register(
-            &client_name,
-            hostname,
-            client_version,
-            &password,
-            send_tx.clone(),
-        )
-        .await
-    {
+    let register_result = match controller_display {
+        Some(display_name) => {
+            registry
+                .register_controller(&display_name, client_version, &password, send_tx.clone())
+                .await
+        }
+        None => {
+            registry
+                .register(
+                    &client_name,
+                    hostname,
+                    client_version,
+                    &password,
+                    send_tx.clone(),
+                )
+                .await
+        }
+    };
+    let entry = match register_result {
         Ok(e) => e,
         Err(err) => {
             let resp = ControlMessage::RegisterResponse {
@@ -147,7 +186,8 @@ async fn handle_client_connection(
     });
 
     // 首包映射摘要推送（仅对支持的客户端版本下发，避免老客户端收到未知变体断连）。
-    if client_supports_mapping_summary(entry.client_version.as_deref()) {
+    // 「仅控制端」连接不承载反向代理/隧道，不发映射摘要与更新状态。
+    if !entry.is_controller() && client_supports_mapping_summary(entry.client_version.as_deref()) {
         if let Some(summary) = build_mapping_summary(&state, &entry).await {
             let _ = entry
                 .control_sender
@@ -161,7 +201,9 @@ async fn handle_client_connection(
 
     // 首包更新状态（内部按 `client_supports_update` 门控）。即使「已是最新」也会发一条，
     // 客户端据此确认服务端理解更新协议，之后才允许上行 `ClientUpdateCheck`。
-    crate::control_plane::update::push_update_status(&state, &entry).await;
+    if !entry.is_controller() {
+        crate::control_plane::update::push_update_status(&state, &entry).await;
+    }
 
     // 2. Reader loop: dispatch to registry active_connections / heartbeat / etc.
     let name_for_cleanup = entry.name.clone();
@@ -301,17 +343,20 @@ async fn handle_client_connection(
                 ControlMessage::LogBatch {
                     entries: log_entries,
                 } => {
-                    if let Some(ref log_store) = state.log_store {
-                        let source_prefix = format!("client:{}", entry.name);
-                        for e in log_entries {
-                            log_store.send(crate::logs::LogEntry {
-                                id: 0,
-                                timestamp: e.timestamp,
-                                level: e.level,
-                                source: source_prefix.clone(),
-                                target: e.target,
-                                message: e.message,
-                            });
+                    // 仅控制端连接的日志不并进客户端日志流（它没有客户端身份）。
+                    if !entry.is_controller() {
+                        if let Some(ref log_store) = state.log_store {
+                            let source_prefix = format!("client:{}", entry.name);
+                            for e in log_entries {
+                                log_store.send(crate::logs::LogEntry {
+                                    id: 0,
+                                    timestamp: e.timestamp,
+                                    level: e.level,
+                                    source: source_prefix.clone(),
+                                    target: e.target,
+                                    message: e.message,
+                                });
+                            }
                         }
                     }
                 }
@@ -330,7 +375,10 @@ async fn handle_client_connection(
                     if crate::agent::runner::client_supports_remote(entry.client_version.as_deref())
                     {
                         // 排除请求者自身：列表里出现自己就会诱导用户连自己。
-                        let peers = build_remote_peer_list(&state, Some(&entry.name)).await;
+                        // 控制器连接用内部路由名，排除的应是它登记的真实客户端名。
+                        let peers =
+                            build_remote_peer_list(&state, Some(entry.peer_list_exclude_name()))
+                                .await;
                         let _ = entry
                             .control_sender
                             .send(ControlMessage::RemotePeerList { peers })

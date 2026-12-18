@@ -894,6 +894,27 @@ pub fn info_bar(ui: &mut Ui, tone: Tone, title: Option<&str>, body: &str) {
     });
 }
 
+/// 紧凑提示条：单行小字号 + 小内边距，用于常驻提示（不再像信息条那样占好几行高度）。
+pub fn notice_strip(ui: &mut Ui, tone: Tone, text: &str) {
+    let p = palette(ui.style());
+    let (fg, bg) = tone_colors(&p, tone);
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 60),
+        ))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(10.0).color(fg));
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.text_weak)).wrap());
+            });
+        });
+    ui.add_space(6.0);
+}
+
 /// 自定义内容的信息条（图标按色调选择）。
 pub fn info_bar_custom(ui: &mut Ui, tone: Tone, add: impl FnOnce(&mut Ui)) {
     let p = palette(ui.style());

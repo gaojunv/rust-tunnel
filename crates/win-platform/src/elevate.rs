@@ -159,7 +159,7 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> crate::WinResult<ElevationOu
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     // 每个进 ShellExecuteExW 的字符串都要先绑成局部变量再取指针：把 `to_wide(..).as_ptr()`
     // 直接写进结构体字面量，那个临时 Vec 会在语句结束（也就是调用返回后）被释放，而
@@ -186,7 +186,10 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> crate::WinResult<ElevationOu
         lpVerb: verb.as_ptr(),
         lpFile: file.as_ptr(),
         lpParameters: parameters.as_ptr(),
-        nShow: SW_SHOWNORMAL,
+        // 服务 exe 是控制台子系统程序：用 SW_HIDE 让它的控制台窗口不要弹出来
+        // （安装/重装/停止每次都闪一个黑框，看起来像弹了一堆终端窗口）。
+        // UAC 同意提示由系统在安全桌面上呈现，不受这里影响。
+        nShow: SW_HIDE,
         ..SHELLEXECUTEINFOW::default()
     };
 

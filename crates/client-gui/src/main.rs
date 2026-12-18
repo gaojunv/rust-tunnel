@@ -1142,19 +1142,39 @@ fn spawn_runtime(
                     .map_or(IdentityOwner::Gui, |rx| *rx.borrow());
                 if owner.is_service() {
                     if !passive {
+                        // 服务实例承载本机被控身份：本窗口切到「仅控制端」模式，
+                        // 用独立身份继续在线（仍可远程其他机器）。
+                        remote_manager.set_controller_only(true);
                         publish_passive_status(&status_tx);
                         passive = true;
                     }
-                    // 被动期间消费并丢弃托盘的「重连」请求：否则服务一停，那个陈旧的请求会
-                    // 立刻触发一次注册，与服务实例再撞一次。
-                    if reconnect_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        tracing::debug!("服务接管身份期间忽略托盘「重连」请求");
+                    match run_client_loop(
+                        config.clone(),
+                        Some(Arc::clone(&status_tx)),
+                        Some(Arc::clone(&log_buffer)),
+                        Some(Arc::clone(&reconnect_flag)),
+                        Arc::clone(&remote_manager),
+                        Some(Arc::clone(&update_bridge)),
+                        owner_rx.clone(),
+                        LoopMode::Controller,
+                    )
+                    .await
+                    {
+                        // 控制端连接不可重连（如服务端拒绝）：稍后重试，不退出整个运行时。
+                        LoopExit::Unrecoverable => {
+                            tracing::warn!("控制端连接不可重连，5 秒后重试");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        // 服务停止／被卸载：回到外层重新评估归属，恢复本窗口正常身份。
+                        LoopExit::YieldedToService => {}
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
-                // 服务已停（或从没装）：本窗口重新接管，下次真被动时要重新广播。
-                passive = false;
+                // 服务已停（或从没装）：本窗口重新接管，恢复正常身份再注册。
+                if passive {
+                    passive = false;
+                    remote_manager.set_controller_only(false);
+                }
                 match run_client_loop(
                     config.clone(),
                     Some(Arc::clone(&status_tx)),
@@ -1163,6 +1183,7 @@ fn spawn_runtime(
                     Arc::clone(&remote_manager),
                     Some(Arc::clone(&update_bridge)),
                     owner_rx.clone(),
+                    LoopMode::Client,
                 )
                 .await
                 {
@@ -1172,9 +1193,9 @@ fn spawn_runtime(
                         // 服务接管：通知一次。本函数只被 GUI 路径调用，通知有人看得到。
                         notify::send(
                             "rust-tunnel",
-                            "Windows 服务已接管客户端身份，本窗口不再注册",
+                            "Windows 服务已接管本机被控身份，本窗口转为控制端在线",
                         );
-                        tracing::warn!("服务已接管客户端身份，本窗口转为被动");
+                        tracing::warn!("服务已接管本机被控身份，本窗口转为仅控制端");
                     }
                 }
             }
@@ -1187,33 +1208,43 @@ fn spawn_runtime(
 enum LoopExit {
     /// 不可重连的失败（注册被拒等）——调用方应停止，不要再进循环。
     Unrecoverable,
-    /// 服务接管了客户端身份——调用方应转被动，等服务停止后再回来。
+    /// 身份归属切换：普通模式表示服务接管（让出身份），仅控制端模式表示服务停止
+    /// （交还身份）。调用方重新评估归属即可。
     YieldedToService,
 }
 
-/// 服务接管身份时广播一次「被动」状态：连接置为断开 + 一行解释。
+/// 控制通道注册模式（[`LoopMode`]）：普通客户端，或以「仅控制端」身份接入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopMode {
+    /// 普通客户端：承载本机客户端身份。
+    Client,
+    /// 仅控制端：不占用客户端身份，只收发远控信令（服务实例承载被控身份期间）。
+    Controller,
+}
+
+/// 服务接管身份时广播一次过渡状态：连接置为断开，等控制端连接建立后由控制循环写回已连接。
 ///
-/// 状态面板与托盘都读这条 `watch`；`last_error` 的文案要能直接读通（托盘首行会把它截断，
-/// 见 `tray::status_menu_text`）。
+/// 状态面板与托盘都读这条 `watch`。不再写 `last_error`——服务接管不是错误，
+/// 状态页顶部有专门的归属说明横幅。
 fn publish_passive_status(status_tx: &tokio::sync::watch::Sender<ClientStatus>) {
     let mut s = status_tx.borrow().clone();
     s.connected = false;
-    s.last_error = Some("Windows 服务已接管客户端身份（本窗口未注册）".to_owned());
+    s.last_error = None;
     let _ = status_tx.send(s);
 }
 
-/// 等到身份归属变成 [`IdentityOwner::Service`]（服务接管）。
+/// 等到身份归属进入期望的一侧（普通模式等「服务接管」；仅控制端模式等「服务停止」）。
 ///
-/// 供 [`run_client_loop`] 的 `select!` 用：控制通道是一条长命 future，服务起来时必须能
+/// 供 [`run_client_loop`] 的 `select!` 用：控制通道是一条长命 future，归属变化时必须能
 /// 立刻把它打断，而不是等它自己断线。
 ///
-/// **发送端被丢弃时永不 resolve**：那意味着监督方没了，而不是「服务接管」——若让它 resolve，
-/// 一次通道关闭就会被误判成让出，本进程会永远停在被动态。故用 `pending()` 挂住。
-async fn wait_for_service_owner(rx: &mut tokio::sync::watch::Receiver<IdentityOwner>) {
+/// **发送端被丢弃时永不 resolve**：那意味着监督方没了，而不是归属变化——若让它 resolve，
+/// 一次通道关闭就会被误判成让出，本进程会永远停在错误状态。故用 `pending()` 挂住。
+async fn wait_for_owner(rx: &mut tokio::sync::watch::Receiver<IdentityOwner>, want_service: bool) {
     loop {
         // 先 `borrow_and_update` 再 `changed`：watch 的经典用法——否则会立刻被当前值唤醒成
         // 「已变化」，而其实什么都没变。
-        if rx.borrow_and_update().is_service() {
+        if rx.borrow_and_update().is_service() == want_service {
             return;
         }
         if rx.changed().await.is_err() {
@@ -1232,13 +1263,18 @@ async fn wait_for_service_owner(rx: &mut tokio::sync::watch::Receiver<IdentityOw
 /// （SYSTEM 会话里的通知没人看得到，且 `notify-rust` 在无桌面上下文下会失败）。
 ///
 /// `service_owner` 是服务状态轮询任务的接收端：`Some` 时本循环在**连接期间**与
-/// **退避等待期间**都会盯着它，服务一接管就立刻返回 [`LoopExit::YieldedToService`]，
-/// 把身份让给服务实例。无头实例与非 Windows 传 `None`，行为与从前逐字节一致。
+/// **退避等待期间**都会盯着它。`LoopMode::Client` 下服务接管就立刻返回
+/// [`LoopExit::YieldedToService`] 把身份让给服务实例；`LoopMode::Controller` 下
+/// 服务停止就返回（交还身份）。无头实例与非 Windows 传 `None`，行为与从前逐字节一致。
 #[allow(
     clippy::too_many_lines,
     reason = "重连状态机（成功 / 不可重连 / 可重连 + 可中断退避 + 服务让出）整体可读性优于拆散"
 )]
-async fn run_client_loop(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "GUI 启动编排的既有形态：循环所需句柄虽多，但都是同一生命周期的共享状态"
+)]
+pub(crate) async fn run_client_loop(
     mut config: ClientConfig,
     status_tx: Option<Arc<tokio::sync::watch::Sender<ClientStatus>>>,
     log_buffer: Option<Arc<LogBuffer>>,
@@ -1246,10 +1282,13 @@ async fn run_client_loop(
     remote_manager: Arc<RemoteManager>,
     update_bridge: Option<Arc<update::UpdateBridge>>,
     mut service_owner: Option<tokio::sync::watch::Receiver<IdentityOwner>>,
+    mode: LoopMode,
 ) -> LoopExit {
     let gui = status_tx.is_some();
     let mut policy = ReconnectPolicy::new();
     let mut first_success = true;
+    // 普通模式等「服务接管」就立刻让出；仅控制端模式等「服务停止」交还身份。
+    let wait_service = mode == LoopMode::Client;
 
     loop {
         let cfg = config.clone();
@@ -1259,39 +1298,52 @@ async fn run_client_loop(
         let update: Option<Arc<dyn rust_tunnel_common::ClientUpdateBridge>> = update_bridge
             .as_ref()
             .map(|bridge| Arc::clone(bridge) as Arc<dyn rust_tunnel_common::ClientUpdateBridge>);
-        // 连接期间与「服务接管」竞速：服务一起来就立刻让出，不等控制通道自己断。
+        // 连接期间与「归属变化」竞速：服务一起来/一停就立刻让出，不等控制通道自己断。
         // 无 `service_owner`（非 Windows / 无头实例）时走原来的纯 await 路径。
         let mut yielded = false;
-        let res = match &mut service_owner {
-            Some(rx) => {
-                tokio::select! {
-                    r = rust_tunnel_client::control::run_client_with_status(
+        let run = async {
+            match mode {
+                LoopMode::Client => {
+                    rust_tunnel_client::control::run_client_with_status(
                         cfg,
                         status_tx.clone(),
                         log_buffer.clone(),
                         bridge,
-                        update.clone(),
-                    ) => r,
-                    () = wait_for_service_owner(rx) => {
+                        update,
+                    )
+                    .await
+                }
+                LoopMode::Controller => {
+                    rust_tunnel_client::control::run_controller_with_status(
+                        cfg,
+                        status_tx.clone(),
+                        log_buffer.clone(),
+                        bridge,
+                        update,
+                    )
+                    .await
+                }
+            }
+        };
+        let res = match &mut service_owner {
+            Some(rx) => {
+                tokio::select! {
+                    r = run => r,
+                    () = wait_for_owner(rx, wait_service) => {
                         yielded = true;
                         Ok(())
                     }
                 }
             }
-            None => {
-                rust_tunnel_client::control::run_client_with_status(
-                    cfg,
-                    status_tx.clone(),
-                    log_buffer.clone(),
-                    bridge,
-                    update,
-                )
-                .await
-            }
+            None => run.await,
         };
 
         if yielded {
-            tracing::warn!("服务已接管客户端身份，控制通道让出");
+            if wait_service {
+                tracing::warn!("服务已接管客户端身份，控制通道让出");
+            } else {
+                tracing::info!("服务已停止，控制端连接让出以恢复本窗口身份");
+            }
             return LoopExit::YieldedToService;
         }
 
@@ -1336,13 +1388,16 @@ async fn run_client_loop(
         let mut waited = 0u64;
         while waited < backoff {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            // 服务在这一秒里起来了就立刻让出——绝不空等完 60 秒退避（那时服务早已接管，
-            // 等完只会多打一次注定被踢的注册）。
+            // 服务在这一秒里起来/停了就立刻让出——绝不空等完 60 秒退避。
             if service_owner
                 .as_ref()
-                .is_some_and(|rx| rx.borrow().is_service())
+                .is_some_and(|rx| rx.borrow().is_service() == wait_service)
             {
-                tracing::warn!("服务已接管客户端身份，中断退避等待");
+                if wait_service {
+                    tracing::warn!("服务已接管客户端身份，中断退避等待");
+                } else {
+                    tracing::info!("服务已停止，中断控制端重连退避");
+                }
                 return LoopExit::YieldedToService;
             }
             let Some(flag) = &reconnect_flag else {

@@ -150,7 +150,7 @@ pub fn show(
     manager: Option<&Arc<RemoteManager>>,
     page: &mut RemotePage,
     highlights: PeerHighlights<'_>,
-    _app_state: &Arc<AppState>,
+    app_state: &Arc<AppState>,
 ) -> RemoteTabActions {
     let Some(manager) = manager else {
         widgets::page_header(
@@ -206,11 +206,23 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| match page.tab {
             RemoteTab::LocalControl => {
-                show_permissions(ui, &mut actions);
-                show_local_control(ui, &state, &mut actions);
-                show_trusted_peers(ui, &state, manager);
-                // 被控方的会话摘要只在这个 Tab 出现：它属于「别人正在连我」这条任务线。
-                show_session(ui, view, manager, &state, SessionRole::Controlled);
+                if app_state.service_owner().is_service() {
+                    // 服务实例承载本机被控身份：本页跳过的开关只影响本窗口（当前不生效），
+                    // 与其让用户改了没反应，不如直接说清现状与去哪里管。
+                    widgets::notice_strip(
+                        ui,
+                        Tone::Warn,
+                        "无人值守服务正在承载本机被控（按 host.toml 处理）；本窗口仅作控制端在线，\
+                         可在「连接到其他设备」远程其他机器。",
+                    );
+                    show_trusted_peers(ui, &state, manager);
+                } else {
+                    show_permissions(ui, &mut actions);
+                    show_local_control(ui, &state, &mut actions);
+                    show_trusted_peers(ui, &state, manager);
+                    // 被控方的会话摘要只在这个 Tab 出现：它属于「别人正在连我」这条任务线。
+                    show_session(ui, view, manager, &state, SessionRole::Controlled);
+                }
             }
             RemoteTab::OtherDevices => {
                 show_reconnect(ui, view, manager);

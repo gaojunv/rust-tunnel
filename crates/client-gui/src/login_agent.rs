@@ -207,7 +207,14 @@ mod imp {
         );
         // launchd 在会话结束时以 SIGTERM 终止本进程；默认处理即可。
         runtime.block_on(crate::run_client_loop(
-            config, None, None, None, manager, None, None,
+            config,
+            None,
+            None,
+            None,
+            manager,
+            None,
+            None,
+            crate::LoopMode::Client,
         ));
         warn!("登录窗口 agent 的控制循环已退出");
         Ok(())

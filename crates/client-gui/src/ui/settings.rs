@@ -586,8 +586,8 @@ const RISK_NOTES: &str = "\
    都会在 45 秒后超时被拒（remote 的 APPROVAL_TIMEOUT）。要无人值守可用，只能在 host.toml 里写
    approval = \"Auto\"——注意它对任何对端都自动放行，没有「只放行名单里的对端」这种模式。
 
-2) 服务运行期间本窗口转为被动：它不再注册，因而失去远程控制能力、连接状态与接入确认弹窗；
-   状态页与托盘上显示的都不再代表实际被控状态。
+2) 服务运行期间本窗口不再承载被控身份（本机被控由服务实例按 host.toml 处理），
+   但会以「仅控制端」身份保持在线，仍可远程其他设备；本窗口的接入确认弹窗不再出现。
 
 3) 服务实例以 SYSTEM 完整性注入输入——这正是它能驱动登录界面与 UAC 同意对话框的原因，但同一
    能力也构成一条「管理员 → SYSTEM」的本机提权原语。并且在代码里无法区分「驱动 UAC 同意对话框」
@@ -595,7 +595,8 @@ const RISK_NOTES: &str = "\
 
 4) SAS（Ctrl+Alt+Del）无法被合成注入，所以别指望完全接管登录流程。
 
-5) host.toml 含服务端全局 token，必须由运维手工写入（本程序不生成它）；路径见上方「配置文件」。";
+5) host.toml 含服务端全局 token：GUI 的「安装并启用」会用当前客户端配置自动生成它，
+   手工安装时仍需运维手工写入；路径见上方「配置文件」。";
 
 /// [`RISK_NOTES`] 的首行标题（信息条把它画成 Fluent 的警告标题）。
 const RISK_TITLE: &str = "⚠ 启用前必读";
@@ -648,29 +649,32 @@ fn service_page(
         ui,
         Icon::Shield,
         "无人值守被控端（Windows 服务）",
-        Some("以 LocalSystem 运行，覆盖登录界面与提权窗口"),
+        Some("LocalSystem 服务 · 覆盖登录界面与提权窗口"),
         |ui| {
-            widgets::key_value(ui, "服务状态", presence_label(presence), false);
-            widgets::key_value(
-                ui,
-                "客户端身份",
-                owner_label(app_state.service_owner()),
-                false,
-            );
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [widgets::LABEL_WIDTH, 20.0],
-                    egui::Label::new(RichText::new("配置文件").size(12.0).color(p.text_weak)),
-                );
+            // 状态两行压成一行：状态胶囊 + 身份归属 + 配置文件路径放到下一行弱色小字。
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("服务状态").size(12.0).color(p.text_weak));
                 ui.label(
-                    RichText::new(host_config_path_display())
-                        .monospace()
-                        .size(12.0)
-                        .color(p.text_weak),
+                    RichText::new(presence_label(presence))
+                        .size(12.5)
+                        .color(p.text),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new("客户端身份").size(12.0).color(p.text_weak));
+                ui.label(
+                    RichText::new(owner_label(app_state.service_owner()))
+                        .size(12.5)
+                        .color(p.text),
                 );
             });
+            ui.label(
+                RichText::new(format!("配置文件：{}", host_config_path_display()))
+                    .monospace()
+                    .size(11.5)
+                    .color(p.text_weak),
+            );
 
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             let busy = service.in_flight();
             // 「安装并启用」需要的当前客户端配置快照。拿不到时退化成老流程（只安装，
             // host.toml 由用户手工写）——不要因为配置没读出来就把安装按钮整个藏掉。
@@ -778,20 +782,19 @@ fn service_page(
                     Some(seed) => {
                         ui.label(
                             RichText::new(
-                                "「安装并启用」会用当前客户端配置（服务器 / token / 客户端名）\
-                                 自动生成 host.toml，并在安装成功后立即启动服务。",
+                                "「安装并启用」会用当前客户端配置自动生成 host.toml 并立即启动服务。",
                             )
                             .size(12.0)
                             .color(p.text_weak),
                         );
                         if seed.approval() == ApprovalPolicy::Confirm {
-                            widgets::info_bar(
-                                ui,
-                                Tone::Warn,
-                                None,
-                                "当前接入确认为「需要确认」：无头实例没有人能点确认弹窗，\
-                                 接入请求会在 45 秒后超时被拒。请先在「远程」Tab 切到\
-                                 「自动接受」再启用。",
+                            ui.label(
+                                RichText::new(
+                                    "⚠ 当前接入确认为「需要确认」：无人值守下无人点弹窗，\
+                                     接入会在 45 秒后超时被拒；请先在「远程」Tab 切到「自动接受」。",
+                                )
+                                .size(12.0)
+                                .color(p.warn),
                             );
                         }
                     }
@@ -809,7 +812,7 @@ fn service_page(
             }
             if let Some(reason) = blocked {
                 ui.add_space(2.0);
-                widgets::info_bar(ui, Tone::Warn, None, reason);
+                ui.label(RichText::new(reason).size(12.0).color(p.warn));
             }
             // `Unknown` 的补充说明是**信息**不是警告：它是「本窗口读不到那个目录」这件事
             // 的解释，不是「你做错了什么」。故用弱色而非警告色。
@@ -832,11 +835,19 @@ fn service_page(
                 ui.label(RichText::new(message).size(12.0));
             }
 
-            ui.add_space(8.0);
-            widgets::divider(ui);
             ui.add_space(6.0);
-            // 风险说明放在卡片**内部**、按钮下方：用户点「安装并启用」前不可能漏看。
-            widgets::info_bar(ui, Tone::Warn, Some(RISK_TITLE), risk_body());
+            widgets::divider(ui);
+            ui.add_space(2.0);
+            // 风险说明默认折叠：内容完整保留、点开即读，但不再常年占掉半屏。
+            egui::CollapsingHeader::new(RichText::new(RISK_TITLE).size(12.5).color(p.warn))
+                .id_salt("unattended_risk_notes")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(risk_body()).size(12.0).color(p.text_weak))
+                            .wrap(),
+                    );
+                });
         },
     );
 }
@@ -854,16 +865,17 @@ mod tests {
             "45",
             "Auto",
             "Confirm",
-            // 2) 本窗口失去远程控制能力/连接状态/确认弹窗。
-            "失去远程控制能力",
-            "不再注册",
+            // 2) 本窗口不再承载被控身份，但仍以仅控制端在线可远程其他设备。
+            "不再承载被控身份",
+            "仅控制端",
+            "仍可远程其他设备",
             // 3) SYSTEM 完整性 = 管理员→SYSTEM 提权原语，且与登录界面不可区分。
             "SYSTEM",
             "提权原语",
             "无法区分",
             // 4) SAS 注入不了。
             "Ctrl+Alt+Del",
-            // 5) host.toml 含全局 token、要手工写。
+            // 5) host.toml 含全局 token（GUI 可自动生成，手工安装仍要写）。
             "host.toml",
             "全局 token",
             "手工写入",

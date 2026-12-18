@@ -202,12 +202,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// 服务接管身份时的托盘首行文案（托盘**不能**再说「已连接/离线」）。
-const SERVICE_OWNED_MENU: &str = "● 服务已接管客户端身份";
+/// 服务接管被控身份时的托盘首行文案（托盘**不能**再说「已连接/离线」）。
+const SERVICE_OWNED_MENU: &str = "● 服务已接管被控 · 控制端在线";
 
-/// 服务接管身份时的托盘 tooltip 正文（说明现状与恢复方式）。
+/// 服务接管被控身份时的托盘 tooltip 正文（说明现状与恢复方式）。
 const SERVICE_OWNED_TOOLTIP: &str =
-    "本窗口未注册，远程控制由服务实例处理。\n在「设置」里停止或卸载服务可恢复本窗口接管。";
+    "本机被控由服务实例处理；本窗口仅作控制端在线，仍可远程其他设备。\n在「设置」里停止或卸载服务可恢复本窗口接管被控。";
 
 /// 菜单首行文案：状态 + RTT + 活跃隧道数。
 #[must_use]
@@ -442,13 +442,14 @@ mod tests {
         }
     }
 
-    /// 服务接管时首行必须说接管，且**不能**说「已连接」（本窗口根本没注册）。
+    /// 服务接管被控身份时首行必须说清「服务接管被控 + 控制端在线」，且**不能**说「已连接」。
     #[test]
     fn service_owned_menu_text_states_the_takeover() {
         let s = status(true, None);
         let text = status_menu_text_with_service(&s, IdentityOwner::Service);
         assert!(text.contains("服务"), "{text}");
         assert!(text.contains("接管"), "{text}");
+        assert!(text.contains("控制端"), "{text}");
         assert!(!text.contains("已连接"), "{text}");
         // 非服务时与旧函数逐字相同。
         assert_eq!(
@@ -457,12 +458,12 @@ mod tests {
         );
     }
 
-    /// 服务接管时 tooltip 必须说清「本窗口未注册」与怎么拿回来（在设置里停服务）。
+    /// 服务接管被控身份时 tooltip 必须说清「仅控制端在线」与怎么拿回来（在设置里停服务）。
     #[test]
     fn service_owned_tooltip_states_how_to_revert() {
         let s = status(false, None);
         let tip = tooltip_text_with_service(&s, IdentityOwner::Service);
-        assert!(tip.contains("未注册"), "{tip}");
+        assert!(tip.contains("控制端"), "{tip}");
         assert!(tip.contains("设置"), "{tip}");
         assert_eq!(
             tooltip_text_with_service(&s, IdentityOwner::Gui),

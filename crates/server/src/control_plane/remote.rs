@@ -271,11 +271,12 @@ pub async fn broadcast_remote_peer_list(state: &ServerState) {
     if !remote_access_enabled(state).await {
         return;
     }
-    for entry in registry.list_online().await {
+    // 含「仅控制端」连接：它们同样需要在线列表才能发起远程连接。
+    for entry in registry.list_all_online().await {
         if !client_supports_remote(entry.client_version.as_deref()) {
             continue;
         }
-        let peers = build_remote_peer_list(state, Some(&entry.name)).await;
+        let peers = build_remote_peer_list(state, Some(entry.peer_list_exclude_name())).await;
         let msg = ControlMessage::RemotePeerList { peers };
         let _ = entry.control_sender.send(msg).await;
     }
@@ -368,7 +369,8 @@ pub async fn handle_remote_connect_request(
     let incoming = ControlMessage::RemoteSessionIncoming {
         session_id: session_id.clone(),
         token: token.clone(),
-        from_name: controller.name.clone(),
+        // 控制器连接用内部路由名注册；展示给被控端的是它登记的真实客户端名。
+        from_name: controller.display_name().to_string(),
         mode,
     };
     if target.control_sender.send(incoming).await.is_err() {

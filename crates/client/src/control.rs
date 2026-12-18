@@ -885,6 +885,34 @@ pub async fn run_client_with_status(
         remote_bridge,
         update_bridge,
         None,
+        Registration::Client,
+    )
+    .await
+}
+
+/// 以「仅控制端」身份接入控制通道（见 `ControlMessage::RegisterController`）。
+///
+/// 无人值守服务实例占用本机客户端身份（`client_name`）时，桌面 GUI 用这条连接继续
+/// 在线：能拿在线列表、发起/接收远控信令，但**不占用客户端名、不写入服务端客户端表、
+/// 也不会出现在别人的可远程列表里**。`config.name` 只作为展示名（接入请求里的发起方）。
+///
+/// # Errors
+/// 当 TLS/TCP 连接失败、注册被拒绝或控制通道读写出错时返回 `Err`。
+pub async fn run_controller_with_status(
+    config: ClientConfig,
+    status_tx: Option<std::sync::Arc<tokio::sync::watch::Sender<ClientStatus>>>,
+    shared_log_buffer: Option<std::sync::Arc<LogBuffer>>,
+    remote_bridge: Option<std::sync::Arc<dyn RemoteBridge>>,
+    update_bridge: Option<std::sync::Arc<dyn ClientUpdateBridge>>,
+) -> TunnelResult<()> {
+    run_client_inner(
+        config,
+        status_tx,
+        shared_log_buffer,
+        remote_bridge,
+        update_bridge,
+        None,
+        Registration::Controller,
     )
     .await
 }
@@ -912,6 +940,7 @@ pub async fn run_client_with_status_shutdown(
         remote_bridge,
         update_bridge,
         Some(shutdown),
+        Registration::Client,
     )
     .await
 }
@@ -923,7 +952,16 @@ pub async fn run_client_with_status_shutdown(
 /// # Errors
 /// 当 TLS/TCP 连接失败、注册被拒绝或控制通道读写出错时返回 `Err`。
 pub async fn run_client(config: ClientConfig) -> TunnelResult<()> {
-    run_client_inner(config, None, None, None, None, None).await
+    run_client_inner(config, None, None, None, None, None, Registration::Client).await
+}
+
+/// 控制通道注册身份：普通客户端，或以「仅控制端」身份接入（见 [`run_controller_with_status`]）。
+#[derive(Clone, Copy)]
+enum Registration {
+    /// 普通客户端：占用 `client_name` 身份、参与 mesh 等。
+    Client,
+    /// 仅控制端：不占用客户端身份、不加入 mesh。
+    Controller,
 }
 
 /// 建立控制通道的底层字节流（TLS 或明文 TCP）。
@@ -991,6 +1029,7 @@ async fn run_client_inner(
     remote_bridge: Option<std::sync::Arc<dyn RemoteBridge>>,
     update_bridge: Option<std::sync::Arc<dyn ClientUpdateBridge>>,
     mut shutdown: Option<watch::Receiver<bool>>,
+    registration: Registration,
 ) -> TunnelResult<()> {
     // Connect to server with or without TLS. 连接阶段也响应停止信号：此时尚未派生任何
     // 任务，直接放弃 future 不会泄漏（消息循环阶段必须走下面的 select! 收尾）。
@@ -1020,20 +1059,38 @@ async fn run_client_inner(
     } else {
         env!("CARGO_PKG_VERSION").to_string()
     };
-    let register = ControlMessage::Register {
-        protocol_version: 2,
-        client_name: client_name.clone(),
-        password: config.password.clone(),
-        client_version,
+    let (register, register_log) = match registration {
+        Registration::Client => (
+            ControlMessage::Register {
+                protocol_version: 2,
+                client_name: client_name.clone(),
+                password: config.password.clone(),
+                client_version,
+            },
+            format!("Sent Register to server (name='{client_name}')"),
+        ),
+        Registration::Controller => (
+            ControlMessage::RegisterController {
+                protocol_version: 2,
+                password: config.password.clone(),
+                client_version,
+                display_name: client_name.clone(),
+            },
+            format!("Sent RegisterController to server (display_name='{client_name}')"),
+        ),
     };
     register.write_to_stream(&mut writer).await?;
-    info!("Sent Register to server (name='{client_name}')");
+    info!("{register_log}");
 
     // 创建 writer channel 需在注册成功后与生命周期解耦：成功后显式构建
     // ControlState 才能把 connected 同步到 GUI watch
     match ControlMessage::read_from_stream(&mut reader).await {
         Ok(Some(ControlMessage::RegisterResponse { success: true, .. })) => {
-            info!("registered as '{client_name}'");
+            if matches!(registration, Registration::Controller) {
+                info!("registered as controller-only (display='{client_name}')");
+            } else {
+                info!("registered as '{client_name}'");
+            }
         }
         Ok(Some(ControlMessage::RegisterResponse {
             success: false,
@@ -1054,45 +1111,47 @@ async fn run_client_inner(
         Err(e) => return Err(e),
     }
 
-    // Mesh network registration
-    if let Some(ref mesh_id) = config.mesh {
-        let mesh_name = config
-            .mesh_name
-            .clone()
-            .unwrap_or_else(|| hostname.unwrap_or_else(|| "unknown".into()));
+    // Mesh network registration（仅普通客户端；控制端连接不加入 mesh）
+    if matches!(registration, Registration::Client) {
+        if let Some(ref mesh_id) = config.mesh {
+            let mesh_name = config
+                .mesh_name
+                .clone()
+                .unwrap_or_else(|| hostname.unwrap_or_else(|| "unknown".into()));
 
-        ControlMessage::MeshJoin {
-            mesh_id: mesh_id.clone(),
-            client_name: mesh_name,
-        }
-        .write_to_stream(&mut writer)
-        .await?;
-
-        info!("Joined mesh network: {}", mesh_id);
-
-        // Register mesh services
-        let services: Vec<MeshServiceDef> = config
-            .mesh_services
-            .iter()
-            .filter_map(|s| {
-                let mut parts = s.splitn(3, ':');
-                Some(MeshServiceDef {
-                    name: parts.next()?.to_string(),
-                    protocol: parts.next()?.to_string(),
-                    local_addr: parts.next()?.to_string(),
-                })
-            })
-            .collect();
-
-        if !services.is_empty() {
-            ControlMessage::MeshRegisterServices {
+            ControlMessage::MeshJoin {
                 mesh_id: mesh_id.clone(),
-                services,
+                client_name: mesh_name,
             }
             .write_to_stream(&mut writer)
             .await?;
 
-            info!("Registered {} mesh service(s)", config.mesh_services.len());
+            info!("Joined mesh network: {}", mesh_id);
+
+            // Register mesh services
+            let services: Vec<MeshServiceDef> = config
+                .mesh_services
+                .iter()
+                .filter_map(|s| {
+                    let mut parts = s.splitn(3, ':');
+                    Some(MeshServiceDef {
+                        name: parts.next()?.to_string(),
+                        protocol: parts.next()?.to_string(),
+                        local_addr: parts.next()?.to_string(),
+                    })
+                })
+                .collect();
+
+            if !services.is_empty() {
+                ControlMessage::MeshRegisterServices {
+                    mesh_id: mesh_id.clone(),
+                    services,
+                }
+                .write_to_stream(&mut writer)
+                .await?;
+
+                info!("Registered {} mesh service(s)", config.mesh_services.len());
+            }
         }
     }
 

@@ -102,15 +102,14 @@ pub fn decide_owner(presence: ServicePresence, current: IdentityOwner) -> Identi
     }
 }
 
-/// 服务接管身份时，UI 上要用户看懂的那段话（状态页横幅与托盘 tooltip 共用）。
+/// 服务接管被控身份时，UI 上要用户看懂的那段话（状态页横幅用）。
 ///
-/// 说全三件事：**谁**在承载身份、本窗口因此**不注册**、以及怎么**拿回来**。被动期间本窗口
-/// 既没有远程控制能力、也收不到接入确认弹窗（它压根没注册），状态面板里的连接信息也不再代表
-/// 实际被控状态——这些是设计使然，但绝不能是静默的。
+/// 说全三件事：**谁**在承载本机被控身份、本窗口现在做什么（仅控制端在线，仍可远程
+/// 其他设备）、以及怎么**拿回来**（在设置里停止/卸载服务）。
 #[must_use]
 pub fn passive_notice() -> &'static str {
-    "Windows 服务正在承载客户端身份，本窗口未注册。远程控制（含接入确认弹窗）由服务实例处理，\
-     这里显示的连接状态不代表实际被控状态。要由本窗口重新接管，请在「设置」里停止或卸载该服务。"
+    "服务实例正在承载本机被控身份（按 host.toml 接受接入）；本窗口仅作为控制端在线，\
+     仍可远程其他设备。要由本窗口重新接管本机被控，请在「设置」里停止或卸载服务。"
 }
 
 /// 起服务状态轮询任务，返回 UI 侧读取归属的接收端。
@@ -269,12 +268,12 @@ mod tests {
         assert!(!Gui.is_service());
     }
 
-    /// 横幅文案必须说全「谁接管了」「本窗口未注册」「怎么拿回来」。
+    /// 横幅文案必须说全「谁接管了」「本窗口仅控制端在线」「怎么拿回来」。
     #[test]
-    fn notice_covers_takeover_registration_and_revert() {
+    fn notice_covers_takeover_controller_mode_and_revert() {
         let notice = passive_notice();
-        assert!(notice.contains("服务"), "{notice}");
-        assert!(notice.contains("未注册"), "{notice}");
+        assert!(notice.contains("服务实例"), "{notice}");
+        assert!(notice.contains("控制端"), "{notice}");
         assert!(notice.contains("设置"), "{notice}");
     }
 }

@@ -139,12 +139,7 @@ pub fn show(ui: &mut Ui, status: &ClientStatus, owner: IdentityOwner, history: &
             // 页头不再放状态徽标：主卡里已有醒目的状态圆点 + 状态大字，同一屏只说一次。
             page_header(ui, "状态", "连接与隧道概览", |_ui| {});
             if owner.is_service() {
-                info_bar(
-                    ui,
-                    Tone::Warn,
-                    Some("Windows 服务正在承载客户端身份"),
-                    passive_notice(),
-                );
+                widgets::notice_strip(ui, Tone::Warn, passive_notice());
             }
             if let Some(error) = status.last_error.as_deref() {
                 info_bar(ui, Tone::Err, Some("最近错误"), error);

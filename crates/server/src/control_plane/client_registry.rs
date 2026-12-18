@@ -104,9 +104,37 @@ pub struct ClientEntry {
     /// 文件），由 `control_plane::update::handle_update_request` 用
     /// `compare_exchange` 抢占、推送任务结束时释放。
     pub update_transfer_active: std::sync::atomic::AtomicBool,
+    /// 「仅控制端」连接的真实客户端名；普通客户端为 `None`。
+    ///
+    /// 控制器连接（见 `ControlMessage::RegisterController`）不占用真实客户端身份，
+    /// 在注册表里用一个内部路由名寻址；这里保存真实名，供两处使用：
+    /// 可远程列表排除本机自身、以及接入请求里展示发起方。
+    controller_display_name: Option<String>,
 }
 
 impl ClientEntry {
+    /// 是否是以「仅控制端」身份接入的连接。
+    #[must_use]
+    pub fn is_controller(&self) -> bool {
+        self.controller_display_name.is_some()
+    }
+
+    /// 接入请求里展示的发起方名称：控制器用它登记的真实客户端名，普通客户端就是自身名。
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.controller_display_name
+            .as_deref()
+            .unwrap_or(&self.name)
+    }
+
+    /// 给该收件人构建可远程列表时要排除的客户端名（即它「自己」的名字）。
+    ///
+    /// 控制器连接用内部路由名注册，真正要排除的是它登记的真实客户端名（本机服务实例）。
+    #[must_use]
+    pub fn peer_list_exclude_name(&self) -> &str {
+        self.display_name()
+    }
+
     /// 返回活跃隧道数快照（只读，供映射摘要等展示用途）。
     pub async fn active_tunnel_count(&self) -> usize {
         self.active_connections.lock().await.len()
@@ -222,6 +250,7 @@ impl ClientRegistry {
             agent_pending: Mutex::new(HashMap::new()),
             remote_caps: std::sync::Mutex::new(RemoteCaps::default()),
             update_transfer_active: std::sync::atomic::AtomicBool::new(false),
+            controller_display_name: None,
         });
         self.entries
             .write()
@@ -231,15 +260,83 @@ impl ClientRegistry {
         Ok(entry)
     }
 
+    /// 注册一条「仅控制端」连接（见 `ControlMessage::RegisterController`）。
+    ///
+    /// 鉴权口径与 [`Self::register`] 完全相同，但**不写入数据库、不占用客户端名、
+    /// 不踢任何同名连接**：内部路由名带随机后缀，连接断开即从注册表消失。它不出现在
+    /// [`Self::list_online`] 与可远程列表里，只参与远程控制信令的往来。
+    ///
+    /// # Errors
+    /// - `RegisterError::AuthFailed` — 密码与服务端 token 不符。
+    /// - `RegisterError::DbError` — 读取鉴权配置失败。
+    pub async fn register_controller(
+        &self,
+        display_name: &str,
+        client_version: Option<String>,
+        password: &str,
+        sender: ControlSender,
+    ) -> Result<Arc<ClientEntry>, RegisterError> {
+        let stored = self
+            .db
+            .load_server_auth()
+            .await
+            .map_err(RegisterError::DbError)?;
+        match stored {
+            Some(token) if token == password => {}
+            _ => return Err(RegisterError::AuthFailed),
+        }
+
+        let mut entries = self.entries.write().await;
+        // 内部路由名只需在在线表里唯一；用随机后缀避免同机多开/重连撞名。
+        let name = loop {
+            let candidate = format!(
+                "{}#controller#{}",
+                display_name,
+                &uuid::Uuid::new_v4().to_string()[..8]
+            );
+            if !entries.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let entry = Arc::new(ClientEntry {
+            name: name.clone(),
+            hostname: None,
+            client_version,
+            control_sender: sender,
+            connected_at: Utc::now(),
+            last_ping_micros: AtomicU64::new(0),
+            active_connections: Mutex::new(HashMap::new()),
+            agent_pending: Mutex::new(HashMap::new()),
+            remote_caps: std::sync::Mutex::new(RemoteCaps::default()),
+            update_transfer_active: std::sync::atomic::AtomicBool::new(false),
+            controller_display_name: Some(display_name.to_string()),
+        });
+        entries.insert(name.clone(), entry.clone());
+        debug!(display = display_name, route = %name, "controller registered");
+        Ok(entry)
+    }
+
     /// 按名称查询在线客户端。
     #[must_use]
     pub async fn get(&self, name: &str) -> Option<Arc<ClientEntry>> {
         self.entries.read().await.get(name).cloned()
     }
 
-    /// 列出所有在线客户端。
+    /// 列出所有在线客户端（不含「仅控制端」连接）。
     #[must_use]
     pub async fn list_online(&self) -> Vec<Arc<ClientEntry>> {
+        self.entries
+            .read()
+            .await
+            .values()
+            .filter(|entry| !entry.is_controller())
+            .cloned()
+            .collect()
+    }
+
+    /// 列出所有在线连接（含「仅控制端」连接），供可远程列表广播使用。
+    #[must_use]
+    pub async fn list_all_online(&self) -> Vec<Arc<ClientEntry>> {
         self.entries.read().await.values().cloned().collect()
     }
 
@@ -251,7 +348,8 @@ impl ClientRegistry {
             .await
             .values()
             .filter(|entry| {
-                client_supports_remote(entry.client_version.as_deref())
+                !entry.is_controller()
+                    && client_supports_remote(entry.client_version.as_deref())
                     && entry.remote_caps().enabled
             })
             .cloned()
@@ -1172,5 +1270,52 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// 「仅控制端」注册：不占用客户端名、不进在线客户端表、不踢同名真客户端，
+    /// 但能被按内部路由名寻址，且给列表用的排除名是它登记的真实客户端名。
+    #[tokio::test]
+    async fn controller_registration_is_ephemeral_and_does_not_steal_identity() {
+        let db = Database::new(":memory:").await.unwrap();
+        db.save_server_auth("secret").await.unwrap();
+        let registry = ClientRegistry::new(db);
+
+        let (real_tx, _real_rx) = mpsc::channel(32);
+        let real = registry
+            .register(
+                "nas",
+                None,
+                Some("0.32.2".into()),
+                "secret",
+                real_tx.clone(),
+            )
+            .await
+            .unwrap();
+
+        let (ctl_tx, _ctl_rx) = mpsc::channel(32);
+        let ctl = registry
+            .register_controller("nas", Some("0.32.2".into()), "secret", ctl_tx)
+            .await
+            .expect("controller register should succeed");
+        assert!(ctl.is_controller());
+        assert_eq!(ctl.display_name(), "nas");
+        assert_eq!(ctl.peer_list_exclude_name(), "nas");
+        assert_ne!(ctl.name, "nas", "内部路由名不能占用真实客户端名");
+
+        // 真客户端仍在在线表里；控制端不在在线客户端表里，但在广播目标列表里。
+        let online = registry.list_online().await;
+        assert_eq!(online.len(), 1);
+        assert_eq!(online[0].name, "nas");
+        assert_eq!(registry.list_all_online().await.len(), 2);
+        // 原客户端条目未被踢掉替换。
+        assert!(registry.is_current(&real).await);
+
+        // 鉴权失败同样拒绝。
+        let (bad_tx, _bad_rx) = mpsc::channel(32);
+        let err = registry
+            .register_controller("nas", None, "wrong", bad_tx)
+            .await
+            .expect_err("wrong password should fail");
+        assert!(matches!(err, RegisterError::AuthFailed));
     }
 }

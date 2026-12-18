@@ -54,7 +54,7 @@ use rust_tunnel_common::remote_bridge::RemoteBridge;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
@@ -586,6 +586,18 @@ pub struct RemoteManager {
     /// 与 [`Self::native_resolution`] 同构：会话任务只在**开始**时读一次（迁移运行时在数据面
     /// 建立后构造），运行中修改只影响下一次会话。
     punch_migration: AtomicBool,
+    /// 用户偏好里的「允许被远程控制」开关（不含「仅控制端」模式压制）。
+    ///
+    /// 无人值守服务接管被控身份时本窗口进入仅控制端模式，`enabled` 被强制压成 false；
+    /// 服务停止后要恢复到这个偏好值，故单独记一份。
+    pref_enabled: AtomicBool,
+    /// 是否处于「仅控制端」模式（服务实例承载被控身份期间）。
+    controller_only: AtomicBool,
+    /// 当前数据面 / 会合登记用的本端名字。
+    ///
+    /// 平时等于 `cfg.self_client_name`；仅控制端模式下改用派生名（`<name>#controller`），
+    /// 避免与服务实例在会合服务器上争抢同一个 peer 名。
+    self_name: RwLock<String>,
 }
 
 impl std::fmt::Debug for RemoteManager {
@@ -624,6 +636,8 @@ impl RemoteManager {
         let prefer_444 = cfg.prefer_444;
         let audio_enabled_pref = cfg.audio_enabled;
         let punch_migration = cfg.punch_migration;
+        let pref_enabled = cfg.enabled;
+        let self_name_init = cfg.self_client_name.clone();
         let mgr = Arc::new_cyclic(|weak| Self {
             cfg,
             upstream: Mutex::new(None),
@@ -652,6 +666,9 @@ impl RemoteManager {
             prefer_444: AtomicBool::new(prefer_444),
             audio_enabled_pref: AtomicBool::new(audio_enabled_pref),
             punch_migration: AtomicBool::new(punch_migration),
+            pref_enabled: AtomicBool::new(pref_enabled),
+            controller_only: AtomicBool::new(false),
+            self_name: RwLock::new(self_name_init),
         });
         // 泵在构造**之后**启动：它需要 `Arc` 的弱指针，且必须在运行时内 spawn。
         if let (Some(rt), Some(notify)) = (rt, mgr.out_pump.clone()) {
@@ -712,6 +729,12 @@ impl RemoteManager {
     /// 关闭时只中断**本机作为被控端**的会话与待确认请求（见 [`Self::abort_controlled_session`]）；
     /// 本机正在控制别人的出站会话不受影响——开关语义是「**允许被**远程控制」，不是「允许发起」。
     pub fn set_enabled(&self, on: bool) {
+        self.pref_enabled.store(on, Ordering::Relaxed);
+        if self.controller_only.load(Ordering::Relaxed) {
+            // 仅控制端模式下本端不承载被控身份：偏好照记，但不改有效开关、不预登记，
+            // 也不对服务端宣告可被控（否则会在远程列表里多出一个控制端幽灵条目）。
+            return;
+        }
         self.update_ui(|s| s.enabled = on);
         self.announce();
         if on {
@@ -720,6 +743,52 @@ impl RemoteManager {
         } else {
             self.abort_controlled_session();
         }
+    }
+
+    /// 切换「仅控制端」模式：无人值守服务接管被控身份期间为 `true`。
+    ///
+    /// 进入时把有效被控开关压成 false（保留用户偏好）、中止本机被控会话，并把数据面名字
+    /// 换成 `<name>#controller`——服务实例正以原名登记在会合服务器上，同名会互相覆盖。
+    /// 退出时换回原名并恢复用户偏好。
+    pub fn set_controller_only(&self, on: bool) {
+        if self.controller_only.swap(on, Ordering::SeqCst) == on {
+            return;
+        }
+        if on {
+            {
+                let mut name = self
+                    .self_name
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *name = format!("{}#controller", self.cfg.self_client_name);
+            }
+            self.update_ui(|s| s.enabled = false);
+            // 控制通道本身也会因身份切换而重建：顺手收掉当前会话（含本机被控会话），
+            // 避免残留一个还拿着旧身份的数据面会话。
+            self.abort_active();
+            self.announce();
+        } else {
+            {
+                let mut name = self
+                    .self_name
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *name = self.cfg.self_client_name.clone();
+            }
+            let want = self.pref_enabled.load(Ordering::Relaxed);
+            self.update_ui(|s| s.enabled = want);
+            self.abort_active();
+            self.announce();
+            if want {
+                self.prewarm();
+            }
+        }
+    }
+
+    /// 当前是否处于「仅控制端」模式。
+    #[must_use]
+    pub fn is_controller_only(&self) -> bool {
+        self.controller_only.load(Ordering::Relaxed)
     }
 
     /// 一键中断当前会话（UI 中断按钮，**不分角色**）。若正有接入请求待确认，也一并拒绝。
@@ -1151,7 +1220,7 @@ impl RemoteManager {
             debug!("会合参数尚未下发，跳过预登记");
             return;
         };
-        let self_name = self.cfg.self_client_name.clone();
+        let self_name = self.local_name();
         let Some(rt) = self.rt.clone() else {
             // 无运行时上下文（如未在 Tokio 内构造管理器的单测）：跳过即可，首个会话仍会
             // 在 `establish` 时构造传输。
@@ -1184,7 +1253,10 @@ impl RemoteManager {
 
     /// 本端客户端名（远程接入中的对端标识）。
     fn local_name(&self) -> String {
-        self.cfg.self_client_name.clone()
+        self.self_name
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// 当前会合参数（未收到 `RemoteCapability` 时为 `Err`）。
