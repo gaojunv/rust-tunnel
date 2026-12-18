@@ -132,8 +132,19 @@ jobs:
       # 把同一条纪律延伸到普通 warning，而这些 crate 在宿主目标上当前是零 warning 的。
       - name: Type-check GNU target
         run: |
-          cargo check  --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui
-          cargo clippy --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- -D warnings
+          set -o pipefail
+          {
+            cargo check  --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui
+            cargo clippy --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- -D warnings
+          } 2>&1 | tee /tmp/gnu-typecheck.log || {
+            {
+              echo '### GNU typecheck failure (diagnostic)'
+              echo '```'
+              tail -n 120 /tmp/gnu-typecheck.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
   # macOS 平台层的编译与纯逻辑测试门禁。
   #
