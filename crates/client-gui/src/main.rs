@@ -157,8 +157,7 @@ impl GuiApp {
         let settings = app_state
             .config_snapshot()
             .as_ref()
-            .map(ui::settings::SettingsState::from_config)
-            .unwrap_or_default();
+            .map_or_default(ui::settings::SettingsState::from_config);
         let remote_view = Arc::new(Mutex::new(remote::RemoteView::from_prefs(
             &prefs,
             wgpu_target_format,

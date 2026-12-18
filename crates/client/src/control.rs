@@ -146,10 +146,7 @@ impl ClientState {
     #[must_use]
     pub fn snapshot(&self) -> ClientStatus {
         // Try to read without blocking async context; fallback to default if contended
-        self.status_inner
-            .try_lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status_inner.try_lock().map_or_default(|g| g.clone())
     }
 
     /// 更新 RTT 并广播。

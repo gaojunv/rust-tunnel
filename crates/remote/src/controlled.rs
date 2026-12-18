@@ -1930,7 +1930,7 @@ impl IdrTracker {
     fn release(&self) {
         let _ = self
             .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 value.checked_sub(1)
             });
     }

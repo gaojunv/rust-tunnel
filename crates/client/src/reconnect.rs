@@ -32,10 +32,7 @@ impl ReconnectPolicy {
             }
         }
         // 兜底：经 Display 包装的 WithSource 等也可能含 register failed 文案
-        if msg.contains("register failed") {
-            return false;
-        }
-        true
+        !msg.contains("register failed")
     }
 
     /// 返回当前退避时长并将内部计数翻倍（上限 `max_backoff_secs`）。

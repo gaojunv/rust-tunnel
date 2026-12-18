@@ -59,6 +59,7 @@ fn run() -> bool {
 )]
 fn roundtrip(codec: rust_tunnel_mac_video::CodecKind) -> bool {
     use rust_tunnel_mac_video::{color, EncodeConfig, VtDecoder, VtEncoder};
+    use std::io::Write as _;
     use std::time::Instant;
 
     let config = EncodeConfig::new(codec, WIDTH, HEIGHT, 8000, 60);
@@ -91,7 +92,6 @@ fn roundtrip(codec: rust_tunnel_mac_video::CodecKind) -> bool {
     let mut keyframes = 0u32;
     // 真机排障用：`RT_PROBE_DUMP_PREFIX` 设置时，把实际写给控制端的帧原样落盘
     // （4 字节大端长度前缀 + Annex B；不改任何编码参数）。
-    use std::io::Write as _;
     let dump_prefix = std::env::var("RT_PROBE_DUMP_PREFIX").ok();
     let extension = match codec {
         rust_tunnel_mac_video::CodecKind::H264 => "h264",

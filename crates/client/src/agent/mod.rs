@@ -824,8 +824,7 @@ pub async fn handle_exec_request(
             };
             let include_arg = include
                 .as_deref()
-                .map(|g| format!("--include={}", sh_quote(g)))
-                .unwrap_or_default();
+                .map_or_default(|g| format!("--include={}", sh_quote(g)));
             // host 与 docker 统一走 grep ERE：-E 正则、-rn 带行号、-I 跳过二进制、
             // --exclude-dir=.git 跳过版本库。head 取 N+1 行预检超限，grep_search_result
             // 裁剪并追加截断标记。docker 分支由 shell_exec 的 container 参数加 docker exec。

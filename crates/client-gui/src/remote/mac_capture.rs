@@ -120,9 +120,7 @@ impl ScreenSource for MacCaptureScreen {
         // **不经过 `MacCapture` 实例**：引擎每 5 秒在会话循环里内联调用本方法，
         // `displays()` 因此必须是亚毫秒的 CoreGraphics 同步枚举（SCK 的异步内容枚举
         // 实测 70–80 ms，会周期性地冻住输入注入与采集节拍）。
-        rust_tunnel_mac_capture::displays()
-            .map(display_list)
-            .unwrap_or_default()
+        rust_tunnel_mac_capture::displays().map_or_default(display_list)
     }
 
     /// 采集/编码**物理像素**尺寸（引擎据此算原生码率倍率与补丁目标帧缓冲）。
