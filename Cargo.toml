@@ -144,10 +144,7 @@ windows-sys = { version = "0.61", features = [
 # prost 手写 derive 声明消息体，不经 protoc：仓库无需 protoc 构建依赖，
 # 且消息定义与上游 rendezvous.proto 的字段号逐一对齐（互操作只依赖字段号）。
 prost = { version = "0.14", features = ["derive"] }
-# NaCl Ed25519（上游用 sodiumoxide 的 sign）是标准 Ed25519，签名 64 字节、
-# 私钥 64 字节 = seed(32) ‖ pubkey(32)，ed25519-dalek 可直接互操作。
-# 纯 Rust，不引入 libsodium C 依赖，musl 静态构建不受影响。
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+# （原 ed25519-dalek 工作区依赖已无人引用：jsonwebtoken 12 自带 ed25519-dalek 3.x）
 
 # ── 桌面笔记骨架（wiki-core / wiki-serve）──────────────────────────
 # 仅这两个 crate 使用；未挂到根 package 的 dependencies，故不影响既有
