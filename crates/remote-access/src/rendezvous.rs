@@ -9,15 +9,20 @@
 //!
 //! 撮合分两条路：
 //!
-//! - **打洞**：A 发 `PunchHoleRequest`（`udp_port` 里自报它本地的 UDP 端口），服务器把 A 的
-//!   地址推给 B（`PunchHole`）；B 回 `PunchHoleSent`，服务器把它转成 `PunchHoleResponse`
-//!   推给 A。两端同时向对方发包，从而在各自的 NAT 上打出通路。
+//! - **打洞**：A 发 `PunchHoleRequest`（自带客户端名 `requester_id` 与自报的 `udp_port`），
+//!   服务器把 A 的地址推给 B（`PunchHole`）；B 回 `PunchHoleSent`，服务器把它转成
+//!   `PunchHoleResponse` 推给 A。两端同时向对方发包，从而在各自的 NAT 上打出通路。
 //!
 //!   两处地址的取值是**刻意不同**的，不要「顺手统一」：`PunchHole.socket_addr` 必须是 A 的
 //!   **信令 TCP 源地址**（B 原样回填它，服务器靠它在 `sinks` 里找到 A 那条连接、把应答推回去），
 //!   而 `PunchHoleResponse.socket_addr` 必须是 B **已登记的 UDP 映射**——那才是能打出洞的地址，
-//!   信令 TCP 的源地址只是个没人监听的临时端口。signal_server 无从自行得知 A 的 UDP 端口（信令 TCP
-//!   源端口 ≠ UDP 登记端口），所以由 A 在 `PunchHoleRequest.udp_port` 里自报、服务器原样透传。
+//!   信令 TCP 的源地址只是个没人监听的临时端口。
+//!
+//!   对称地，B 反向打洞要用的 A 的 UDP 映射也以**服务器登记表**为准：服务器按
+//!   `PunchHoleRequest.requester_id`（老客户端缺省时按来源 IP 的唯一在线对端兜底）查 A 的
+//!   心跳登记地址，写进 `PunchHole.requester_udp_addr` 并覆盖 `udp_port`。A 自报的 `udp_port`
+//!   只在查不到登记时兜底——老客户端只在构造时探测一次公网端口，NAT 重绑/多出口后自报值会
+//!   陈旧，B 按陈旧端口反向开窗会让 A 真正的打洞包被 B 的 NAT 丢弃（表现为「B 没回握手」）。
 //! - **中继**：打洞不可用时改走 [`crate::relay`]（relay_server）。A 发 `RequestRelay` 请服务器
 //!   转给 B，B 用 `RelayResponse` 应答，服务器再转回 A。
 //!
@@ -74,7 +79,7 @@ use bytes::BytesMut;
 use prost::Message as _;
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -647,6 +652,16 @@ impl RendezvousServer {
         }
         // 同一个内网里打洞会被路由器丢掉（自己连自己），改由双方交换内网地址。
         let same_intranet = (peer_is_lan && remote_is_lan) || peer_addr.ip() == remote.ip();
+        // 请求方（A，控制器）在服务端登记的 UDP 映射：由它的 `RegisterPeer` 心跳（≤15s 一次）
+        // 观测刷新，**恒新鲜**——和 `PunchHoleResponse.socket_addr`（目标端 B 的登记映射）取自
+        // 同一张表。B 反向打洞必须打向这个地址而不是 A 自报的 `udp_port`：A 的自报值可能陈旧
+        // （老客户端只在构造时探测一次；NAT 重绑/多出口后与实际出包端口不一致），B 家宽若是
+        // 端口受限 cone，打向错误端口的开窗会让 A 真正打过来的 SYN 被丢弃，表现为「B 没收到
+        // 打洞包 / A 收不到握手应答」。优先按 `requester_id` 精确查；老客户端不带名字时按
+        // 「来源 IP 下唯一在线对端」兜底；都没有时保留旧的 `udp_port` 行为。
+        let requester_udp = self
+            .requester_registered_udp(&ph.requester_id, remote.ip())
+            .await;
         let socket_addr = addr::encode(remote);
         let msg = if same_intranet {
             debug!(%remote, id = %ph.id, %peer_addr, "同内网，索取内网地址");
@@ -657,27 +672,51 @@ impl RendezvousServer {
                 socket_addr_v6: ph.socket_addr_v6,
             }))
         } else {
-            debug!(%remote, id = %ph.id, %peer_addr, "打洞请求");
-            // `udp_port` 是请求方**自报**的本地 UDP 端口，透传给目标端后由它组成打洞地址
-            // `(socket_addr 的 IP, udp_port)`。`0` 表示老客户端没报（此时目标端拿不到端口，
-            // 只能退回今天的行为：打洞不可用、走中继）。
-            //
+            debug!(%remote, id = %ph.id, %peer_addr, requester_udp = ?requester_udp, "打洞请求");
             // `socket_addr` 一个字都不能动：`forward_punch_result` 靠目标端回显的它去
             // `sinks` 表里找请求方那条信令 TCP 连接（按信令源地址索引），改了应答就找不到路由。
             //
             // `socket_addr_v6` 是请求方自报的 IPv6 P2P 候选（中继服务端只暴露 IPv4 公网，
             // 观测不到 IPv6 源地址），原样透传给目标端，供目标端反向打洞 / 回传自身候选。
+            //
+            // `udp_port` / `requester_udp_addr`：查得到请求方登记映射时填登记值（`udp_port`
+            // 同填成登记端口，老被控端也能受益），查不到才保留请求方自报的 `udp_port`。
+            let (udp_port, requester_udp_addr) = match requester_udp {
+                Some(addr) => (i32::from(addr.port()), addr::encode(addr)),
+                None => (ph.udp_port, Vec::new()),
+            };
             RendezvousMessage::with(rendezvous_message::Union::PunchHole(PunchHole {
                 socket_addr,
                 nat_type: ph.nat_type,
                 relay_server,
-                udp_port: ph.udp_port,
+                udp_port,
                 socket_addr_v6: ph.socket_addr_v6,
+                requester_udp_addr,
                 ..Default::default()
             }))
         };
         self.send_datagram(udp, &msg, peer_addr).await;
         None
+    }
+
+    /// 查请求方（控制器）登记在服务端的 UDP 映射地址。
+    ///
+    /// 顺序：① 按 `requester_id` 精确查（在线且端口非零才算）；② 老客户端没带名字（或没查到）
+    /// 时按来源 IP 找「唯一在线对端」；③ 找不到或同 IP 多对端有歧义 → `None`（调用方回退
+    /// 客户端自报的 `udp_port`）。
+    async fn requester_registered_udp(
+        &self,
+        requester_id: &str,
+        remote_ip: IpAddr,
+    ) -> Option<SocketAddr> {
+        if !requester_id.is_empty() {
+            if let Some(view) = self.peers.lookup(requester_id).await {
+                if view.is_online() && view.socket_addr.port() != 0 {
+                    return Some(view.socket_addr);
+                }
+            }
+        }
+        self.peers.unique_online_by_ip(remote_ip).await
     }
 
     /// `RequestRelay`：把请求方地址填进消息，转发给目标端（UDP）。
@@ -909,4 +948,134 @@ async fn read_message<R: AsyncRead + Unpin>(
 /// 帧错误转 `io::Error`。
 fn to_io(err: FrameError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::decode_datagram;
+
+    /// 建一个默认配置的汇合服务 + 充当中继目标/捕获端的本地 UDP 套接字。
+    async fn capture_server() -> (Arc<RendezvousServer>, UdpSocket, SocketAddr) {
+        let server = Arc::new(RendezvousServer::new(
+            Arc::new(PeerRegistry::new()),
+            RendezvousConfig::default(),
+        ));
+        let sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定捕获套接字");
+        let addr = sock.local_addr().expect("取本地地址");
+        (server, sock, addr)
+    }
+
+    /// 收一条推给捕获端的消息并取出其中的 `PunchHole`。
+    async fn recv_punch_hole(sock: &UdpSocket) -> Option<PunchHole> {
+        let mut buf = vec![0u8; 2048];
+        let (len, _from) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        let msg = decode_datagram(&buf[..len])?;
+        match msg.union {
+            Some(rendezvous_message::Union::PunchHole(ph)) => Some(ph),
+            _ => None,
+        }
+    }
+
+    /// 新客户端（带 `requester_id`）：`PunchHole` 必须用请求方**登记的 UDP 映射**（含完整
+    /// 地址，可跨多出口）覆盖自报的陈旧 `udp_port`，并把登记地址放进 `requester_udp_addr`。
+    #[tokio::test]
+    async fn punch_hole_uses_requester_registered_udp_mapping() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        let registered: SocketAddr = "203.0.113.9:5555".parse().expect("登记地址");
+        server.peers.register_peer("office", registered).await;
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            requester_id: "office".to_owned(),
+            udp_port: 1111, // 陈旧/自报错误端口
+            ..Default::default()
+        };
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+
+        let pushed = recv_punch_hole(&sock)
+            .await
+            .expect("应向目标端推 PunchHole");
+        assert_eq!(pushed.udp_port, 5555, "udp_port 应被登记映射端口覆盖");
+        assert_eq!(
+            addr::decode(&pushed.requester_udp_addr),
+            Some(registered),
+            "requester_udp_addr 应是完整的登记映射地址"
+        );
+        // 路由用 socket_addr 必须保持信令源地址，不能被登记地址替换。
+        assert_eq!(addr::decode(&pushed.socket_addr), Some(signaling_src));
+    }
+
+    /// 老客户端（不带 `requester_id`）：按来源 IP 的唯一在线对端兜底命中登记映射。
+    #[tokio::test]
+    async fn punch_hole_old_requester_falls_back_to_unique_ip_registration() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        server
+            .peers
+            .register_peer("office", "203.0.113.5:5555".parse().expect("登记"))
+            .await;
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            udp_port: 1111,
+            ..Default::default()
+        };
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+
+        let pushed = recv_punch_hole(&sock).await.expect("应推 PunchHole");
+        assert_eq!(pushed.udp_port, 5555);
+        assert_eq!(
+            addr::decode(&pushed.requester_udp_addr),
+            Some("203.0.113.5:5555".parse().expect("登记"))
+        );
+    }
+
+    /// 同 IP 有多个在线对端（歧义）或查无登记：保留请求方自报 `udp_port`，不发权威地址。
+    #[tokio::test]
+    async fn punch_hole_ambiguous_or_unknown_requester_keeps_reported_port() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        server
+            .peers
+            .register_peer("office-a", "203.0.113.5:5555".parse().expect("登记"))
+            .await;
+        server
+            .peers
+            .register_peer("office-b", "203.0.113.5:6666".parse().expect("登记"))
+            .await;
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            udp_port: 1111,
+            ..Default::default()
+        };
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+
+        let pushed = recv_punch_hole(&sock).await.expect("应推 PunchHole");
+        assert_eq!(pushed.udp_port, 1111, "歧义时不得猜端口");
+        assert_eq!(
+            pushed.requester_udp_addr,
+            Vec::<u8>::new(),
+            "歧义时不给权威地址"
+        );
+    }
 }

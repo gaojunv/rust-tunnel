@@ -54,6 +54,11 @@ pub struct PunchHoleRequest {
     /// IPv6 套接字地址候选。
     #[prost(bytes = "vec", tag = "10")]
     pub socket_addr_v6: Vec<u8>,
+    /// 请求方自己的客户端名：供服务端查它**由心跳观测到的登记 UDP 映射**，作为反向打洞目标。
+    ///
+    /// 老客户端不填（空串）：服务端退回按来源 IP 匹配唯一在线对端；仍找不到才用 `udp_port`。
+    #[prost(string, tag = "11")]
+    pub requester_id: ::prost::alloc::string::String,
 }
 
 /// 服务端下发给被控端（B 端）的打洞通知。
@@ -68,7 +73,8 @@ pub struct PunchHole {
     /// 请求方 NAT 类型。
     #[prost(enumeration = "NatType", tag = "3")]
     pub nat_type: i32,
-    /// 请求方自报的公网 UDP 端口。
+    /// 请求方打洞端口：新服务端填请求方**登记的 UDP 映射端口**（心跳观测，恒新鲜），
+    /// 老服务端/查不到时才是客户端自报值。反向打洞优先用它（见 `requester_udp_addr`）。
     #[prost(int32, tag = "4")]
     pub udp_port: i32,
     /// 强制中继。
@@ -77,6 +83,12 @@ pub struct PunchHole {
     /// 请求方 IPv6 候选。
     #[prost(bytes = "vec", tag = "7")]
     pub socket_addr_v6: Vec<u8>,
+    /// 请求方在服务端登记的完整 UDP 映射地址（编码地址）；空 = 服务端没有登记记录。
+    ///
+    /// 与 `socket_addr` 不同：后者是信令 TCP 源地址（必须原样回显用于路由），本字段是
+    /// **真正能被打洞打通的 UDP 映射**，可跨多出口（IP 与信令源地址不同）使用。
+    #[prost(bytes = "vec", tag = "8")]
+    pub requester_udp_addr: Vec<u8>,
 }
 
 /// NAT 类型探测请求。
