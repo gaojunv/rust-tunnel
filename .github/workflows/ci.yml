@@ -137,12 +137,7 @@ jobs:
             cargo check  --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui
             cargo clippy --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- -D warnings
           } 2>&1 | tee /tmp/gnu-typecheck.log || {
-            {
-              echo '### GNU typecheck failure (diagnostic)'
-              echo '```'
-              tail -n 120 /tmp/gnu-typecheck.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            tail -c 9000 /tmp/gnu-typecheck.log | base64 -w 0 | fold -w 1400 | head -9 | awk '{print "::error::GNU_DIAG_" NR "_" $0}'
             exit 1
           }
 
