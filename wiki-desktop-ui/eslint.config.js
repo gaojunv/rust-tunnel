@@ -32,6 +32,14 @@ export default [
       ...reactHooks.configs.recommended.rules,
       "react-refresh/only-export-components": "off",
       "no-undef": "off",
+      // react-hooks v7 的 react-compiler 规则与本项目现有模式冲突（与 frontend 保持一致）：
+      // 本项目未启用 React Compiler，既有受控同步模式（effect 中回填状态、即时 ref 同步等）不适用这些规则
+      "react-hooks/set-state-in-effect": "off",
+      "react-hooks/refs": "off",
+      "react-hooks/purity": "off",
+      "react-hooks/incompatible-library": "off",
+      "react-hooks/immutability": "off",
+      "react-hooks/globals": "off",
     },
   },
   {

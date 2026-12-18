@@ -6,10 +6,38 @@
 
 use std::io::{Cursor, Read, Seek};
 
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 use quick_xml::Reader;
 
 use super::error::ExtractError;
+
+/// 追加 `Text` 事件正文。
+///
+/// quick-xml 0.41+ 的 `Text` 内容已是 str 且不再内联实体引用（`&amp;` 等以独立的
+/// `GeneralRef` 事件到达），`xml10_content` 做 EOL 归一化。
+///
+/// 读取器**不开** `trim_text`：事件拆分后 trim 会把 `A &amp; B` 两侧的空格连同
+/// 文本块一起裁掉（得到 `A&B`）。这里改为跳过「纯空白」文本块（等价于旧版丢弃
+/// 元素之间的缩进换行），实体两侧的语义空格原样保留；聚合结果的首尾空白由各
+/// 调用方统一 `.trim()`。
+fn push_text(out: &mut String, e: &BytesText<'_>) {
+    let text = e.xml10_content();
+    if text.trim().is_empty() {
+        return;
+    }
+    out.push_str(&text);
+}
+
+/// 解析并追加 `GeneralRef` 事件：字符引用（`&#x...;` / `&#...;`）走
+/// `resolve_char_ref`，命名实体走 `resolve_predefined_entity`（开启 `escape-html`
+/// 时覆盖 HTML5 实体表）。无法解析的引用按旧行为静默忽略。
+fn push_ref(out: &mut String, e: &BytesRef<'_>) {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        out.push(ch);
+    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(e) {
+        out.push_str(s);
+    }
+}
 
 /// 单部件解压后字节上限（20MB，与二进制上传上限一致；真实 XML 部件远小于此）。
 /// 上传的 zip 是不可信输入，deflate 解压膨胀比可达 ~1000:1，必须硬性封顶防止
@@ -70,7 +98,6 @@ pub fn docx_to_markdown(bytes: &[u8]) -> Result<String, ExtractError> {
     let mut archive = open_zip(bytes)?;
     let xml = read_part(&mut archive, "word/document.xml")?;
     let mut reader = Reader::from_str(&xml);
-    reader.trim_text(true);
 
     let mut out = String::new();
     let mut para_text = String::new(); // 当前段落累计文本
@@ -81,24 +108,21 @@ pub fn docx_to_markdown(bytes: &[u8]) -> Result<String, ExtractError> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"w:p" => {
+                "w:p" => {
                     in_paragraph = true;
                     para_text.clear();
                     para_heading = None;
                 }
-                b"w:pStyle" => apply_pstyle(&mut para_heading, &e),
+                "w:pStyle" => apply_pstyle(&mut para_heading, &e),
                 _ => {}
             },
             // w:pStyle 是自闭合空元素（真实 Word 文档同样如此）→ Empty 事件。
-            Ok(Event::Empty(e)) if e.name().as_ref() == b"w:pStyle" => {
+            Ok(Event::Empty(e)) if e.name().as_ref() == "w:pStyle" => {
                 apply_pstyle(&mut para_heading, &e);
             }
-            Ok(Event::Text(e)) if in_paragraph => {
-                if let Ok(t) = e.unescape() {
-                    para_text.push_str(&t);
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == b"w:p" => {
+            Ok(Event::Text(e)) if in_paragraph => push_text(&mut para_text, &e),
+            Ok(Event::GeneralRef(e)) if in_paragraph => push_ref(&mut para_text, &e),
+            Ok(Event::End(e)) if e.name().as_ref() == "w:p" => {
                 in_paragraph = false;
                 let text = para_text.trim();
                 if !text.is_empty() {
@@ -130,9 +154,9 @@ pub fn docx_to_markdown(bytes: &[u8]) -> Result<String, ExtractError> {
 /// 从 w:pStyle 元素（Start 或 Empty 事件）读取 w:val 设置标题级别。
 fn apply_pstyle(para_heading: &mut Option<usize>, elem: &BytesStart<'_>) {
     for attr in elem.attributes().flatten() {
-        if attr.key.as_ref() == b"w:val" {
-            let val = String::from_utf8_lossy(&attr.value).to_string();
-            if let Some(level) = parse_heading_level(&val) {
+        if attr.key.as_ref() == "w:val" {
+            let val = attr.value.as_ref();
+            if let Some(level) = parse_heading_level(val) {
                 *para_heading = Some(level);
             }
         }
@@ -196,29 +220,25 @@ fn read_shared_strings<R: Read + Seek>(
         return Ok(Vec::new());
     };
     let mut reader = Reader::from_str(&xml);
-    reader.trim_text(true);
     let mut strings = Vec::new();
     let mut in_si = false;
     let mut si_text = String::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == b"si" => {
+            Ok(Event::Start(e)) if e.name().as_ref() == "si" => {
                 in_si = true;
                 si_text.clear();
             }
-            Ok(Event::Text(e)) if in_si => {
-                if let Ok(t) = e.unescape() {
-                    si_text.push_str(&t);
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == b"si" => {
+            Ok(Event::Text(e)) if in_si => push_text(&mut si_text, &e),
+            Ok(Event::GeneralRef(e)) if in_si => push_ref(&mut si_text, &e),
+            Ok(Event::End(e)) if e.name().as_ref() == "si" => {
                 in_si = false;
                 strings.push(std::mem::take(&mut si_text));
             }
             // 空 `<si/>`（Empty 事件）是合法 OOXML：占一个下标、无文本。
             // 跳过会导致后续所有共享字符串下标前移一位 → 单元格 t="s" 解析错位。
-            Ok(Event::Empty(e)) if e.name().as_ref() == b"si" => {
+            Ok(Event::Empty(e)) if e.name().as_ref() == "si" => {
                 strings.push(String::new());
             }
             Ok(Event::Eof) => break,
@@ -237,13 +257,12 @@ fn read_sheet_names<R: Read + Seek>(
 ) -> Result<Vec<String>, ExtractError> {
     let xml = read_part(archive, "xl/workbook.xml")?;
     let mut reader = Reader::from_str(&xml);
-    reader.trim_text(true);
     let mut names = Vec::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e) | Event::Empty(e)) if e.name().as_ref() == b"sheet" => {
-                if let Some(name) = elem_attr(&e, b"name") {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.name().as_ref() == "sheet" => {
+                if let Some(name) = elem_attr(&e, "name") {
                     names.push(name);
                 }
             }
@@ -260,7 +279,6 @@ fn read_sheet_names<R: Read + Seek>(
 /// 解析错误整体失败（不静默截断成残缺表格）。
 fn parse_sheet_rows(xml: &str, shared: &[String]) -> Result<Vec<Vec<String>>, ExtractError> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell: Option<Cell> = None;
@@ -269,10 +287,10 @@ fn parse_sheet_rows(xml: &str, shared: &[String]) -> Result<Vec<Vec<String>>, Ex
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"row" => row.clear(),
-                b"c" => cell = Some(Cell::from_elem(&e)),
+                "row" => row.clear(),
+                "c" => cell = Some(Cell::from_elem(&e)),
                 // 只收集 `<v>` 内的文本，避免 `<f>`（公式）污染值。
-                b"v" => {
+                "v" => {
                     in_value = true;
                     if let Some(c) = &mut cell {
                         c.value.clear();
@@ -281,25 +299,28 @@ fn parse_sheet_rows(xml: &str, shared: &[String]) -> Result<Vec<Vec<String>>, Ex
                 _ => {}
             },
             // 自闭合空单元格（`<c r="A1" t="s"/>`，无 `<v>`）：有位置信息，值为空。
-            Ok(Event::Empty(e)) if e.name().as_ref() == b"c" => {
+            Ok(Event::Empty(e)) if e.name().as_ref() == "c" => {
                 cell = Some(Cell::from_elem(&e));
             }
             Ok(Event::Text(e)) if in_value => {
                 if let Some(c) = &mut cell {
-                    if let Ok(t) = e.unescape() {
-                        c.value.push_str(&t);
-                    }
+                    push_text(&mut c.value, &e);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_value => {
+                if let Some(c) = &mut cell {
+                    push_ref(&mut c.value, &e);
                 }
             }
             Ok(Event::End(e)) => match e.name().as_ref() {
-                b"v" => in_value = false,
-                b"c" => {
+                "v" => in_value = false,
+                "c" => {
                     in_value = false;
                     if let Some(c) = cell.take() {
                         push_cell(&mut row, c, shared);
                     }
                 }
-                b"row" => {
+                "row" => {
                     in_value = false;
                     if !row.is_empty() {
                         rows.push(std::mem::take(&mut row));
@@ -330,8 +351,8 @@ impl Cell {
         let mut shared = false;
         for attr in elem.attributes().flatten() {
             match attr.key.as_ref() {
-                b"r" => col = Some(col_index(&String::from_utf8_lossy(&attr.value))),
-                b"t" => shared = attr.value.as_ref() == b"s",
+                "r" => col = Some(col_index(&attr.value)),
+                "t" => shared = attr.value.as_ref() == "s",
                 _ => {}
             }
         }
@@ -432,11 +453,11 @@ fn col_index(cell_ref: &str) -> usize {
 }
 
 /// 读取元素指定属性的文本值。
-fn elem_attr(elem: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn elem_attr(elem: &BytesStart<'_>, key: &str) -> Option<String> {
     elem.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == key)
-        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+        .map(|a| a.value.into_owned())
 }
 
 /// pptx → Markdown：每页一个 `## 标题` section，页面备注作 blockquote。
@@ -480,8 +501,11 @@ pub fn pptx_to_markdown(bytes: &[u8]) -> Result<String, ExtractError> {
 fn slide_parts<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Vec<(usize, String)> {
     const PREFIX: &str = "ppt/slides/slide";
     const SUFFIX: &str = ".xml";
+    // zip 9.x 的 `file_names()` 逐项返回 `ZipResult<Cow<str>>`（0.6 是 &str）：
+    // 非 UTF-8 / 损坏条目名直接跳过，不影响其余幻灯片。
     let mut parts: Vec<(usize, String)> = archive
         .file_names()
+        .flatten()
         .filter(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX))
         .filter_map(|n| {
             let digits = n.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
@@ -496,7 +520,6 @@ fn slide_parts<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Vec<(usize, Stri
 /// 换行分隔；返回非空文本块（首个即标题）。解析错误整体失败。
 fn parse_slide_blocks(xml: &str) -> Result<Vec<String>, ExtractError> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
     let mut blocks = Vec::new();
     let mut in_shape = false;
     let mut in_para = false;
@@ -506,30 +529,27 @@ fn parse_slide_blocks(xml: &str) -> Result<Vec<String>, ExtractError> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"p:sp" => {
+                "p:sp" => {
                     in_shape = true;
                     in_para = false;
                     in_text = false;
                     shape_text.clear();
                 }
-                b"a:p" if in_shape => {
+                "a:p" if in_shape => {
                     if !shape_text.is_empty() {
                         shape_text.push('\n');
                     }
                     in_para = true;
                 }
-                b"a:t" if in_para => in_text = true,
+                "a:t" if in_para => in_text = true,
                 _ => {}
             },
-            Ok(Event::Text(e)) if in_text => {
-                if let Ok(t) = e.unescape() {
-                    shape_text.push_str(&t);
-                }
-            }
+            Ok(Event::Text(e)) if in_text => push_text(&mut shape_text, &e),
+            Ok(Event::GeneralRef(e)) if in_text => push_ref(&mut shape_text, &e),
             Ok(Event::End(e)) => match e.name().as_ref() {
-                b"a:t" => in_text = false,
-                b"a:p" => in_para = false,
-                b"p:sp" => {
+                "a:t" => in_text = false,
+                "a:p" => in_para = false,
+                "p:sp" => {
                     in_shape = false;
                     in_para = false;
                     in_text = false;
@@ -571,23 +591,19 @@ fn read_notes<R: Read + Seek>(
 /// 解析错误整体失败。
 fn collect_a_t_texts(xml: &str) -> Result<Vec<String>, ExtractError> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
     let mut texts = Vec::new();
     let mut in_text = false;
     let mut cur = String::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == b"a:t" => {
+            Ok(Event::Start(e)) if e.name().as_ref() == "a:t" => {
                 in_text = true;
                 cur.clear();
             }
-            Ok(Event::Text(e)) if in_text => {
-                if let Ok(t) = e.unescape() {
-                    cur.push_str(&t);
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == b"a:t" => {
+            Ok(Event::Text(e)) if in_text => push_text(&mut cur, &e),
+            Ok(Event::GeneralRef(e)) if in_text => push_ref(&mut cur, &e),
+            Ok(Event::End(e)) if e.name().as_ref() == "a:t" => {
                 in_text = false;
                 let text = cur.trim().to_string();
                 if !text.is_empty() {
@@ -614,7 +630,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default()
+            let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
@@ -639,13 +655,34 @@ pub(crate) mod tests {
         assert!(out.contains("第一步：下载。"), "got: {out}");
     }
 
+    /// quick-xml 0.41+ 把文本与实体拆成 Text / GeneralRef 两类事件：命名实体
+    /// （`&amp;`/`&lt;`）与字符引用（`&#x4E2D;`）都必须还原为文本，不能丢字。
+    #[test]
+    fn docx_entities_are_resolved() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("word/document.xml", opts).unwrap();
+            let document_xml = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body><w:p><w:r><w:t>A &amp; B &#x4E2D;&lt;C&gt;</w:t></w:r></w:p></w:body></w:document>"#;
+            zip.write_all(document_xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let out = docx_to_markdown(&buf.into_inner()).unwrap();
+        assert!(out.contains("A & B 中<C>"), "got: {out}");
+    }
+
     #[test]
     fn docx_rejects_missing_document_xml() {
         use std::io::Write;
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             zip.finish().unwrap();
@@ -663,7 +700,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default()
+            let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
@@ -708,7 +745,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             zip.start_file("xl/sharedStrings.xml", opts).unwrap();
@@ -741,7 +778,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             zip.start_file("xl/workbook.xml", opts).unwrap();
@@ -766,7 +803,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default()
+            let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
@@ -821,7 +858,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             // 只有一张空幻灯片（无任何 p:sp 文本）。
@@ -846,7 +883,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default()
+            let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
@@ -869,7 +906,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             zip.start_file("xl/workbook.xml", opts).unwrap();
@@ -900,7 +937,7 @@ pub(crate) mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut buf);
-            let opts = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("[Content_Types].xml", opts).unwrap();
             zip.write_all(b"<Types/>").unwrap();
             zip.start_file("xl/workbook.xml", opts).unwrap();

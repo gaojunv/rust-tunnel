@@ -92,11 +92,9 @@ impl AuthConfig {
 /// 当 JWT 编码失败时返回错误（如密钥无效或序列化失败）。
 pub fn create_token(jwt_secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
     let claims = Claims::new();
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret.as_bytes()),
-    )
+    // jsonwebtoken 12 起 `from_secret` 返回 Result（空密钥报 InvalidKeyFormat）。
+    let key = EncodingKey::from_secret(jwt_secret.as_bytes())?;
+    encode(&Header::default(), &claims, &key)
 }
 
 /// 校验 JWT 令牌。
@@ -107,12 +105,9 @@ pub fn validate_token(
     token: &str,
     jwt_secret: &str,
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(jwt_secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map(|data| data.claims)
+    // jsonwebtoken 12 起 `from_secret` 返回 Result（空密钥报 InvalidKeyFormat）。
+    let key = DecodingKey::from_secret(jwt_secret.as_bytes())?;
+    decode::<Claims>(token, &key, &Validation::default()).map(|data| data.claims)
 }
 
 /// Auth extractor for protected routes

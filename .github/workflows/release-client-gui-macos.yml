@@ -67,6 +67,12 @@ jobs:
       # 远程控制最低支持 macOS 14（ScreenCaptureKit 音频 + H.265/VideoToolbox）。
       # 显式抬高部署目标，避免链接 12.3+ 的 ScreenCaptureKit 时与 rustc 默认 11.0 冲突。
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+      # client-gui → mac-audio（默认 feature `opus`）→ audiopus_sys 会经 CMake 构建
+      # vendored libopus。audiopus_sys 0.2.2 的 CMakeLists 仍写旧的
+      # `cmake_minimum_required(<3.5)`，在 runner 自带的 CMake 4.x 上直接报
+      # `Compatibility with CMake < 3.5 has been removed`。该变量是 CMake 官方的
+      # 最低策略版本逃生阀（对已声明 >=3.5 的项目无影响）。
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
       # 自签证书 p12（base64）。为空时签名步骤全部跳过，bundle 自动回退 ad-hoc。
       MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
     steps:

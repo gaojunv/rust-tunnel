@@ -444,16 +444,26 @@ mod tests {
         );
     }
 
+    // rustls 0.23.48+ 弃用 ring 默认 provider（不支持后量子算法）；测试沿用 ring。
+    #[expect(
+        deprecated,
+        reason = "测试沿用工作区的 ring provider，不引入 aws-lc-rs"
+    )]
     fn make_entry(domain: &str, listen_addr: &str) -> TrojanSniEntry {
         // 构造一个最小的 ServerConfig 占位（tls_config_rx 的类型是 Receiver<Arc<ServerConfig>>）
         let cfg = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(
-                    crate::reverse_proxy::sni_resolver::SniCertResolver::new(Arc::new(
-                        rust_tunnel_pki::acme::CertificateManager::new("/tmp/nonexistent-test-dir"),
-                    )),
+            // rustls 0.23.49 起 `builder()` 已弃用，显式传 ring provider。
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports default TLS versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(
+                crate::reverse_proxy::sni_resolver::SniCertResolver::new(Arc::new(
+                    rust_tunnel_pki::acme::CertificateManager::new("/tmp/nonexistent-test-dir"),
                 )),
+            )),
         );
         let (_tx, rx) = tokio::sync::watch::channel(cfg);
         TrojanSniEntry {

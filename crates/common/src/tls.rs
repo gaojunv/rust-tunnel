@@ -138,12 +138,30 @@ pub fn load_cert_from_files(cert_path: &Path, key_path: &Path) -> TunnelResult<T
     Ok(TlsCertPair { certs, key })
 }
 
+/// rustls 的 crypto provider。
+///
+/// rustls 0.23.49 起 `ServerConfig::builder()` / `ClientConfig::builder()` 已弃用，
+/// 必须经 `builder_with_provider` 显式传入 provider。工作区 rustls 只开 `ring`
+/// feature（见根 Cargo.toml），故统一用 ring 默认 provider。
+// `ring::default_provider()` 自 rustls 0.23.48 起因「不支持后量子算法」被标弃用
+// （后量子混合组只在 aws-lc-rs provider 提供）；本工作区刻意不引入 aws-lc-rs
+// 的 CMake/C 依赖，仍用 ring。
+#[expect(
+    deprecated,
+    reason = "工作区 rustls 仅启用 ring，无 aws-lc-rs 后量子 provider"
+)]
+fn rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Create a server TLS config for the control channel
 ///
 /// # Errors
-/// 当 `ServerConfig::with_single_cert` 构建失败时返回 `Err`。
+/// 当协议版本组合非法或 `ServerConfig::with_single_cert` 构建失败时返回 `Err`。
 pub fn create_server_config(cert_pair: TlsCertPair) -> TunnelResult<Arc<ServerConfig>> {
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(rustls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TunnelError::with_source("Failed to create server TLS config", e))?
         .with_no_client_auth()
         .with_single_cert(cert_pair.certs, cert_pair.key)
         .map_err(|e| TunnelError::with_source("Failed to create server TLS config", e))?;
@@ -211,7 +229,9 @@ pub fn create_insecure_client_config() -> TunnelResult<Arc<ClientConfig>> {
         }
     }
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(rustls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TunnelError::with_source("Failed to create client TLS config", e))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertificateVerifier))
         .with_no_client_auth();
@@ -248,7 +268,9 @@ pub fn create_secure_client_config() -> TunnelResult<Arc<ClientConfig>> {
             .map_err(|e| TunnelError::with_source("Failed to add root certificate", e))?;
     }
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(rustls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TunnelError::with_source("Failed to create client TLS config", e))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 

@@ -43,6 +43,12 @@ impl SharedListener {
     /// # Errors
     ///
     /// 当 `tls_enabled` 为真但未提供证书管理器、或 `listen_addr` 非法、或端口绑定失败时返回 `Err`。
+    // `ring::default_provider()` 自 rustls 0.23.48 起因不支持后量子算法被标弃用；
+    // 工作区 rustls 仅启用 ring（无 aws-lc-rs 的 CMake/C 依赖），仍用 ring。
+    #[expect(
+        deprecated,
+        reason = "工作区 rustls 仅启用 ring，无 aws-lc-rs 后量子 provider"
+    )]
     pub async fn spawn(
         listen_addr: String,
         tls_enabled: bool,
@@ -83,9 +89,17 @@ impl SharedListener {
                 });
             };
             let resolver = mgr.sni_resolver();
-            let mut cfg = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(resolver);
+            // rustls 0.23.49 起 `builder()` 已弃用，显式传 ring provider。
+            let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ReconcileError::BindFailed {
+                listen_addr: listen_addr.clone(),
+                source: std::io::Error::other(e),
+            })?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
             cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             Some(TlsAcceptor::from(Arc::new(cfg)))
         } else {

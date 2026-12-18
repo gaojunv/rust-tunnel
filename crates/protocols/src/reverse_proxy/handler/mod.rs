@@ -1364,6 +1364,11 @@ mod http2_tests {
     }
 
     /// Trust anything client-side; the test uses a self-signed cert.
+    // rustls 0.23.48+ 弃用 ring 默认 provider（不支持后量子算法）；测试沿用 ring。
+    #[expect(
+        deprecated,
+        reason = "测试沿用工作区的 ring provider，不引入 aws-lc-rs"
+    )]
     fn insecure_client_config_with_alpn() -> Arc<rustls::ClientConfig> {
         #[derive(Debug)]
         struct NoVerify;
@@ -1404,10 +1409,15 @@ mod http2_tests {
                 ]
             }
         }
-        let mut c = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth();
+        // rustls 0.23.49 起 `builder()` 已弃用，显式传 ring provider。
+        let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
         c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Arc::new(c)
     }

@@ -310,8 +310,10 @@ pub(super) fn create_device() -> Result<D3d11, WinVideoError> {
         "intel" => Some(d3d11::VENDOR_INTEL),
         _ => None,
     };
-    let mut candidates: Vec<&d3d11::AdapterInfo> =
-        adapters.iter().filter(|adapter| !adapter.software).collect();
+    let mut candidates: Vec<&d3d11::AdapterInfo> = adapters
+        .iter()
+        .filter(|adapter| !adapter.software)
+        .collect();
     if let Some(vendor) = want_vendor {
         candidates.sort_by_key(|adapter| u8::from(adapter.vendor_id != vendor));
     } else {

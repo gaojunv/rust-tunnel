@@ -37,7 +37,9 @@ hmac = "0.12"
 uuid = { version = "1.0", features = ["v4"] }
 # 数据面加密：X25519 临时密钥交换 + ChaCha20-Poly1305 AEAD。
 chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+# 3.x 换用 curve25519-dalek 5.x（修复 4.1.3 AVX-512 标量乘算术缺陷）；随机源走
+# getrandom feature 的 `StaticSecret::random()`，不绑定 rand_core 0.6 / 0.10 版本。
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 # 增量补丁（协议 v6 的 `RegionUpdate`）的无损压缩。只压脏矩形的 NV12，单块通常几 KB；
 # level 1 的编码速度远快于采集/编码节拍。`zstd` 在工作区里已由其它 crate 间接引入，
 # 此处只是显式依赖，不额外增加 C 构建面。

@@ -147,7 +147,11 @@ jobs:
   #   VideoToolbox 的**运行时**行为（硬件可用性、HEVC、延迟）仍只能在真 Mac 上验收。
   # - `rust-tunnel-mac-capture` / `rust-tunnel-mac-audio` / `client-gui`：类型检查。
   # - `rust-tunnel-mac-audio` 的默认 feature 会经 CMake 构建 vendored libopus；
-  #   macos-latest runner 自带 CMake 与 Apple 工具链。
+  #   macos-latest runner 自带 CMake 与 Apple 工具链，但 runner 上的 CMake 已是 4.x，
+  #   而 audiopus_sys 0.2.2 内置的 CMakeLists 仍写旧的 `cmake_minimum_required(<3.5)`，
+  #   CMake 4 已移除对 <3.5 的兼容（报 `Compatibility with CMake < 3.5 has been removed`）。
+  #   CMAKE_POLICY_VERSION_MINIMUM 是 CMake 官方提供的逃生阀，把这类旧项目的最低策略
+  #   版本抬到 3.5；对已声明 >=3.5 的项目无影响。
   macos-check:
     name: macOS typecheck + pure tests
     runs-on: macos-latest
@@ -155,6 +159,8 @@ jobs:
       # macOS 远程控制的最低支持版本（ScreenCaptureKit 音频需要 13+，登录窗口采集 14.4+）。
       # 显式抬高部署目标，避免链接 12.3+ 的 ScreenCaptureKit 时与默认 11.0 冲突。
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+      # 见 job 上方注释：兼容 audiopus_sys vendored libopus 的旧 CMakeLists（CMake 4 修复）。
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -172,9 +178,17 @@ jobs:
           cache-on-failure: true
 
       # 纯逻辑测试：Annex B / 颜色 / 变化检测 / 抖动缓冲 / Opus 往返 / PCM 交错。
+      # 拆成 per-crate 步骤，哪一层挂了在 checks 列表里一眼可见（合并成一条时只看到
+      # 笼统的 101）；三者共用同一个 target 目录，编译开销不变。
       # 真机行为（VT 会话、SCK 流、AudioQueue）仍只能在 Mac 上验收。
-      - name: Test macOS pure logic
-        run: cargo test -p rust-tunnel-mac-video -p rust-tunnel-mac-audio -p rust-tunnel-mac-capture --lib
+      - name: Test mac-video pure logic
+        run: cargo test -p rust-tunnel-mac-video --lib
+
+      - name: Test mac-audio pure logic (builds vendored libopus via CMake)
+        run: cargo test -p rust-tunnel-mac-audio --lib
+
+      - name: Test mac-capture pure logic
+        run: cargo test -p rust-tunnel-mac-capture --lib
 
       # 登录窗口 agent 的只读策略（macOS 上链接 vendored libvpx；只跑这一条，避免
       # 把依赖本机 UDP 环境的 NAT 测试带进 CI）。

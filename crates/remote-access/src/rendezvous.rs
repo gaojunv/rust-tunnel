@@ -265,16 +265,13 @@ pub struct RendezvousServer {
     relay_rotation: AtomicUsize,
 }
 
-/// NAT 探测在 **UDP** 上的应答：只回报服务端看到的源端口，**刻意不带配置更新**。
+/// NAT 探测应答（UDP 探测端口与 TCP 探测连接共用）：只回报服务端看到的源端口。
 ///
-/// `cu` 会随汇合服务器列表变长，留着它「应答是小常数、放大系数 < 1」这条反反射属性就只是
-/// 「当前 `serial` 恰好为 0」的巧合，而不是结构不变量——`serial` 一旦被配上非 0 值就会悄悄
-/// 失效。TCP 半边（`serve_nat_test_connection`）照旧下发 `cu`，与上游客户端行为一致。
+/// 应答是小常数、放大系数 < 1，不携带任何会随配置变长的字段，也不写登记表。
 fn nat_probe_response(remote: SocketAddr) -> RendezvousMessage {
     RendezvousMessage::with(rendezvous_message::Union::TestNatResponse(
         TestNatResponse {
             port: i32::from(remote.port()),
-            ..Default::default()
         },
     ))
 }
@@ -609,7 +606,7 @@ impl RendezvousServer {
             }
             Some(rendezvous_message::Union::TestNatRequest(tar)) => {
                 let _ = tar.serial;
-                Outcome::close_with(self.test_nat_response(remote))
+                Outcome::close_with(nat_probe_response(remote))
             }
             // 未知或不该由服务端接收的消息：按上游行为直接关闭连接。
             _ => Outcome::close(),
@@ -658,7 +655,6 @@ impl RendezvousServer {
                 relay_server,
                 // 请求方自报的 IPv6 信息原样透传（上游同名字段）。
                 socket_addr_v6: ph.socket_addr_v6,
-                ..Default::default()
             }))
         } else {
             debug!(%remote, id = %ph.id, %peer_addr, "打洞请求");
@@ -789,15 +785,6 @@ impl RendezvousServer {
         .await;
     }
 
-    /// 构造 NAT 探测应答。
-    fn test_nat_response(&self, remote: SocketAddr) -> RendezvousMessage {
-        RendezvousMessage::with(rendezvous_message::Union::TestNatResponse(
-            TestNatResponse {
-                port: i32::from(remote.port()),
-            },
-        ))
-    }
-
     /// 服务一条 NAT 探测连接：读一条消息、答一条、关闭。
     async fn serve_nat_test_connection(
         &self,
@@ -820,7 +807,7 @@ impl RendezvousServer {
         let reply = match msg.union {
             Some(rendezvous_message::Union::TestNatRequest(tar)) => {
                 let _ = tar.serial;
-                self.test_nat_response(remote)
+                nat_probe_response(remote)
             }
             Some(rendezvous_message::Union::OnlineRequest(or)) => {
                 let states = self.peers.online_bitmap(&or.peers).await;

@@ -63,6 +63,12 @@ pub struct UpstreamClient {
 impl UpstreamClient {
     /// # Panics
     /// Panics if the system's native root store cannot be loaded.
+    // `ring::default_provider()` 自 rustls 0.23.48 起因不支持后量子算法被标弃用；
+    // 工作区 rustls 仅启用 ring（无 aws-lc-rs 的 CMake/C 依赖），仍用 ring。
+    #[expect(
+        deprecated,
+        reason = "工作区 rustls 仅启用 ring，无 aws-lc-rs 后量子 provider"
+    )]
     #[must_use]
     pub fn new() -> Self {
         let idle = UPSTREAM_IDLE_TIMEOUT;
@@ -83,16 +89,19 @@ impl UpstreamClient {
         // 系统根证书加载失败属构造期 fatal（无 root store 则 TLS 上游全不可用），
         // 保持 panic 语义；改 Result 会扩散整条装配链而调用方同样无法恢复。
         // #[expect] 而非 #[allow]：lint 不再触发时编译器会提醒移除此豁免。
+        // hyper-rustls 0.27.11 起 `with_native_roots()` 已弃用（其内部调用被弃用的
+        // `ClientConfig::builder()`），改用显式传 ring provider 的同义接口。
+        let provider = || rustls::crypto::ring::default_provider();
         #[expect(clippy::expect_used)]
         let tls_h1_conn = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(provider())
             .expect("system roots")
             .https_or_http()
             .enable_http1()
             .build();
         #[expect(clippy::expect_used)]
         let tls_h2_conn = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(provider())
             .expect("system roots")
             .https_or_http()
             .enable_http2()

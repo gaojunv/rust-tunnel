@@ -64,6 +64,12 @@ fn full_chain_pem(entry: &CertEntry) -> String {
 /// # Errors
 ///
 /// 当证书链/私钥 PEM 解析失败或 `ServerConfig` 构建失败时返回错误。
+// `ring::default_provider()` 自 rustls 0.23.48 起因不支持后量子算法被标弃用；
+// 工作区 rustls 仅启用 ring（无 aws-lc-rs 的 CMake/C 依赖），仍用 ring。
+#[expect(
+    deprecated,
+    reason = "工作区 rustls 仅启用 ring，无 aws-lc-rs 后量子 provider"
+)]
 pub fn create_server_config_from_entry(entry: &CertEntry) -> AcmeResult<Arc<ServerConfig>> {
     use rustls_pemfile::certs;
 
@@ -77,10 +83,15 @@ pub fn create_server_config_from_entry(entry: &CertEntry) -> AcmeResult<Arc<Serv
         .map_err(|e| AcmeError::ParsePrivateKey(e.to_string()))?
         .ok_or(AcmeError::NoPrivateKey)?;
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key_der)
-        .map_err(|e| AcmeError::ServerConfig(e.to_string()))?;
+    // rustls 0.23.49 起 `ServerConfig::builder()` 已弃用，须显式传 provider；
+    // 工作区只启用 ring feature，故用 ring 默认 provider。
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| AcmeError::ServerConfig(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .map_err(|e| AcmeError::ServerConfig(e.to_string()))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))

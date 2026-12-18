@@ -68,7 +68,9 @@ impl EphemeralKeyPair {
     /// 生成一对新的临时密钥。
     #[must_use]
     pub fn generate() -> Self {
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        // x25519-dalek 3.x 的随机源接口换到 rand_core 0.10；这里用其 getrandom
+        // feature 提供的 `random()`（系统 CSPRNG），与本 crate 的 rand 0.8 解耦。
+        let secret = StaticSecret::random();
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }

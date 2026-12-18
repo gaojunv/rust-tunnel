@@ -13,3 +13,10 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# 与 ci.yml 的 macos-check / release-client-gui-macos.yml 保持一致：audiopus_sys 0.2.2
+# 内置 libopus 的 CMakeLists 仍写 `cmake_minimum_required(<3.5)`，CMake 4 已移除对
+# <3.5 的兼容，在装了 CMake 4 的开发机上构建 mac-audio（或 client-gui）会直接失败。
+# 此变量把旧项目的最低策略版本抬到 3.5，仅影响声明了更低版本的项目。
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

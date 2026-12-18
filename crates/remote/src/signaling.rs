@@ -1561,7 +1561,6 @@ async fn udp_demux_task(
                 // 2/3) 控制消息路径（魔数 + 版本 + 消息体）。
                 let Some(msg) = decode_datagram(payload) else { continue };
                 match msg.union.clone() {
-                    Some(Union::RegisterPeerResponse(_)) => {}
                     Some(Union::FetchLocalAddr(fla)) => {
                         // 同内网直连：回报本端监听地址（IPv4 + IPv6 候选，供对端优先 v6）。
                         tokio::spawn(reply_local_addr(

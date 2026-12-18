@@ -1208,7 +1208,13 @@ impl<'a> NvencEncoder<'a> {
                     qp_floor,
                     ADAPTIVE_QP_CAP,
                 );
-                AdaptiveQp::new(bitrate_bps, config.fps, qp_floor, ADAPTIVE_QP_CAP, initial_qp)
+                AdaptiveQp::new(
+                    bitrate_bps,
+                    config.fps,
+                    qp_floor,
+                    ADAPTIVE_QP_CAP,
+                    initial_qp,
+                )
             },
             codec: config.codec,
         })
@@ -1888,7 +1894,11 @@ mod tests {
             }
         }
         assert_eq!(raises[..3], [23, 26, 29], "每 250 ms 窗口 +3");
-        assert_eq!(raises.last().copied(), Some(ADAPTIVE_QP_CAP), "封顶在硬上限");
+        assert_eq!(
+            raises.last().copied(),
+            Some(ADAPTIVE_QP_CAP),
+            "封顶在硬上限"
+        );
     }
 
     /// 低熵内容（静止/打字）：CF 远低于预算时逐窗回落，但绝不跌破画质地板。
