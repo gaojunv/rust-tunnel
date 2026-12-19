@@ -569,6 +569,18 @@ impl ScreenSource for HybridScreen {
         allowed && self.gpu.supports_patches()
     }
 
+    /// 会话结束：释放 WGC/DXGI 采集源与冻结帧缓存（同离开 `Default` 桌面的清理）。
+    ///
+    /// 不清的话实例模式在会话关闭后仍持有 WGC 捕获会话，Windows 11 的捕获边框会一直
+    /// 留在屏幕上。`session`/`retry` 等会话状态由下次会话的 `supports_gpu_capture` 重置。
+    fn release_capture(&self) {
+        self.gpu.reset_capture_sources();
+        self.frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// 脏矩形补丁采集；不适用时返回 `Ok(None)` 让引擎回退全帧。
     fn capture_patches(
         &self,

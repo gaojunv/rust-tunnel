@@ -219,6 +219,17 @@ impl ScreenSource for MacCaptureScreen {
             .ok()
             .flatten()
     }
+
+    /// 会话结束：丢弃 SCK 采集器（`MacCapture::drop` 会停流并拆除输出），
+    /// 让系统的「正在录屏」指示随会话结束消失。下次采集在 `with_capture` 里惰性重建。
+    fn release_capture(&self) {
+        let dropped = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(dropped);
+    }
 }
 
 /// 构造 GUI 路径的 macOS 采集源。

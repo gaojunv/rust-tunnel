@@ -508,6 +508,19 @@ struct PlatformHandles {
     input: Arc<dyn InputSink>,
 }
 
+/// 被控会话任务退出（正常结束、中断、取消、panic）时释放会话级采集句柄的 RAII 守卫。
+///
+/// 采集源由 `RemoteManager` 跨会话持有，平台实现会把打开的捕获会话缓存到下一次采集；
+/// 不在任务退出时显式释放，`GraphicsCaptureSession` / `SCStream` 等会话级资源会跨会话
+/// 残留，系统层面的「正在被采集」指示（Windows 11 的黄色捕获边框）也跟着不消失。
+struct ReleaseCaptureOnDrop(Arc<dyn ScreenSource>);
+
+impl Drop for ReleaseCaptureOnDrop {
+    fn drop(&mut self) {
+        self.0.release_capture();
+    }
+}
+
 /// 被控端共享目录（构造一次，会话间复用）。
 struct ShareDir {
     /// 受限文件服务。
@@ -2003,7 +2016,9 @@ impl RemoteManager {
         };
         let sid = req.session_id;
         let mode = req.mode;
+        let release = ReleaseCaptureOnDrop(Arc::clone(&screen));
         let task = async move {
+            let _release = release;
             let result = me
                 .controlled_task(sid.clone(), mode, punch_cookie, screen, input, cancel)
                 .await;

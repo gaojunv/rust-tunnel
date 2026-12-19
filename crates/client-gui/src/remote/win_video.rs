@@ -891,6 +891,15 @@ impl ScreenSource for WinVideoScreen {
         super::win_cursor::shape()
     }
 
+    /// 会话结束：丢弃所有已打开的 WGC/DXGI 采集源。
+    ///
+    /// `sources` 是跨会话缓存的长生命周期字段；不在这里清掉的话，`GraphicsCaptureSession`
+    /// 会随 `WinVideoScreen` 一直存活，会话关闭后 Windows 11 的捕获边框（「正在采集」）
+    /// 不会消失。下次采集由 `with_source` 按需重开。
+    fn release_capture(&self) {
+        self.reset_capture_sources();
+    }
+
     fn supports_gpu_capture(&self) -> bool {
         // 新会话：编码器还没创建，先乐观地认为它能接 GPU 纹理。若工厂随后发现
         // 只能 CPU 输入，会把 hint 置 false，采集侧下一帧立刻改交 CPU 帧。
