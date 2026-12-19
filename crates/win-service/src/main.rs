@@ -26,7 +26,7 @@
 //! 放进 `KILL_ON_JOB_CLOSE` 的作业对象 → 监督（退出即退避重启，会话变化即重建）。
 //! `--install` 会把服务与实例两个 exe 复制到 `%ProgramFiles%\rust-tunnel\`（并把 DACL
 //! 收敛到 SYSTEM + Administrators），再注册服务。阶段 0 的真机探针（`--probe*`）原样保留。
-//! 交付与验收流程见根目录 `WINDOWS-SECURE-DESKTOP.md`。
+//! 交付与验收流程见 `docs/windows/WINDOWS-SECURE-DESKTOP.md`。
 //!
 //! # 非 Windows 上编译成什么
 //!

@@ -6,7 +6,7 @@
 //! 在 system/global session，`SCShareableContent` 会超时；登录窗口的 WindowServer
 //! 只在 `LoginWindow` 会话里可达。Apple DTS 的正规做法是
 //! `/Library/LaunchAgents` + `LimitLoadToSessionType = ["LoginWindow"]`，该会话里的
-//! agent 以 **root** 运行（见根目录 `MACOS-UNATTENDED.md` 与其中的来源）。
+//! agent 以 **root** 运行（见 `docs/macos/MACOS-UNATTENDED.md` 与其中的来源）。
 //!
 //! # 能力边界
 //!

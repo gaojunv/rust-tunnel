@@ -79,7 +79,7 @@ source $HOME/.cargo/env
 ```
 **Windows:** 下载并运行 [rustup-init.exe](https://rustup.rs/)
 
-前端需 Node.js（建议经 nvm 安装）；Android 控制端另需 JDK 17、Android SDK/NDK（见 `ANDROID-REMOTE.md`）。
+前端需 Node.js（建议经 nvm 安装）；Android 控制端另需 JDK 17、Android SDK/NDK（见 `docs/android/ANDROID-REMOTE.md`）。
 
 ## 编译
 
@@ -171,8 +171,8 @@ cargo run -p rust-tunnel-client-gui
 
 其他启动模式：
 
-- `--instance` — 无头被控实例（Windows 无人值守服务拉起，见 `WINDOWS-SECURE-DESKTOP.md`）
-- `--login-agent` / `--install-login-agent` / `--uninstall-login-agent` — macOS 登录窗口只读 agent（见 `MACOS-LOGIN-AGENT.md`）
+- `--instance` — 无头被控实例（Windows 无人值守服务拉起，见 `docs/windows/WINDOWS-SECURE-DESKTOP.md`）
+- `--login-agent` / `--install-login-agent` / `--uninstall-login-agent` — macOS 登录窗口只读 agent（见 `docs/macos/MACOS-LOGIN-AGENT.md`）
 - `--config` / `--share <dir>` / `--download <dir>` — 指定配置、共享目录、下载目录
 - `--apply-update <target>` — 内部自更新替换模式
 
@@ -184,10 +184,10 @@ cargo run -p rust-tunnel-client-gui
 
 | 平台 | 角色 | 能力 / 文档 |
 |---|---|---|
-| Windows | 被控端 + 控制端 | WGC/DXGI + GPU 零拷贝 + NVENC/QSV H.264/H.265 + WASAPI 音频；无人值守 SYSTEM 服务支持锁屏/登录界面，见 [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) |
-| macOS 14+ | 被控端 + 控制端 | VideoToolbox + ScreenCaptureKit + 系统音频；锁屏可控，登录窗口只读 LaunchAgent，见 [`MACOS-REMOTE.md`](MACOS-REMOTE.md)、[`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md)、[`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) |
+| Windows | 被控端 + 控制端 | WGC/DXGI + GPU 零拷贝 + NVENC/QSV H.264/H.265 + WASAPI 音频；无人值守 SYSTEM 服务支持锁屏/登录界面，见 [`WINDOWS-SECURE-DESKTOP.md`](docs/windows/WINDOWS-SECURE-DESKTOP.md) |
+| macOS 14+ | 被控端 + 控制端 | VideoToolbox + ScreenCaptureKit + 系统音频；锁屏可控，登录窗口只读 LaunchAgent，见 [`MACOS-REMOTE.md`](docs/macos/MACOS-REMOTE.md)、[`MACOS-LOGIN-AGENT.md`](docs/macos/MACOS-LOGIN-AGENT.md)、[`MACOS-UNATTENDED.md`](docs/macos/MACOS-UNATTENDED.md) |
 | Windows / macOS / Linux | 控制端 | GUI 客户端；Linux 仅支持作为控制端（无被控平台层） |
-| Android | 仅控制端 | Kotlin/Compose 平板控制器，MediaCodec 硬解优先，只控制不被控，见 [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) |
+| Android | 仅控制端 | Kotlin/Compose 平板控制器，MediaCodec 硬解优先，只控制不被控，见 [`ANDROID-REMOTE.md`](docs/android/ANDROID-REMOTE.md) |
 
 ### Android 平板控制端
 
@@ -198,7 +198,7 @@ bash scripts/android-adb-test.sh help      # 真机安装/日志/性能采集辅
 
 ### 内置远程接入服务
 
-在服务端启用 `remote_access_enabled`（或在 Web 的「远程控制」页打开）后，本项目 GUI/Android 客户端可按客户端名互相远程控制（用户无需接触任何 ID/公钥/密钥）。默认端口 21116/21117（NAT 探测 21116-1，21116 UDP 是打洞关键），配置持久化在 `remote_access_config` 表。该服务为自有协议，不兼容第三方远程桌面客户端。完整说明见 [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md)。
+在服务端启用 `remote_access_enabled`（或在 Web 的「远程控制」页打开）后，本项目 GUI/Android 客户端可按客户端名互相远程控制（用户无需接触任何 ID/公钥/密钥）。默认端口 21116/21117（NAT 探测 21116-1，21116 UDP 是打洞关键），配置持久化在 `remote_access_config` 表。该服务为自有协议，不兼容第三方远程桌面客户端。完整说明见 [`REMOTE-ACCESS.md`](docs/remote/REMOTE-ACCESS.md)。
 
 ### Wiki 桌面端
 
@@ -318,11 +318,15 @@ GitHub Actions（见 [`.github/workflows/`](.github/workflows/)）：
 
 ## 相关文档
 
-- [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) — 内置远程接入服务（端口/防火墙/客户端互控与安全模型）
-- [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) — Windows 无人值守被控端（SYSTEM 服务 + 安全桌面）
-- [`MACOS-REMOTE.md`](MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md) — macOS 远程控制与登录窗口 agent
-- [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) — Android 平板控制器
-- [`REMOTE-LATENCY-REVIEW.md`](REMOTE-LATENCY-REVIEW.md) — 远程控制数据面延迟审查
+- [`REMOTE-ACCESS.md`](docs/remote/REMOTE-ACCESS.md) — 内置远程接入服务（端口/防火墙/客户端互控与安全模型）
+- [`WINDOWS-SECURE-DESKTOP.md`](docs/windows/WINDOWS-SECURE-DESKTOP.md) — Windows 无人值守被控端（SYSTEM 服务 + 安全桌面）
+- [`MACOS-REMOTE.md`](docs/macos/MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](docs/macos/MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](docs/macos/MACOS-LOGIN-AGENT.md) — macOS 远程控制与登录窗口 agent
+- [`ANDROID-REMOTE.md`](docs/android/ANDROID-REMOTE.md) — Android 平板控制器
+- [`REMOTE-LATENCY-REVIEW.md`](docs/remote/REMOTE-LATENCY-REVIEW.md) — 远程控制数据面延迟审查
+- [`PUNCH-STRATEGY.md`](docs/remote/PUNCH-STRATEGY.md) — 远程直连（打洞）能力提升方案
+- [`WINDOWS-REMOTE-PERF.md`](docs/windows/WINDOWS-REMOTE-PERF.md) — Windows → Windows 4K60 流畅性排查与优化
+- [`ANDROID-SURFACE-DECODE.md`](docs/android/ANDROID-SURFACE-DECODE.md) — Android 硬解 Surface 零拷贝输出改造
+- [`docs/README.md`](docs/README.md) — 全部专题文档索引
 - [`AGENTS.md`](AGENTS.md) — 面向 AI 编码代理的项目指南（结构与约定）
 
 ## 依赖

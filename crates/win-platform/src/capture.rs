@@ -219,7 +219,7 @@ pub fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinResult<Captur
     let old = unsafe { SelectObject(mem.0, bitmap.0) };
     // 这个返回值**必须**查。选入失败的话后面的 `BitBlt` 会安安静静地画进 DC 自带的
     // 那张 1×1 位图里，于是报告里出现的是一份「采集成功」的全黑画面，而
-    // `WINDOWS-SECURE-DESKTOP.md` 教读者把「平均亮度 ≈ 0」解读成「线程在别的桌面上」
+    // `docs/windows/WINDOWS-SECURE-DESKTOP.md` 教读者把「平均亮度 ≈ 0」解读成「线程在别的桌面上」
     // ——一次 GDI 调用失败就被误诊成桌面问题。选的是位图（不是 region），
     // 故 MSDN 规定失败返回 NULL。
     if old.is_null() {

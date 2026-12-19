@@ -248,7 +248,7 @@ pub enum PlatformMode {
     /// macOS 登录窗口只读 agent：ScreenCaptureKit 采集 + **不注入**的空输入器 + 无剪贴板。
     ///
     /// 协议层由 `RemoteManager::set_read_only(true)` 拒绝「完全控制 / 仅文件传输」；
-    /// 本模式只是平台侧的纵深防御。登录窗口没有可靠注入路径（见 `MACOS-UNATTENDED.md`）。
+    /// 本模式只是平台侧的纵深防御。登录窗口没有可靠注入路径（见 `docs/macos/MACOS-UNATTENDED.md`）。
     #[cfg_attr(
         not(target_os = "macos"),
         allow(dead_code, reason = "只有 macOS 登录窗口 agent 构造它")

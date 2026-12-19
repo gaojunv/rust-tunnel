@@ -27,7 +27,7 @@ name: CI
 #   维护者本机运行。
 # - cargo check / clippy 是**类型检查**：它们不链接，也完全说明不了运行时行为。
 #   Windows 安全桌面特性的真正验收必须在真 Windows 机器上做（见
-#   WINDOWS-SECURE-DESKTOP.md）。
+#   docs/windows/WINDOWS-SECURE-DESKTOP.md）。
 #
 # 说明：全部命令用 `-p` 指定 crate，**绝不用 `--workspace`**——后者会把第三方
 # qdrant-edge 依赖拖进来，又慢又脆。这里也**不**构建/测试 rust-tunnel-server

@@ -95,7 +95,7 @@ const CURSOR_POLL_STEP: Duration = Duration::from_millis(10);
 /// 保证两个端点怎么映射、不规定中间的取整方式（[`crate::monitor::VirtualScreen::
 /// normalize_absolute`] 的文档里记了两种常见写法，二者最多差 1 像素）。要求**逐
 /// 像素相等**会把一次成功的注入判成「存疑」，而「存疑」在
-/// `WINDOWS-SECURE-DESKTOP.md` 里正是「闸门未通过」——于是一个取整约定就能让整个
+/// `docs/windows/WINDOWS-SECURE-DESKTOP.md` 里正是「闸门未通过」——于是一个取整约定就能让整个
 /// 阶段 0 得到错误结论。故判据放宽到 ±1 像素。
 ///
 /// 放宽之后三态依然分得开：事件真的没送到时，光标停在原处，而扫动的目标点在屏幕

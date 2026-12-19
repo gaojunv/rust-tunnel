@@ -385,7 +385,7 @@ pub fn outcome_message(op: ServiceOp, outcome: &ServiceOpOutcome) -> Option<Stri
 ///
 /// 1. 服务实例的配置来自 `%ProgramData%\rust-tunnel\host.toml`，而那要**运维手工写**——它含
 ///    服务端**全局 token**，只有服务端 Web 界面能给（见 `win-service` 的 `USAGE` 与
-///    `WINDOWS-SECURE-DESKTOP.md` 的安全模型）。
+///    `docs/windows/WINDOWS-SECURE-DESKTOP.md` 的安全模型）。
 /// 2. 服务一 `Running`，本窗口就转被动、**不再注册**（见 `crate::service_watch`）。
 /// 3. 于是若在 `host.toml` 不存在时就启动服务：**没人注册**，整机**彻底失去客户端身份**、
 ///    变成不可接入，而界面还写着「服务在承载身份」。

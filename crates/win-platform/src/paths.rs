@@ -14,7 +14,7 @@
 //!   `%ProgramFiles%\rust-tunnel\`（服务与实例 exe 的副本）都由 `--install`（提权）
 //!   创建并加固 DACL；服务启动时再幂等地确保一次（见 `security::harden_directory`）。
 //! - **`host.toml` 由运维/安装器写入，不由本程序生成**：它含服务端**全局 token**，
-//!   而那个值只有服务端 Web 界面能给出（见 `WINDOWS-SECURE-DESKTOP.md` 的安全模型）。
+//!   而那个值只有服务端 Web 界面能给出（见 `docs/windows/WINDOWS-SECURE-DESKTOP.md` 的安全模型）。
 //!
 //! # 探针报告目录为什么也在这里
 //!

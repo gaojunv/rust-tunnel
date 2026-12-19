@@ -854,7 +854,7 @@ fn start_settle_error() -> String {
     format!(
         "服务启动后随即自己停下了。最可能的原因是它发现**无法提供服务**——\
          host.toml 还没写（或实例 exe 不在）：那样它会自行停止、把客户端身份交回 GUI。\n\
-         顺序必须是「安装 → 写 host.toml → 启动」，中间那步不能跳（见 WINDOWS-SECURE-DESKTOP.md）。\n\
+         顺序必须是「安装 → 写 host.toml → 启动」，中间那步不能跳（见 docs/windows/WINDOWS-SECURE-DESKTOP.md）。\n\
          具体原因看 {}（读它要管理员）。",
         paths::service_log_path().display()
     )

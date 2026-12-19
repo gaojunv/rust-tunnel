@@ -79,7 +79,7 @@ source $HOME/.cargo/env
 ```
 **Windows:** download and run [rustup-init.exe](https://rustup.rs/)
 
-The frontend requires Node.js (installation via nvm is recommended); the Android controller additionally requires JDK 17 and the Android SDK/NDK (see `ANDROID-REMOTE.md`).
+The frontend requires Node.js (installation via nvm is recommended); the Android controller additionally requires JDK 17 and the Android SDK/NDK (see `docs/android/ANDROID-REMOTE.md`).
 
 ## Building
 
@@ -171,8 +171,8 @@ Native tray + eframe with five tabs (Status / Mappings / Settings / Logs / Remot
 
 Other launch modes:
 
-- `--instance` — headless controlled instance (launched by the Windows unattended service, see `WINDOWS-SECURE-DESKTOP.md`)
-- `--login-agent` / `--install-login-agent` / `--uninstall-login-agent` — macOS login-window read-only agent (see `MACOS-LOGIN-AGENT.md`)
+- `--instance` — headless controlled instance (launched by the Windows unattended service, see `docs/windows/WINDOWS-SECURE-DESKTOP.md`)
+- `--login-agent` / `--install-login-agent` / `--uninstall-login-agent` — macOS login-window read-only agent (see `docs/macos/MACOS-LOGIN-AGENT.md`)
 - `--config` / `--share <dir>` / `--download <dir>` — custom config, shared directory, download directory
 - `--apply-update <target>` — internal self-update replacement mode
 
@@ -184,10 +184,10 @@ Other launch modes:
 
 | Platform | Role | Capabilities / docs |
 |---|---|---|
-| Windows | Host + controller | WGC/DXGI + GPU zero-copy + NVENC/QSV H.264/H.265 + WASAPI audio; unattended SYSTEM service covers lock/login screens, see [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) |
-| macOS 14+ | Host + controller | VideoToolbox + ScreenCaptureKit + system audio; lock screen controllable, login window read-only LaunchAgent, see [`MACOS-REMOTE.md`](MACOS-REMOTE.md), [`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md), [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) |
+| Windows | Host + controller | WGC/DXGI + GPU zero-copy + NVENC/QSV H.264/H.265 + WASAPI audio; unattended SYSTEM service covers lock/login screens, see [`WINDOWS-SECURE-DESKTOP.md`](docs/windows/WINDOWS-SECURE-DESKTOP.md) |
+| macOS 14+ | Host + controller | VideoToolbox + ScreenCaptureKit + system audio; lock screen controllable, login window read-only LaunchAgent, see [`MACOS-REMOTE.md`](docs/macos/MACOS-REMOTE.md), [`MACOS-LOGIN-AGENT.md`](docs/macos/MACOS-LOGIN-AGENT.md), [`MACOS-UNATTENDED.md`](docs/macos/MACOS-UNATTENDED.md) |
 | Windows / macOS / Linux | Controller | GUI client; Linux is controller-only (no host platform layer) |
-| Android | Controller only | Kotlin/Compose tablet controller, MediaCodec hardware decoding first, never controlled, see [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) |
+| Android | Controller only | Kotlin/Compose tablet controller, MediaCodec hardware decoding first, never controlled, see [`ANDROID-REMOTE.md`](docs/android/ANDROID-REMOTE.md) |
 
 ### Android Tablet Controller
 
@@ -198,7 +198,7 @@ bash scripts/android-adb-test.sh help      # on-device install / logs / perf col
 
 ### Built-in Remote-Access Service
 
-Once `remote_access_enabled` is turned on (or toggled on the Web "Remote Control" page), this project's GUI/Android clients can control each other by client name (users never touch IDs, keys or public keys). Default ports 21116/21117 (NAT probe 21116-1, 21116 UDP is essential for hole punching); configuration is persisted in `remote_access_config`. It uses an own protocol and is not compatible with third-party remote-desktop clients. See [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) for details.
+Once `remote_access_enabled` is turned on (or toggled on the Web "Remote Control" page), this project's GUI/Android clients can control each other by client name (users never touch IDs, keys or public keys). Default ports 21116/21117 (NAT probe 21116-1, 21116 UDP is essential for hole punching); configuration is persisted in `remote_access_config`. It uses an own protocol and is not compatible with third-party remote-desktop clients. See [`REMOTE-ACCESS.md`](docs/remote/REMOTE-ACCESS.md) for details.
 
 ### Wiki Desktop
 
@@ -318,11 +318,15 @@ Client release versions are resolved automatically from the manifests by `script
 
 ## Related Documents
 
-- [`REMOTE-ACCESS.md`](REMOTE-ACCESS.md) — built-in remote-access service (ports, firewall, client interop and security model)
-- [`WINDOWS-SECURE-DESKTOP.md`](WINDOWS-SECURE-DESKTOP.md) — Windows unattended host (SYSTEM service + secure desktop)
-- [`MACOS-REMOTE.md`](MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](MACOS-LOGIN-AGENT.md) — macOS remote control and login-window agent
-- [`ANDROID-REMOTE.md`](ANDROID-REMOTE.md) — Android tablet controller
-- [`REMOTE-LATENCY-REVIEW.md`](REMOTE-LATENCY-REVIEW.md) — remote-control data-plane latency review
+- [`REMOTE-ACCESS.md`](docs/remote/REMOTE-ACCESS.md) — built-in remote-access service (ports, firewall, client interop and security model)
+- [`WINDOWS-SECURE-DESKTOP.md`](docs/windows/WINDOWS-SECURE-DESKTOP.md) — Windows unattended host (SYSTEM service + secure desktop)
+- [`MACOS-REMOTE.md`](docs/macos/MACOS-REMOTE.md) / [`MACOS-UNATTENDED.md`](docs/macos/MACOS-UNATTENDED.md) / [`MACOS-LOGIN-AGENT.md`](docs/macos/MACOS-LOGIN-AGENT.md) — macOS remote control and login-window agent
+- [`ANDROID-REMOTE.md`](docs/android/ANDROID-REMOTE.md) — Android tablet controller
+- [`REMOTE-LATENCY-REVIEW.md`](docs/remote/REMOTE-LATENCY-REVIEW.md) — remote-control data-plane latency review
+- [`PUNCH-STRATEGY.md`](docs/remote/PUNCH-STRATEGY.md) — remote direct-connection (hole punching) improvement plan
+- [`WINDOWS-REMOTE-PERF.md`](docs/windows/WINDOWS-REMOTE-PERF.md) — Windows → Windows 4K60 smoothness investigation and optimization
+- [`ANDROID-SURFACE-DECODE.md`](docs/android/ANDROID-SURFACE-DECODE.md) — Android hardware-decoder Surface zero-copy output rework
+- [`docs/README.md`](docs/README.md) — index of all topic documents
 - [`AGENTS.md`](AGENTS.md) — project guide for AI coding agents (structure and conventions)
 
 ## Dependencies

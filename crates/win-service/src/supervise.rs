@@ -196,7 +196,7 @@ pub fn refuse_reason(
             "实例配置 {} 不存在：实例一启动就会退出（它读不到服务端地址与客户端 token），\
              这台机器会彻底失去客户端身份。服务将**自行停止、把客户端身份交回 GUI**。\
              请按「安装 → **先写 host.toml** → 再启动服务」的顺序补上这一步，\
-             详见 WINDOWS-SECURE-DESKTOP.md。",
+             详见 docs/windows/WINDOWS-SECURE-DESKTOP.md。",
             host_config.path.display()
         ));
     }
@@ -440,7 +440,7 @@ mod tests {
         assert!(reason.contains("自行停止"), "{reason}");
         assert!(reason.contains("GUI"), "{reason}");
         assert!(reason.contains("先写 host.toml"), "{reason}");
-        assert!(reason.contains("WINDOWS-SECURE-DESKTOP.md"), "{reason}");
+        assert!(reason.contains("docs/windows/WINDOWS-SECURE-DESKTOP.md"), "{reason}");
 
         // 缺实例 exe：点名路径、说清服务会怎么做、指向 --install。
         let reason = refuse_reason(prec(host, true), prec(exe, false)).unwrap();

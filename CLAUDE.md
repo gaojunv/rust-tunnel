@@ -19,7 +19,7 @@ cargo test -p rust-tunnel-server --lib        # 服务器单测（无 RAG，快�
 cargo test -p rust-tunnel-server --lib --features rag   # 含 RAG 单测
 cargo test -p rust-tunnel-remote --lib        # 远程控制引擎单测（纯协议，秒级）
 cargo test -p rust-tunnel-mac-video -p rust-tunnel-mac-capture -p rust-tunnel-mac-audio --lib  # macOS 平台层纯逻辑（任意平台，58 个）
-# macOS 目标的类型检查（本机 Windows 用 zig 垫片；不链接，见 MACOS-REMOTE.md）
+# macOS 目标的类型检查（本机 Windows 用 zig 垫片；不链接，见 docs/macos/MACOS-REMOTE.md）
 # cargo check -p rust-tunnel-mac-video -p rust-tunnel-mac-capture -p rust-tunnel-mac-audio --target aarch64-apple-darwin --all-targets --no-default-features
 cargo test                       # 根目录：e2e 集成测试（dev-dep 带 rag feature）
 cargo test -j 2                  # 内存限制：-j 是 cargo 构建并行度（e2e 编译含 qdrant-edge 时尤其需要）
@@ -74,7 +74,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `crates/mac-capture`（`rust-tunnel-mac-capture`）— macOS **采集层**：ScreenCaptureKit（macOS 14+）`SCStream` 持续采集 BGRA、变化检测、脏矩形补丁（NV12）、`NSCursor` 远端光标形状。依赖 `mac-video` 的纯逻辑；**不依赖 `remote`**。真机探针 `capture-probe`
 - `crates/mac-audio`（`rust-tunnel-mac-audio`）— macOS **音频数据面**：ScreenCaptureKit 系统声音（排除本进程）+ AudioQueue 播放（抖动缓冲 60–120 ms + PLC）+ Opus 48 kHz 立体声 20 ms 96 kbps（`audiopus_sys` 的 vendored libopus，CMake 构建；`opus` feature 默认开）。**不依赖 `remote`**。真机探针 `mac-audio-probe capture|rt|tone`
 - 依赖单向：`common ← client`、`common ← server`、`common ← remote ← client-gui`；`remote-access` **不依赖任何本仓 crate**（只依赖 prost/ed25519-dalek/bytes/tokio）；`win-platform ← win-service`、`win-video ← client-gui`、`win-audio ← client-gui`、`mac-video ← mac-capture ← client-gui`、`mac-audio ← client-gui`。`win-platform` **不得**依赖 `remote`（否则 libvpx 会被拖进服务 exe），`win-video`/`win-audio`/`mac-video`/`mac-capture`/`mac-audio` **也不得**依赖 `remote`（否则会话协议与 libvpx 会拖进硬件/音频层，MSVC/独立测试会受影响）
-- **Windows 锁屏/登录界面为什么必须走服务**：`WinSta0\Winlogon` 桌面的 ACL 只放行 LocalSystem（Administrators 不在名单里）+ UIPI（LogonUI 是 System 完整性）+ 会话隔离（服务在会话 0）。**管理员身份运行无效**。详见根目录 `WINDOWS-SECURE-DESKTOP.md`（含架构、部署、真机验收清单与探针闸门）
+- **Windows 锁屏/登录界面为什么必须走服务**：`WinSta0\Winlogon` 桌面的 ACL 只放行 LocalSystem（Administrators 不在名单里）+ UIPI（LogonUI 是 System 完整性）+ 会话隔离（服务在会话 0）。**管理员身份运行无效**。详见 `docs/windows/WINDOWS-SECURE-DESKTOP.md`（含架构、部署、真机验收清单与探针闸门）
 - **`rag` 为非默认 feature**（门控 qdrant-edge 与知识容器的向量索引侧）；完整服务需 `--features rag`，CI 构建用 `--features rag,embed-frontend`
 
 ### 核心数据流
@@ -131,7 +131,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 | 21117 | 中继服务 | TCP | 中继数据面（裸字节转发） |
 
 - 有意未实现：WebSocket 端口 21118/21119（Web 客户端不可用，原生桌面端不受影响）、WebRTC 通道、`KeyExchange`/`kx_version` 前向安全升级
-- 部署/防火墙/密钥/真机验证清单见根目录 `REMOTE-ACCESS.md`（`docs/` 被 gitignore，不放交付文档）
+- 部署/防火墙/密钥/真机验证清单见 `docs/remote/REMOTE-ACCESS.md`
 
 **`crates/remote/src/`** — GUI 客户端互相远程控制的协议 + 引擎（**无平台/UI 依赖**；但含内联的便携 C 编解码器 `vendor/shiguredo_libvpx`，见下）
 - `session.rs` — 会话帧（4 字节大端长度前缀 + bincode，上限 16 MiB——屏幕帧远大于 `common::protocol` 的 1 MiB）+ `Lane{Control,Screen,File,Audio}` 多路复用车道（`File` 文件传输，`Audio` 音频）。**`SESSION_PROTO_VERSION` 已到 12**（v12 追加会话内路径迁移：`PathMigratePrepare`/`PathMigrateReady`/`PathFreeze`/`PathFrozen`/`PathCommit`/`PathAbort` 六个 Control 车道变体，把中继会话无缝换到打洞/直连路径且不重建 AEAD；v11 追加音频转发：`Lane::Audio` 与 `AudioStatus`/`AudioPacket`/`SetAudioEnabled`；v10 追加 `CodecId::H265` 与 `CodecOffer.h265`，协商优先 H.265/HEVC，建编码器失败时运行时回退 H.264→VP9；v8 追加 `HostStats` 遥测、心跳时间戳与采集时间戳；v9 追加 `CursorShape` 远端光标形状；阶段 5 引入 `CodecOffer`/`CodecSelect` 协商与 `CodecId::H264`；v4 追加控制端可选的 `SetFrameRate { fps }` 帧率上限；v5 把键盘输入改为**键位码注入**——可打印键不再发送 Unicode 文本，改由被控端的键盘布局与输入法解成字符），两端靠 `Hello.proto_version` 硬相等实现「混合版本明文干净拒绝」——`Hello`(判别式 0)/`HelloAck`(1) 与内嵌的 `DisplayInfo` **逐字节冻结**（`discriminant_golden` + `hello_and_helloack_wire_bytes_are_frozen` 两条机械锁），新变体一律追加在末尾
@@ -282,17 +282,17 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - **验证**：`ci.yml` 的 `macos-check` 在 `macos-latest` 上编译全部 macOS crate 并跑纯逻辑
   单测。本机 Windows 交叉 `cargo check --target aarch64-apple-darwin` 需 zig 垫片；`client-gui`
   可再用两个仓库外桩（通知 crate 的 build.rs + audiopus ABI）做完整 clippy，做法见
-  `MACOS-REMOTE.md` 3.1；链接 Apple 框架与运行期行为仍只能靠 macOS CI/真机。真机探针：
+  `docs/macos/MACOS-REMOTE.md` 3.1；链接 Apple 框架与运行期行为仍只能靠 macOS CI/真机。真机探针：
   `mac-video-probe` / `capture-probe` / `mac-audio-probe`。
-- **无人值守**：macOS 的「登录界面」不能照搬 Windows 安全桌面模型。结论与依据见根目录
-  `MACOS-UNATTENDED.md`：锁屏可控；登录窗口画面需 `LoginWindow` LaunchAgent + macOS 14.4+
+- **无人值守**：macOS 的「登录界面」不能照搬 Windows 安全桌面模型。结论与依据见
+  `docs/macos/MACOS-UNATTENDED.md`：锁屏可控；登录窗口画面需 `LoginWindow` LaunchAgent + macOS 14.4+
   的 SCK（root LaunchDaemon 够不着 WindowServer）；**登录窗口注入不可靠、不作为产品承诺**；
   FileVault 开机解锁平台外；长期无人值守还依赖 Apple 审批的
   `com.apple.developer.persistent-content-capture`。**P1 已实现**：用
   `--install-login-agent` / `--login-agent` 安装并运行 LoginWindow LaunchAgent（root-only
   helper + host.toml 0600）；引擎 `RemoteManager::set_read_only(true)` 在
   `RemoteSessionIncoming` 阶段只放行 `ViewOnly`，平台层再装空注入器与无剪贴板实现。
-  安装/验证/限制见 `MACOS-LOGIN-AGENT.md`。
+  安装/验证/限制见 `docs/macos/MACOS-LOGIN-AGENT.md`。
 - **发布**：功能完成时把 `client`/`client-gui`/`win-platform`/`win-service` 同步抬到
   **0.32.3**（`v0.32.3` 与 `gui-v0.32.3` 同一版本）；服务端门控无需改动。
 
@@ -322,11 +322,11 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 
 #### Windows 无人值守被控端（SYSTEM 服务 + 无头实例）
 
-**要解决的两个问题**：控制 Windows 客户端时，**锁屏/登录界面**点不动，**任务管理器**这类提权窗口也点不动。前者根因三层且缺一不可（Winlogon 桌面 ACL 不放行 Administrators + UIPI + 会话隔离），**「以管理员身份运行」无效**；后者**只是 UIPI**——任务管理器在**默认桌面**上，只是完整性为 high，而 GUI 是 medium。唯一正路都是 SYSTEM 服务把进程拉进控制台会话。完整架构/部署/排障见根目录 `WINDOWS-SECURE-DESKTOP.md`。
+**要解决的两个问题**：控制 Windows 客户端时，**锁屏/登录界面**点不动，**任务管理器**这类提权窗口也点不动。前者根因三层且缺一不可（Winlogon 桌面 ACL 不放行 Administrators + UIPI + 会话隔离），**「以管理员身份运行」无效**；后者**只是 UIPI**——任务管理器在**默认桌面**上，只是完整性为 high，而 GUI 是 medium。唯一正路都是 SYSTEM 服务把进程拉进控制台会话。完整架构/部署/排障见 `docs/windows/WINDOWS-SECURE-DESKTOP.md`。
 
 **两个产物、两条工具链**：服务 exe 走 MSVC（不牵 libvpx），「实例」就是 GUI exe 的 `--instance` 无头模式（走 GNU leg）。`win-platform` **不得**依赖 `remote`，否则 libvpx 会被拖进服务 exe，而 MSVC 没有预编译库。
 
-**采集路径（混合，2026-11-16）**：实例的 `Default` 桌面用 WGC（优先）/DXGI + GPU 纹理直通（4K 采集由 VideoProcessor 一步缩到 1920，编码器吃 GPU 纹理），`Winlogon` / `Screen-saver` 回退 GDI `BitBlt`（安全桌面只有它可靠）。分流在 `win_hybrid.rs`，桌面状态与显示器几何由桌面跟随 worker 经 `Shared` 发布；GPU 失败/不适用的每一帧都回退 BitBlt，**不会永久关闭**进程级 GPU。实例的 `supports_gpu_capture()` 每会话只在 `Default` 桌面返回 true；**登录后才恢复**：会话在登录界面建立时状态是 `DesktopBlocked`（不是 `Disabled`），回到 `Default` 由 `rearm` 放回 `Unknown`，引擎经 `gpu_capture_ready` 在同一场会话升级到 GPU（真实失败仍永久锁死，见上）。**安全桌面实验开关 `RUST_TUNNEL_SECURE_DXGI`（默认关）**：非 `Default` 桌面的 worker 会机会主义地试 DXGI Desktop Duplication（`win_desktop.rs` 的 `SecureDxgi`，**CPU 回读、无零拷贝、`gpu_capture` 保持 false**），失败 2s 后重试、连续 3 次即在本 worker 内放弃回 BitBlt（**单次耗时 ≥1s 的慢失败立即放弃**——它同时承担注入；有待注入输入时本轮也跳过 DXGI）；尺寸封顶与 BitBlt 共用 `instance_gpu::clamp_dims`（整数除法 + 偶数对齐，避免来回切换触发重建）；遥测「采集方式」如实显示 `DXGI`/`BitBlt`；**未真机验证**。遥测（协议 v8 的 `HostStats`）如实上报最近一帧的后端：会话角标应显示「采集方式 WGC/DXGI、采集耗时毫秒级、GPU 零拷贝（采集）GPU」；若仍显示 BitBlt，说明进程/SYSTEM 环境下 WGC 不可用或第一帧锁存成了 CPU。真机验证用 `win-video-capture-probe`（见 `WINDOWS-SECURE-DESKTOP.md` 第 4 趟）或直接看会话角标；现场强制回 BitBlt 用 `RUST_TUNNEL_DISABLE_GPU_CAPTURE=1`（同时关掉 GPU 纹理与 WGC 的 CPU 回读）。
+**采集路径（混合，2026-11-16）**：实例的 `Default` 桌面用 WGC（优先）/DXGI + GPU 纹理直通（4K 采集由 VideoProcessor 一步缩到 1920，编码器吃 GPU 纹理），`Winlogon` / `Screen-saver` 回退 GDI `BitBlt`（安全桌面只有它可靠）。分流在 `win_hybrid.rs`，桌面状态与显示器几何由桌面跟随 worker 经 `Shared` 发布；GPU 失败/不适用的每一帧都回退 BitBlt，**不会永久关闭**进程级 GPU。实例的 `supports_gpu_capture()` 每会话只在 `Default` 桌面返回 true；**登录后才恢复**：会话在登录界面建立时状态是 `DesktopBlocked`（不是 `Disabled`），回到 `Default` 由 `rearm` 放回 `Unknown`，引擎经 `gpu_capture_ready` 在同一场会话升级到 GPU（真实失败仍永久锁死，见上）。**安全桌面实验开关 `RUST_TUNNEL_SECURE_DXGI`（默认关）**：非 `Default` 桌面的 worker 会机会主义地试 DXGI Desktop Duplication（`win_desktop.rs` 的 `SecureDxgi`，**CPU 回读、无零拷贝、`gpu_capture` 保持 false**），失败 2s 后重试、连续 3 次即在本 worker 内放弃回 BitBlt（**单次耗时 ≥1s 的慢失败立即放弃**——它同时承担注入；有待注入输入时本轮也跳过 DXGI）；尺寸封顶与 BitBlt 共用 `instance_gpu::clamp_dims`（整数除法 + 偶数对齐，避免来回切换触发重建）；遥测「采集方式」如实显示 `DXGI`/`BitBlt`；**未真机验证**。遥测（协议 v8 的 `HostStats`）如实上报最近一帧的后端：会话角标应显示「采集方式 WGC/DXGI、采集耗时毫秒级、GPU 零拷贝（采集）GPU」；若仍显示 BitBlt，说明进程/SYSTEM 环境下 WGC 不可用或第一帧锁存成了 CPU。真机验证用 `win-video-capture-probe`（见 `docs/windows/WINDOWS-SECURE-DESKTOP.md` 第 4 趟）或直接看会话角标；现场强制回 BitBlt 用 `RUST_TUNNEL_DISABLE_GPU_CAPTURE=1`（同时关掉 GPU 纹理与 WGC 的 CPU 回读）。
 
 **身份归属是硬需求，且被动不能是静默的**：服务端按**客户端名**唯一，同名注册会互相踢（用户看到的是「远程控制每隔几秒掉一次」）。所以服务在跑时本机 GUI **不注册**自己的控制连接、转为被动：`service_watch.rs` 每 3s 查一次 SCM，`IdentityOwner` 走 `watch` 通道送到 UI。**`Pending`（启动中与停止中）也算服务在承载**——启动中它马上要注册，停止中它的实例可能还活着（`kill_instance` 最多等 10 秒）。`Unknown`（SCM 查询失败）**保持原归属**，是刻意的迟滞。被动时状态页横幅、托盘 tooltip、托盘首行都改说「服务接管」——托盘**不能**再说「已连接/离线」，那两句都是假的（本窗口压根没注册）。
 
@@ -399,7 +399,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 - `remote_access_always_use_relay` — 强制客户端走中继
 - `remote_access_local_ip` / `remote_access_mask` — 内网中继地址 / 内网判定 CIDR（如 `192.168.0.0/16`）
 
-优先级 default < 配置文件 < 环境变量 < CLI；但**一旦落库（打开过开关）就以 DB 为唯一事实来源**，配置文件只在首次 seed。完整部署/防火墙/密钥/真机验证见根目录 `REMOTE-ACCESS.md`。
+优先级 default < 配置文件 < 环境变量 < CLI；但**一旦落库（打开过开关）就以 DB 为唯一事实来源**，配置文件只在首次 seed。完整部署/防火墙/密钥/真机验证见 `docs/remote/REMOTE-ACCESS.md`。
 
 ## 测试
 

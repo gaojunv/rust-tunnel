@@ -11,7 +11,7 @@ rust-tunnel 是一个基于 Rust 的**客户端-服务器内网穿透与边缘�
 - **控制通道**：v2 协议，客户端以 `name` + `password` 注册到 `ClientRegistry`，支持心跳、RTT 测量、断线自动重连。
 - **反向代理**：HTTP/TCP/UDP 规则，支持 SNI 解析、TLS 终止、轮询/加权负载均衡，后端可以是直连地址或内网客户端（通过控制通道隧道）。
 - **Shadowsocks / Trojan 代理**：SS 支持 AES-256-GCM / ChaCha20-Poly1305；Trojan TLS 必需、SHA-224 认证、失败回退，支持独立监听或与反向代理共享端口。
-- **内置 远程接入服务**：会合服务（21115/21116 TCP+UDP）+ 中继服务（21117 TCP），独立协议实现（非链接上游 AGPL 代码），支撑原生 远程接入 客户端接入与 rust-tunnel GUI 客户端互控。详见 `REMOTE-ACCESS.md`。
+- **内置 远程接入服务**：会合服务（21115/21116 TCP+UDP）+ 中继服务（21117 TCP），独立协议实现（非链接上游 AGPL 代码），支撑原生 远程接入 客户端接入与 rust-tunnel GUI 客户端互控。详见 `docs/remote/REMOTE-ACCESS.md`。
 - **远程控制**：GUI 客户端之间互相远程桌面（协议 + 引擎在 `crates/remote`），Windows（WGC/DXGI 采集、NVENC/QSV H.264/H.265、脏矩形补丁、GPU 零拷贝、音频转发）与 macOS 14+（ScreenCaptureKit + VideoToolbox + AudioQueue）双平台被控端，Windows 无人值守 SYSTEM 服务、macOS 登录窗口只读 LaunchAgent，Android 平板作为纯控制端。
 - **统一统计系统（StatsCollector）**：`client` / `proxy` / `shadowsocks` / `trojan` 四类实体的流量、速率、连接数，分钟级快照持久化，API 查询/汇总/SSE 实时推送。
 - **Mesh 组网**：STUN（RFC 5389）打洞、P2P 直连与中继、服务注册。
@@ -99,7 +99,7 @@ Cargo feature（`rust-tunnel-server`，默认全关）：
 
 CLI 客户端参数：`--config`、`--server`、`--name`、`--password`、`--tls`、`--tls-server-name`、`--tls-insecure`、`--mesh`、`--mesh-name`、`--mesh-service`（可重复）、`--enable-agent`、`--agent-pty-port`、`--log`。
 
-桌面客户端（`rust-tunnel-client-gui`）启动模式：默认为 GUI；`--instance`（无头被控实例，供 Windows 服务拉起）、`--login-agent` / `--install-login-agent` / `--uninstall-login-agent`（macOS 登录窗口只读 agent）、`--config <path>`、`--share <dir>`、`--download <dir>`、`--apply-update <target>`（内部自更新模式）。完整说明见 `WINDOWS-SECURE-DESKTOP.md`、`MACOS-LOGIN-AGENT.md`。
+桌面客户端（`rust-tunnel-client-gui`）启动模式：默认为 GUI；`--instance`（无头被控实例，供 Windows 服务拉起）、`--login-agent` / `--install-login-agent` / `--uninstall-login-agent`（macOS 登录窗口只读 agent）、`--config <path>`、`--share <dir>`、`--download <dir>`、`--apply-update <target>`（内部自更新模式）。完整说明见 `docs/windows/WINDOWS-SECURE-DESKTOP.md`、`docs/macos/MACOS-LOGIN-AGENT.md`。
 
 ### 前端
 
@@ -127,7 +127,7 @@ bash scripts/build-android-apk.sh              # cargo ndk 编译 libandroid_jni
 bash scripts/android-adb-test.sh help          # 真机测试辅助（ADB 安装/日志/性能 CSV）
 ```
 
-详细环境变量、JNI 契约与真机验证矩阵见 `ANDROID-REMOTE.md`。
+详细环境变量、JNI 契约与真机验证矩阵见 `docs/android/ANDROID-REMOTE.md`。
 
 ### 平台探针（真机排障）
 
@@ -312,7 +312,7 @@ cargo test --test tunnel_basic        # 指定文件
 - **线协议向后兼容**：`ControlMessage` / `SessionMessage` 变体只追加在末尾；`Hello`/`HelloAck`/`DisplayInfo` 字节形状冻结；新 S→C 推送必须过版本门控（`MIN_REMOTE_CLIENT_VERSION` / `MIN_UPDATE_CLIENT_VERSION` 等，见 `crates/agent/src/runner/version_gate.rs`）；数据面 `SESSION_PROTO_VERSION` 两端硬相等。
 - **客户端抬版**：`crates/client`、`crates/client-gui`、`crates/win-platform`、`crates/win-service` 四者版本同步抬；发布 tag 必须与清单版本一致（`scripts/resolve-release-version.sh` 校验）。
 - `vendor/shiguredo_libvpx/` 为打补丁的第三方 crate（7 处 `PATCH:` 补丁），改动需同步 `crates/remote/tests/vendor_patches.rs` 机械锁。
-- 设计/交付文档放仓库根目录（`docs/` 被 gitignore）：`REMOTE-ACCESS.md`、`WINDOWS-SECURE-DESKTOP.md`、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
+- 设计/交付文档放 `docs/`（按主题分目录，索引见 [`docs/README.md`](docs/README.md)）：`docs/remote/REMOTE-ACCESS.md`、`docs/windows/WINDOWS-SECURE-DESKTOP.md`、`docs/macos/MACOS-REMOTE.md`、`docs/macos/MACOS-UNATTENDED.md`、`docs/macos/MACOS-LOGIN-AGENT.md`、`docs/android/ANDROID-REMOTE.md`、`docs/remote/REMOTE-LATENCY-REVIEW.md`。
 
 ## 安全注意事项
 
@@ -346,6 +346,6 @@ GitHub Actions（`.github/workflows/`）：
 - `frontend-dist/` 是构建产物目录，不要手动编辑。
 - `data/` 中的 SQLite、TLS 证书、WAL 为运行时数据，已 gitignore。
 - `CLAUDE.md` 与本文件并存（CLAUDE.md 含大量历史设计细节，但 crate 划分部分已过时：目前 25 个 crate，以本文件与 `Cargo.toml` 为准）。
-- `docs/` 被 gitignore，交付/设计文档放仓库根目录。
-- 专题文档：`REMOTE-ACCESS.md`（远程接入 服务与客户端互控）、`WINDOWS-SECURE-DESKTOP.md`（SYSTEM 服务与安全桌面）、`MACOS-REMOTE.md`、`MACOS-UNATTENDED.md`、`MACOS-LOGIN-AGENT.md`、`ANDROID-REMOTE.md`、`REMOTE-LATENCY-REVIEW.md`。
+- 交付/设计文档放 `docs/`（按主题分目录，索引见 [`docs/README.md`](docs/README.md)）。
+- 专题文档：`docs/remote/REMOTE-ACCESS.md`（远程接入 服务与客户端互控）、`docs/windows/WINDOWS-SECURE-DESKTOP.md`（SYSTEM 服务与安全桌面）、`docs/macos/MACOS-REMOTE.md`、`docs/macos/MACOS-UNATTENDED.md`、`docs/macos/MACOS-LOGIN-AGENT.md`、`docs/android/ANDROID-REMOTE.md`、`docs/remote/REMOTE-LATENCY-REVIEW.md`。
 - 开发时建议使用 worktree 隔离，并使用 subagent 进行代码开发。
