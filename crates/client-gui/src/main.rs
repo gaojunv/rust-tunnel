@@ -1627,7 +1627,12 @@ fn install_startup_diagnostics() -> Option<std::path::PathBuf> {
                 std::backtrace::Backtrace::force_capture()
             );
         }
-        show_startup_error_dialog(&format!("panic: {info}"));
+        // **绝不在这里弹模态框**（曾经调用 `show_startup_error_dialog` → `MessageBoxW`）：
+        // 恐慌钩子跑在出事的线程上、先于 unwinding，若出事的是 UI 事件循环线程，模态框
+        // 会把 Windows 消息泵整个卡住 → 系统判定「未响应」（WER 记 AppHangB1）；
+        // 而 wgpu/eframe 的多数恐慌发生在持有 eframe `shared: RefCell` 借用或 egui 内部
+        // 状态时，模态框自己泵消息又会重入 `update`/`paint` → 再次恐慌 → 嵌套弹框，彻底
+        // 卡死。这里只落盘日志（ghost 窗口下这是唯一现场），进程仍由后续流程正常退出/恢复。
         previous(info);
     }));
     Some(path)

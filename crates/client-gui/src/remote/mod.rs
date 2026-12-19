@@ -101,6 +101,7 @@ pub fn audio_endpoints() -> AudioEndpoints {
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1737,6 +1738,22 @@ pub struct GuiFrameSink {
     ctx: egui::Context,
     /// 帧到达要唤醒的 viewport（见上面所有 `request_repaint_of` 的说明）。
     viewport: egui::ViewportId,
+    /// 「会话窗口当前打开」的唤醒闸门，与 [`RemoteView::window_open`] 同源（无锁，供引擎线程读）。
+    ///
+    /// 关窗后父窗口不再注册该 viewport，egui 会把它从 `viewports` 里删掉；此时再调
+    /// `request_repaint_of(已删除的 viewport)` 会让 egui 每帧 `viewports.entry(id).or_default()`
+    /// 重建一个僵尸 `ViewportState`、拿全局 Context 写锁并回调 eframe 唤醒事件循环（映射到已
+    /// 销毁的窗口，白忙一场），还会和 UI 线程争锁。故窗口关闭期间帧通道不再唤醒会话视口。
+    wakeup: Arc<AtomicBool>,
+}
+
+impl GuiFrameSink {
+    /// 唤醒会话视口重绘；窗口已关闭时跳过（见 [`Self::wakeup`]）。
+    fn wake(&self) {
+        if self.wakeup.load(Ordering::Relaxed) {
+            self.ctx.request_repaint_of(self.viewport);
+        }
+    }
 }
 
 impl FrameSink for GuiFrameSink {
@@ -1744,7 +1761,7 @@ impl FrameSink for GuiFrameSink {
         if let Ok(mut guard) = self.shared.lock() {
             guard.displays = displays;
         }
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
     }
 
     fn on_frame(&self, mut frame: DecodedFrame) {
@@ -1776,7 +1793,7 @@ impl FrameSink for GuiFrameSink {
             guard.frame_count = guard.frame_count.wrapping_add(1);
             guard.arrived_at = Some(std::time::Instant::now());
         }
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
     }
 
     /// 一帧已解码但已被更新载荷取代的迟到帧：**不上屏**。
@@ -1832,14 +1849,14 @@ impl FrameSink for GuiFrameSink {
         guard.arrived_at = Some(std::time::Instant::now());
         guard.last_capture_ts_us = capture_timestamp(patch.capture_ts_us);
         drop(guard);
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
     }
 
     fn on_clipboard(&self, text: String) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.clipboard_in = Some(text);
         }
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
     }
 
     /// 远端光标形状变化。
@@ -1850,7 +1867,7 @@ impl FrameSink for GuiFrameSink {
         if let Ok(mut guard) = self.shared.lock() {
             guard.cursor_shape = Some(shape);
         }
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
     }
 
     fn on_closed(&self, reason: String) {
@@ -1861,7 +1878,7 @@ impl FrameSink for GuiFrameSink {
             guard.latest = None;
         }
         // 会话窗口要显示「已结束」，根窗口也要更新会话状态（否则它只在 300/600 ms 的定时里刷）。
-        self.ctx.request_repaint_of(self.viewport);
+        self.wake();
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
@@ -2148,7 +2165,15 @@ pub struct RemoteView {
     clipboard_read_gen: u64,
     /// 子窗口是否应存在。回调收到关闭请求、或用户点「最小化窗口」时置 false；新会话开始时置 true，
     /// 「远程」Tab 的「显示窗口」也可拉回。
+    ///
+    /// **只经 [`Self::set_window_open`] 改写**——它同时更新 `window_visible` 唤醒闸门
+    /// （[`GuiFrameSink`] 在引擎线程无锁读）。
     pub window_open: bool,
+    /// [`Self::window_open`] 的镜像，交给 [`GuiFrameSink`] 作为唤醒闸门。
+    ///
+    /// 关窗后会话仍在引擎里跑（画面照常解码进共享槽，供「显示窗口」立即恢复），但帧通道
+    /// **不能再对已销毁的 viewport 调 `request_repaint_of`**（见 [`GuiFrameSink::wakeup`]）。
+    window_visible: Arc<AtomicBool>,
     /// 本帧 [`Self::capture_input`] 是否真的运行过。回调开头清零、捕获时置 true，回调结尾据它决定
     /// 是否补发输入抬起（取代过去靠 egui 输入时间戳戳记的做法——独立窗口后不再有「每帧唯一入口」）。
     pub capture_this_frame: bool,
@@ -2298,6 +2323,7 @@ impl RemoteView {
             clipboard_read: Arc::new(Mutex::new(None)),
             clipboard_read_gen: 0,
             window_open: false,
+            window_visible: Arc::new(AtomicBool::new(false)),
             capture_this_frame: false,
             scale: ViewScale::default(),
             frame_rate: DEFAULT_FRAME_RATE,
@@ -2435,6 +2461,7 @@ impl RemoteView {
             shared: Arc::clone(&self.shared),
             ctx: ctx.clone(),
             viewport,
+            wakeup: Arc::clone(&self.window_visible),
         }));
         self.sink_installed = true;
     }
@@ -3061,6 +3088,16 @@ impl RemoteView {
         };
     }
 
+    /// 打开 / 关闭会话窗口（`window_open` 唯一写入口）。
+    ///
+    /// 同步更新交给 [`GuiFrameSink`] 的唤醒闸门：窗口关闭后引擎线程不再对本视口
+    /// `request_repaint_of`（见 [`GuiFrameSink::wakeup`]）。调用方为关窗/隐藏路径时记得让
+    /// 父窗口尽快跑一帧，好让 egui 把这个 viewport 摘掉、窗口真正销毁。
+    pub fn set_window_open(&mut self, open: bool) {
+        self.window_open = open;
+        self.window_visible.store(open, Ordering::Relaxed);
+    }
+
     /// 新会话开始：复位上一场的残留、打开窗口、清掉独占键盘/全屏等一次性状态。
     fn begin_session(&mut self, session_id: &str) {
         self.reset_session();
@@ -3068,7 +3105,7 @@ impl RemoteView {
         self.reconnect_note = None;
         self.reconnect_active = false;
         self.last_session_id = Some(session_id.to_owned());
-        self.window_open = true;
+        self.set_window_open(true);
         self.size_initialized = false;
         self.exclusive_keyboard = false;
         self.fullscreen = false;
@@ -3096,7 +3133,7 @@ impl RemoteView {
         self.reset_session();
         self.reset_clipboard_sync();
         self.last_session_id = None;
-        self.window_open = false;
+        self.set_window_open(false);
         self.exclusive_keyboard = false;
         self.fullscreen = false;
         self.fps = 0;
@@ -4196,6 +4233,41 @@ mod tests {
         }
     }
 
+    /// 关窗后（`wakeup = false`）帧通道不得再对会话 viewport 请求重绘：对已销毁的 viewport
+    /// 调 `request_repaint_of` 会让 egui 每帧重建僵尸 `ViewportState`、抢 Context 写锁并
+    /// 唤醒事件循环（见 `GuiFrameSink::wakeup`）。
+    #[test]
+    fn sink_skips_viewport_wakeup_when_window_closed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let shared: Arc<Mutex<FrameState>> = Arc::new(Mutex::new(FrameState::default()));
+        let wakeup = Arc::new(AtomicBool::new(false));
+        let sink = GuiFrameSink {
+            shared: Arc::clone(&shared),
+            ctx: ctx.clone(),
+            viewport: egui::ViewportId::ROOT,
+            wakeup: Arc::clone(&wakeup),
+        };
+        sink.on_cursor(CursorShape::IBeam);
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            0,
+            "窗口关闭时不应唤醒会话视口重绘"
+        );
+        wakeup.store(true, Ordering::Relaxed);
+        sink.on_cursor(CursorShape::IBeam);
+        assert!(
+            wakes.load(Ordering::Relaxed) > 0,
+            "窗口打开后应恢复唤醒会话视口"
+        );
+    }
+
     /// 引擎侧收到的光标形状必须写进共享槽（UI 每帧从那里读）。
     #[test]
     fn sink_records_cursor_shape() {
@@ -4204,6 +4276,7 @@ mod tests {
             shared: Arc::clone(&shared),
             ctx: egui::Context::default(),
             viewport: egui::ViewportId::ROOT,
+            wakeup: Arc::new(AtomicBool::new(true)),
         };
         assert_eq!(shared.lock().unwrap().cursor_shape, None);
         sink.on_cursor(CursorShape::IBeam);
@@ -4276,6 +4349,7 @@ mod tests {
             shared: Arc::clone(&shared),
             ctx: egui::Context::default(),
             viewport: egui::ViewportId::ROOT,
+            wakeup: Arc::new(AtomicBool::new(true)),
         };
         sink.on_frame(DecodedFrame {
             display: 0,
@@ -4358,6 +4432,7 @@ mod tests {
             shared: Arc::clone(&shared),
             ctx: egui::Context::default(),
             viewport: egui::ViewportId::ROOT,
+            wakeup: Arc::new(AtomicBool::new(true)),
         };
         let valid = ScreenPatch {
             x: 0,
@@ -4438,6 +4513,7 @@ mod tests {
             shared: Arc::clone(&shared),
             ctx: egui::Context::default(),
             viewport: egui::ViewportId::ROOT,
+            wakeup: Arc::new(AtomicBool::new(true)),
         };
         assert_eq!(shared.lock().unwrap().last_capture_ts_us, None);
         sink.on_frame(DecodedFrame {

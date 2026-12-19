@@ -706,7 +706,12 @@ fn session_body(
             && !lock(view).window_open
             && widgets::button(ui, "显示窗口", None, ButtonKind::Secondary).clicked()
         {
-            lock(view).window_open = true;
+            lock(view).set_window_open(true);
+            // 关窗时窗口被 `Visible(false)` 立即隐藏（见 `session_window::hide_window`）；召回
+            // 时要把隐藏状态一起复位，否则旧窗口还在（主窗口隐藏到托盘时父窗口没机会摘掉它），
+            // 只发 Focus 会聚焦到一个不可见的窗口。
+            ui.ctx()
+                .send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
             ui.ctx()
                 .send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         }
