@@ -10,7 +10,7 @@
 //! 不再有独立的数字 ID。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -97,6 +97,25 @@ impl PeerRegistry {
             socket_addr: p.socket_addr,
             elapsed: p.elapsed(),
         })
+    }
+
+    /// 按来源 IP 反查「唯一在线对端」的登记 UDP 映射地址。
+    ///
+    /// 老客户端发 `PunchHoleRequest` 时不带自己的客户端名；同一出口 NAT 后通常只登记着它
+    /// 自己这一条心跳记录，于是按 IP 可以唯一命中。同一 IP 下有多个在线对端时**有歧义、
+    /// 不猜**（返回 `None`，调用方回退客户端自报端口）。
+    pub async fn unique_online_by_ip(&self, ip: IpAddr) -> Option<SocketAddr> {
+        let peers = self.peers.read().await;
+        let mut found: Option<SocketAddr> = None;
+        for p in peers.values() {
+            if p.is_online() && p.socket_addr.port() != 0 && p.socket_addr.ip() == ip {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(p.socket_addr);
+            }
+        }
+        found
     }
 
     /// 把一组客户端名的在线状态写成 `OnlineResponse.states` 位图（每字节高位在前）。

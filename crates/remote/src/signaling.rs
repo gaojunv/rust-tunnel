@@ -891,6 +891,9 @@ impl RemoteAccessTransport {
             version: CLIENT_VERSION.to_owned(),
             // 公网观测端口（见 `udp_port_for_peer`），不是本地端口。
             udp_port: self.udp_port_for_peer(),
+            // 本端客户端名：服务端据此把自己的**登记 UDP 映射**（心跳观测，恒新鲜）下发给
+            // 目标端作为反向打洞目标，不依赖上面可能陈旧的自报端口。
+            requester_id: self.cfg.self_name.clone(),
             // IPv6 候选：中继服务端只有 IPv4 公网、观测不到本端 IPv6，故由本端自报，
             // 服务端在 `PunchHole` 里原样透传给目标端（见 rendezvous.rs）。
             socket_addr_v6: self.p2p_v6_addr.map_or_else(Vec::new, addr::encode),
@@ -1607,8 +1610,15 @@ async fn udp_demux_task(
 /// 处理服务端推送的 `PunchHole`：回 `PunchHoleSent` 并对 IPv6/IPv4 候选反向打洞。
 ///
 /// 优先 IPv6 候选（`socket_addr_v6` 自带 IP+端口），同时仍对 IPv4 候选反向打洞——否则请求方
-/// IPv6 失败回退 IPv4 时本端没开窗，打洞必失败。`udp_port` 必须是**合法非零**端口才对 IPv4
-/// 反向打：0 是老请求方没报端口，负数/超界是恶意或损坏的 `PunchHole`。
+/// IPv6 失败回退 IPv4 时本端没开窗，打洞必失败。
+///
+/// # IPv4 反向打洞目标（为什么可能不止一个）
+///
+/// 新服务端会在 `requester_udp_addr` 里给出请求方**在服务端登记的 UDP 映射**（心跳观测），
+/// 这是权威目标。旧的 `(socket_addr 的 IP, udp_port)`（请求方自报端口）仍然保留：老服务端
+/// 没有 `requester_udp_addr` 只能靠它；新服务端下两者可能相同（去重）或不同（自报已陈旧，
+/// 多做一次探测无害）。对端（家宽）若是端口受限 cone，向权威目标开窗才能让请求方真正的
+/// SYN 通过；只打自报端口正是「请求方收不到握手应答」的根源。
 fn spawn_punch_hole_reply(
     signal_server: SocketAddr,
     self_name: String,
@@ -1626,13 +1636,19 @@ fn spawn_punch_hole_reply(
     if let Some(v6) = addr::decode(&ph.socket_addr_v6).filter(SocketAddr::is_ipv6) {
         tokio::spawn(punch::punch_back(Arc::clone(&link), v6, PUNCH_BUDGET));
     }
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(2);
+    if let Some(auth) = addr::decode(&ph.requester_udp_addr).filter(SocketAddr::is_ipv4) {
+        targets.push(auth);
+    }
     let port = u16::try_from(ph.udp_port).ok().filter(|p| *p != 0);
     if let (Some(port), Some(ip)) = (port, addr::decode(&ph.socket_addr).map(|a| a.ip())) {
-        tokio::spawn(punch::punch_back(
-            link,
-            SocketAddr::new(ip, port),
-            PUNCH_BUDGET,
-        ));
+        let legacy = SocketAddr::new(ip, port);
+        if !targets.contains(&legacy) {
+            targets.push(legacy);
+        }
+    }
+    for target in targets {
+        tokio::spawn(punch::punch_back(Arc::clone(&link), target, PUNCH_BUDGET));
     }
 }
 
@@ -2811,6 +2827,58 @@ mod tests {
                 .await
                 .is_err(),
             "udp_port == 0 时不应反向打洞"
+        );
+    }
+
+    /// 服务端给出请求方**登记映射**（`requester_udp_addr`）时：反向打洞必须打到该权威地址；
+    /// 自报 `udp_port` 与登记端口不同时两者都打（老服务端没有新字段时旧路径仍生效）。
+    #[tokio::test]
+    async fn punch_hole_reverse_punches_registered_requester_udp_addr() {
+        let signal_server = FakeRendezvous::start().await;
+        let _transport = signal_server.make_transport().await;
+        let client_udp = signal_server.client_udp().expect("应记录客户端 UDP 地址");
+
+        // 自报端口（旧）与登记映射（新）各占一个套接字，端口必然不同。
+        let legacy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let legacy_addr = legacy.local_addr().unwrap();
+        let registered = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let registered_addr = registered.local_addr().unwrap();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ph = encode_datagram(&RendezvousMessage::with(Union::PunchHole(PunchHole {
+            socket_addr: addr::encode(legacy_addr),
+            udp_port: i32::from(legacy_addr.port()),
+            requester_udp_addr: addr::encode(registered_addr),
+            ..Default::default()
+        })));
+        sender.send_to(&ph, client_udp).await.unwrap();
+
+        for (label, target) in [("登记映射", &registered), ("自报端口", &legacy)] {
+            let mut buf = vec![0u8; 64];
+            let (len, _from) =
+                tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} 应在预算内收到反向探测"))
+                    .unwrap();
+            assert_eq!(len, SEGMENT_HEADER_LEN, "{label} 应是 27 字节裸段");
+            assert_eq!(&buf[..4], b"RTP1", "{label} magic 必须正确");
+            assert_eq!(
+                peek_conn_id(&buf[..len]),
+                Some(0),
+                "{label} 的 conn_id 必须是 0 哨兵"
+            );
+        }
+        assert!(
+            wait_for(&|| {
+                signal_server
+                    .received()
+                    .iter()
+                    .any(|m| matches!(m.union, Some(Union::PunchHoleSent(_))))
+                    .then_some(())
+            })
+            .await
+            .is_some(),
+            "仍应回 PunchHoleSent"
         );
     }
 

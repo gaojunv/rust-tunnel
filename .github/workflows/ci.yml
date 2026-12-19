@@ -114,10 +114,15 @@ jobs:
       # 不该把「windres 在不在」押在一条可能变化的传递依赖上。显式列出同时也让
       # windres 这个真实需求在文件里可见，而不是只写 gcc。
       - name: Install mingw-w64 toolchain (gcc + windres)
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-          version: 1.0
+        # 直接用 apt-get 而不是 awalsh128/cache-apt-pkgs-action：该 action v1 在当前
+        # runner 上虽然报 success 但实际没有装上这两个包（导致 ring/libvpx 的 build
+        # script 找不到 x86_64-w64-mingw32-gcc），v2 才修。这里两个包都很小，apt 装
+        # 只要十几秒，省掉一层第三方 action 更稳。
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          x86_64-w64-mingw32-gcc --version | head -1
+          x86_64-w64-mingw32-windres --version | head -1
 
       # 别把 release-client-gui-windows.yml 里那套 MSYS2 mingw64 的曲折照搬到这里。那份文件详细
       # 论证了它的 Windows runner 必须用 **msvcrt 味**的 mingw-w64（MSYS2 的 mingw64
@@ -132,14 +137,8 @@ jobs:
       # 把同一条纪律延伸到普通 warning，而这些 crate 在宿主目标上当前是零 warning 的。
       - name: Type-check GNU target
         run: |
-          set -o pipefail
-          {
-            cargo check  --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui
-            cargo clippy --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- -D warnings
-          } 2>&1 | tee /tmp/gnu-typecheck.log || {
-            tail -c 9000 /tmp/gnu-typecheck.log | base64 -w 0 | fold -w 1400 | head -9 | awk '{print "::error::GNU_DIAG_" NR "_" $0}'
-            exit 1
-          }
+          cargo check  --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui
+          cargo clippy --target x86_64-pc-windows-gnu -p rust-tunnel-win-platform -p rust-tunnel-win-service -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- -D warnings
 
   # macOS 平台层的编译与纯逻辑测试门禁。
   #
