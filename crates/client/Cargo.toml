@@ -38,7 +38,9 @@ name = "rust-tunnel-client"
 # 0.32.1 = 修复 controller 的 PunchHoleRequest.udp_port 只取启动期 NAT 探测值、NAT 重绑后
 #          陈旧导致打洞失败（被控端地址由 signal_server 心跳刷新所以仅控制器方向失败）。demux 每
 #          5s 用同一登记套接字刷新公网观测端口；数据面仍是 v12，与 0.32.0 可互控。
-version = "0.32.2"
+# 0.32.2 = 自更新安装修复（与 client-gui 同版本列车）。
+# 0.32.3 = 打洞策略升级（P0-P6，与 client-gui 同版本列车）；会合协议新字段向后兼容，数据面 v12 未变。
+version = "0.32.3"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

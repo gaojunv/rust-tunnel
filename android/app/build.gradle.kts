@@ -13,8 +13,8 @@ android {
         applicationId = "com.rusttunnel.controller"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
 
         // 与 scripts/build-android-apk.sh 复制进 jniLibs 的目录一一对应。
         ndk {
