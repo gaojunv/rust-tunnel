@@ -21,11 +21,17 @@ private const val PROTO_KEY_SHIFT = 41
 private const val PROTO_MOD_SHIFT = 1 shl 2
 
 /** 异常断线自动重连：延迟序列（秒）与最大尝试次数。 */
-private val RECONNECT_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)
+private val RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 private const val RECONNECT_MAX_ATTEMPTS = 5
 
 /** 重连 connect 发出后多久仍处于非活跃/非等待态就视为这次尝试失败（继续退避）。 */
 private const val RETRY_WATCHDOG_MS = 4_000L
+
+/**
+ * 退避到点后若控制通道仍未恢复，最多等这么久再判这次尝试超时；
+ * 等待期间控制通道一变为 connected 就立刻发出 connect。
+ */
+private const val RETRY_CONNECT_WAIT_MS = 12_000L
 
 /** 剪贴板自动同步：轮询间隔与文本上限（256 KiB）。 */
 private const val CLIPBOARD_POLL_MS = 1_500L
@@ -198,6 +204,10 @@ object HostController {
     @Volatile
     private var suppressAutoStart = false
 
+    /** 上次下发给保活通知的状态键（`sessionActive|text`，用于去重）。 */
+    @Volatile
+    private var lastKeepAliveKey: String? = null
+
     /** 自动启动参数快照（在锁内读取，避免线程里再碰 SharedPreferences）。 */
     private data class AutoStartArgs(
         val server: String,
@@ -218,6 +228,17 @@ object HostController {
     }
 
     fun isRunning(): Boolean = _handle.value != 0L
+
+    /**
+     * 宿主已在运行但保活服务尚未拉起时补拉一次。
+     *
+     * 冷启动瞬间（`Application.onCreate` 里自动启动宿主）若被 Android 12+ 的后台启动限制
+     * 拦下，回到 Activity 前台时补上；服务已在运行时为空操作。
+     */
+    fun ensureKeepAlive() {
+        if (_handle.value == 0L || !::appContext.isInitialized) return
+        KeepAliveService.start(appContext)
+    }
 
     /**
      * 启动时自动连接：配置齐全且未被本次运行禁止时，在后台线程拉起宿主。
@@ -333,6 +354,10 @@ object HostController {
         refreshSnapshot()
         startPolling()
         startClipboardMonitor()
+        // 前台保活服务：宿主运行期间常驻；最小化后进程不被冻结，控制通道/会话心跳不断。
+        KeepAliveService.start(appContext)
+        lastKeepAliveKey = null
+        updateKeepAlive(_state.value)
         null
     }
 
@@ -342,6 +367,10 @@ object HostController {
         suppressAutoStart = true
         RemoteAudioPlayer.stop()
         stopClipboardMonitor()
+        if (::appContext.isInitialized) {
+            lastKeepAliveKey = null
+            KeepAliveService.stop(appContext)
+        }
         synchronized(reconnectLock) {
             lastPeer = null
             lastMode = Mode.CONTROL
@@ -813,7 +842,35 @@ object HostController {
             _frameInfo.value = FrameInfo(0, 0, _display.value)
             RemoteAudioPlayer.stop()
         }
+        updateKeepAlive(parsed)
         maybeRunDebugPlan(parsed)
+    }
+
+    /**
+     * 把连接/会话状态同步给保活服务：会话进行中才持 partial wake lock（切后台/锁屏时
+     * CPU 不休眠，数据面 1s 心跳不断），其余时间只保留前台服务本身（防进程冻结）。
+     * 状态没变时不打扰系统。
+     */
+    @Synchronized
+    private fun updateKeepAlive(state: ControllerState) {
+        if (!::appContext.isInitialized) return
+        val active = state.isActiveSession || state.isPendingSession
+        val text = when {
+            state.isActiveSession ->
+                "远程控制会话进行中${state.target?.let { "：$it" }.orEmpty()}"
+
+            state.session == "awaiting_approval" -> "等待被控端确认…"
+            state.session == "connecting" -> "正在建立远程会话…"
+            state.connection == "connected" -> "控制通道已连接，切到后台也保持在线"
+            state.connection == "connecting" -> "正在连接服务器…"
+            state.connection == "disconnected" -> "连接已断开，正在自动重连…"
+            state.connection == "rejected" -> "注册被拒绝，请检查配置"
+            else -> "控制通道保持在线"
+        }
+        val key = "$active|$text"
+        if (key == lastKeepAliveKey) return
+        lastKeepAliveKey = key
+        KeepAliveService.update(appContext, sessionActive = active, text = text)
     }
 
     fun onFrameInfo(width: Int, height: Int, display: Int) {
@@ -991,7 +1048,14 @@ object HostController {
         }
     }
 
-    /** 等待退避延迟后发起一次重连 connect；等待期间令牌变化（用户取消 / 新连接）即放弃。 */
+    /**
+     * 等待退避延迟后发起一次重连 connect；等待期间令牌变化（用户取消 / 新连接）即放弃。
+     *
+     * 退避到点后先确认控制通道已恢复（`connection == "connected"`）再发 connect：控制通道
+     * 自己也在重连，若此时盲目 `Native.connect`，引擎会因上行通道尚未 attach 而静默丢弃
+     * 这条请求，只能等 4 秒看门狗判失败、再吃一档退避——这是以前「回到前台要等十几秒才连上」
+     * 的主要原因。现在等待期间控制通道一就绪就立刻发起 connect。
+     */
     private fun launchRetry(plan: RetryPlan) {
         Thread({
             try {
@@ -999,15 +1063,54 @@ object HostController {
             } catch (_: InterruptedException) {
                 return@Thread
             }
-            val handle = _handle.value
-            val allowed = synchronized(reconnectLock) {
-                reconnectActive && reconnectToken == plan.token && handle != 0L && !userEnded &&
-                    autoReconnectEnabled()
-            }
-            if (!allowed) {
+            val deadline = System.currentTimeMillis() + RETRY_CONNECT_WAIT_MS
+            while (true) {
+                var waitControl = false
+                var controlTimedOut = false
+                val ready = synchronized(reconnectLock) {
+                    val handle = _handle.value
+                    when {
+                        !reconnectActive || reconnectToken != plan.token || handle == 0L ||
+                            userEnded || !autoReconnectEnabled() -> false
+
+                        _state.value.connection == "connected" -> {
+                            retryInFlight = true
+                            true
+                        }
+
+                        System.currentTimeMillis() >= deadline -> {
+                            retryInFlight = true
+                            controlTimedOut = true
+                            false
+                        }
+
+                        else -> {
+                            waitControl = true
+                            false
+                        }
+                    }
+                }
+                if (ready) break
+                if (controlTimedOut) {
+                    _reconnectNotice.value =
+                        "正在自动重连（第 ${plan.attempt}/$RECONNECT_MAX_ATTEMPTS 次）…"
+                    // retryInFlight 已置位：onSessionEndedInternal 据此按失败排下一档退避。
+                    onSessionEndedInternal("等待控制通道恢复超时")
+                    return@Thread
+                }
+                if (waitControl) {
+                    _reconnectNotice.value =
+                        "正在自动重连（第 ${plan.attempt}/$RECONNECT_MAX_ATTEMPTS 次），等待网络恢复…"
+                    try {
+                        Thread.sleep(100L)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    continue
+                }
+                // 令牌变化 / 用户取消 / 开关关闭 / 句柄失效：结束本轮重连并清掉提示。
                 val stale = synchronized(reconnectLock) {
                     if (reconnectToken == plan.token) {
-                        // 开关被关掉 / 句柄失效：当作停止本轮重连，避免界面提示永远挂着。
                         cancelReconnectLocked()
                         true
                     } else {
@@ -1017,15 +1120,7 @@ object HostController {
                 if (stale) _reconnectNotice.value = null
                 return@Thread
             }
-            val started = synchronized(reconnectLock) {
-                if (!reconnectActive || reconnectToken != plan.token) {
-                    false
-                } else {
-                    retryInFlight = true
-                    true
-                }
-            }
-            if (!started) return@Thread
+            val handle = _handle.value
             _reconnectNotice.value = "正在自动重连（第 ${plan.attempt}/$RECONNECT_MAX_ATTEMPTS 次）…"
             _activeMode.value = plan.mode
             Native.connect(handle, plan.peer.clientName, plan.mode)
@@ -1034,7 +1129,7 @@ object HostController {
     }
 
     /**
-     * 重连 connect 发出后若 4 秒仍停在非活跃且非等待态（例如控制通道未连上，引擎静默丢弃），
+     * 重连 connect 发出后若 4 秒仍停在非活跃且非等待态（服务端/引擎没有响应这次请求），
      * 视为这次尝试失败并继续下一档退避；等待被控端确认（awaiting_approval）/ 建连中则不计。
      */
     private fun launchRetryWatchdog(token: Int) {

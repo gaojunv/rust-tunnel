@@ -96,7 +96,7 @@ fun AppRoot() {
 
                 is HostController.Event.SessionEnded ->
                     snackbarHostState.showSnackbar(
-                        message = "会话已结束：${event.reason}",
+                        message = "会话已结束：${friendlyErrorText(event.reason) ?: event.reason}",
                         withDismissAction = true,
                         duration = SnackbarDuration.Long,
                     )

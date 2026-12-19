@@ -1,11 +1,15 @@
 package com.rusttunnel.controller
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import com.rusttunnel.controller.ui.AppRoot
 import com.rusttunnel.controller.ui.RustTunnelTheme
 
@@ -20,6 +24,10 @@ class MainActivity : ComponentActivity() {
     private val forwardedKeys = mutableSetOf<Int>()
     private var lastModifiers = 0
 
+    /** Android 13+ 通知权限：保活前台服务的常驻通知需要它才可见（拒绝也不影响连接）。 */
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -28,7 +36,24 @@ class MainActivity : ComponentActivity() {
                 AppRoot()
             }
         }
+        requestNotificationPermissionOnce()
         handleDebugIntent(intent)
+    }
+
+    /** 首次启动时申请一次通知权限（后续由用户在系统设置里管理）。 */
+    private fun requestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val prefs = Prefs(this)
+        if (prefs.notificationPrompted) return
+        prefs.notificationPrompted = true
+        try {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (_: Throwable) {
+            // 无法弹窗（极端生命周期状态）：忽略，保活服务仍可运行。
+        }
     }
 
     /**
@@ -110,6 +135,12 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if (!hasFocus) releaseForwardedKeys()
         super.onWindowFocusChanged(hasFocus)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // 冷启动时若保活服务被后台启动限制拦下，回到前台立刻补拉。
+        HostController.ensureKeepAlive()
     }
 
     override fun onPause() {

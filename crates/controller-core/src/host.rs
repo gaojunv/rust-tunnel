@@ -261,22 +261,45 @@ pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
 }
 
 /// 控制通道重连循环。
+///
+/// 退避取 0.5s 起步、10s 封顶：移动端（Android 控制器）切后台/切网后链路恢复时，
+/// 默认的 1s→30s 序列在几次断线后会把重连拖到十几秒甚至半分钟；更短的起步与封顶
+/// 让恢复尽快发生，同时保留退避避免服务端不可达时忙等。
+///
+/// 另外，只要本轮**曾经注册成功**（`established`），断开后的退避一律重置回起点——
+/// 之前只在 `Ok(())`（对端正常关闭/主动停止）时重置，而实际断线都是 `Err`，导致
+/// 每次成功连接后的首次断线要按「第 N 次连续失败」的档位等。
 async fn run_loop(shared: Arc<HostShared>, mut shutdown: watch::Receiver<bool>) {
-    let mut backoff = Backoff::new();
+    let mut backoff = Backoff::with_bounds(Duration::from_millis(500), Duration::from_secs(10));
+    // 旁路订阅状态：用来观察本轮是否真的连上过（注册成功后 `connected` 置 true）。
+    let mut status_rx = shared.status_tx.subscribe();
     loop {
         if *shutdown.borrow_and_update() {
             break;
         }
         let _ = shared.phase_tx.send(LoopPhase::Connecting);
-        let result = rust_tunnel_client::control::run_client_with_status_shutdown(
-            shared.client_config.clone(),
-            Some(Arc::clone(&shared.status_tx)),
-            None,
-            Some(shared.manager.bridge()),
-            None,
-            shutdown.clone(),
-        )
-        .await;
+        let mut established = false;
+        let result = {
+            let run = rust_tunnel_client::control::run_client_with_status_shutdown(
+                shared.client_config.clone(),
+                Some(Arc::clone(&shared.status_tx)),
+                None,
+                Some(shared.manager.bridge()),
+                None,
+                shutdown.clone(),
+            );
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    r = &mut run => break r,
+                    changed = status_rx.changed() => {
+                        if changed.is_ok() && status_rx.borrow().connected {
+                            established = true;
+                        }
+                    }
+                }
+            }
+        };
 
         // 停止请求：函数内部已走完收尾，不再重连。
         if *shutdown.borrow_and_update() {
@@ -297,6 +320,10 @@ async fn run_loop(shared: Arc<HostShared>, mut shutdown: watch::Receiver<bool>) 
                 return;
             }
             Err(e) => {
+                if established {
+                    // 本轮连上过：这次断开是新的一次故障，不要沿用之前的退避档位。
+                    backoff.reset();
+                }
                 let message = e.to_string();
                 tracing::warn!("控制通道断开，准备重连：{message}");
                 set_status_error(&shared, &message);

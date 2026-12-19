@@ -663,8 +663,8 @@ private fun AutoStartCard(
         HorizontalDivider(color = LocalRt.current.hairline)
         SwitchRow(
             title = "远程会话断线自动重连",
-            subtitle = "网络抖动导致会话异常断开后，按 2 / 4 / 8 / 16 / 30 秒退避自动重试（最多 5 次）；" +
-                "重连需被控端再次确认，用户主动断开不会重试",
+            subtitle = "网络抖动导致会话异常断开后，按 1 / 2 / 4 / 8 / 15 秒退避自动重试（最多 5 次），" +
+                "控制通道恢复后立即重连；重连需被控端再次确认，用户主动断开不会重试",
             checked = autoReconnect,
             enabled = true,
             onCheckedChange = onAutoReconnectChange,

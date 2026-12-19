@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Rust Tunnel</string>
+    <string name="keepalive_channel_name">后台保持连接</string>
+    <string name="keepalive_channel_desc">最小化或锁屏时保持远程控制连接不被系统断开</string>
+    <string name="keepalive_title">Rust Tunnel</string>
+    <string name="keepalive_text_idle">控制通道保持在线</string>
 </resources>

@@ -697,12 +697,49 @@ fun connectionColor(state: ControllerState): Color {
 
 private fun Color.luminance(): Float = 0.299f * red + 0.587f * green + 0.114f * blue
 
+/**
+ * 把底层英文/系统错误翻译成用户能看懂的提示。
+ *
+ * 典型来源：控制通道断线时客户端上报的 `IO error: Connection reset by peer (os error 104)`、
+ * `io error: ...`、TLS 握手失败、连接超时等。原始终端错误直接甩到界面上（「IO error」）
+ * 对用户没有意义，也会在重连期间一直挂在状态卡里；这里统一归一为「网络连接中断」类文案，
+ * 原始信息仍打到 logcat（tag `rt_conn`）方便排查。未命中映射的文案原样返回。
+ */
+fun friendlyErrorText(raw: String?): String? {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    val lower = text.lowercase()
+    val networkDown = lower.contains("io error") ||
+        lower.contains("os error") ||
+        lower.contains("connection reset") ||
+        lower.contains("connection aborted") ||
+        lower.contains("broken pipe") ||
+        lower.contains("unexpected eof") ||
+        lower.contains("connection closed by peer") ||
+        lower.contains("closed during register") ||
+        lower.contains("connection refused") ||
+        lower.contains("network is unreachable") ||
+        lower.contains("host is unreachable") ||
+        lower.contains("failed to lookup address") ||
+        lower.contains("dns error") ||
+        lower.contains("tls handshake") ||
+        lower.contains("timed out") ||
+        lower.contains("timeout")
+    if (!networkDown) return text
+    android.util.Log.i("rt_conn", "底层错误：$text")
+    return if (lower.contains("heartbeat") || text.contains("心跳超时")) {
+        "对端长时间无响应，连接已中断"
+    } else {
+        "网络连接中断，正在自动重连…"
+    }
+}
+
 /** 会话状态文案（设备列表页的进度条区域）。 */
 fun sessionText(state: ControllerState): String = when (state.session) {
     "awaiting_approval" -> "等待被控端确认…"
     "connecting" -> "已确认，正在建立数据面…"
     "active" -> "已连接${state.target?.let { "：$it" }.orEmpty()}"
-    "ended" -> "已断开${state.reason?.let { "：$it" }.orEmpty()}"
+    "ended" -> "已断开${state.reason?.let { "：${friendlyErrorText(it)}" }.orEmpty()}"
     else -> "无会话"
 }
 

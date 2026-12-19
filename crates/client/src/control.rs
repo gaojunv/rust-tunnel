@@ -38,6 +38,13 @@ const LIVENESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90)
 /// 永远写不完」，不是「这次有点慢」——误杀会在慢链路上反复断线重连。
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// 建立控制通道连接（DNS 解析 + TCP 三次握手 + TLS 握手）的总超时。
+///
+/// 不加超时时 `TcpStream::connect` 会跟着系统 SYN 重试拖到一两分钟（移动网络切网、
+/// 后台休眠后旧路由不可达时很常见），重连循环整轮被卡住，用户看到的是「断线后十几秒
+/// 都连不回去」。给一个上限让这次尝试尽快失败，交给上层按退避重试。
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Stores the global log layer so it can be reused across reconnections.
 /// On reconnect the inner sender is hot-swapped via [`ClientLogLayer::set_sender`].
 static LOG_LAYER: std::sync::OnceLock<ClientLogLayer> = std::sync::OnceLock::new();
@@ -967,11 +974,29 @@ enum Registration {
 /// 建立控制通道的底层字节流（TLS 或明文 TCP）。
 ///
 /// 抽成独立函数是为了让调用方能把「连接」与「停止信号」一起 `select!`：
-/// 连接阶段还没有派生任务，放弃 future 是安全的。
+/// 连接阶段还没有派生任务，放弃 future 是安全的。整段（DNS + TCP + TLS）受
+/// [`CONNECT_TIMEOUT`] 约束，避免黑洞路由下连接尝试拖到系统 SYN 重试耗尽。
 ///
 /// # Errors
-/// TLS/TCP 连接失败时返回底层错误。
+/// TLS/TCP 连接失败或超时时返回错误。
 async fn connect_control_transport(
+    config: &ClientConfig,
+) -> TunnelResult<(
+    Box<dyn AsyncRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+)> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_control_transport_inner(config))
+        .await
+        .map_err(|_elapsed| {
+            TunnelError::ControlChannel(format!(
+                "连接服务器超时（{} 秒未完成握手）",
+                CONNECT_TIMEOUT.as_secs()
+            ))
+        })?
+}
+
+/// [`connect_control_transport`] 的实际连接逻辑（不带总超时）。
+async fn connect_control_transport_inner(
     config: &ClientConfig,
 ) -> TunnelResult<(
     Box<dyn AsyncRead + Unpin + Send>,
@@ -993,12 +1018,15 @@ async fn connect_control_transport(
             .unwrap_or("localhost");
 
         let tls_stream = connect_tls_insecure(&config.server, tls_server_name).await?;
+        // 控制通道多为小消息（心跳/会话信令），关掉 Nagle 降低往返延迟。
+        let _ = tls_stream.get_ref().0.set_nodelay(true);
         info!("TLS connection established successfully");
         let (r, w) = tokio::io::split(tls_stream);
         Ok((Box::new(r), Box::new(w)))
     } else {
         info!("Connecting to server {} without TLS", config.server);
         let stream = TcpStream::connect(&config.server).await?;
+        let _ = stream.set_nodelay(true);
         info!("TCP connection established");
         let (r, w) = tokio::io::split(stream);
         Ok((Box::new(r), Box::new(w)))

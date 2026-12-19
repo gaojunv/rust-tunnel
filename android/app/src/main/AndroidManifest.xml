@@ -3,6 +3,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 宿主运行期间用前台服务保活：防止最小化后进程被系统冻结、心跳中断导致掉线。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 远程会话进行中持 partial wake lock，锁屏/最小化时 CPU 不休眠、心跳不断。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- 明文流量：仅在用户显式关闭「TLS」时才会用到（局域网直连/自建服务端调试）。
          TLS 默认开启；这里放开是因为目标地址由用户填写，无法用 networkSecurityConfig
@@ -28,6 +34,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 保活前台服务：specialUse（远程桌面会话保活），Android 14+ 需声明类型与用途。 -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remote_desktop_session_keepalive" />
+        </service>
     </application>
 
 </manifest>

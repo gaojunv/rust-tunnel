@@ -880,7 +880,11 @@ private fun ConnectionHero(
         prefs.clientName.takeIf { it.isNotBlank() }?.let { add("本机 $it") }
     }.joinToString("  ·  ")
 
-    val error = state.error ?: state.reason?.takeIf { state.connection == "disconnected" || state.connection == "rejected" }
+    val error = friendlyErrorText(
+        state.error ?: state.reason?.takeIf {
+            state.connection == "disconnected" || state.connection == "rejected"
+        },
+    )
 
     Box(
         modifier = modifier

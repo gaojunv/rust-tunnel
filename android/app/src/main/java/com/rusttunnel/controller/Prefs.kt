@@ -91,6 +91,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat(KEY_PILL_OFFSET_Y, 0f)
         set(value) = sp.edit().putFloat(KEY_PILL_OFFSET_Y, value).apply()
 
+    /** 是否已弹过一次 Android 13+ 通知权限申请（保活前台服务的常驻通知用）。 */
+    var notificationPrompted: Boolean
+        get() = sp.getBoolean(KEY_NOTIFICATION_PROMPTED, false)
+        set(value) = sp.edit().putBoolean(KEY_NOTIFICATION_PROMPTED, value).apply()
+
     companion object {
         const val DEFAULT_CLIENT_NAME = "android-tablet"
         const val DEFAULT_INPUT_MODE = "touch"
@@ -111,5 +116,6 @@ class Prefs(context: Context) {
         private const val KEY_SESSION_HINT_SEEN = "session_hint_seen"
         private const val KEY_PILL_OFFSET_X = "pill_offset_x"
         private const val KEY_PILL_OFFSET_Y = "pill_offset_y"
+        private const val KEY_NOTIFICATION_PROMPTED = "notification_prompted"
     }
 }
