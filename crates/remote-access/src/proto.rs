@@ -33,6 +33,29 @@ pub enum NatType {
     Symmetric = 2,
 }
 
+/// 打洞候选地址（客户端自报；服务端只做转发与截断）。
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Candidate {
+    /// 客户端内候选序号（仅本端用于调试，对端忽略）。
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    /// 候选类型：0=host(LAN) 1=server-reflexive 2=mapped(UPnP/PCP) 3=predicted 4=relay。
+    #[prost(uint32, tag = "2")]
+    pub kind: u32,
+    /// 传输协议：0=UDP 1=TCP。
+    #[prost(uint32, tag = "3")]
+    pub proto: u32,
+    /// 地址（用 addr::encode 编码的 SocketAddr）。
+    #[prost(bytes = "vec", tag = "4")]
+    pub addr: Vec<u8>,
+    /// 优先级，数值越小越优先。
+    #[prost(uint32, tag = "5")]
+    pub priority: u32,
+    /// 候选代际（客户端刷新时递增；服务端只透传）。
+    #[prost(uint32, tag = "6")]
+    pub generation: u32,
+}
+
 /// A 端发起的打洞请求。
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PunchHoleRequest {
@@ -59,6 +82,12 @@ pub struct PunchHoleRequest {
     /// 老客户端不填（空串）：服务端退回按来源 IP 匹配唯一在线对端；仍找不到才用 `udp_port`。
     #[prost(string, tag = "11")]
     pub requester_id: ::prost::alloc::string::String,
+    /// 请求方自报的打洞候选地址列表（服务端截断后转发给目标端；旧服务端忽略）。
+    #[prost(message, repeated, tag = "12")]
+    pub candidates: Vec<Candidate>,
+    /// 为 true 时服务端忽略同内网分支、强制下发 `PunchHole`（其余字段的计算方式不变）。
+    #[prost(bool, tag = "13")]
+    pub force_punch: bool,
 }
 
 /// 服务端下发给被控端（B 端）的打洞通知。
@@ -89,6 +118,9 @@ pub struct PunchHole {
     /// **真正能被打洞打通的 UDP 映射**，可跨多出口（IP 与信令源地址不同）使用。
     #[prost(bytes = "vec", tag = "8")]
     pub requester_udp_addr: Vec<u8>,
+    /// 请求方自报的打洞候选地址（服务端截断后转发；末尾可能追加请求方的 TCP 端点候选）。
+    #[prost(message, repeated, tag = "9")]
+    pub requester_candidates: Vec<Candidate>,
 }
 
 /// NAT 类型探测请求。
@@ -99,12 +131,15 @@ pub struct TestNatRequest {
     pub serial: i32,
 }
 
-/// NAT 类型探测应答：回报服务端观察到的源端口。
+/// NAT 类型探测应答：回报服务端观察到的源端口与完整源地址。
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TestNatResponse {
     /// 服务端观察到的客户端源端口。
     #[prost(int32, tag = "1")]
     pub port: i32,
+    /// 服务端观察到的完整源地址（`addr::encode` 编码；旧客户端忽略）。
+    #[prost(bytes = "vec", tag = "2")]
+    pub addr: Vec<u8>,
 }
 
 /// 被控端（B 端）回给服务端的打洞结果，由服务端转交给请求方。
@@ -128,6 +163,9 @@ pub struct PunchHoleSent {
     /// IPv6 候选。
     #[prost(bytes = "vec", tag = "7")]
     pub socket_addr_v6: Vec<u8>,
+    /// 被控端自报的打洞候选地址（服务端截断后转发；旧服务端忽略）。
+    #[prost(message, repeated, tag = "8")]
+    pub candidates: Vec<Candidate>,
 }
 
 /// 服务端对打洞请求的应答。
@@ -154,6 +192,9 @@ pub struct PunchHoleResponse {
     /// IPv6 地址候选。
     #[prost(bytes = "vec", tag = "11")]
     pub socket_addr_v6: Vec<u8>,
+    /// 目标端自报的打洞候选地址（服务端截断后转发；末尾可能追加目标端的 TCP 端点候选）。
+    #[prost(message, repeated, tag = "12")]
+    pub peer_candidates: Vec<Candidate>,
 }
 
 /// [`PunchHoleResponse`] 的 oneof 分支与失败枚举。
@@ -293,13 +334,29 @@ pub struct OnlineResponse {
     pub states: Vec<u8>,
 }
 
+/// 客户端经 TCP 信令连接登记自己的 TCP 打洞端点（服务端以该连接源地址为准）。
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterTcpEndpoint {
+    /// 客户端名。
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+
+/// TCP 端点登记应答：回报服务端观测到的公网 TCP 地址（`addr::encode` 编码）。
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterTcpEndpointResponse {
+    /// 服务端观测到的 TCP 源地址（`addr::encode` 编码）。
+    #[prost(bytes = "vec", tag = "1")]
+    pub addr: Vec<u8>,
+}
+
 /// 会合/中继服务端的统一控制消息信封。
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RendezvousMessage {
     /// 消息体。
     #[prost(
         oneof = "rendezvous_message::Union",
-        tags = "6, 7, 8, 9, 10, 11, 12, 13, 18, 19, 20, 21, 23, 24"
+        tags = "6, 7, 8, 9, 10, 11, 12, 13, 18, 19, 20, 21, 23, 24, 25, 26"
     )]
     pub union: ::core::option::Option<rendezvous_message::Union>,
 }
@@ -351,6 +408,12 @@ pub mod rendezvous_message {
         /// 在线状态应答。
         #[prost(message, tag = "24")]
         OnlineResponse(super::OnlineResponse),
+        /// TCP 打洞端点登记（客户端 → 服务端）。
+        #[prost(message, tag = "25")]
+        RegisterTcpEndpoint(super::RegisterTcpEndpoint),
+        /// TCP 打洞端点登记应答（服务端 → 客户端）。
+        #[prost(message, tag = "26")]
+        RegisterTcpEndpointResponse(super::RegisterTcpEndpointResponse),
     }
 }
 

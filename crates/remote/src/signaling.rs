@@ -33,15 +33,24 @@
 //! 不依赖任何服务端密钥或公钥签名：会话授权由控制通道下发的一次性 token 承担，
 //! 两端在数据面握手时以 token 做 HMAC 证明（见 [`crate::auth`]）。
 
+use crate::candidate::{
+    self, add_predicted_targets, build_local_candidates, CandidateKind, CandidateProto,
+    LocalCandidate, RemoteCandidate, V6_SOCKET,
+};
 use crate::error::{RemoteError, RemoteResult};
-use crate::nat::{classify, NatCache, NatClass, NAT_PROBE_TIMEOUT};
+use crate::mapped;
+use crate::nat::{
+    classify, profile as nat_profile, NatCache, NatClass, NatProfile, NAT_PROBE_TIMEOUT,
+};
 use crate::punch::{self, PunchRegistry, PUNCH_BUDGET};
 use crate::reliable::{self, DatagramRx, DatagramSender, ReliableStream};
+use crate::tcp_punch::TcpPuncher;
 use crate::transport::{
     EstablishRequest, EstablishedStream, MigrateRequest, Role, TransportEstablisher, TransportPath,
 };
 use async_trait::async_trait;
 use bytes::BytesMut;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, Mac};
 use rust_tunnel_common::protocol::RemoteParams;
 use rust_tunnel_remote_access::addr;
@@ -49,13 +58,14 @@ use rust_tunnel_remote_access::frame::{frame, FrameCodec};
 use rust_tunnel_remote_access::proto::punch_hole_response;
 use rust_tunnel_remote_access::proto::rendezvous_message::Union;
 use rust_tunnel_remote_access::proto::{
-    decode_datagram, encode_datagram, FetchLocalAddr, LocalAddr, ProstMessage, PunchHole,
-    PunchHoleRequest, PunchHoleSent, RegisterPeer, RendezvousMessage, RequestRelay, TestNatRequest,
+    decode_datagram, encode_datagram, Candidate as WireCandidate, FetchLocalAddr, LocalAddr,
+    ProstMessage, PunchHole, PunchHoleRequest, PunchHoleSent, RegisterPeer, RegisterTcpEndpoint,
+    RendezvousMessage, RequestRelay, TestNatRequest,
 };
 use sha2::Sha256;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -64,7 +74,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_util::codec::Decoder as _;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// 客户端版本串（非空即可；服务端据此决定是否对 `ID ‖ 公钥` 签名）。
 const CLIENT_VERSION: &str = "1.2.2";
@@ -136,6 +146,39 @@ type HmacSha256 = Hmac<Sha256>;
 /// 被控端 `RELAY_WAIT`(25s)，否则会出现「控制器还在打洞、被控端已放弃转中继」的错位。
 /// 配 `try_direct_gives_up_quickly_when_signal_server_never_answers` 锁定。
 const DIRECT_SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 打洞用 IPv4 UDP 套接字条数（主套接字 + 端口预测/多映射兄弟套接字）。
+///
+/// 测试里固定 1 条，避免既有假会合服务端用例被多条探测干扰；生产 3 条：多组独立 NAT 映射
+/// 既是多一次命中机会，也为端口预测提供样本（移动端可后续按功耗调成 2）。
+const UDP_SOCKET_COUNT: usize = if cfg!(test) { 1 } else { 3 };
+
+/// 中继先行的"起跑延迟"：直连路径先独跑这么久，中继信令才发出。
+///
+/// 直连能在这个窗口内成功就直接用直连；否则中继立刻接管首帧，直连转为后台迁移尝试。
+/// 既不让首帧等满打洞预算，也给低延迟直连留出赢面。
+const RELAY_HEAD_START: Duration = Duration::from_millis(400);
+
+/// 被控端收到中继推送后，给正在进行的直连/打洞留的短宽限。
+const RELAY_DIRECT_GRACE: Duration = Duration::from_millis(600);
+
+/// 被控端收到 `PunchHole` 后反向打洞（开 NAT 过滤窗）的总窗口。
+///
+/// 覆盖控制器并行检查 + 迁移的完整时间窗，不能像旧实现那样只持续一个
+/// [`PUNCH_BUDGET`](3s)——否则控制器晚一点发出的 SYN 会落在已关闭的窗口外。
+const PUNCH_BACK_WINDOW: Duration = Duration::from_secs(8);
+
+/// 有 IPv6 候选时它先独跑的时间（保持"v6 优先"），失败或超时后再与 v4 并行。
+const V6_HEAD_START: Duration = Duration::from_millis(350);
+
+/// 线上候选列表上限（服务端同样按 16 截断）。
+const MAX_WIRE_CANDIDATES: usize = 16;
+
+/// 端口映射（UPnP/PCP）后台申请的总预算。
+const MAP_PORT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// TCP P2P 同时打开的单次预算。
+const TCP_PUNCH_BUDGET: Duration = Duration::from_secs(3);
 
 /// 会合/中继客户端配置。
 #[derive(Debug, Clone)]
@@ -225,12 +268,14 @@ async fn resolve(host: &str, port: u16) -> RemoteResult<SocketAddr> {
 // ───────────────────────── 本机 IPv6 候选地址（LAN 直连 / P2P 优先） ─────────────────────────
 
 /// 本机可用于 IPv6 直连/打洞的地址选择结果。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct LocalIpv6 {
     /// 局域网直连候选：全局单播优先，其次 ULA（fc00::/7，站内可达）。
     direct: Option<Ipv6Addr>,
     /// 跨网 P2P 候选：只认全局单播（ULA 不能跨站点路由）。
     p2p: Option<Ipv6Addr>,
+    /// 全部全局单播地址（多网卡/多前缀时作为多条候选，路由表选出的排最前）。
+    globals: Vec<Ipv6Addr>,
 }
 
 /// 给本机 IPv6 地址分级：`Some(0)` 全局单播、`Some(1)` ULA、`None` 不可用。
@@ -324,25 +369,88 @@ fn discover_local_ipv6() -> LocalIpv6 {
     }
     let p2p = global.first().copied();
     let direct = p2p.or_else(|| ula.first().copied());
-    LocalIpv6 { direct, p2p }
+    LocalIpv6 {
+        direct,
+        p2p,
+        globals: global,
+    }
 }
 
-/// 双栈 UDP 发送器：按目标地址族选套接字。
+/// 多套接字 UDP 池：IPv4 多条套接字（主 + 兄弟）+ 可选 IPv6 套接字，各自持有一条
+/// [`PunchRegistry`]（`conn_id → 投递端`）。
 ///
-/// IPv4 套接字同时承担 signal_server 登记/探测；IPv6 套接字只用于 IPv6 P2P 数据报。打洞可靠层一条
-/// 连接可能从任一族收到对端 SYN（被控端 `accept` 尤其如此），回包必须走同一族的套接字，
-/// 因此 [`reliable::connect`]/[`reliable::accept`] 都拿这个发送器而不是单个 `UdpSocket`。
-struct DualStackLink {
-    udp_v4: Arc<UdpSocket>,
-    udp_v6: Option<Arc<UdpSocket>>,
+/// # 为什么每条套接字要独立的 registry
+///
+/// 同一条 `conn_id` 的数据报可能从任一套接字到达；但可靠层回包必须用**收到该数据报的那条
+/// 套接字**（同一个本地端口，NAT 映射才对得上）。独立 registry 让每条套接字各自把小
+/// `rx` 丢给同一个会话的独立 `connect`/`accept` future，胜出的那条套接字锁存为会话链路。
+struct SocketPool {
+    /// IPv4 套接字（index 0 为主套接字：登记/心跳/NAT 刷新）。
+    v4: Vec<Arc<UdpSocket>>,
+    /// 每条 IPv4 套接字各自的打洞路由表。
+    registries_v4: Vec<Arc<PunchRegistry>>,
+    /// IPv6 UDP 套接字（双栈 P2P 用）。
+    v6: Option<Arc<UdpSocket>>,
+    /// IPv6 套接字的打洞路由表。
+    registry_v6: Option<Arc<PunchRegistry>>,
+}
+
+impl SocketPool {
+    fn new(v4: Vec<Arc<UdpSocket>>, v6: Option<Arc<UdpSocket>>) -> Self {
+        let registries_v4 = v4.iter().map(|_| Arc::new(PunchRegistry::new())).collect();
+        let registry_v6 = v6.as_ref().map(|_| Arc::new(PunchRegistry::new()));
+        Self {
+            v4,
+            registries_v4,
+            v6,
+            registry_v6,
+        }
+    }
+
+    /// 主 IPv4 套接字（池保证至少 1 条）。
+    fn primary(&self) -> &Arc<UdpSocket> {
+        &self.v4[0]
+    }
+
+    /// 所有可用套接字的 id（0..N-1 为 v4，v6 为 [`V6_SOCKET`]）。
+    fn socket_ids(&self) -> Vec<u8> {
+        let mut ids: Vec<u8> = (0..self.v4.len())
+            .filter_map(|idx| u8::try_from(idx).ok())
+            .collect();
+        if self.v6.is_some() {
+            ids.push(V6_SOCKET);
+        }
+        ids
+    }
+
+    /// 取某条套接字对应的单套接字发送器（链路绑定本端端口）。
+    fn link_for(&self, socket: u8) -> Option<Arc<dyn DatagramSender>> {
+        if socket == V6_SOCKET {
+            self.v6.clone().map(|udp| udp as Arc<dyn DatagramSender>)
+        } else {
+            self.v4
+                .get(usize::from(socket))
+                .cloned()
+                .map(|udp| udp as Arc<dyn DatagramSender>)
+        }
+    }
+
+    /// 取某条套接字的打洞路由表。
+    fn registry_for(&self, socket: u8) -> Option<Arc<PunchRegistry>> {
+        if socket == V6_SOCKET {
+            self.registry_v6.clone()
+        } else {
+            self.registries_v4.get(usize::from(socket)).cloned()
+        }
+    }
 }
 
 #[async_trait]
-impl DatagramSender for DualStackLink {
+impl DatagramSender for SocketPool {
     async fn send_datagram(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         match target {
-            SocketAddr::V4(_) => self.udp_v4.send_to(buf, target).await,
-            SocketAddr::V6(_) => match &self.udp_v6 {
+            SocketAddr::V4(_) => self.primary().send_to(buf, target).await,
+            SocketAddr::V6(_) => match &self.v6 {
                 Some(udp) => udp.send_to(buf, target).await,
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
@@ -353,7 +461,231 @@ impl DatagramSender for DualStackLink {
     }
 }
 
-/// 尽力绑定 IPv6 数据面资源：返回 `(v6 UDP、v6 P2P 候选、v6 TCP 监听、v6 直连候选)`。
+/// 本端候选状态快照：构造期收集，后台端口刷新 / 端口映射可更新。
+///
+/// 用 `std::sync::Mutex` 保护可变槽位（只做极短赋值/拷贝，无 `await`），demux 任务与后台任务
+/// 都能同步读取生成候选列表。
+struct CandidateState {
+    /// 本机非回环 IPv4 地址（host 候选）。
+    host_v4: Vec<Ipv4Addr>,
+    /// 每条 IPv4 套接字的本地端口（index = socket id）。
+    v4_local_ports: Vec<u16>,
+    /// 每条 IPv4 套接字的服务端观测端口（主套接字那份同时是 `public_udp_port`）。
+    v4_public_ports: Vec<Arc<AtomicU16>>,
+    /// 每条 IPv4 套接字的完整观测地址（服务端 `TestNatResponse.addr`；老服务端无此字段时保持 None）。
+    v4_public_addrs: StdMutex<Vec<Option<SocketAddr>>>,
+    /// 全部全局 IPv6 地址。
+    v6_globals: Vec<Ipv6Addr>,
+    /// IPv6 UDP 本地端口。
+    v6_udp_port: Option<u16>,
+    /// UPnP/PCP 申请到的外部映射地址。
+    mapped: StdMutex<Option<SocketAddr>>,
+}
+
+impl CandidateState {
+    /// 生成本端候选快照（去重、按优先级排序）。
+    fn snapshot(&self) -> Vec<LocalCandidate> {
+        let public_addrs = self
+            .v4_public_addrs
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.to_vec());
+        let srflx: Vec<(u8, SocketAddr)> = public_addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, addr)| {
+                let socket = u8::try_from(idx).ok()?;
+                addr.map(|addr| (socket, addr))
+            })
+            .collect();
+        let mapped = self.mapped.lock().ok().and_then(|guard| *guard);
+        build_local_candidates(
+            &self.host_v4,
+            self.v4_local_ports.first().copied().unwrap_or(0),
+            &srflx,
+            &self.v6_globals,
+            self.v6_udp_port,
+            mapped,
+        )
+    }
+
+    /// 线上候选列表（截断到 [`MAX_WIRE_CANDIDATES`]）。
+    fn wire_candidates(&self) -> Vec<WireCandidate> {
+        encode_candidates(&self.snapshot())
+    }
+
+    /// 更新某条 IPv4 套接字的服务端观测端口与完整地址。
+    fn update_public(&self, idx: usize, port: u16, observed: Option<SocketAddr>) {
+        if let Some(cell) = self.v4_public_ports.get(idx) {
+            cell.store(port, AtomicOrdering::Relaxed);
+        }
+        if let Some(observed) = observed {
+            if let Ok(mut guard) = self.v4_public_addrs.lock() {
+                if let Some(slot) = guard.get_mut(idx) {
+                    *slot = Some(observed);
+                }
+            }
+        }
+    }
+}
+
+/// 把本地候选编码成线上 `Candidate` 列表。
+fn encode_candidates(local: &[LocalCandidate]) -> Vec<WireCandidate> {
+    let mut sorted = local.to_vec();
+    sorted.sort_by_key(|c| c.priority);
+    sorted.truncate(MAX_WIRE_CANDIDATES);
+    sorted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            Some(WireCandidate {
+                id: u32::try_from(idx).ok()?,
+                kind: candidate::kind_to_u32(c.kind),
+                proto: candidate::proto_to_u32(c.proto),
+                addr: addr::encode(c.addr),
+                priority: c.priority,
+                generation: 0,
+            })
+        })
+        .collect()
+}
+
+/// 解码线上 `Candidate` 列表并排序去重；非法条目丢弃。
+fn decode_candidates(wire: &[WireCandidate]) -> Vec<RemoteCandidate> {
+    let mut out: Vec<RemoteCandidate> = wire
+        .iter()
+        .filter_map(|w| {
+            let kind = candidate::kind_from_u32(w.kind)?;
+            let proto = candidate::proto_from_u32(w.proto)?;
+            let addr = addr::decode(&w.addr)?;
+            Some(RemoteCandidate {
+                kind,
+                proto,
+                addr,
+                priority: w.priority,
+            })
+        })
+        .collect();
+    candidate::sort_remote(&mut out);
+    out
+}
+
+/// 枚举本机非回环、非链路本地 IPv4 地址（host 候选）。
+fn discover_host_v4() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(ifaces) = get_if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let get_if_addrs::IfAddr::V4(v4) = iface.addr {
+                if !v4.ip.is_loopback() && !v4.ip.is_unspecified() && !v4.ip.is_link_local() {
+                    out.push(v4.ip);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 本机网络指纹（host IPv4 集合的 FNV-1a 哈希）：用于让打洞失败缓存随网络切换失效。
+fn network_fingerprint(host_v4: &[Ipv4Addr]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for ip in host_v4 {
+        for byte in ip.octets() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// 单条 IPv4 套接字的 NAT 探测结果。
+#[derive(Debug, Clone, Copy, Default)]
+struct V4Probe {
+    /// 服务端观测到的完整公网地址（新服务端在 `TestNatResponse.addr` 里给出）。
+    observed: Option<SocketAddr>,
+    /// 对主端口探测观测到的源端口。
+    main_port: Option<u16>,
+    /// 对 NAT 探测端口（`rendezvous_port - 1`）观测到的源端口（仅主套接字）。
+    nat_port: Option<u16>,
+}
+
+/// 并发探测全部 IPv4 套接字：主套接字向主端口 + NAT 端口各探一次（分类映射行为），
+/// 兄弟套接字只向主端口探一次（拿各自的公网映射端口）。
+///
+/// **必须在 demux 任务 spawn 之前调用**：它是这些套接字当前的唯一 `recv_from` 读者。
+async fn probe_v4_sockets(
+    sockets: &[Arc<UdpSocket>],
+    signal_server: SocketAddr,
+    rendezvous_port: u16,
+) -> (Vec<V4Probe>, NatClass, NatProfile) {
+    let nat_port = rendezvous_port.checked_sub(1);
+    let futs = sockets.iter().enumerate().map(|(idx, sock)| {
+        let sock = Arc::clone(sock);
+        let want_nat = idx == 0 && nat_port.is_some() && rendezvous_port >= 2;
+        async move {
+            let req_main = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
+                TestNatRequest { serial: 1 },
+            )));
+            let mut probe = V4Probe::default();
+            if sock.send_to(&req_main, signal_server).await.is_err() {
+                return probe;
+            }
+            if want_nat {
+                if let Some(np) = nat_port {
+                    let req_nat = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
+                        TestNatRequest { serial: 2 },
+                    )));
+                    let _ = sock
+                        .send_to(&req_nat, SocketAddr::new(signal_server.ip(), np))
+                        .await;
+                }
+            }
+            let deadline = Instant::now() + NAT_PROBE_TIMEOUT;
+            let mut buf = vec![0u8; 2048];
+            while probe.main_port.is_none() || (want_nat && probe.nat_port.is_none()) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let Ok(Ok((len, from))) = timeout(remaining, sock.recv_from(&mut buf)).await else {
+                    break;
+                };
+                if from.ip() != signal_server.ip() {
+                    continue;
+                }
+                let Some(msg) = decode_datagram(&buf[..len]) else {
+                    continue;
+                };
+                let Some(Union::TestNatResponse(resp)) = msg.union else {
+                    continue;
+                };
+                let observed_port = u16::try_from(resp.port).ok();
+                if from.port() == signal_server.port() {
+                    probe.main_port = observed_port;
+                    if let Some(addr) = addr::decode(&resp.addr) {
+                        probe.observed = Some(addr);
+                    }
+                } else if want_nat && nat_port == Some(from.port()) {
+                    probe.nat_port = observed_port;
+                }
+            }
+            probe
+        }
+    });
+    let probes: Vec<V4Probe> = futures_util::future::join_all(futs).await;
+    let first = probes.first().copied().unwrap_or_default();
+    let nat_class = classify(first.main_port, first.nat_port);
+    let sibling_ports: Vec<u16> = probes.iter().skip(1).filter_map(|p| p.main_port).collect();
+    let nat_profile = nat_profile(first.main_port, first.nat_port, &sibling_ports);
+    (probes, nat_class, nat_profile)
+}
+
+/// 是否启用 TCP P2P（实验能力，默认开；测试与环境变量 `RUST_TUNNEL_TCP_P2P=0` 关闭）。
+fn tcp_p2p_enabled() -> bool {
+    !cfg!(test) && std::env::var("RUST_TUNNEL_TCP_P2P").map_or(true, |value| value != "0")
+}
+
+/// 尽力绑定 IPv6 数据面资源：返回 `(v6 UDP、v6 P2P 候选、v6 TCP 监听、v6 直连候选、全部全局 v6)`。
 ///
 /// 任意一项绑定失败（系统禁用 IPv6）只降级该项为 `None`，不影响 IPv4 路径。
 async fn bind_ipv6_endpoints() -> (
@@ -361,6 +693,7 @@ async fn bind_ipv6_endpoints() -> (
     Option<SocketAddr>,
     Option<TcpListener>,
     Option<SocketAddr>,
+    Vec<Ipv6Addr>,
 ) {
     let udp_v6 = match UdpSocket::bind("[::]:0").await {
         Ok(sock) => Some(Arc::new(sock)),
@@ -395,7 +728,13 @@ async fn bind_ipv6_endpoints() -> (
                 .map(|addr| addr.port()),
         )
         .map(|(ip, port)| SocketAddr::new(IpAddr::V6(ip), port));
-    (udp_v6, p2p_v6_addr, listener_v6, direct_addr_v6)
+    (
+        udp_v6,
+        p2p_v6_addr,
+        listener_v6,
+        direct_addr_v6,
+        local_v6.globals,
+    )
 }
 
 /// 读一条带长度前缀帧的会合消息（复用 `remote_access::frame::FrameCodec` 的可变长头部解析）。
@@ -417,13 +756,48 @@ async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> RemoteResult<Rend
     }
 }
 
-/// 一个信令结果里的 IPv4 / IPv6 候选地址（任一可缺失）。
-#[derive(Debug, Clone, Copy, Default)]
+/// 一个信令结果里的候选地址（旧字段 v4/v6 + 新候选列表）。
+#[derive(Debug, Clone, Default)]
 struct PunchCandidates {
     /// IPv4 候选；`socket_addr` 字段解出的地址（兼容旧服务端）。
     v4: Option<SocketAddr>,
     /// IPv6 候选；`socket_addr_v6` 字段解出的地址（新服务端透传，**优先尝试**）。
     v6: Option<SocketAddr>,
+    /// 新服务端透传的候选列表（`peer_candidates` / `requester_candidates`），已排序去重。
+    remote: Vec<RemoteCandidate>,
+}
+
+impl PunchCandidates {
+    /// 用旧字段补齐候选列表（若新候选里没有对应地址）。
+    fn with_legacy(mut self) -> Self {
+        let has = |remote: &Vec<RemoteCandidate>, addr: SocketAddr| {
+            remote
+                .iter()
+                .any(|c| c.proto == CandidateProto::Udp && c.addr == addr)
+        };
+        if let Some(v4) = self.v4 {
+            if !has(&self.remote, v4) {
+                self.remote.push(RemoteCandidate {
+                    kind: CandidateKind::ServerReflexive,
+                    proto: CandidateProto::Udp,
+                    addr: v4,
+                    priority: candidate::PRIORITY_REFLEXIVE,
+                });
+            }
+        }
+        if let Some(v6) = self.v6 {
+            if !has(&self.remote, v6) {
+                self.remote.push(RemoteCandidate {
+                    kind: CandidateKind::ServerReflexive,
+                    proto: CandidateProto::Udp,
+                    addr: v6,
+                    priority: candidate::PRIORITY_V6,
+                });
+            }
+        }
+        candidate::sort_remote(&mut self.remote);
+        self
+    }
 }
 
 /// 打洞信令的两种结果（`PunchHoleResponse.socket_addr` **一个字段两种含义**，只能靠 oneof 判别）。
@@ -579,9 +953,9 @@ pub struct RemoteAccessTransport {
     direct_addr: SocketAddr,
     /// 本端直连监听的 IPv6 地址（系统支持 IPv6 且找到可用本机地址时才有）。
     direct_addr_v6: Option<SocketAddr>,
-    /// 双栈 UDP 发送器（按目标地址族自动选套接字；IPv4/IPv6 套接字都由它持有）。
-    link: Arc<DualStackLink>,
-    /// 本端 UDP 套接字的**本地**端口（NAT 探测失败时兜底填进 `PunchHoleRequest.udp_port`）。
+    /// 多套接字 UDP 池（IPv4 主 + 兄弟套接字、可选 IPv6 套接字，各自带打洞路由表）。
+    pool: Arc<SocketPool>,
+    /// 本端 UDP 套接字的**本地**端口（主套接字；NAT 探测失败时兜底填进 `PunchHoleRequest.udp_port`）。
     local_udp_port: u16,
     /// 对外宣告的 IPv6 P2P 候选（全局单播 IPv6 + v6 UDP 本地端口）。
     ///
@@ -591,22 +965,32 @@ pub struct RemoteAccessTransport {
     /// 服务端观测到的**公网** UDP 源端口（0 = 尚无样本）。构造期探测初值，之后由 demux
     /// 周期刷新（见 [`PUBLIC_PORT_REFRESH_INTERVAL`]）。见 [`Self::udp_port_for_peer`]。
     public_udp_port: Arc<AtomicU16>,
-    /// 本端 NAT 类型（`new()` 里预判一次）。
+    /// 本端 NAT 类型（`new()` 里预判一次；仅作日志/提示，**不再作为打洞否决门禁**）。
     nat_class: NatClass,
-    /// 打洞失败缓存（按对端 `self_name` 索引；仅控制器侧使用，见 `establish`）。
+    /// 本端 NAT 画像（映射行为 + 多套接字可预测性；作排序/端口预测提示）。
+    nat_profile: NatProfile,
+    /// 本机网络指纹（host IPv4 哈希），用于把打洞失败缓存限定在当前网络。
+    network_fp: u64,
+    /// 打洞失败缓存（键 = `对端@网络指纹`；冷却内抑制，过期恢复，不再永久否决）。
     nat_cache: NatCache,
-    /// 打洞会话的 `conn_id` → 数据报投递端（demux 据此路由）。
-    punch_registry: Arc<PunchRegistry>,
+    /// 本端候选状态（多套接字观测、host、IPv6、UPnP/PCP 映射）。
+    candidate_state: Arc<CandidateState>,
+    /// TCP P2P 同时打开端点（实验能力；绑定失败或禁用时为 None）。
+    tcp_puncher: Option<Arc<TcpPuncher>>,
     /// 服务端经 UDP 推送的消息队列。
     pushes: Mutex<mpsc::UnboundedReceiver<RendezvousMessage>>,
     /// 直连接入的流队列（IPv4/IPv6 两个监听共用）。
     direct_rx: Mutex<mpsc::UnboundedReceiver<TcpStream>>,
     /// 关闭信号。
     cancel: CancellationToken,
-    /// 后台 demux 任务（UDP 心跳 + 推送处理 + 打洞数据报分发）。
+    /// 后台 demux 任务（主套接字：UDP 心跳 + 推送处理 + 打洞数据报分发）。
     _registration: JoinHandle<()>,
+    /// 兄弟 IPv4 套接字的打洞数据报分发任务。
+    _sibling_tasks: Vec<JoinHandle<()>>,
     /// IPv6 打洞数据报分发任务（仅 IPv6 UDP 套接字存在时）。
     _registration_v6: Option<JoinHandle<()>>,
+    /// TCP 端点登记保活任务（仅启用 TCP P2P 且登记端点成功时）。
+    _tcp_register: Option<JoinHandle<()>>,
     /// 后台直连接受任务（IPv4）。
     _acceptor: JoinHandle<()>,
     /// 后台直连接受任务（IPv6）。
@@ -647,6 +1031,18 @@ impl RemoteAccessTransport {
     /// # Errors
     /// 主机解析、套接字绑定失败时返回 [`RemoteError::Signaling`] / [`RemoteError::Io`]。
     pub async fn new(cfg: SignalingConfig) -> RemoteResult<std::sync::Arc<Self>> {
+        Self::new_with_udp_count(cfg, UDP_SOCKET_COUNT).await
+    }
+
+    /// 带指定 IPv4 UDP 套接字条数的构造（多套接字候选/预测测试用）。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "构造过程依次完成套接字绑定、NAT 探测、候选状态、多路 demux 与后台任务装配，线性流程拆开反而难读"
+    )]
+    async fn new_with_udp_count(
+        cfg: SignalingConfig,
+        udp_count: usize,
+    ) -> RemoteResult<std::sync::Arc<Self>> {
         let signal_server = resolve(&cfg.host, cfg.rendezvous_port).await?;
         let relay_host = if cfg.relay_server.is_empty() {
             cfg.host.clone()
@@ -655,12 +1051,14 @@ impl RemoteAccessTransport {
         };
         let relay_addr = resolve(&relay_host, cfg.relay_port).await?;
 
-        let udp = Arc::new(
-            UdpSocket::bind("0.0.0.0:0")
+        let mut udp_v4 = Vec::with_capacity(udp_count.max(1));
+        for _ in 0..udp_count.max(1) {
+            let sock = UdpSocket::bind("0.0.0.0:0")
                 .await
-                .map_err(|err| RemoteError::Signaling(format!("绑定 UDP 失败: {err}")))?,
-        );
-        let local_udp_port = udp
+                .map_err(|err| RemoteError::Signaling(format!("绑定 UDP 失败: {err}")))?;
+            udp_v4.push(Arc::new(sock));
+        }
+        let local_udp_port = udp_v4[0]
             .local_addr()
             .map_err(|err| RemoteError::Signaling(format!("取 UDP 地址失败: {err}")))?
             .port();
@@ -675,46 +1073,114 @@ impl RemoteAccessTransport {
         let direct_addr = SocketAddr::new(local_ip, listen_port);
 
         // IPv6 资源尽力绑定；系统禁用 IPv6 时各项为 None，IPv4 路径完全不受影响。
-        let (udp_v6, p2p_v6_addr, listener_v6, direct_addr_v6) = bind_ipv6_endpoints().await;
-        let link = Arc::new(DualStackLink {
-            udp_v4: Arc::clone(&udp),
-            udp_v6: udp_v6.clone(),
-        });
+        let (udp_v6, p2p_v6_addr, listener_v6, direct_addr_v6, v6_globals) =
+            bind_ipv6_endpoints().await;
+        let v6_udp_port = udp_v6
+            .as_ref()
+            .and_then(|sock| sock.local_addr().ok())
+            .map(|addr| addr.port());
 
-        // NAT 预判**必须在 spawn demux 之前**做完：demux 是 UDP 套接字唯一的 `recv_from` 读者，
-        // 两条读路径会互相偷走数据报（这里偷走心跳应答、那里偷走探测应答）。见 `probe_nat`。
-        let (nat_class, public_udp_port) =
-            probe_nat(&udp, signal_server, cfg.rendezvous_port).await;
-        let public_udp_port = Arc::new(AtomicU16::new(public_udp_port.unwrap_or(0)));
+        // NAT 探测**必须在 spawn demux 之前**做完：demux 是 UDP 套接字唯一的 `recv_from`
+        // 读者，两条读路径会互相偷走数据报（心跳应答 / 探测应答）。探测同时覆盖全部 v4 套接字：
+        // 主套接字做两端口分类（识别 APDM），兄弟套接字各取自己的公网映射端口。
+        let (probes, nat_class, nat_profile) =
+            probe_v4_sockets(&udp_v4, signal_server, cfg.rendezvous_port).await;
+        let local_ports: Vec<u16> = udp_v4
+            .iter()
+            .filter_map(|sock| sock.local_addr().ok().map(|addr| addr.port()))
+            .collect();
+        let mut public_ports = Vec::with_capacity(udp_v4.len());
+        let mut public_addrs = Vec::with_capacity(udp_v4.len());
+        for idx in 0..udp_v4.len() {
+            let probe = probes.get(idx).copied().unwrap_or_default();
+            public_ports.push(Arc::new(AtomicU16::new(probe.main_port.unwrap_or(0))));
+            public_addrs.push(probe.observed);
+        }
+        let public_udp_port = Arc::clone(&public_ports[0]);
+        let host_v4 = discover_host_v4();
+        let network_fp = network_fingerprint(&host_v4);
+        let candidate_state = Arc::new(CandidateState {
+            host_v4,
+            v4_local_ports: local_ports,
+            v4_public_ports: public_ports,
+            v4_public_addrs: StdMutex::new(public_addrs),
+            v6_globals,
+            v6_udp_port,
+            mapped: StdMutex::new(None),
+        });
+        let pool = Arc::new(SocketPool::new(udp_v4.clone(), udp_v6.clone()));
 
         let (push_tx, push_rx) = mpsc::unbounded_channel();
         let (direct_tx, direct_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let punch_registry = Arc::new(PunchRegistry::new());
 
         let registration = tokio::spawn(udp_demux_task(
-            Arc::clone(&udp),
+            Arc::clone(&pool),
+            Arc::clone(&candidate_state),
             cfg.clone(),
             signal_server,
             direct_addr,
             direct_addr_v6,
             p2p_v6_addr,
-            Arc::clone(&link),
             push_tx,
-            Arc::clone(&punch_registry),
-            Arc::clone(&public_udp_port),
             cancel.clone(),
         ));
-        let registration_v6 = udp_v6.as_ref().map(|udp6| {
-            tokio::spawn(udp_demux_v6_task(
-                Arc::clone(udp6),
-                Arc::clone(&punch_registry),
-                cancel.clone(),
-            ))
-        });
+        let mut sibling_tasks = Vec::new();
+        for idx in 1..udp_v4.len() {
+            if let Ok(socket_id) = u8::try_from(idx) {
+                sibling_tasks.push(tokio::spawn(udp_sibling_demux_task(
+                    socket_id,
+                    Arc::clone(&pool),
+                    Arc::clone(&candidate_state),
+                    signal_server,
+                    cancel.clone(),
+                )));
+            }
+        }
+        let registration_v6 = udp_v6
+            .as_ref()
+            .map(|_| tokio::spawn(udp_demux_v6_task(Arc::clone(&pool), cancel.clone())));
         let acceptor = tokio::spawn(accept_task(listener, direct_tx.clone(), cancel.clone()));
         let acceptor_v6 =
             listener_v6.map(|l| tokio::spawn(accept_task(l, direct_tx, cancel.clone())));
+
+        // 路由器端口映射（UPnP IGD / NAT-PMP / PCP）：best-effort 后台跑，不阻塞构造与会话。
+        // 测试不发起真实 SSDP/HTTP 探测，避免拖慢/污染单测。
+        if !cfg!(test) {
+            let mapped_state = Arc::clone(&candidate_state);
+            let mapped_cancel = cancel.clone();
+            let mapped_local_port = local_udp_port;
+            drop(tokio::spawn(async move {
+                tokio::select! {
+                    () = mapped_cancel.cancelled() => {}
+                    mapped = mapped::map_udp_port(mapped_local_port, MAP_PORT_TIMEOUT) => {
+                        if let Some(mapped) = mapped {
+                            if mapped.local_port == mapped_local_port {
+                                if let Ok(mut guard) = mapped_state.mapped.lock() {
+                                    *guard = Some(mapped.external);
+                                }
+                                debug!(external = %mapped.external, local_port = mapped.local_port, "路由器端口映射成功，已加入候选");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // TCP P2P 同时打开端点 + 向会合服务登记固定本地端口的公网 TCP 映射（保活连接）。
+        let tcp_puncher = if tcp_p2p_enabled() {
+            TcpPuncher::bind()
+        } else {
+            None
+        };
+        let tcp_register = tcp_puncher.as_ref().map(|puncher| {
+            tokio::spawn(tcp_endpoint_register_loop(
+                signal_server,
+                cfg.self_name.clone(),
+                puncher.local_port(),
+                cancel.clone(),
+            ))
+        });
 
         Ok(std::sync::Arc::new(Self {
             cfg,
@@ -722,18 +1188,23 @@ impl RemoteAccessTransport {
             relay_addr,
             direct_addr,
             direct_addr_v6,
-            link,
+            pool,
             local_udp_port,
             p2p_v6_addr,
             public_udp_port,
             nat_class,
+            nat_profile,
+            network_fp,
             nat_cache: NatCache::new(),
-            punch_registry,
+            candidate_state,
+            tcp_puncher,
             pushes: Mutex::new(push_rx),
             direct_rx: Mutex::new(direct_rx),
             cancel,
             _registration: registration,
+            _sibling_tasks: sibling_tasks,
             _registration_v6: registration_v6,
+            _tcp_register: tcp_register,
             _acceptor: acceptor,
             _acceptor_v6: acceptor_v6,
         }))
@@ -774,29 +1245,308 @@ impl RemoteAccessTransport {
         }
     }
 
-    /// 登记一个打洞会话，返回按 `conn_id` 路由进来的数据报接收端。
+    /// 在某条本地套接字的打洞路由表上登记一个会话，返回该套接字收到的数据报接收端。
     ///
-    /// 队列容量 256：demux 用 `try_send`，满了就丢这一条——UDP 语义本就允许丢包，可靠层会按 RTO
-    /// 重传；**绝不能阻塞 demux**（会拖垮所有会话）。
+    /// 每条套接字独立登记（而非共享一张表）：同一 `conn_id` 可能从任一套接字收到数据报，但
+    /// 回包必须用**收到它的那条套接字**，因此每条套接字各自把 `rx` 交给自己的
+    /// `connect_multi` / `accept` future，先成功的那条是会话链路。
+    ///
+    /// 队列容量 256：demux 用 `try_send`，满了就丢这一条——UDP 语义本就允许丢包，可靠层会按
+    /// RTO 重传；**绝不能阻塞 demux**（会拖垮所有会话）。
     ///
     /// # 注销绑在会话生命周期上
     ///
     /// 可靠层建立后 `rx` 被移进协议任务，**后续所有数据报仍须经 [`PunchRegistry`] 路由进来**——
     /// 所以**不能**在 `connect`/`accept` 返回时立刻注销（那会让本端从那一刻起收不到对端任何
     /// 数据报，会话半死）。而 `conn_id` 由一次性 token 派生、永不复用，一直留在表里则是**每会话
-    /// 一条**的泄漏。故派生一个清理任务：`rx` 被丢弃（会话结束）时 `Sender::closed()` 就绪，
-    /// 随即注销。既保证会话期间路由不断，又不留悬挂表项。
-    async fn register_punch_session(&self, conn_id: u64) -> DatagramRx {
+    /// 一条**的泄漏。故派生一个清理任务：`rx` 被丢弃（会话结束/落选尝试被取消）时
+    /// `Sender::closed()` 就绪，随即注销。既保证会话期间路由不断，又不留悬挂表项。
+    async fn register_punch_on(&self, socket: u8, conn_id: u64) -> Option<DatagramRx> {
+        let registry = self.pool.registry_for(socket)?;
         let (tx, rx) = mpsc::channel(256);
-        self.punch_registry.register(conn_id, tx.clone()).await;
-        let registry = Arc::clone(&self.punch_registry);
+        registry.register(conn_id, tx.clone()).await;
         tokio::spawn(async move {
-            // 通道关闭 = 会话结束（可靠层任务退出、`rx` 被丢弃）。
             tx.closed().await;
-            // 带身份校验：同一 conn_id 可能已因 IPv6→IPv4 回退而重新登记，别误删新表项。
+            // 带身份校验：同一 conn_id 可能在同一套接字上被多次登记，别误删新表项。
             registry.unregister_if(conn_id, &tx).await;
         });
-        rx
+        Some(rx)
+    }
+
+    /// 失败缓存键：对端名 + 当前网络指纹（换网络后旧失败记录自然失效）。
+    fn cache_key(&self, peer_name: &str) -> String {
+        format!("{peer_name}@{}", self.network_fp)
+    }
+
+    /// 单条本地套接字向一组候选发 `SYN` 的握手 future（统一类型，供 `FuturesUnordered` 收集）。
+    async fn connect_multi_future(
+        link: Arc<dyn DatagramSender>,
+        conn_id: u64,
+        rx: DatagramRx,
+        targets: Vec<SocketAddr>,
+        budget: Duration,
+        capacity: usize,
+    ) -> RemoteResult<ReliableStream> {
+        reliable::connect_multi(link, conn_id, rx, &targets, budget, capacity).await
+    }
+
+    /// 在**全部本地套接字**上等待同一 `conn_id` 的 `SYN`，先成功者胜出（被控端用）。
+    ///
+    /// 调用方在收到 `PunchHole` 时已经从各套接字向请求方候选反向打洞开窗，故任意一条套接字
+    /// 都可能收到 SYN；每条套接字用自己收到的 `from` 回 `SYN|ACK` 并锁存链路。
+    async fn accept_any(
+        &self,
+        conn_id: u64,
+        budget: Duration,
+        capacity: usize,
+    ) -> RemoteResult<ReliableStream> {
+        let mut attempts = FuturesUnordered::new();
+        for socket in self.pool.socket_ids() {
+            let Some(rx) = self.register_punch_on(socket, conn_id).await else {
+                continue;
+            };
+            let Some(link) = self.pool.link_for(socket) else {
+                continue;
+            };
+            attempts.push(async move {
+                reliable::accept_with_capacity(link, conn_id, rx, budget, capacity).await
+            });
+        }
+        let mut last_err = None;
+        while let Some(res) = attempts.next().await {
+            match res {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            RemoteError::Signaling("打洞 accept 失败：没有可用的本地套接字".into())
+        }))
+    }
+
+    /// 从候选列表拆出 IPv4 / IPv6 目标（含少量端口预测目标）。
+    fn split_targets(&self, candidates: &PunchCandidates) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+        let mut v4: Vec<SocketAddr> = Vec::new();
+        let mut v6: Vec<SocketAddr> = Vec::new();
+        let mut base = candidates.remote.clone();
+        candidate::sort_remote(&mut base);
+        // 端口预测：只对"对端暴露了多条 IPv4 UDP 映射"或"本端被判 APDM"时做有界邻域探测，
+        // 避免对普通单映射场景发多余包（也避免旧单套接字用例的噪声）。
+        let ipv4_udp_srflx = base
+            .iter()
+            .filter(|c| {
+                c.proto == CandidateProto::Udp
+                    && c.addr.is_ipv4()
+                    && c.kind == CandidateKind::ServerReflexive
+            })
+            .count();
+        let predicted = if ipv4_udp_srflx >= 2
+            || self.nat_class == NatClass::Symmetric
+            || self.nat_profile.predictable == Some(true)
+        {
+            add_predicted_targets(&base, 2, 8)
+        } else {
+            Vec::new()
+        };
+        for cand in base.iter().chain(predicted.iter()) {
+            if cand.proto != CandidateProto::Udp {
+                continue;
+            }
+            match cand.addr {
+                SocketAddr::V4(_) => {
+                    if !v4.contains(&cand.addr) {
+                        v4.push(cand.addr);
+                    }
+                }
+                SocketAddr::V6(_) => {
+                    if !v6.contains(&cand.addr) {
+                        v6.push(cand.addr);
+                    }
+                }
+            }
+        }
+        // 旧字段兜底（新服务端候选解析失败/空列表时仍保证至少能按旧路径试一次）。
+        if let Some(addr) = candidates.v4 {
+            if !v4.contains(&addr) {
+                v4.push(addr);
+            }
+        }
+        if let Some(addr) = candidates.v6 {
+            if !v6.contains(&addr) {
+                v6.push(addr);
+            }
+        }
+        v4.truncate(12);
+        v6.truncate(4);
+        (v4, v6)
+    }
+
+    /// 用各条本地套接字并行向远端候选发 `SYN`（同一套接字向多目标 = `connect_multi`）。
+    ///
+    /// IPv6 候选先独跑一个短窗口（保持 v6 优先）；失败/超时后与 IPv4 候选并行跑剩余预算。
+    async fn connect_udp_candidates(
+        &self,
+        conn_id: u64,
+        v4_targets: &[SocketAddr],
+        v6_targets: &[SocketAddr],
+        budget: Duration,
+        capacity: usize,
+    ) -> RemoteResult<ReliableStream> {
+        let deadline = Instant::now() + budget;
+        if !v6_targets.is_empty() {
+            if let Some(link) = self.pool.link_for(V6_SOCKET) {
+                if let Some(rx) = self.register_punch_on(V6_SOCKET, conn_id).await {
+                    let head = budget.min(V6_HEAD_START);
+                    match reliable::connect_multi(link, conn_id, rx, v6_targets, head, capacity)
+                        .await
+                    {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => {
+                            debug!(error = %err, "IPv6 打洞未在优先窗口内成功，转入并行检查");
+                        }
+                    }
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RemoteError::Signaling(
+                "打洞握手超时：IPv6 优先窗口耗尽且无剩余预算".into(),
+            ));
+        }
+        let mut attempts = FuturesUnordered::new();
+        if !v4_targets.is_empty() {
+            for idx in 0..self.pool.v4.len() {
+                let Ok(socket) = u8::try_from(idx) else {
+                    continue;
+                };
+                let Some(link) = self.pool.link_for(socket) else {
+                    continue;
+                };
+                let Some(rx) = self.register_punch_on(socket, conn_id).await else {
+                    continue;
+                };
+                let targets = v4_targets.to_vec();
+                attempts.push(Self::connect_multi_future(
+                    link, conn_id, rx, targets, remaining, capacity,
+                ));
+            }
+        }
+        if !v6_targets.is_empty() && self.pool.v6.is_some() {
+            if let (Some(link), Some(rx)) = (
+                self.pool.link_for(V6_SOCKET),
+                self.register_punch_on(V6_SOCKET, conn_id).await,
+            ) {
+                let targets = v6_targets.to_vec();
+                attempts.push(Self::connect_multi_future(
+                    link, conn_id, rx, targets, remaining, capacity,
+                ));
+            }
+        }
+        let mut last_err = None;
+        while let Some(res) = attempts.next().await {
+            match res {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| RemoteError::Signaling("打洞失败：没有可用的候选目标".into())))
+    }
+
+    /// TCP P2P（同时打开）：用服务端下发的 TCP 候选地址做一次同时打开尝试。
+    async fn try_tcp_punch(&self, candidates: &PunchCandidates) -> Option<TcpStream> {
+        let puncher = self.tcp_puncher.as_ref()?;
+        let peer = candidates
+            .remote
+            .iter()
+            .find(|c| c.proto == CandidateProto::Tcp && c.addr.is_ipv4())?
+            .addr;
+        match puncher.connect(peer, TCP_PUNCH_BUDGET).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                Some(stream)
+            }
+            Err(err) => {
+                debug!(error = %err, %peer, "TCP P2P 同时打开失败");
+                None
+            }
+        }
+    }
+
+    /// 用候选列表尝试建立直连（UDP 打洞 + TCP P2P），成功返回完整 [`EstablishedStream`]。
+    ///
+    /// `use_cache = true` 时查询/更新失败冷却（初始建立用）；迁移传 `false`（不受冷却限制）。
+    async fn try_connect_candidates(
+        &self,
+        cookie: [u8; 8],
+        peer_name: &str,
+        candidates: &PunchCandidates,
+        budget: Duration,
+        capacity: usize,
+        use_cache: bool,
+    ) -> Option<EstablishedStream> {
+        let started = Instant::now();
+        let cache_key = self.cache_key(peer_name);
+        if use_cache && !self.nat_cache.should_punch(&cache_key, self.nat_class) {
+            info!(peer = %peer_name, reason = "failure_cooldown", nat = ?self.nat_class, "打洞冷却中，跳过直连尝试");
+            return None;
+        }
+        let conn_id = u64::from_be_bytes(cookie);
+        let (v4, v6) = self.split_targets(candidates);
+        let udp_result = self
+            .connect_udp_candidates(conn_id, &v4, &v6, budget, capacity)
+            .await;
+        if let Ok(stream) = udp_result {
+            if use_cache {
+                self.nat_cache.record_success(&cache_key);
+            }
+            info!(
+                peer = %peer_name,
+                strategy = "udp",
+                v4_targets = v4.len(),
+                v6_targets = v6.len(),
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                nat = ?self.nat_class,
+                "P2P 打洞成功"
+            );
+            return Some(EstablishedStream {
+                stream: Box::new(stream.stream),
+                path: TransportPath::Punch,
+                reliable: Some(stream.metrics),
+            });
+        }
+        let udp_err = udp_result.err().map(|err| err.to_string());
+        if let Some(stream) = self.try_tcp_punch(candidates).await {
+            if use_cache {
+                self.nat_cache.record_success(&cache_key);
+            }
+            info!(
+                peer = %peer_name,
+                strategy = "tcp_p2p",
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "P2P TCP 同时打开成功"
+            );
+            return Some(EstablishedStream {
+                stream: Box::new(stream),
+                path: TransportPath::Direct,
+                reliable: None,
+            });
+        }
+        if use_cache {
+            self.nat_cache.record_failure(&cache_key);
+        }
+        info!(
+            peer = %peer_name,
+            reason = "direct_failed",
+            v4_targets = v4.len(),
+            v6_targets = v6.len(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            nat = ?self.nat_class,
+            error = ?udp_err,
+            "打洞/TCP 直连失败，回退或保留中继"
+        );
+        None
     }
 
     /// 向 signal_server 发一帧 `RequestRelay`（`id` = 目标端），让服务端把请求推给目标端。
@@ -879,6 +1629,12 @@ impl RemoteAccessTransport {
     ///
     /// `failure != 0`、地址解不出、超时、连接失败一律返回 `None`（调用方回退中继）。
     async fn signal_punch(&self, peer_name: &str) -> Option<PunchSignal> {
+        self.signal_punch_ex(peer_name, false).await
+    }
+
+    /// 同 [`Self::signal_punch`]，`force_punch = true` 时请求服务端跳过"同内网"分支、强制下发
+    /// `PunchHole`（同公网 IP 但不同私网 / 局域网直连失败后的 UDP hairpin 兜底）。
+    async fn signal_punch_ex(&self, peer_name: &str, force_punch: bool) -> Option<PunchSignal> {
         let mut stream = match TcpStream::connect(self.signal_server).await {
             Ok(s) => s,
             Err(err) => {
@@ -897,6 +1653,11 @@ impl RemoteAccessTransport {
             // IPv6 候选：中继服务端只有 IPv4 公网、观测不到本端 IPv6，故由本端自报，
             // 服务端在 `PunchHole` 里原样透传给目标端（见 rendezvous.rs）。
             socket_addr_v6: self.p2p_v6_addr.map_or_else(Vec::new, addr::encode),
+            // 多候选列表（多套接字映射 / host / IPv6 / UPnP/PCP 映射）：新服务端原样透传给
+            // 目标端，旧服务端忽略；新能力缺失时旧字段仍保证可退化到原逻辑。
+            candidates: self.candidate_state.wire_candidates(),
+            // 强制跳过"同内网"分支（同公网 IP 不同私网的 UDP 兜底）。
+            force_punch,
             ..Default::default()
         }));
         let Ok(wire) = encode_message(&msg) else {
@@ -932,90 +1693,16 @@ impl RemoteAccessTransport {
         }
         let v4 = addr::decode(&resp.socket_addr);
         let v6 = addr::decode(&resp.socket_addr_v6).filter(SocketAddr::is_ipv6);
-        if v4.is_none() && v6.is_none() {
+        let remote = decode_candidates(&resp.peer_candidates);
+        if v4.is_none() && v6.is_none() && remote.is_empty() {
             debug!("打洞应答里没有可用的地址");
             return None;
         }
-        let candidates = PunchCandidates { v4, v6 };
+        let candidates = PunchCandidates { v4, v6, remote }.with_legacy();
         match resp.union {
             Some(punch_hole_response::Union::IsLocal(true)) => Some(PunchSignal::Local(candidates)),
             _ => Some(PunchSignal::Punch(candidates)),
         }
-    }
-
-    /// UDP 打洞（跨 NAT 路径）。失败返回 `None`。
-    ///
-    /// 打洞前先过 [`NatCache::should_punch`]：对称 NAT 直接回 `None`（**零额外等待**直接回中继），
-    /// 该对端在 TTL 内刚失败过也回 `None`（省下一次白付的 [`PUNCH_BUDGET`]）。
-    async fn try_punch(
-        &self,
-        cookie: [u8; 8],
-        peer_name: &str,
-        target: SocketAddr,
-    ) -> Option<ReliableStream> {
-        if !self.nat_cache.should_punch(peer_name, self.nat_class) {
-            debug!(%peer_name, "NAT 预判/失败缓存判定不打洞，直接回退中继");
-            return None;
-        }
-        match self.connect_punch(cookie, target).await {
-            Ok(stream) => {
-                self.nat_cache.record_success(peer_name);
-                Some(stream)
-            }
-            Err(err) => {
-                self.nat_cache.record_failure(peer_name);
-                debug!(error = %err, %target, "UDP 打洞失败，回退中继");
-                None
-            }
-        }
-    }
-
-    /// IPv6 UDP 打洞。
-    ///
-    /// **不过 IPv4 NAT 分类门禁**：`nat_class` 是对 signal_server 的 IPv4 探测结论，只描述 IPv4 NAT；
-    /// 原生 IPv6 通常没有 NAT66，即使本端 IPv4 是对称 NAT，IPv6 仍可能直通。
-    /// 失败不写 `NatCache`（避免把「v6 不通」扩散成「v4 也不打」）。
-    async fn try_punch_v6(
-        &self,
-        cookie: [u8; 8],
-        peer_name: &str,
-        target: SocketAddr,
-    ) -> Option<ReliableStream> {
-        // 本端没有可用的全局 IPv6 时直接跳过：否则会白等满 `PUNCH_BUDGET` 才回退 IPv4。
-        if !target.is_ipv6() || self.p2p_v6_addr.is_none() {
-            return None;
-        }
-        match self.connect_punch(cookie, target).await {
-            Ok(stream) => {
-                self.nat_cache.record_success(peer_name);
-                Some(stream)
-            }
-            Err(err) => {
-                debug!(error = %err, %target, "IPv6 UDP 打洞失败，回退 IPv4/中继");
-                None
-            }
-        }
-    }
-
-    /// 打洞连接握手（可重试）：登记 `conn_id` → `reliable::connect` 到 `target`。
-    ///
-    /// 每次调用都重新登记——IPv6 失败后回退 IPv4 时复用同一 `conn_id`，旧的登记清理任务
-    /// 由 [`PunchRegistry::unregister_if`] 的身份校验保证不会误删新表项。
-    async fn connect_punch(
-        &self,
-        cookie: [u8; 8],
-        target: SocketAddr,
-    ) -> RemoteResult<ReliableStream> {
-        let conn_id = u64::from_be_bytes(cookie);
-        let rx = self.register_punch_session(conn_id).await;
-        reliable::connect(
-            Arc::clone(&self.link) as Arc<dyn DatagramSender>,
-            conn_id,
-            rx,
-            target,
-            PUNCH_BUDGET,
-        )
-        .await
     }
 
     /// 迁移前置检查：`always_use_relay` 下两侧都无望，直接报错（不白付预算）。
@@ -1059,63 +1746,24 @@ impl RemoteAccessTransport {
         self.migration_guard()?;
         match self.signal_punch(&req.peer_name).await {
             Some(PunchSignal::Punch(candidates)) => {
-                // 优先 IPv6 打洞（不过 IPv4 NAT 分类门禁：NAT66 罕见，v4 对称不影响 v6 直通）。
-                if let Some(v6) = candidates.v6 {
-                    if self.p2p_v6_addr.is_some() {
-                        let conn_id = u64::from_be_bytes(req.punch_cookie);
-                        let rx = self.register_punch_session(conn_id).await;
-                        match reliable::connect_with_capacity(
-                            Arc::clone(&self.link) as Arc<dyn DatagramSender>,
-                            conn_id,
-                            rx,
-                            v6,
-                            req.timeout,
-                            reliable::MIGRATION_DUPLEX_CAPACITY,
+                // 迁移尝试与初始建立共用同一套候选检查（多套接字并行 / 端口预测 / TCP P2P），
+                // 但**不查/不写 NatCache**：中继会话本就可能因初始失败而来，迁移必须独立尝试。
+                let stream = self
+                    .try_connect_candidates(
+                        req.punch_cookie,
+                        &req.peer_name,
+                        &candidates,
+                        req.timeout,
+                        reliable::MIGRATION_DUPLEX_CAPACITY,
+                        false,
+                    )
+                    .await
+                    .ok_or_else(|| {
+                        RemoteError::Signaling(
+                            "迁移打洞/直连不可用：所有候选均未建立连接".to_owned(),
                         )
-                        .await
-                        {
-                            Ok(stream) => {
-                                return Ok(EstablishedStream {
-                                    stream: Box::new(stream.stream),
-                                    path: TransportPath::Punch,
-                                    reliable: Some(stream.metrics),
-                                });
-                            }
-                            Err(err) => {
-                                debug!(error = %err, %v6, "迁移 IPv6 打洞失败，回退 IPv4");
-                            }
-                        }
-                    }
-                }
-                // IPv4 打洞分支：本端对称 NAT 下无望，直接给一条说得清的原因。
-                let Some(v4) = candidates.v4 else {
-                    return Err(RemoteError::Signaling(
-                        "迁移打洞不可用：无可用目标地址".to_owned(),
-                    ));
-                };
-                if self.nat_class == NatClass::Symmetric {
-                    return Err(RemoteError::Signaling(
-                        "迁移打洞不可用：本端是对称 NAT（无法预测映射，打洞无望）".to_owned(),
-                    ));
-                }
-                let conn_id = u64::from_be_bytes(req.punch_cookie);
-                let rx = self.register_punch_session(conn_id).await;
-                // 迁移桥接缓冲用 512 KiB（见 `reliable::MIGRATION_DUPLEX_CAPACITY`）：切写与切读
-                // 之间有一个 RTT 的窗口，64 KiB 的应用侧缓冲在高速链路上会短暂阻塞写任务。
-                let stream = reliable::connect_with_capacity(
-                    Arc::clone(&self.link) as Arc<dyn DatagramSender>,
-                    conn_id,
-                    rx,
-                    v4,
-                    req.timeout,
-                    reliable::MIGRATION_DUPLEX_CAPACITY,
-                )
-                .await?;
-                Ok(EstablishedStream {
-                    stream: Box::new(stream.stream),
-                    path: TransportPath::Punch,
-                    reliable: Some(stream.metrics),
-                })
+                    })?;
+                Ok(stream)
             }
             Some(PunchSignal::Local(candidates)) => {
                 let mut stream =
@@ -1152,23 +1800,11 @@ impl RemoteAccessTransport {
     async fn migrate_controlled(&self, req: &MigrateRequest) -> RemoteResult<EstablishedStream> {
         self.migration_guard()?;
         let conn_id = u64::from_be_bytes(req.punch_cookie);
-        // 打洞候选：有 IPv6 候选时不受 IPv4 对称 NAT 限制；否则沿用「对称 NAT 不打洞」。
-        let punch_enabled = self.p2p_v6_addr.is_some() || self.nat_class != NatClass::Symmetric;
+        // 对称 NAT 不再否决打洞（分类只作提示）；在全部本地套接字上并行等 SYN。
+        let punch_enabled = true;
         let punch_fut = async {
-            if punch_enabled {
-                let rx = self.register_punch_session(conn_id).await;
-                reliable::accept_with_capacity(
-                    Arc::clone(&self.link) as Arc<dyn DatagramSender>,
-                    conn_id,
-                    rx,
-                    req.timeout,
-                    reliable::MIGRATION_DUPLEX_CAPACITY,
-                )
+            self.accept_any(conn_id, req.timeout, reliable::MIGRATION_DUPLEX_CAPACITY)
                 .await
-            } else {
-                // 由 `punch_active` 守卫，本分支永不被轮询；仅用于统一类型。
-                std::future::pending().await
-            }
         };
         let direct_fut = async {
             loop {
@@ -1235,11 +1871,16 @@ impl RemoteAccessTransport {
     ///
     /// `always_use_relay` 是**两侧**的 kill switch。补上被控端这一侧（旧实现忽略它，导致规则
     /// 不对称：控制器强制中继、被控端仍去打洞/直连）。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "被控端三路候选（打洞/直连/中继）+ 中继宽限期的完整状态机集中在一处，拆函数会割裂 pin 与 select 的生命周期"
+    )]
     async fn establish_controlled(
         &self,
         request: &EstablishRequest,
     ) -> RemoteResult<EstablishedStream> {
-        debug!(
+        let started = Instant::now();
+        info!(
             always_use_relay = self.cfg.always_use_relay,
             nat = ?self.nat_class,
             prefer_direct = request.prefer_direct,
@@ -1256,29 +1897,17 @@ impl RemoteAccessTransport {
             });
         }
 
-        // 三个候选：UDP 打洞 accept、TCP 直连接入、中继推送。谁先到用谁。
+        // 三个候选：UDP 打洞 accept（全部本地套接字）、TCP 直连接入、中继推送。
         //
-        // 打洞只在 `prefer_direct` 且本端**不是**对称 NAT 时启用：本端对称 NAT 下打洞无望，
-        // 省下 3 秒预算与无用的反向探测。
-        //
-        // 被控端**不用** `nat_cache` 的失败缓存：`EstablishRequest.peer_name` 在被控端是空串
-        // （`RemoteSessionIncoming` 不带对方 ID），拿空串当 key 会把「所有对端」一起抑制
-        // 10 分钟。
-        let punch_enabled = request.prefer_direct
-            && (self.p2p_v6_addr.is_some() || self.nat_class != NatClass::Symmetric);
+        // 对称 NAT 不再否决打洞（分类只作提示，打不通由预算兜底）；打洞仅在 `prefer_direct`
+        // 时启用。被控端不用 `nat_cache`（`peer_name` 空串会把所有对端一起抑制）。
+        let punch_enabled = request.prefer_direct;
         let conn_id = u64::from_be_bytes(request.punch_cookie);
         let punch_fut = async {
             if punch_enabled {
-                let rx = self.register_punch_session(conn_id).await;
-                reliable::accept(
-                    Arc::clone(&self.link) as Arc<dyn DatagramSender>,
-                    conn_id,
-                    rx,
-                    PUNCH_BUDGET,
-                )
-                .await
+                self.accept_any(conn_id, PUNCH_BUDGET, reliable::DUPLEX_CAPACITY)
+                    .await
             } else {
-                // 由 `if punch_enabled` 守卫，本分支永不被轮询；仅用于统一类型。
                 std::future::pending().await
             }
         };
@@ -1291,31 +1920,57 @@ impl RemoteAccessTransport {
 
         let mut punch_active = punch_enabled;
         let mut direct_active = true;
+        let mut relay_ready = false;
+        let mut grace_deadline: Option<Instant> = None;
         let candidate = loop {
-            tokio::select! {
-                res = &mut punch_fut, if punch_active => match res {
-                    Ok(stream) => break Candidate::Punch(stream),
-                    Err(err) => {
-                        // 打洞失败**必须继续等** direct/relay，不能直接返回错误。
-                        debug!(error = %err, "UDP 打洞接受失败，继续等直连/中继");
-                        punch_active = false;
+            if relay_ready {
+                // 中继已就绪：给直连/打洞一个短宽限（优先低延迟直连），超时再用中继。
+                let deadline = grace_deadline.unwrap_or_else(Instant::now);
+                tokio::select! {
+                    res = &mut punch_fut, if punch_active => match res {
+                        Ok(stream) => break Candidate::Punch(stream),
+                        Err(err) => {
+                            debug!(error = %err, "UDP 打洞接受失败，继续等直连/中继宽限");
+                            punch_active = false;
+                        }
+                    },
+                    res = &mut direct_fut, if direct_active => match res {
+                        Ok(stream) => break Candidate::Direct(stream),
+                        Err(err) => {
+                            debug!(error = %err, "直连接入通道已关闭");
+                            direct_active = false;
+                        }
+                    },
+                    () = tokio::time::sleep_until(deadline) => break Candidate::Relay,
+                    else => break Candidate::Relay,
+                }
+            } else {
+                tokio::select! {
+                    res = &mut punch_fut, if punch_active => match res {
+                        Ok(stream) => break Candidate::Punch(stream),
+                        Err(err) => {
+                            // 打洞失败**必须继续等** direct/relay，不能直接返回错误。
+                            debug!(error = %err, "UDP 打洞接受失败，继续等直连/中继");
+                            punch_active = false;
+                        }
+                    },
+                    res = &mut direct_fut, if direct_active => match res {
+                        Ok(stream) => break Candidate::Direct(stream),
+                        Err(err) => {
+                            debug!(error = %err, "直连接入通道已关闭");
+                            direct_active = false;
+                        }
+                    },
+                    res = &mut relay_fut => {
+                        res?;
+                        relay_ready = true;
+                        grace_deadline = Some(Instant::now() + RELAY_DIRECT_GRACE);
                     }
-                },
-                res = &mut direct_fut, if direct_active => match res {
-                    Ok(stream) => break Candidate::Direct(stream),
-                    Err(err) => {
-                        debug!(error = %err, "直连接入通道已关闭");
-                        direct_active = false;
-                    }
-                },
-                res = &mut relay_fut => {
-                    res?;
-                    break Candidate::Relay;
                 }
             }
         };
 
-        Ok(match candidate {
+        let established = match candidate {
             Candidate::Punch(stream) => EstablishedStream {
                 stream: Box::new(stream.stream),
                 path: TransportPath::Punch,
@@ -1337,12 +1992,24 @@ impl RemoteAccessTransport {
                     reliable: None,
                 }
             }
-        })
+        };
+        info!(
+            role = "controlled",
+            path = ?established.path,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            nat = ?self.nat_class,
+            "数据面建立完成"
+        );
+        Ok(established)
     }
 }
 
 #[async_trait]
 impl TransportEstablisher for RemoteAccessTransport {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "控制器/被控端建立分支集中在一个 trait 方法里，直连与中继竞速需要同处管理 pinned futures"
+    )]
     async fn establish(
         &self,
         request: EstablishRequest,
@@ -1350,72 +2017,180 @@ impl TransportEstablisher for RemoteAccessTransport {
     ) -> RemoteResult<EstablishedStream> {
         match role {
             Role::Controller => {
-                // 三条路径按优先级尝试：UDP 打洞 → 同内网 TCP 直连 → relay_server 中继兜底。
-                // 打洞与直连内部均优先 IPv6 候选，失败再回退 IPv4；中继始终走 IPv4（服务端只暴露 IPv4 公网）。
-                if request.prefer_direct && !self.cfg.always_use_relay {
-                    match self.signal_punch(&request.peer_name).await {
-                        Some(PunchSignal::Local(candidates)) => {
-                            if let Ok(mut stream) = connect_direct_prefer_v6(
-                                candidates.v6,
-                                candidates.v4,
-                                DIRECT_CONNECT_TIMEOUT,
-                            )
-                            .await
+                let started = Instant::now();
+                let log_done = |path: TransportPath| {
+                    info!(
+                        role = "controller",
+                        path = ?path,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        nat = ?self.nat_class,
+                        "数据面建立完成"
+                    );
+                };
+                if !request.prefer_direct || self.cfg.always_use_relay {
+                    self.notify_relay(&request.peer_name, &request.session_id)
+                        .await?;
+                    let stream = self
+                        .connect_relay(&request.session_id, &request.early)
+                        .await?;
+                    log_done(TransportPath::Relay);
+                    return Ok(EstablishedStream {
+                        stream: Box::new(stream),
+                        path: TransportPath::Relay,
+                        reliable: None,
+                    });
+                }
+
+                // 先取信令：同内网直连优先跑完（失败再用 force_punch 做 UDP hairpin 兜底），
+                // 因为局域网直连延迟最低且 connect 超时可控；跨 NAT 则进入"中继先行 + 直连竞速"。
+                let signal = self.signal_punch(&request.peer_name).await;
+                match signal {
+                    Some(PunchSignal::Local(candidates)) => {
+                        if let Ok(mut stream) = connect_direct_prefer_v6(
+                            candidates.v6,
+                            candidates.v4,
+                            DIRECT_CONNECT_TIMEOUT,
+                        )
+                        .await
+                        {
+                            if !request.early.is_empty() {
+                                stream.write_all(&request.early).await?;
+                                stream.flush().await?;
+                            }
+                            log_done(TransportPath::Direct);
+                            return Ok(EstablishedStream {
+                                stream: Box::new(stream),
+                                path: TransportPath::Direct,
+                                reliable: None,
+                            });
+                        }
+                        // 同公网 IP 不同私网 / 局域网直连失败：强制服务端下发 PunchHole 走 UDP 兜底。
+                        if let Some(PunchSignal::Punch(candidates)) =
+                            self.signal_punch_ex(&request.peer_name, true).await
+                        {
+                            if let Some(mut established) = self
+                                .try_connect_candidates(
+                                    request.punch_cookie,
+                                    &request.peer_name,
+                                    &candidates,
+                                    PUNCH_BUDGET,
+                                    reliable::DUPLEX_CAPACITY,
+                                    true,
+                                )
+                                .await
                             {
-                                // 直连路径没有中继帧可流水线，补写 Hello。
                                 if !request.early.is_empty() {
-                                    stream.write_all(&request.early).await?;
-                                    stream.flush().await?;
+                                    established.stream.write_all(&request.early).await?;
+                                    established.stream.flush().await?;
                                 }
-                                return Ok(EstablishedStream {
-                                    stream: Box::new(stream),
-                                    path: TransportPath::Direct,
-                                    reliable: None,
-                                });
+                                log_done(established.path);
+                                return Ok(established);
                             }
                         }
-                        Some(PunchSignal::Punch(candidates)) => {
-                            let mut punched = None;
-                            if let Some(v6) = candidates.v6 {
-                                punched = self
-                                    .try_punch_v6(request.punch_cookie, &request.peer_name, v6)
-                                    .await;
+                        // 都不行：回退中继。
+                        self.notify_relay(&request.peer_name, &request.session_id)
+                            .await?;
+                        let stream = self
+                            .connect_relay(&request.session_id, &request.early)
+                            .await?;
+                        log_done(TransportPath::Relay);
+                        return Ok(EstablishedStream {
+                            stream: Box::new(stream),
+                            path: TransportPath::Relay,
+                            reliable: None,
+                        });
+                    }
+                    Some(PunchSignal::Punch(candidates)) => {
+                        // 直连候选：UDP 多候选并行 + TCP P2P；与中继并行，中继晚
+                        // RELAY_HEAD_START 起跑：直连若快速成功就用直连，否则中继接管首帧，
+                        // 后台由会话内迁移继续升级（不阻塞首帧）。
+                        let direct_fut = async {
+                            let Some(mut established) = self
+                                .try_connect_candidates(
+                                    request.punch_cookie,
+                                    &request.peer_name,
+                                    &candidates,
+                                    PUNCH_BUDGET,
+                                    reliable::DUPLEX_CAPACITY,
+                                    true,
+                                )
+                                .await
+                            else {
+                                return Ok::<Option<EstablishedStream>, RemoteError>(None);
+                            };
+                            if !request.early.is_empty() {
+                                established.stream.write_all(&request.early).await?;
+                                established.stream.flush().await?;
                             }
-                            if punched.is_none() {
-                                if let Some(v4) = candidates.v4 {
-                                    punched = self
-                                        .try_punch(request.punch_cookie, &request.peer_name, v4)
-                                        .await;
+                            Ok(Some(established))
+                        };
+                        let relay_fut = async {
+                            tokio::time::sleep(RELAY_HEAD_START).await;
+                            self.notify_relay(&request.peer_name, &request.session_id)
+                                .await?;
+                            let stream = self
+                                .connect_relay(&request.session_id, &request.early)
+                                .await?;
+                            Ok::<EstablishedStream, RemoteError>(EstablishedStream {
+                                stream: Box::new(stream),
+                                path: TransportPath::Relay,
+                                reliable: None,
+                            })
+                        };
+                        tokio::pin!(direct_fut, relay_fut);
+
+                        let mut direct_active = true;
+                        let mut relay_active = true;
+                        let mut relay_err: Option<RemoteError> = None;
+                        let outcome: RemoteResult<EstablishedStream> = loop {
+                            if !direct_active && !relay_active {
+                                break Err(relay_err.unwrap_or_else(|| {
+                                    RemoteError::Signaling("中继与直连建立均失败".to_owned())
+                                }));
+                            }
+                            tokio::select! {
+                                biased;
+                                res = &mut direct_fut, if direct_active => {
+                                    direct_active = false;
+                                    match res {
+                                        Ok(Some(established)) => break Ok(established),
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            debug!(error = %err, "直连建立出错，继续等中继");
+                                        }
+                                    }
+                                }
+                                res = &mut relay_fut, if relay_active => {
+                                    relay_active = false;
+                                    match res {
+                                        Ok(established) => break Ok(established),
+                                        Err(err) => {
+                                            debug!(error = %err, "中继建立失败，继续等直连");
+                                            relay_err = Some(err);
+                                        }
+                                    }
                                 }
                             }
-                            if let Some(mut punched) = punched {
-                                // 打洞路径同样没有中继帧可流水线，补写 Hello（流在 `punched.stream`）。
-                                if !request.early.is_empty() {
-                                    punched.stream.write_all(&request.early).await?;
-                                    punched.stream.flush().await?;
-                                }
-                                let ReliableStream { stream, metrics } = punched;
-                                return Ok(EstablishedStream {
-                                    stream: Box::new(stream),
-                                    path: TransportPath::Punch,
-                                    reliable: Some(metrics),
-                                });
-                            }
-                        }
-                        // 无应答/被拒/直连失败/打洞失败 → 直接回退中继（不额外等待）。
-                        None => {}
+                        };
+                        let established = outcome?;
+                        log_done(established.path);
+                        Ok(established)
+                    }
+                    None => {
+                        // 信令无应答/被拒：直接走中继，不再等待。
+                        self.notify_relay(&request.peer_name, &request.session_id)
+                            .await?;
+                        let stream = self
+                            .connect_relay(&request.session_id, &request.early)
+                            .await?;
+                        log_done(TransportPath::Relay);
+                        Ok(EstablishedStream {
+                            stream: Box::new(stream),
+                            path: TransportPath::Relay,
+                            reliable: None,
+                        })
                     }
                 }
-                self.notify_relay(&request.peer_name, &request.session_id)
-                    .await?;
-                let stream = self
-                    .connect_relay(&request.session_id, &request.early)
-                    .await?;
-                Ok(EstablishedStream {
-                    stream: Box::new(stream),
-                    path: TransportPath::Relay,
-                    reliable: None,
-                })
             }
             Role::Controlled => self.establish_controlled(&request).await,
         }
@@ -1502,26 +2277,36 @@ async fn probe_local_ip(remote: SocketAddr) -> std::net::IpAddr {
 ///
 /// 未命中登记表的 `conn_id` **永远不被投递给任何会话、且永远不产生任何回复**（反反射）。解析失败
 /// / 未知变体一律静默丢弃。
+/// 主 IPv4 UDP 套接字的后台分发任务：心跳/登记、服务端推送、打洞数据报都在这里分派。
+///
+/// 兄弟套接字的打洞数据报由 [`udp_sibling_demux_task`] 各自分发；每条套接字的路由表独立
+/// （见 [`SocketPool`]），确保回复走「收到包的那条套接字」。
+///
+/// # 每条数据报的分派顺序（**不可乱**）
+///
+/// 1. **可靠层数据报**：`peek_conn_id` 命中（前 4 字节 == `RTP1` 且长度 ≥ 27）→ 按 `conn_id` 路由。
+/// 2. 未命中则继续走 protobuf 路径（心跳应答 / 服务端推送 / `PunchHole`）。
+/// 3. 未命中登记表的 `conn_id` 永远不投递、不回复（反反射）。
 #[expect(
     clippy::too_many_arguments,
-    reason = "demux 需要持有套接字、配置、推送队列、打洞登记表与共享端口等协作句柄，拆成结构体反而多一层无意义样板"
+    reason = "demux 任务需要持有套接字池、候选状态、配置、推送队列等协作句柄，拆结构体收益有限"
 )]
 async fn udp_demux_task(
-    udp: Arc<UdpSocket>,
+    pool: Arc<SocketPool>,
+    candidates: Arc<CandidateState>,
     cfg: SignalingConfig,
     signal_server: SocketAddr,
     direct_addr: SocketAddr,
     direct_addr_v6: Option<SocketAddr>,
     p2p_v6_addr: Option<SocketAddr>,
-    link: Arc<DualStackLink>,
     pushes: mpsc::UnboundedSender<RendezvousMessage>,
-    punch_registry: Arc<PunchRegistry>,
-    public_udp_port: Arc<AtomicU16>,
     cancel: CancellationToken,
 ) {
+    let udp = Arc::clone(pool.primary());
+    let registry = Arc::clone(&pool.registries_v4[0]);
     let mut ticker = interval(REGISTER_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // 公网端口刷新：首拍跳过（构造期的 `probe_nat` 刚探过一次），之后每 5s 一次。
+    // 公网端口刷新：首拍跳过（构造期的 `probe_v4_sockets` 刚探过一次），之后定期刷新全部 v4 套接字。
     let mut nat_refresh = interval(PUBLIC_PORT_REFRESH_INTERVAL);
     nat_refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     nat_refresh.tick().await;
@@ -1542,12 +2327,16 @@ async fn udp_demux_task(
                 }
             }
             _ = nat_refresh.tick() => {
-                // 从同一个登记套接字发探测，signal_server 回报它此刻看到的源端口。
+                // 从每条 v4 套接字各发一条探测，让服务端回报它们此刻的映射端口；应答由各自
+                // 的 demux 收到并写回 CandidateState（主套接字在本任务、兄弟在各自任务）。
                 let msg = RendezvousMessage::with(Union::TestNatRequest(TestNatRequest {
                     serial: 0,
                 }));
-                if udp.send_to(&encode_datagram(&msg), signal_server).await.is_err() {
-                    debug!("公网端口刷新探测发送失败");
+                let datagram = encode_datagram(&msg);
+                for sock in &pool.v4 {
+                    if sock.send_to(&datagram, signal_server).await.is_err() {
+                        debug!("公网端口刷新探测发送失败");
+                    }
                 }
             }
             received = udp.recv_from(&mut buf) => {
@@ -1556,7 +2345,7 @@ async fn udp_demux_task(
 
                 // 1) 可靠层快速路径：magic 命中 → 按 conn_id 路由（未命中则落回 protobuf）。
                 if let Some(conn_id) = punch::peek_conn_id(payload) {
-                    if punch_registry.route(conn_id, from, bytes::Bytes::copy_from_slice(payload)).await {
+                    if registry.route(conn_id, from, bytes::Bytes::copy_from_slice(payload)).await {
                         continue;
                     }
                 }
@@ -1581,12 +2370,12 @@ async fn udp_demux_task(
                             debug!("中继推送无人接收，丢弃");
                         }
                     }
-                    Some(Union::TestNatResponse(resp)) if from == signal_server => {
-                        // 周期刷新的观测端口：只认 signal_server 主端口的应答，防伪造改写本端对外
-                        // 宣告的打洞端口（旧值保留到下一次成功样本，不因单次丢包清空）。
+                    Some(Union::TestNatResponse(resp)) if from.ip() == signal_server.ip() => {
+                        // 周期刷新的观测端口：只认 signal_server 主端口的应答，防伪造改写本端
+                        // 对外宣告的打洞端口（旧值保留到下一次成功样本，不因单次丢包清空）。
                         if let Ok(port) = u16::try_from(resp.port) {
                             if port != 0 {
-                                public_udp_port.store(port, AtomicOrdering::Relaxed);
+                                candidates.update_public(0, port, addr::decode(&resp.addr));
                             }
                         }
                     }
@@ -1595,7 +2384,8 @@ async fn udp_demux_task(
                             signal_server,
                             cfg.self_name.clone(),
                             p2p_v6_addr,
-                            Arc::clone(&link),
+                            &pool,
+                            &candidates,
                             &ph,
                         );
                     }
@@ -1607,52 +2397,150 @@ async fn udp_demux_task(
     debug!("UDP demux 任务结束");
 }
 
-/// 处理服务端推送的 `PunchHole`：回 `PunchHoleSent` 并对 IPv6/IPv4 候选反向打洞。
+/// 兄弟 IPv4 套接字（socket_id 1..N-1）的分发任务：只负责可靠层路由与 NAT 端口刷新应答。
+async fn udp_sibling_demux_task(
+    socket_id: u8,
+    pool: Arc<SocketPool>,
+    candidates: Arc<CandidateState>,
+    signal_server: SocketAddr,
+    cancel: CancellationToken,
+) {
+    let idx = usize::from(socket_id);
+    let Some(udp) = pool.v4.get(idx).cloned() else {
+        return;
+    };
+    let Some(registry) = pool.registries_v4.get(idx).cloned() else {
+        return;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            received = udp.recv_from(&mut buf) => {
+                let Ok((len, from)) = received else { continue };
+                let Some(payload) = buf.get(..len) else { continue };
+                if let Some(conn_id) = punch::peek_conn_id(payload) {
+                    let _ = registry.route(conn_id, from, bytes::Bytes::copy_from_slice(payload)).await;
+                    continue;
+                }
+                // 刷新该套接字的服务端观测端口/地址（只认会合服务端来源）。
+                if from.ip() != signal_server.ip() { continue; }
+                let Some(msg) = decode_datagram(payload) else { continue };
+                if let Some(Union::TestNatResponse(resp)) = msg.union {
+                    if let Ok(port) = u16::try_from(resp.port) {
+                        if port != 0 {
+                            candidates.update_public(idx, port, addr::decode(&resp.addr));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    debug!("IPv4 兄弟套接字 demux 任务结束");
+}
+
+/// 处理服务端推送的 `PunchHole`：回 `PunchHoleSent` 并用**每条本地套接字**向请求方候选反向打洞。
 ///
-/// 优先 IPv6 候选（`socket_addr_v6` 自带 IP+端口），同时仍对 IPv4 候选反向打洞——否则请求方
-/// IPv6 失败回退 IPv4 时本端没开窗，打洞必失败。
-///
-/// # IPv4 反向打洞目标（为什么可能不止一个）
-///
-/// 新服务端会在 `requester_udp_addr` 里给出请求方**在服务端登记的 UDP 映射**（心跳观测），
-/// 这是权威目标。旧的 `(socket_addr 的 IP, udp_port)`（请求方自报端口）仍然保留：老服务端
-/// 没有 `requester_udp_addr` 只能靠它；新服务端下两者可能相同（去重）或不同（自报已陈旧，
-/// 多做一次探测无害）。对端（家宽）若是端口受限 cone，向权威目标开窗才能让请求方真正的
-/// SYN 通过；只打自报端口正是「请求方收不到握手应答」的根源。
+/// 反向打洞的目标来自 `requester_candidates`（新服务端透传的多候选），并以旧字段
+/// (`requester_udp_addr` / `udp_port` + 信令源 IP / `socket_addr_v6`) 兜底。每条本地套接字
+/// 都要向候选出包：多套接字下控制器可能命中任意一条映射，对应套接字的 NAT 过滤窗必须打开。
 fn spawn_punch_hole_reply(
     signal_server: SocketAddr,
     self_name: String,
     p2p_v6_addr: Option<SocketAddr>,
-    link: Arc<DualStackLink>,
+    pool: &Arc<SocketPool>,
+    candidates: &Arc<CandidateState>,
     ph: &PunchHole,
 ) {
+    let wire_candidates = candidates.wire_candidates();
     tokio::spawn(reply_punch_hole_sent(
         signal_server,
         self_name,
         p2p_v6_addr,
         ph.clone(),
+        wire_candidates,
     ));
-    let link: Arc<dyn DatagramSender> = link as _;
+
+    // 收集请求方 UDP 候选（IPv4/IPv6 各取前几个，限制总探测量）。
+    let mut remote = decode_candidates(&ph.requester_candidates);
+    let mut push_remote = |addr: SocketAddr, kind: CandidateKind, priority: u32| {
+        if !remote
+            .iter()
+            .any(|c| c.proto == CandidateProto::Udp && c.addr == addr)
+        {
+            remote.push(RemoteCandidate {
+                kind,
+                proto: CandidateProto::Udp,
+                addr,
+                priority,
+            });
+        }
+    };
     if let Some(v6) = addr::decode(&ph.socket_addr_v6).filter(SocketAddr::is_ipv6) {
-        tokio::spawn(punch::punch_back(Arc::clone(&link), v6, PUNCH_BUDGET));
+        push_remote(v6, CandidateKind::ServerReflexive, candidate::PRIORITY_V6);
     }
-    let mut targets: Vec<SocketAddr> = Vec::with_capacity(2);
     if let Some(auth) = addr::decode(&ph.requester_udp_addr).filter(SocketAddr::is_ipv4) {
-        targets.push(auth);
+        push_remote(
+            auth,
+            CandidateKind::ServerReflexive,
+            candidate::PRIORITY_REFLEXIVE,
+        );
     }
     let port = u16::try_from(ph.udp_port).ok().filter(|p| *p != 0);
     if let (Some(port), Some(ip)) = (port, addr::decode(&ph.socket_addr).map(|a| a.ip())) {
-        let legacy = SocketAddr::new(ip, port);
-        if !targets.contains(&legacy) {
-            targets.push(legacy);
+        push_remote(
+            SocketAddr::new(ip, port),
+            CandidateKind::ServerReflexive,
+            candidate::PRIORITY_REFLEXIVE,
+        );
+    }
+    candidate::sort_remote(&mut remote);
+    let mut v4_targets: Vec<SocketAddr> = Vec::new();
+    let mut v6_targets: Vec<SocketAddr> = Vec::new();
+    for cand in &remote {
+        if cand.proto != CandidateProto::Udp {
+            continue;
+        }
+        match cand.addr {
+            SocketAddr::V4(_) => {
+                if v4_targets.len() < 4 && !v4_targets.contains(&cand.addr) {
+                    v4_targets.push(cand.addr);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if v6_targets.len() < 4 && !v6_targets.contains(&cand.addr) {
+                    v6_targets.push(cand.addr);
+                }
+            }
         }
     }
-    for target in targets {
-        tokio::spawn(punch::punch_back(Arc::clone(&link), target, PUNCH_BUDGET));
+    if let Some(link) = pool.link_for(V6_SOCKET) {
+        for target in &v6_targets {
+            tokio::spawn(punch::punch_back(
+                Arc::clone(&link),
+                *target,
+                PUNCH_BACK_WINDOW,
+            ));
+        }
+    }
+    for idx in 0..pool.v4.len() {
+        let Ok(socket) = u8::try_from(idx) else {
+            continue;
+        };
+        let Some(link) = pool.link_for(socket) else {
+            continue;
+        };
+        for target in &v4_targets {
+            tokio::spawn(punch::punch_back(
+                Arc::clone(&link),
+                *target,
+                PUNCH_BACK_WINDOW,
+            ));
+        }
     }
 }
 
-/// 回应 `PunchHole`：把本端 ID 与**原样回显的请求方地址**经 TCP 回报给 signal_server。
+/// 回应 `PunchHole`：把本端 ID、**原样回显的请求方地址**与候选列表经 TCP 回报给 signal_server。
 ///
 /// **`socket_addr` 必须原样回显 `ph.socket_addr`**：signal_server 的 `forward_punch_result` 靠解码它去
 /// `sinks` 表（按信令 TCP 源地址索引）里找请求方那条连接。填错/填空就找不到路由，请求方永远
@@ -1664,6 +2552,7 @@ async fn reply_punch_hole_sent(
     self_name: String,
     p2p_v6_addr: Option<SocketAddr>,
     ph: PunchHole,
+    candidates: Vec<WireCandidate>,
 ) {
     let Ok(mut stream) = TcpStream::connect(signal_server).await else {
         debug!("回报打洞结果时连接失败");
@@ -1674,6 +2563,7 @@ async fn reply_punch_hole_sent(
         id: self_name,
         version: CLIENT_VERSION.to_owned(),
         socket_addr_v6: p2p_v6_addr.map_or_else(Vec::new, addr::encode),
+        candidates,
         ..Default::default()
     }));
     if let Ok(wire) = encode_message(&msg) {
@@ -1681,83 +2571,6 @@ async fn reply_punch_hole_sent(
             warn!("回报打洞结果失败");
         }
     }
-}
-
-/// NAT 预判：**并发**向 signal_server 主端口与 NAT 探测端口（主端口 − 1）各发一条 `TestNatRequest`，
-/// 再比对服务端观测到的源端口。
-///
-/// 返回 `(分类, 公网观测端口)`；观测端口取**主端口那次**应答（cone 下两次相同；对称 NAT 本来就
-/// 不打洞，这个值不必可信）。
-///
-/// # 为什么并发而不是串行
-///
-/// `new()` 在会话关键路径上（`LazyTransport` 拿到 `RemoteCapabilities` 即构造）。串行最坏要
-/// 2 × [`NAT_PROBE_TIMEOUT`]，白白拖慢每一次建立。
-///
-/// # 为什么必须在 spawn demux 之前做完
-///
-/// `udp_demux_task` 是 UDP 套接字**唯一**的 `recv_from` 读者（否则两条读路径会互相偷走数据报）。
-/// 本函数自己 `recv_from`，故必须在 demux 起之前完成。
-///
-/// # 老服务端 / 探测端口被墙
-///
-/// 超时 → [`NatClass::Unknown`] → **fail-open**，照打一次洞（见 [`crate::nat`]）。
-async fn probe_nat(
-    udp: &UdpSocket,
-    signal_server: SocketAddr,
-    rendezvous_port: u16,
-) -> (NatClass, Option<u16>) {
-    // `rendezvous_port - 1` 下溢保护：端口 0/1 时无法探测。
-    if rendezvous_port < 2 {
-        return (NatClass::Unknown, None);
-    }
-    let nat_port = rendezvous_port - 1;
-    let nat_addr = SocketAddr::new(signal_server.ip(), nat_port);
-
-    // 两条探测**并发**发出（同一套接字、两个不同目的端口——这是分类成立的前提，见 `nat`）。
-    let req_main = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
-        TestNatRequest { serial: 1 },
-    )));
-    let req_nat = encode_datagram(&RendezvousMessage::with(Union::TestNatRequest(
-        TestNatRequest { serial: 2 },
-    )));
-    if udp.send_to(&req_main, signal_server).await.is_err()
-        || udp.send_to(&req_nat, nat_addr).await.is_err()
-    {
-        return (NatClass::Unknown, None);
-    }
-
-    let deadline = Instant::now() + NAT_PROBE_TIMEOUT;
-    let mut port_main = None;
-    let mut port_nat = None;
-    let mut buf = vec![0u8; 2048];
-    while port_main.is_none() || port_nat.is_none() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let Ok(Ok((len, from))) = timeout(remaining, udp.recv_from(&mut buf)).await else {
-            break;
-        };
-        // 只接受来自 signal_server 主机的应答（挡掉无关流量）。
-        if from.ip() != signal_server.ip() {
-            continue;
-        }
-        let Some(msg) = decode_datagram(&buf[..len]) else {
-            continue;
-        };
-        let Some(Union::TestNatResponse(resp)) = msg.union else {
-            continue;
-        };
-        // 应答的**源端口**等于我们探测的目的端口，据此把两条应答对上两个目的地。
-        let observed = u16::try_from(resp.port).ok();
-        if from.port() == signal_server.port() {
-            port_main = observed;
-        } else if from.port() == nat_port {
-            port_nat = observed;
-        }
-    }
-    (classify(port_main, port_nat), port_main)
 }
 
 /// 回应 `FetchLocalAddr`：把本端内网监听地址经 TCP 回报给 signal_server。
@@ -1787,15 +2600,86 @@ async fn reply_local_addr(
     }
 }
 
-/// IPv6 UDP 打洞数据报分发任务：只做可靠层 `conn_id` 路由，不参与 signal_server 登记。
+/// TCP P2P 端点登记保活循环：从固定本地端口连会合服务并保持连接，使服务端能观测并记录
+/// 本端的公网 TCP 映射（`RegisterTcpEndpoint`），并周期性重连刷新。
+async fn tcp_endpoint_register_loop(
+    signal_server: SocketAddr,
+    self_name: String,
+    local_port: u16,
+    cancel: CancellationToken,
+) {
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Err(err) =
+            register_tcp_endpoint_once(signal_server, &self_name, local_port, &cancel).await
+        {
+            debug!(error = %err, "TCP 打洞端点登记连接结束/失败，稍后重试");
+        }
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+    }
+}
+
+/// 建立一条绑定本地 `local_port` 的 TCP 连接向会合服务登记 TCP 端点，并保持到连接关闭/取消。
+async fn register_tcp_endpoint_once(
+    signal_server: SocketAddr,
+    self_name: &str,
+    local_port: u16,
+    cancel: &CancellationToken,
+) -> RemoteResult<()> {
+    let sock = tokio::net::TcpSocket::new_v4()
+        .map_err(|err| RemoteError::Signaling(format!("创建 TCP 端点套接字失败: {err}")))?;
+    let _ = sock.set_reuseaddr(true);
+    sock.bind(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        local_port,
+    ))
+    .map_err(|err| RemoteError::Signaling(format!("绑定 TCP 打洞端点失败: {err}")))?;
+    let mut stream = sock
+        .connect(signal_server)
+        .await
+        .map_err(|err| RemoteError::Signaling(format!("连接会合服务登记 TCP 端点失败: {err}")))?;
+    let _ = stream.set_nodelay(true);
+    let msg = RendezvousMessage::with(Union::RegisterTcpEndpoint(RegisterTcpEndpoint {
+        id: self_name.to_owned(),
+    }));
+    let wire = encode_message(&msg)?;
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(|err| RemoteError::Signaling(format!("发送 TCP 端点登记失败: {err}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| RemoteError::Signaling(format!("刷新 TCP 端点登记失败: {err}")))?;
+    let mut buf = [0u8; 128];
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            read = stream.read(&mut buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+/// IPv6 UDP 打洞数据报分发任务：只做可靠层 `conn_id` 路由（IPv6 独立路由表）。
 ///
 /// signal_server 信令/心跳始终走 IPv4 套接字（中继服务端只暴露 IPv4 公网）。IPv6 套接字上只会收到
 /// 对端的 P2P 打洞数据报；未命中登记表的包一律静默丢弃（反反射，与 v4 路径一致）。
-async fn udp_demux_v6_task(
-    udp: Arc<UdpSocket>,
-    punch_registry: Arc<PunchRegistry>,
-    cancel: CancellationToken,
-) {
+async fn udp_demux_v6_task(pool: Arc<SocketPool>, cancel: CancellationToken) {
+    let Some(udp) = pool.v6.clone() else {
+        return;
+    };
+    let Some(registry) = pool.registry_v6.clone() else {
+        return;
+    };
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         tokio::select! {
@@ -1804,12 +2688,8 @@ async fn udp_demux_v6_task(
                 let Ok((len, from)) = received else { continue };
                 let Some(payload) = buf.get(..len) else { continue };
                 if let Some(conn_id) = punch::peek_conn_id(payload) {
-                    let _ = punch_registry
-                        .route(
-                            conn_id,
-                            from,
-                            bytes::Bytes::copy_from_slice(payload),
-                        )
+                    let _ = registry
+                        .route(conn_id, from, bytes::Bytes::copy_from_slice(payload))
                         .await;
                 }
             }
@@ -2148,9 +3028,14 @@ mod tests {
 
     impl FakeRendezvous {
         async fn start() -> Self {
-            // NAT 探测端口必须 = 主端口 − 1（`probe_nat` 的硬约束），故先绑主端口再绑 main−1。
-            let (udp_main, udp_nat, main_port) = bind_udp_pair().await;
-            let tcp = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
+            // NAT 探测端口必须 = 主端口 − 1（`probe_nat` 的硬约束），且同一端口号还要能被 TCP
+            // 信令监听占用（UDP/TCP 端口空间独立，可能被其它并行测试的 TCP 监听占用），故一起重试。
+            let (udp_main, udp_nat, tcp, main_port) = loop {
+                let (udp_main, udp_nat, main_port) = bind_udp_pair().await;
+                if let Ok(tcp) = TcpListener::bind(("127.0.0.1", main_port)).await {
+                    break (udp_main, udp_nat, tcp, main_port);
+                }
+            };
             let relay_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let relay_port = relay_server.local_addr().unwrap().port();
             let state = Arc::new(SignalServerState::default());
@@ -2233,10 +3118,12 @@ mod tests {
     /// 绑一对相邻的 UDP 端口（`main` 与 `main − 1`）。
     async fn bind_udp_pair() -> (UdpSocket, UdpSocket, u16) {
         for _ in 0..100 {
-            let main = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            // 绑定通配地址（而非仅 127.0.0.1）：避免与本进程其它并行测试的客户端
+            // `UdpSocket::bind("0.0.0.0:0")` 撞上同一端口导致数据报被其它套接字截胡。
+            let main = UdpSocket::bind("0.0.0.0:0").await.unwrap();
             let port = main.local_addr().unwrap().port();
             if port >= 2 {
-                if let Ok(nat) = UdpSocket::bind(("127.0.0.1", port - 1)).await {
+                if let Ok(nat) = UdpSocket::bind(("0.0.0.0", port - 1)).await {
                     return (main, nat, port);
                 }
             }
@@ -2272,9 +3159,13 @@ mod tests {
                 0
             };
             let port = i32::from(from.port()).saturating_add(bump);
+            // 同时回报观测到的完整地址（新服务端字段）；端口按 NAT 偏移模拟。
+            let observed_addr = u16::try_from(port)
+                .ok()
+                .map(|p| SocketAddr::new(from.ip(), p));
             let resp = RendezvousMessage::with(Union::TestNatResponse(TestNatResponse {
                 port,
-                ..Default::default()
+                addr: observed_addr.map_or_else(Vec::new, addr::encode),
             }));
             let _ = udp.send_to(&encode_datagram(&resp), from).await;
         }
@@ -2676,6 +3567,7 @@ mod tests {
                 udp_port: 1234,
                 ..Default::default()
             },
+            Vec::new(),
         )
         .await;
 
@@ -2774,6 +3666,10 @@ mod tests {
             "socket_addr 必须原样回显请求方地址"
         );
         assert_eq!(sent.id, "111111111", "id 必须是本端 self_name");
+        assert!(
+            !sent.candidates.is_empty(),
+            "PunchHoleSent 应携带本端多候选列表（srflx/host 等）"
+        );
 
         // (b) 假请求方应收到反向探测。
         let mut buf = vec![0u8; 64];
@@ -3312,5 +4208,173 @@ mod tests {
             .expect("应在预算内完成")
             .unwrap();
         assert_eq!(established.path, TransportPath::Relay);
+    }
+
+    /// 中继先行：打洞目标不可达（会耗满打洞预算）时，控制器应在 RELAY_HEAD_START 附近就
+    /// 经中继建立会话，而不是等满 3s 打洞预算才回退中继（P1）。
+    #[tokio::test]
+    async fn relay_starts_within_head_start_while_direct_is_still_pending() {
+        let signal_server = FakeRendezvous::start().await;
+        // 绑住但不读不回的 UDP 地址：打洞握手必然耗满 PUNCH_BUDGET。
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        signal_server.set_punch_response(dead_addr, None);
+        let transport = signal_server.make_transport().await;
+
+        let started = Instant::now();
+        let established = transport
+            .establish(
+                dummy_request(
+                    "sess-relay-first",
+                    "222222222",
+                    conn_id_from_token("relay-first-token").to_be_bytes(),
+                    Vec::new(),
+                ),
+                Role::Controller,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            established.path,
+            TransportPath::Relay,
+            "直连仍挂起时应由中继先行"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "中继应在 HEAD_START(400ms) 附近接管首帧，实测 {elapsed:?}"
+        );
+        drop(dead);
+    }
+
+    /// 多套接字 accept（P2）：被控端在第二条 IPv4 套接字上收到 SYN 时应能建立打洞流
+    /// （回复也必须来自该套接字，否则 NAT 映射对不上）。
+    #[tokio::test]
+    async fn multi_socket_accept_uses_secondary_socket() {
+        let signal_server = FakeRendezvous::start().await;
+        let cfg = signal_server.make_config(false);
+        let transport = RemoteAccessTransport::new_with_udp_count(cfg, 2)
+            .await
+            .unwrap();
+        let addrs = transport
+            .candidate_state
+            .v4_public_addrs
+            .lock()
+            .unwrap()
+            .clone();
+        let primary = addrs
+            .first()
+            .and_then(|addr| *addr)
+            .expect("主套接字应有观测地址");
+        let secondary = addrs
+            .get(1)
+            .and_then(|addr| *addr)
+            .expect("第二条套接字应有观测地址");
+        assert_ne!(primary, secondary, "两条套接字应有不同映射地址");
+
+        let conn_id = conn_id_from_token("multi-socket-token");
+        let (_peer_addr, peer_handle) = spawn_fake_connector(conn_id, secondary).await;
+        let established = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.establish(
+                dummy_request("sess-multi", "", conn_id.to_be_bytes(), Vec::new()),
+                Role::Controlled,
+            ),
+        )
+        .await
+        .expect("多套接字 accept 应在预算内成功")
+        .unwrap();
+        assert_eq!(
+            established.path,
+            TransportPath::Punch,
+            "经第二条套接字收到 SYN 也应建立 UDP 打洞流"
+        );
+        let mut stream = established.stream;
+        let mut peer = peer_handle.await.unwrap().unwrap().stream;
+        peer.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+    }
+
+    /// 打洞请求必须带上多候选列表与 force_punch 标志（P2/P4 协议扩展）。
+    #[tokio::test]
+    async fn punch_request_carries_candidates_and_force_flag() {
+        let signal_server = FakeRendezvous::start().await;
+        signal_server.set_punch_response("127.0.0.1:9".parse().unwrap(), None);
+        let transport = signal_server.make_transport().await;
+        let _ = transport.signal_punch_ex("222222222", true).await;
+        let request = signal_server
+            .received()
+            .into_iter()
+            .find_map(|msg| match msg.union {
+                Some(Union::PunchHoleRequest(req)) => Some(req),
+                _ => None,
+            })
+            .expect("应收到 PunchHoleRequest");
+        assert!(request.force_punch, "force_punch 应随请求上线");
+        assert!(!request.candidates.is_empty(), "请求应携带本端候选列表");
+        assert!(
+            request
+                .candidates
+                .iter()
+                .any(|c| c.kind == 1 && c.proto == 0 && !c.addr.is_empty()),
+            "候选列表应包含 server-reflexive UDP 候选"
+        );
+    }
+
+    /// 线上候选编解码：v4/v6/TCP 都能还原，非法条目丢弃并按优先级排序（P2/P4）。
+    #[test]
+    fn candidate_wire_roundtrip_filters_invalid_entries() {
+        let v4: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::9]:40001".parse().unwrap();
+        let tcp: SocketAddr = "203.0.113.5:41000".parse().unwrap();
+        let local = vec![
+            LocalCandidate {
+                socket: 1,
+                kind: CandidateKind::ServerReflexive,
+                proto: CandidateProto::Udp,
+                addr: v4,
+                priority: candidate::PRIORITY_REFLEXIVE,
+            },
+            LocalCandidate {
+                socket: V6_SOCKET,
+                kind: CandidateKind::ServerReflexive,
+                proto: CandidateProto::Udp,
+                addr: v6,
+                priority: candidate::PRIORITY_V6,
+            },
+            LocalCandidate {
+                socket: 0,
+                kind: CandidateKind::ServerReflexive,
+                proto: CandidateProto::Tcp,
+                addr: tcp,
+                priority: candidate::PRIORITY_TCP,
+            },
+        ];
+        let mut wire = encode_candidates(&local);
+        // 塞一条坏 kind 与一条坏地址：解码时都必须被丢弃。
+        wire.push(WireCandidate {
+            id: 99,
+            kind: 999,
+            proto: 0,
+            addr: addr::encode(v4),
+            priority: 1,
+            generation: 0,
+        });
+        wire.push(WireCandidate {
+            id: 100,
+            kind: 1,
+            proto: 0,
+            addr: vec![1, 2, 3],
+            priority: 1,
+            generation: 0,
+        });
+        let decoded = decode_candidates(&wire);
+        assert_eq!(decoded.len(), 3, "应保留 3 条合法候选并丢弃坏条目");
+        assert_eq!(decoded[0].addr, v6, "IPv6 候选（优先级最低数值）应排最前");
+        assert!(decoded
+            .iter()
+            .any(|c| c.proto == CandidateProto::Tcp && c.addr == tcp));
     }
 }

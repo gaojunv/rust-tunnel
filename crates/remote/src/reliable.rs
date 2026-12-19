@@ -114,7 +114,7 @@ const MAX_RETRANSMITS: u32 = 8;
 const SEND_BUFFER_LIMIT: usize = MAX_PAYLOAD * 16;
 
 /// 返回给应用的 `DuplexStream` 缓冲区大小。
-const DUPLEX_CAPACITY: usize = 64 * 1024;
+pub(crate) const DUPLEX_CAPACITY: usize = 64 * 1024;
 
 /// **会话内路径迁移**专用桥接缓冲（每方向 512 KiB）。
 ///
@@ -1330,6 +1330,10 @@ async fn run_conn(mut conn: Conn, task_side: DuplexStream, mut rx: DatagramRx) {
 ///
 /// # Errors
 /// 握手预算 `budget` 内未收到匹配的 `SYN|ACK`，或 demux 通道关闭时返回 [`RemoteError::Signaling`]。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "单目标 connect 保留给单测与既有的单目标握手调用")
+)]
 pub(crate) async fn connect(
     link: Arc<dyn DatagramSender>,
     conn_id: u64,
@@ -1337,27 +1341,41 @@ pub(crate) async fn connect(
     peer: SocketAddr,
     budget: Duration,
 ) -> RemoteResult<ReliableStream> {
-    connect_with_capacity(link, conn_id, rx, peer, budget, DUPLEX_CAPACITY).await
+    connect_multi(link, conn_id, rx, &[peer], budget, DUPLEX_CAPACITY).await
 }
 
-/// 同 [`connect`]，但指定应用侧桥接缓冲容量（迁移用
-/// [`MIGRATION_DUPLEX_CAPACITY`]）。
+/// 同 [`connect`]，但**同时向多个目标地址**发裸 `SYN` 并在任一对端回
+/// `SYN|ACK` 时成功（多候选并行打洞 / 端口预测 / 同族多候选）。
+///
+/// # 为什么是「同一本地套接字向多目标发 SYN」
+///
+/// 每个目标都需要本端 NAT 为其建立映射并放开过滤窗；用同一个套接字（同一个 link）向一组
+/// 候选地址发 SYN，收到的 SYN|ACK 会从**同一套接字**回到本会话的 `rx`，谁先回来后锁存谁。
+/// 这样多候选之间共享同一条 demux 通道，不必为每个候选各开一条连接。
 ///
 /// # Errors
-/// 同 [`connect`]。
-pub(crate) async fn connect_with_capacity(
+/// `peers` 为空、握手预算内未收到任何匹配的 `SYN|ACK`、或 demux 通道关闭时返回
+/// [`RemoteError::Signaling`]。
+pub(crate) async fn connect_multi(
     link: Arc<dyn DatagramSender>,
     conn_id: u64,
     mut rx: DatagramRx,
-    peer: SocketAddr,
+    peers: &[SocketAddr],
     budget: Duration,
     capacity: usize,
 ) -> RemoteResult<ReliableStream> {
+    if peers.is_empty() {
+        return Err(RemoteError::Signaling(
+            "打洞握手失败：无可用候选目标".into(),
+        ));
+    }
     let deadline = Instant::now() + budget;
     loop {
         let sent_at = Instant::now();
         let syn = encode_segment(conn_id, 0, 0, 0, SegmentHeader::SYN, recv_window_max(), &[]);
-        let _ = link.send_datagram(&syn, peer).await;
+        for peer in peers {
+            let _ = link.send_datagram(&syn, *peer).await;
+        }
 
         let wait = async {
             while let Some((from, data)) = rx.recv().await {
@@ -1382,7 +1400,7 @@ pub(crate) async fn connect_with_capacity(
                 }
                 None => return Err(RemoteError::Signaling("打洞 demux 通道已关闭".into())),
             },
-            () = tokio::time::sleep_until(sent_at + PROBE_INTERVAL) => {}
+            () = tokio::time::sleep_until((sent_at + PROBE_INTERVAL).min(deadline)) => {}
         }
         if Instant::now() >= deadline {
             return Err(RemoteError::Signaling(
@@ -1396,6 +1414,13 @@ pub(crate) async fn connect_with_capacity(
 ///
 /// # Errors
 /// 握手预算 `budget` 内未收到 `SYN`，或 demux 通道关闭时返回 [`RemoteError::Signaling`]。
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "单套接字 accept 保留给单测与单套接字调用方，生产走 accept_with_capacity"
+    )
+)]
 pub(crate) async fn accept(
     link: Arc<dyn DatagramSender>,
     conn_id: u64,
@@ -2030,6 +2055,50 @@ mod tests {
             rb.is_ok(),
             "被动方收到 SYN 即成功（它只等 SYN，不回等 ACK）"
         );
+    }
+
+    /// 多候选并行握手：同时向多个目标发裸 SYN，任一目标回 SYN|ACK 即成功并锁存该来源。
+    #[tokio::test(start_paused = true)]
+    async fn connect_multi_succeeds_from_any_target() {
+        let net = Net::new(37);
+        let (link_a, rx_a, _addr_a) = endpoint(&net, "10.0.0.1:1111");
+        let (link_b, rx_b, addr_b) = endpoint(&net, "10.0.0.2:2222");
+        // 第一个候选没人监听（模拟预测端口/已过期映射），第二个才是真目标。
+        let dead: SocketAddr = "10.0.0.9:9999".parse().unwrap();
+        let targets = [dead, addr_b];
+        let a = connect_multi(link_a, 7, rx_a, &targets, PUNCH_BUDGET, DUPLEX_CAPACITY);
+        let b = accept(link_b, 7, rx_b, PUNCH_BUDGET);
+        let (ra, rb) = tokio::join!(a, b);
+        let ra = ra.expect("任一候选命中即应建立成功");
+        let _b = rb.expect("被动方应建立成功");
+        assert_eq!(
+            ra.metrics.snapshot().peer_addr,
+            Some(addr_b),
+            "必须锁存真正回 SYN|ACK 的候选地址，而不是盲信第一个目标"
+        );
+
+        // 空候选直接失败，不空转预算。
+        let (_tx, rx) = mpsc::channel(1);
+        let empty = connect_multi(
+            Arc::new(DatagramSenderStub),
+            1,
+            rx,
+            &[],
+            PUNCH_BUDGET,
+            DUPLEX_CAPACITY,
+        )
+        .await;
+        assert!(empty.is_err(), "无候选目标应立即报错");
+    }
+
+    /// 只记发送、不投递的发送端（空候选测试用）。
+    struct DatagramSenderStub;
+
+    #[async_trait]
+    impl DatagramSender for DatagramSenderStub {
+        async fn send_datagram(&self, _buf: &[u8], _target: SocketAddr) -> std::io::Result<usize> {
+            Ok(0)
+        }
     }
 
     /// 被动方那条 `SYN|ACK` 丢一次**不能**让握手失败：它不在 `unacked` 里、`arm_rto` 对空队列

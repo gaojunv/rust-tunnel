@@ -773,7 +773,7 @@ impl RemoteManager {
                     .self_name
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
-                *name = self.cfg.self_client_name.clone();
+                name.clone_from(&self.cfg.self_client_name);
             }
             let want = self.pref_enabled.load(Ordering::Relaxed);
             self.update_ui(|s| s.enabled = want);

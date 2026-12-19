@@ -65,10 +65,24 @@ impl PeerView {
     }
 }
 
+/// TCP 打洞端点登记：客户端经 TCP 信令连接自报客户端名，服务端记下这条连接的源地址。
+///
+/// 与 UDP 登记表（`peers`）分开存放：这里记的是**信令连接的公网 TCP 地址**，只用于
+/// TCP 同时打开的候选交换，不参与 UDP 打洞地址的任何查询。
+#[derive(Debug, Clone, Copy)]
+struct TcpEndpoint {
+    /// 最近一次登记时观测到的 TCP 源地址。
+    addr: SocketAddr,
+    /// 最近一次登记时间。
+    last_reg: Instant,
+}
+
 /// 对端登记表（全部状态在内存里；进程重启后由客户端重新登记）。
 #[derive(Debug, Default)]
 pub struct PeerRegistry {
     peers: RwLock<HashMap<String, Peer>>,
+    /// TCP 打洞端点表：客户端名 → 信令连接源地址；与 `peers` 相互独立。
+    tcp_endpoints: RwLock<HashMap<String, TcpEndpoint>>,
 }
 
 impl PeerRegistry {
@@ -118,6 +132,35 @@ impl PeerRegistry {
         found
     }
 
+    /// 登记（或刷新）一个客户端名的 TCP 打洞端点。
+    ///
+    /// `addr` 应是服务端观测到的信令连接源地址，而不是客户端自报值。名字为空或超长时忽略。
+    pub async fn register_tcp_endpoint(&self, name: &str, addr: SocketAddr) {
+        if name.is_empty() || name.len() > MAX_PEER_ID_LEN {
+            return;
+        }
+        let mut endpoints = self.tcp_endpoints.write().await;
+        endpoints.insert(
+            name.to_owned(),
+            TcpEndpoint {
+                addr,
+                last_reg: Instant::now(),
+            },
+        );
+    }
+
+    /// 查一个客户端名的 TCP 打洞端点。
+    ///
+    /// 仅在最近一次登记不超过 [`REG_TIMEOUT`] 且端口非零时返回 `Some`；否则视为已过期。
+    pub async fn lookup_tcp_endpoint(&self, name: &str) -> Option<SocketAddr> {
+        let endpoints = self.tcp_endpoints.read().await;
+        let ep = endpoints.get(name)?;
+        if ep.last_reg.elapsed() > REG_TIMEOUT || ep.addr.port() == 0 {
+            return None;
+        }
+        Some(ep.addr)
+    }
+
     /// 把一组客户端名的在线状态写成 `OnlineResponse.states` 位图（每字节高位在前）。
     pub async fn online_bitmap(&self, names: &[String]) -> Vec<u8> {
         let peers = self.peers.read().await;
@@ -148,5 +191,53 @@ impl PeerRegistry {
     /// 登记表是否为空。
     pub async fn is_empty(&self) -> bool {
         self.peers.read().await.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TCP 端点登记后可查到；名字非法、端口为 0 或未登记时查不到，且不污染 UDP 登记表。
+    #[tokio::test]
+    async fn tcp_endpoint_register_and_lookup() {
+        let reg = PeerRegistry::new();
+        let addr: SocketAddr = "203.0.113.7:40000".parse().expect("测试地址应可解析");
+        reg.register_tcp_endpoint("home", addr).await;
+        assert_eq!(reg.lookup_tcp_endpoint("home").await, Some(addr));
+        assert_eq!(reg.lookup_tcp_endpoint("missing").await, None);
+
+        // 空名与超长名忽略。
+        reg.register_tcp_endpoint("", addr).await;
+        assert_eq!(reg.lookup_tcp_endpoint("").await, None);
+        let too_long = "x".repeat(MAX_PEER_ID_LEN + 1);
+        reg.register_tcp_endpoint(&too_long, addr).await;
+        assert_eq!(reg.lookup_tcp_endpoint(&too_long).await, None);
+
+        // 端口 0 视为不可用。
+        let zero: SocketAddr = "203.0.113.7:0".parse().expect("测试地址应可解析");
+        reg.register_tcp_endpoint("zero", zero).await;
+        assert_eq!(reg.lookup_tcp_endpoint("zero").await, None);
+
+        // 不写入 UDP 登记表。
+        assert!(reg.lookup("home").await.is_none());
+    }
+
+    /// 超过 [`REG_TIMEOUT`] 未刷新的 TCP 端点不再返回。
+    #[tokio::test]
+    async fn tcp_endpoint_expires_after_reg_timeout() {
+        let reg = PeerRegistry::new();
+        let addr: SocketAddr = "203.0.113.7:40000".parse().expect("测试地址应可解析");
+        let stale = Instant::now()
+            .checked_sub(REG_TIMEOUT + Duration::from_secs(1))
+            .expect("系统运行时长应超过 REG_TIMEOUT");
+        reg.tcp_endpoints.write().await.insert(
+            "stale".to_owned(),
+            TcpEndpoint {
+                addr,
+                last_reg: stale,
+            },
+        );
+        assert_eq!(reg.lookup_tcp_endpoint("stale").await, None);
     }
 }

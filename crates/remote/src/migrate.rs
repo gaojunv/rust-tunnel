@@ -47,8 +47,9 @@
 //!
 //! # 重试与退避
 //!
-//! 每场会话最多自动尝试 `MigrateTiming::max_attempts` 次（默认 5），首次在会话
-//! 建立 30s 后，之后按 30s / 60s / 2min / 5min 退避；用尽后不再自动尝试。用户的手动
+//! 每场会话最多自动尝试 `MigrateTiming::max_attempts` 次（默认 8），首次在会话
+//! 建立 3s 后（中继先行后尽快升级 P2P），之后按 5s / 10s / 20s / 40s / 60s 退避；
+//! 用尽后不再自动尝试。用户的手动
 //! 「立即尝试 P2P」（`MigrateNow`）**不计入**这个上限，也不占用退避表——手动是显式意图，
 //! 不该被自动策略锁死。
 
@@ -315,16 +316,19 @@ pub(crate) struct MigrateTiming {
 impl Default for MigrateTiming {
     fn default() -> Self {
         Self {
-            first_delay: Duration::from_secs(30),
-            // 第一次失败后 30s、之后 60s / 2min / 5min。十分钟里最多试 5 次——足够覆盖一次
-            // 瞬时失败，又不会在真的打不了洞的链路上持续骚扰对端。
+            // 中继先行后，会话首帧立刻走中继；迁移尽量早地开始第一次 P2P 尝试（3s 让会话握手/QoS 稳定），
+            // 不必像旧实现那样等 30s 才试。
+            first_delay: Duration::from_secs(3),
+            // 失败后退避：5s / 10s / 20s / 40s / 60s…，总窗口覆盖一次典型网络切换/NAT 重绑，
+            // 又不会在真的打不了洞的链路上无休止骚扰对端。
             retry_backoff: vec![
-                Duration::from_secs(30),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+                Duration::from_secs(40),
                 Duration::from_secs(60),
-                Duration::from_secs(120),
-                Duration::from_secs(300),
             ],
-            max_attempts: 5,
+            max_attempts: 8,
             establish_timeout: Duration::from_secs(10),
             state_timeout: Duration::from_secs(2),
         }

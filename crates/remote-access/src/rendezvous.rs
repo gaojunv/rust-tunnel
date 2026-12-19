@@ -35,9 +35,15 @@
 //! - **应答走 TCP 的是「请求方那条连接」**。`PunchHoleResponse` 只经 TCP 下发，地址取自
 //!   A 发起请求时的**连接源地址**（编码进 `PunchHole.socket_addr`，由 B 原样回填），
 //!   所以服务器不需要按 ID 找 A 的连接。
-//! - **大多数消息处理完就断开连接**。只有 `PunchHoleRequest` 与 `RequestRelay` 之后连接
-//!   保持（前者要等 `PunchHoleResponse` 回来），其余消息（含未知消息）处理完即关。
-//!   客户端有自己的重连逻辑，这是上游的既定行为，本实现照做。
+//! - **大多数消息处理完就断开连接**。只有 `PunchHoleRequest`、`RequestRelay` 与
+//!   `RegisterTcpEndpoint` 之后连接保持（前者要等 `PunchHoleResponse` 回来；中继申请要等
+//!   对端应答；TCP 端点登记要保持连接以保活 NAT 上的 TCP 映射，空闲超时由
+//!   `tcp_idle_timeout` 处理），其余消息（含未知消息）处理完即关。客户端有自己的重连
+//!   逻辑，这是上游的既定行为，本实现照做。
+//! - **打洞候选只转发不校验**：`PunchHoleRequest.candidates` 与 `PunchHoleSent.candidates`
+//!   由客户端自报，服务端截断到 `MAX_CANDIDATES` 条后原样放进 `PunchHole.requester_candidates`
+//!   与 `PunchHoleResponse.peer_candidates`；若对端用 `RegisterTcpEndpoint` 登记过 TCP 打洞
+//!   端点，还会在末尾追加一条服务端观测到的 TCP 候选。旧客户端忽略这些新字段，行为不变。
 //!
 //! # 安全相关的取舍
 //!
@@ -71,9 +77,10 @@ use crate::addr::{self, try_into_v4};
 use crate::frame::{FrameCodec, FrameError};
 use crate::peer::{PeerRegistry, MAX_PEER_ID_LEN};
 use crate::proto::{
-    punch_hole_response, rendezvous_message, FetchLocalAddr, LocalAddr, NatType, OnlineResponse,
-    PunchHole, PunchHoleRequest, PunchHoleResponse, PunchHoleSent, RegisterPeerResponse,
-    RelayResponse, RendezvousMessage, TestNatResponse,
+    punch_hole_response, rendezvous_message, Candidate, FetchLocalAddr, LocalAddr, NatType,
+    OnlineResponse, PunchHole, PunchHoleRequest, PunchHoleResponse, PunchHoleSent,
+    RegisterPeerResponse, RegisterTcpEndpointResponse, RelayResponse, RendezvousMessage,
+    TestNatResponse,
 };
 use bytes::BytesMut;
 use prost::Message as _;
@@ -97,6 +104,43 @@ const MAX_DATAGRAM: usize = 64 * 1024;
 
 /// NAT 类型探测端口只读一条消息，等这么久没来就关。
 const NAT_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 单次转发里候选地址的条数上限（含服务端追加的 TCP 端点候选）。
+///
+/// 候选由客户端自报，服务端只做转发，必须限制条数以免旧客户端/异常客户端用超长列表
+/// 放大 UDP 推送体积。
+const MAX_CANDIDATES: usize = 16;
+
+/// 截断候选列表：超过 [`MAX_CANDIDATES`] 时只保留前 `MAX_CANDIDATES` 条。
+fn truncate_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    candidates.truncate(MAX_CANDIDATES);
+    candidates
+}
+
+/// 组装转发给对端的候选列表。
+///
+/// 先截断客户端自报候选；若服务端观测到了对端的 TCP 打洞端点且列表仍有空位，就在末尾追加
+/// 一条 `kind=1`（server-reflexive）、`proto=1`（TCP）、`priority=100` 的候选——其地址
+/// 取自 TCP 信令连接的源地址，是客户端无法伪造的。
+fn build_forwarded_candidates(
+    candidates: Vec<Candidate>,
+    tcp_addr: Option<SocketAddr>,
+) -> Vec<Candidate> {
+    let mut out = truncate_candidates(candidates);
+    if let Some(tcp_addr) = tcp_addr {
+        if out.len() < MAX_CANDIDATES {
+            out.push(Candidate {
+                id: 0,
+                kind: 1,
+                proto: 1,
+                addr: addr::encode(tcp_addr),
+                priority: 100,
+                generation: 0,
+            });
+        }
+    }
+    out
+}
 
 /// IPv4 网段，用于判定「这个地址是不是在同一个内网」。
 ///
@@ -270,13 +314,15 @@ pub struct RendezvousServer {
     relay_rotation: AtomicUsize,
 }
 
-/// NAT 探测应答（UDP 探测端口与 TCP 探测连接共用）：只回报服务端看到的源端口。
+/// NAT 探测应答（UDP 探测端口与 TCP 探测连接共用）：回报服务端看到的源端口与完整源地址。
 ///
 /// 应答是小常数、放大系数 < 1，不携带任何会随配置变长的字段，也不写登记表。
+/// `addr` 是服务端观测到的完整源地址（旧客户端忽略该字段）。
 fn nat_probe_response(remote: SocketAddr) -> RendezvousMessage {
     RendezvousMessage::with(rendezvous_message::Union::TestNatResponse(
         TestNatResponse {
             port: i32::from(remote.port()),
+            addr: addr::encode(remote),
         },
     ))
 }
@@ -613,6 +659,22 @@ impl RendezvousServer {
                 let _ = tar.serial;
                 Outcome::close_with(nat_probe_response(remote))
             }
+            Some(rendezvous_message::Union::RegisterTcpEndpoint(req)) => {
+                // 服务端只认这条 TCP 连接的源地址，不采信客户端自报的任何地址字段。
+                self.peers.register_tcp_endpoint(&req.id, remote).await;
+                // 保持连接：连接不断，NAT 上的 TCP 映射才不会提前回收；空闲超时由
+                // `tcp_idle_timeout` 统一处理。
+                Outcome {
+                    reply: Some(RendezvousMessage::with(
+                        rendezvous_message::Union::RegisterTcpEndpointResponse(
+                            RegisterTcpEndpointResponse {
+                                addr: addr::encode(remote),
+                            },
+                        ),
+                    )),
+                    keep_open: true,
+                }
+            }
             // 未知或不该由服务端接收的消息：按上游行为直接关闭连接。
             _ => Outcome::close(),
         }
@@ -651,7 +713,10 @@ impl RendezvousServer {
             ph.nat_type = NatType::Symmetric.into();
         }
         // 同一个内网里打洞会被路由器丢掉（自己连自己），改由双方交换内网地址。
-        let same_intranet = (peer_is_lan && remote_is_lan) || peer_addr.ip() == remote.ip();
+        // 客户端显式要求 `force_punch` 时忽略这个分支、照常下发 `PunchHole`（客户端已自行
+        // 判断该走打洞，例如它拿到了可用的内网候选或想直接尝试）。
+        let same_intranet =
+            ((peer_is_lan && remote_is_lan) || peer_addr.ip() == remote.ip()) && !ph.force_punch;
         // 请求方（A，控制器）在服务端登记的 UDP 映射：由它的 `RegisterPeer` 心跳（≤15s 一次）
         // 观测刷新，**恒新鲜**——和 `PunchHoleResponse.socket_addr`（目标端 B 的登记映射）取自
         // 同一张表。B 反向打洞必须打向这个地址而不是 A 自报的 `udp_port`：A 的自报值可能陈旧
@@ -685,6 +750,14 @@ impl RendezvousServer {
                 Some(addr) => (i32::from(addr.port()), addr::encode(addr)),
                 None => (ph.udp_port, Vec::new()),
             };
+            // 候选：截断请求方自报列表，并在末尾追加服务端观测到的请求方 TCP 打洞端点
+            // （按 `requester_id` 查；老客户端不带名字时没有这一条）。
+            let requester_tcp = if ph.requester_id.is_empty() {
+                None
+            } else {
+                self.peers.lookup_tcp_endpoint(&ph.requester_id).await
+            };
+            let requester_candidates = build_forwarded_candidates(ph.candidates, requester_tcp);
             RendezvousMessage::with(rendezvous_message::Union::PunchHole(PunchHole {
                 socket_addr,
                 nat_type: ph.nat_type,
@@ -692,6 +765,7 @@ impl RendezvousServer {
                 udp_port,
                 socket_addr_v6: ph.socket_addr_v6,
                 requester_udp_addr,
+                requester_candidates,
                 ..Default::default()
             }))
         };
@@ -760,11 +834,16 @@ impl RendezvousServer {
             Some(peer) if peer.socket_addr.port() != 0 => peer.socket_addr,
             _ => remote,
         };
+        // 候选：截断目标端自报列表，并在末尾追加服务端观测到的目标端 TCP 打洞端点
+        // （按 `phs.id` 查；未登记或已过期时不追加）。
+        let target_tcp = self.peers.lookup_tcp_endpoint(&phs.id).await;
+        let peer_candidates = build_forwarded_candidates(phs.candidates, target_tcp);
         let mut response = PunchHoleResponse {
             socket_addr: addr::encode(punch_addr),
             relay_server: phs.relay_server,
             // 目标端自报的 IPv6 P2P 候选原样透传（优先于 IPv4 的 `socket_addr` 由客户端决定）。
             socket_addr_v6: phs.socket_addr_v6,
+            peer_candidates,
             ..Default::default()
         };
         if let Ok(nat_type) = NatType::try_from(phs.nat_type) {
@@ -1077,5 +1156,282 @@ mod tests {
             Vec::<u8>::new(),
             "歧义时不给权威地址"
         );
+    }
+
+    /// 构造一条 UDP 候选（`kind=0`、`proto=0`），地址由字符串解析。
+    fn candidate(id: u32, addr_str: &str, generation: u32) -> Candidate {
+        Candidate {
+            id,
+            kind: 0,
+            proto: 0,
+            addr: addr::encode(addr_str.parse().expect("候选地址应可解析")),
+            priority: id,
+            generation,
+        }
+    }
+
+    /// 收一条推给捕获端的消息，原样返回信封。
+    async fn recv_message(sock: &UdpSocket) -> Option<RendezvousMessage> {
+        let mut buf = vec![0u8; 4096];
+        let (len, _from) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        decode_datagram(&buf[..len])
+    }
+
+    /// 给指定地址挂一条假 TCP 信令连接，返回推送端的接收句柄。
+    async fn attach_sink(
+        server: &RendezvousServer,
+        target: SocketAddr,
+    ) -> mpsc::UnboundedReceiver<RendezvousMessage> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        server.sinks.lock().await.insert(try_into_v4(target), tx);
+        rx
+    }
+
+    /// 候选转发：`PunchHoleRequest.candidates` 应原样进入 `PunchHole.requester_candidates`。
+    #[tokio::test]
+    async fn punch_hole_forwards_requester_candidates() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            candidates: vec![
+                candidate(1, "192.168.1.10:21116", 3),
+                candidate(2, "198.51.100.20:21116", 3),
+            ],
+            ..Default::default()
+        };
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+
+        let pushed = recv_punch_hole(&sock).await.expect("应推 PunchHole");
+        assert_eq!(pushed.requester_candidates.len(), 2);
+        let decoded: Vec<SocketAddr> = pushed
+            .requester_candidates
+            .iter()
+            .filter_map(|c| addr::decode(&c.addr))
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                "192.168.1.10:21116".parse::<SocketAddr>().expect("候选"),
+                "198.51.100.20:21116".parse::<SocketAddr>().expect("候选"),
+            ],
+            "候选地址应与请求方自报一致且顺序不变"
+        );
+        assert_eq!(pushed.requester_candidates[0].generation, 3, "代际应透传");
+        assert_eq!(pushed.requester_candidates[1].id, 2, "序号应透传");
+    }
+
+    /// 候选转发：`PunchHoleSent.candidates` 应原样进入 `PunchHoleResponse.peer_candidates`。
+    #[tokio::test]
+    async fn punch_hole_response_forwards_peer_candidates() {
+        let (server, _sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        let mut rx = attach_sink(&server, signaling_src).await;
+
+        let phs = PunchHoleSent {
+            socket_addr: addr::encode(signaling_src),
+            id: "home".to_owned(),
+            candidates: vec![candidate(7, "198.51.100.30:40000", 2)],
+            ..Default::default()
+        };
+        server.forward_punch_result(capture, phs).await;
+
+        let msg = timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("应收到推送")
+            .expect("通道未关闭");
+        let Some(rendezvous_message::Union::PunchHoleResponse(resp)) = msg.union else {
+            panic!("应为 PunchHoleResponse");
+        };
+        assert_eq!(resp.peer_candidates.len(), 1);
+        assert_eq!(
+            addr::decode(&resp.peer_candidates[0].addr),
+            Some("198.51.100.30:40000".parse().expect("候选"))
+        );
+        assert_eq!(resp.peer_candidates[0].generation, 2);
+        // 原有 UDP 映射登记逻辑不受影响：socket_addr 仍是目标端登记的 UDP 地址。
+        assert_eq!(addr::decode(&resp.socket_addr), Some(capture));
+    }
+
+    /// 截断：客户端自报 20 条候选时，两个方向都只转发 `MAX_CANDIDATES` 条。
+    #[tokio::test]
+    async fn candidates_are_truncated_to_limit() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        let many: Vec<Candidate> = (0..20)
+            .map(|i| candidate(i, &format!("198.51.100.{}:{}", i + 1, 30000 + i), 1))
+            .collect();
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            candidates: many,
+            ..Default::default()
+        };
+        let signaling_src: SocketAddr = "203.0.113.5:60000".parse().expect("信令源");
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+        let pushed = recv_punch_hole(&sock).await.expect("应推 PunchHole");
+        assert_eq!(pushed.requester_candidates.len(), MAX_CANDIDATES);
+
+        let mut rx = attach_sink(&server, signaling_src).await;
+        let many: Vec<Candidate> = (0..20)
+            .map(|i| candidate(i, &format!("198.51.100.{}:{}", i + 1, 40000 + i), 1))
+            .collect();
+        let phs = PunchHoleSent {
+            socket_addr: addr::encode(signaling_src),
+            id: "home".to_owned(),
+            candidates: many,
+            ..Default::default()
+        };
+        server.forward_punch_result(capture, phs).await;
+        let msg = timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("应收到推送")
+            .expect("通道未关闭");
+        let Some(rendezvous_message::Union::PunchHoleResponse(resp)) = msg.union else {
+            panic!("应为 PunchHoleResponse");
+        };
+        assert_eq!(resp.peer_candidates.len(), MAX_CANDIDATES);
+    }
+
+    /// `force_punch`：同内网默认收 `FetchLocalAddr`；带 `force_punch` 时强制收 `PunchHole`。
+    #[tokio::test]
+    async fn force_punch_bypasses_same_intranet_branch() {
+        let server = Arc::new(RendezvousServer::new(
+            Arc::new(PeerRegistry::new()),
+            RendezvousConfig {
+                mask: Some("127.0.0.0/8".parse().expect("掩码应可解析")),
+                ..Default::default()
+            },
+        ));
+        let sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定捕获套接字");
+        let capture = sock.local_addr().expect("取本地地址");
+        server.peers.register_peer("home", capture).await;
+        // 请求方与目标同 IP（且都在掩码内），构成同内网。
+        let signaling_src: SocketAddr = "127.0.0.1:60000".parse().expect("信令源");
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            ..Default::default()
+        };
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+        let msg = recv_message(&sock).await.expect("应推 FetchLocalAddr");
+        assert!(
+            matches!(
+                msg.union,
+                Some(rendezvous_message::Union::FetchLocalAddr(_))
+            ),
+            "同内网且未强制时应下发 FetchLocalAddr"
+        );
+
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            force_punch: true,
+            ..Default::default()
+        };
+        assert!(server
+            .handle_punch_hole_request(signaling_src, ph, &sock)
+            .await
+            .is_none());
+        let msg = recv_message(&sock).await.expect("应推 PunchHole");
+        assert!(
+            matches!(msg.union, Some(rendezvous_message::Union::PunchHole(_))),
+            "force_punch 应强制下发 PunchHole"
+        );
+    }
+
+    /// `TestNatResponse.addr` 应携带服务端观测到的完整源地址且可解码。
+    #[test]
+    fn nat_probe_response_carries_decodable_addr() {
+        let remote: SocketAddr = "203.0.113.5:40000".parse().expect("源地址");
+        let msg = nat_probe_response(remote);
+        let Some(rendezvous_message::Union::TestNatResponse(resp)) = msg.union else {
+            panic!("应为 TestNatResponse");
+        };
+        assert_eq!(resp.port, 40000);
+        assert!(!resp.addr.is_empty(), "addr 不应为空");
+        assert_eq!(addr::decode(&resp.addr), Some(remote));
+    }
+
+    /// TCP 端点登记：信令入口应答观测地址并保持连接；两个方向的候选末尾都追加 TCP 候选。
+    #[tokio::test]
+    async fn register_tcp_endpoint_replies_and_appends_candidate() {
+        let (server, sock, capture) = capture_server().await;
+        server.peers.register_peer("home", capture).await;
+        let office_tcp: SocketAddr = "203.0.113.5:5555".parse().expect("TCP 端点");
+        let office_udp: SocketAddr = "203.0.113.5:5556".parse().expect("UDP 映射");
+        server.peers.register_peer("office", office_udp).await;
+
+        let reg = RendezvousMessage::with(rendezvous_message::Union::RegisterTcpEndpoint(
+            crate::proto::RegisterTcpEndpoint {
+                id: "office".to_owned(),
+            },
+        ));
+        let outcome = server.handle_signaling(reg, office_tcp, &sock).await;
+        assert!(outcome.keep_open, "TCP 端点登记后应保持连接");
+        let reply = outcome.reply.expect("应回 RegisterTcpEndpointResponse");
+        let Some(rendezvous_message::Union::RegisterTcpEndpointResponse(resp)) = reply.union else {
+            panic!("应为 RegisterTcpEndpointResponse");
+        };
+        assert_eq!(addr::decode(&resp.addr), Some(office_tcp));
+        assert_eq!(
+            server.peers.lookup_tcp_endpoint("office").await,
+            Some(office_tcp)
+        );
+
+        // PunchHole：自报 1 条 + 追加的请求方 TCP 候选。
+        let ph = PunchHoleRequest {
+            id: "home".to_owned(),
+            requester_id: "office".to_owned(),
+            candidates: vec![candidate(1, "10.0.0.2:21116", 1)],
+            ..Default::default()
+        };
+        assert!(server
+            .handle_punch_hole_request(office_tcp, ph, &sock)
+            .await
+            .is_none());
+        let pushed = recv_punch_hole(&sock).await.expect("应推 PunchHole");
+        assert_eq!(pushed.requester_candidates.len(), 2);
+        let tcp = pushed.requester_candidates.last().expect("应有 TCP 候选");
+        assert_eq!((tcp.kind, tcp.proto, tcp.priority), (1, 1, 100));
+        assert_eq!(addr::decode(&tcp.addr), Some(office_tcp));
+
+        // PunchHoleResponse：自报 1 条 + 追加的被控端 TCP 候选。
+        let home_tcp: SocketAddr = "203.0.113.6:6666".parse().expect("TCP 端点");
+        server.peers.register_tcp_endpoint("home", home_tcp).await;
+        let mut rx = attach_sink(&server, office_tcp).await;
+        let phs = PunchHoleSent {
+            socket_addr: addr::encode(office_tcp),
+            id: "home".to_owned(),
+            candidates: vec![candidate(1, "10.0.0.3:21116", 1)],
+            ..Default::default()
+        };
+        server.forward_punch_result(capture, phs).await;
+        let msg = timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("应收到推送")
+            .expect("通道未关闭");
+        let Some(rendezvous_message::Union::PunchHoleResponse(resp)) = msg.union else {
+            panic!("应为 PunchHoleResponse");
+        };
+        assert_eq!(resp.peer_candidates.len(), 2);
+        let tcp = resp.peer_candidates.last().expect("应有 TCP 候选");
+        assert_eq!((tcp.kind, tcp.proto, tcp.priority), (1, 1, 100));
+        assert_eq!(addr::decode(&tcp.addr), Some(home_tcp));
     }
 }
