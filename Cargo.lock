@@ -9187,6 +9187,7 @@ dependencies = [
  "futures-util",
  "get_if_addrs",
  "hmac 0.12.1",
+ "libc",
  "rand 0.8.8",
  "rust-tunnel-common",
  "rust-tunnel-remote-access",

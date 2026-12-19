@@ -1,9 +1,17 @@
 //! 路由器端口映射（UPnP IGD / NAT-PMP / PCP，best-effort）。
 //!
 //! 在单层 NAT 的家庭网关下，与其靠打洞碰运气，不如直接向网关申请一个公网 UDP 端口映射，
-//! 得到一个**可入站**的 `Mapped` 候选（[`MappedPort`]）。本模块只做「申请」：
-//! 不负责续期、清理或判断外部 IP 是否可信（调用方应按需重新申请，并用 STUN / 服务端
+//! 得到一个**可入站**的 `Mapped` 候选（[`MappedPort`]）。本模块负责「申请」与「撤销」：
+//! 不做续期，也不判断外部 IP 是否可信（调用方应按需重新申请，并用 STUN / 服务端
 //! 观测二次确认外部地址，避免信任被劫持/异常网关返回的 IP）。
+//!
+//! # 退出自动清理
+//!
+//! 每条成功申请到的映射都会登记进进程级登记表，并登记一次 `atexit` 钩子：程序退出
+//! （包括 `std::process::exit` 路径）时同步撤销尚未清理的映射——UPnP IGD 调
+//! `DeletePortMapping`，NAT-PMP / PCP 发 lifetime=0 的删除请求。传输销毁时也会在后台
+//! 任务里异步撤销一次（成功即从登记表移除；失败则保留到退出钩子再试或等租约到期）。
+//! 所有撤销都是 best-effort，受短超时约束，绝不阻塞退出太久，也绝不 panic。
 //!
 //! # 协议与尝试顺序
 //!
@@ -38,10 +46,16 @@
 //! - PCP 仅实现 `MAP` 请求的最小子集：IPv4 客户端（以 v4-mapped 形式编码）、UDP 协议、
 //!   无 option、不校验 `THIRD_PARTY` 等扩展；错误码一律视为失败。
 //! - 仅 IPv4 网关；IPv6-only / DS-Lite 场景返回 `None`。
-//! - 不续期、不清理：映射随租约（3600s）到期自动失效。
+//! - 不续期：映射租约 3600s；程序退出与传输销毁时会主动撤销（见上「退出自动清理」），
+//!   租约到期只是清理失败时的兜底。
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{
+    IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream,
+    UdpSocket as StdUdpSocket,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,6 +93,16 @@ const MAPPING_LEASE_SECS: u32 = 3600;
 /// 申请的映射租约（`Duration` 形式）。
 const MAPPING_LEASE: Duration = Duration::from_secs(3600);
 
+/// 撤销映射的单次请求预算（进程退出钩子里不能久等：网关无响应时最多拖慢退出这么久）。
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 同步撤销时 UDP 请求的重发间隔（丢一包可在预算内补发）。
+const CLEANUP_UDP_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+
+/// 进程级登记表上限：正常每条传输至多一条映射；失败未清理的条目由退出钩子兜底，
+/// 这里设上限只为防止极端情况下无限累积。
+const MAX_REGISTERED_MAPPINGS: usize = 16;
+
 /// NAT-PMP / PCP 网关端口（IANA 分配给 NAT-PMP，PCP 复用）。
 const NATPMP_PORT: u16 = 5351;
 
@@ -106,8 +130,38 @@ const PCP_PROTOCOL_UDP: u8 = 17;
 /// PCP `MAP` 响应（成功）的 byte1：`R=1 | opcode=1`。
 const PCP_MAP_RESPONSE_HEADER: u8 = PCP_RESPONSE_FLAG | PCP_OPCODE_MAP;
 
+/// 撤销一条映射所需的凭据（按申请成功的协议选择对应的删除方式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MappingCleanup {
+    /// UPnP IGD：向同一 `controlURL` 调 SOAP `DeletePortMapping`。
+    Upnp {
+        /// 申请时解析出的 IGD 服务定位（controlURL / 地址）。
+        target: IgdTarget,
+        /// 被映射的本机 UDP 端口（也是申请时的外部端口）。
+        local_port: u16,
+    },
+    /// NAT-PMP：向网关 `:5351` 发 lifetime=0 的 UDP 映射请求（删除）。
+    NatPmp {
+        /// 网关 IPv4。
+        gateway_ip: IpAddr,
+        /// 被映射的本机 UDP 端口。
+        local_port: u16,
+    },
+    /// PCP：向网关 `:5351` 发 lifetime=0 的 `MAP` 请求（同 nonce 删除）。
+    Pcp {
+        /// 网关 IPv4。
+        gateway_ip: IpAddr,
+        /// 客户端 IPv4（请求里的客户端地址，删除请求需保持一致）。
+        client_ip: Ipv4Addr,
+        /// 申请时使用的 12 字节 nonce（删除必须与申请一致）。
+        nonce: [u8; 12],
+        /// 被映射的本机 UDP 端口。
+        local_port: u16,
+    },
+}
+
 /// 成功拿到的端口映射。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MappedPort {
     /// 网关对外公网地址（IP 来自 IGD `GetExternalIPAddress` / NAT-PMP 外部地址响应 /
     /// PCP 响应；端口为映射的外部端口）。
@@ -116,6 +170,152 @@ pub(crate) struct MappedPort {
     pub local_port: u16,
     /// 租约时长。
     pub lease: Duration,
+    /// 撤销这条映射的凭据。
+    cleanup: MappingCleanup,
+    /// 进程级登记表里的条目 id（[`map_udp_port`] 登记后赋值）。
+    id: u64,
+}
+
+impl MappedPort {
+    /// 主动撤销路由器上的这条映射（best-effort，带 [`CLEANUP_TIMEOUT`] 超时）。
+    ///
+    /// 成功则从进程级登记表移除；失败则保留登记，由进程退出钩子重试（或等租约到期）。
+    pub(crate) async fn release(self) {
+        let ok = tokio::time::timeout(CLEANUP_TIMEOUT, release_cleanup_async(&self.cleanup))
+            .await
+            .unwrap_or(false);
+        if ok {
+            unregister_cleanup(self.id);
+            tracing::debug!(
+                target: "remote::mapped",
+                local_port = self.local_port,
+                "已撤销路由器端口映射"
+            );
+        } else {
+            tracing::debug!(
+                target: "remote::mapped",
+                local_port = self.local_port,
+                "撤销路由器端口映射失败，保留登记待退出时重试"
+            );
+        }
+    }
+}
+
+/// 进程级映射登记表中的一条记录。
+#[derive(Debug, Clone)]
+struct RegisteredMapping {
+    /// 唯一 id（对应 [`MappedPort::id`]）。
+    id: u64,
+    /// 撤销该映射的凭据。
+    cleanup: MappingCleanup,
+}
+
+/// 登记表条目 id 分配器（从 1 开始）。
+static NEXT_MAPPING_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 进程级映射登记表（成功申请且尚未确认撤销的映射）。
+static REGISTERED_MAPPINGS: OnceLock<StdMutex<Vec<RegisteredMapping>>> = OnceLock::new();
+
+/// `atexit` 钩子只登记一次。
+static ATEXIT_HOOK: Once = Once::new();
+
+/// 取全局登记表（锁中毒时取回内部数据继续用，清理路径不能因别的线程 panic 而失效）。
+fn registry() -> StdMutexGuard<'static, Vec<RegisteredMapping>> {
+    let lock = REGISTERED_MAPPINGS.get_or_init(|| StdMutex::new(Vec::new()));
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 登记一条映射并确保 `atexit` 钩子已注册；返回条目 id。
+fn register_cleanup(cleanup: MappingCleanup) -> u64 {
+    let id = NEXT_MAPPING_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = registry();
+        if guard.len() >= MAX_REGISTERED_MAPPINGS {
+            guard.remove(0);
+        }
+        guard.push(RegisteredMapping { id, cleanup });
+    }
+    ATEXIT_HOOK.call_once(|| {
+        // SAFETY: `atexit` 只登记一个无参 `extern "C"` 回调，不捕获任何环境；回调
+        // [`run_exit_cleanup`] 只访问本模块全局表并用同步网络调用做 best-effort 清理，
+        // 不 panic、不依赖 tokio 运行时。
+        let code = unsafe { libc::atexit(run_exit_cleanup) };
+        if code != 0 {
+            tracing::debug!(
+                target: "remote::mapped",
+                "atexit 登记失败，端口映射只能等租约到期"
+            );
+        }
+    });
+    id
+}
+
+/// 从登记表移除指定条目（撤销成功后调用）。
+fn unregister_cleanup(id: u64) {
+    registry().retain(|item| item.id != id);
+}
+
+/// `atexit` 回调：进程退出时同步撤销全部尚未清理的映射。
+extern "C" fn run_exit_cleanup() {
+    release_all_blocking();
+}
+
+/// 同步撤销全部尚未清理的端口映射（best-effort，供 `atexit` 钩子调用）。
+///
+/// 注意：不写日志——退出钩子运行时日志子系统可能已经处于半销毁状态。
+pub(crate) fn release_all_blocking() {
+    let pending = {
+        let mut guard = registry();
+        std::mem::take(&mut *guard)
+    };
+    for item in pending {
+        let _ = release_cleanup_blocking(&item.cleanup);
+    }
+}
+
+/// 按协议执行同步撤销（每个协议内部自带 [`CLEANUP_TIMEOUT`] 预算）。
+fn release_cleanup_blocking(cleanup: &MappingCleanup) -> bool {
+    match cleanup {
+        MappingCleanup::Upnp { target, local_port } => {
+            let args = build_delete_port_mapping_args(*local_port);
+            soap_call_blocking(target, "DeletePortMapping", &args)
+                .is_some_and(|(status, body)| add_port_mapping_succeeded(status, &body))
+        }
+        MappingCleanup::NatPmp {
+            gateway_ip,
+            local_port,
+        } => release_natpmp_blocking(*gateway_ip, *local_port),
+        MappingCleanup::Pcp {
+            gateway_ip,
+            client_ip,
+            nonce,
+            local_port,
+        } => release_pcp_blocking(*gateway_ip, *client_ip, *local_port, nonce),
+    }
+}
+
+/// 按协议执行异步撤销（外层 [`MappedPort::release`] 负责总超时）。
+async fn release_cleanup_async(cleanup: &MappingCleanup) -> bool {
+    match cleanup {
+        MappingCleanup::Upnp { target, local_port } => {
+            let args = build_delete_port_mapping_args(*local_port);
+            match soap_call(target, "DeletePortMapping", &args).await {
+                Some((status, body)) => add_port_mapping_succeeded(status, &body),
+                None => false,
+            }
+        }
+        MappingCleanup::NatPmp {
+            gateway_ip,
+            local_port,
+        } => release_natpmp_async(*gateway_ip, *local_port).await,
+        MappingCleanup::Pcp {
+            gateway_ip,
+            client_ip,
+            nonce,
+            local_port,
+        } => release_pcp_async(*gateway_ip, *client_ip, *local_port, *nonce).await,
+    }
 }
 
 /// 尽力尝试为**本机 UDP 端口**申请一个公网映射（依次尝试 UPnP IGD、NAT-PMP、PCP）。
@@ -124,15 +324,20 @@ pub(crate) struct MappedPort {
 /// 函数**的总预算（建议调用方传 1.5~2s），内部各步（SSDP、HTTP、NAT-PMP、PCP）都另有
 /// 更短的单步上限，且整体被 `tokio::time::timeout(timeout, ..)` 兜住，不会超时。
 ///
+/// 成功返回的映射已登记到进程级登记表：调用方应保留 [`MappedPort`] 并在不再需要时
+/// 调用 [`MappedPort::release`]；即使忘记调用，进程退出钩子也会同步撤销。
+///
 /// `local_port == 0` 或 `timeout == 0` 时直接返回 `None`。
 pub(crate) async fn map_udp_port(local_port: u16, timeout: Duration) -> Option<MappedPort> {
     if local_port == 0 || timeout.is_zero() {
         return None;
     }
-    tokio::time::timeout(timeout, map_udp_port_inner(local_port, timeout))
+    let mut mapped = tokio::time::timeout(timeout, map_udp_port_inner(local_port, timeout))
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+    mapped.id = register_cleanup(mapped.cleanup.clone());
+    Some(mapped)
 }
 
 /// [`map_udp_port`] 的主体（不含总超时包裹）。
@@ -722,13 +927,25 @@ async fn try_upnp(
         external: SocketAddr::new(external_ip, local_port),
         local_port,
         lease: MAPPING_LEASE,
+        cleanup: MappingCleanup::Upnp { target, local_port },
+        id: 0,
     })
 }
 
-/// 发一个 SOAP 1.1 调用到 IGD 的 `controlURL`（`SOAPAction` 与 body 命名空间取
-/// `service_type`）。
-async fn soap_call(target: &IgdTarget, action: &str, args: &str) -> Option<(u16, String)> {
-    let control_url = parse_http_url(&target.control_url)?;
+/// 构造 `DeletePortMapping` 的 SOAP 参数 XML（删除的就是申请时用的外部端口 / UDP）。
+fn build_delete_port_mapping_args(local_port: u16) -> String {
+    format!(
+        concat!(
+            "<NewRemoteHost></NewRemoteHost>",
+            "<NewExternalPort>{port}</NewExternalPort>",
+            "<NewProtocol>UDP</NewProtocol>"
+        ),
+        port = local_port,
+    )
+}
+
+/// 构造 SOAP 1.1 调用的 `(SOAPAction 头, 信封 XML)`。
+fn build_soap_request(target: &IgdTarget, action: &str, args: &str) -> (String, String) {
     let envelope = format!(
         concat!(
             r#"<?xml version="1.0"?>"#,
@@ -745,6 +962,14 @@ async fn soap_call(target: &IgdTarget, action: &str, args: &str) -> Option<(u16,
         service = target.service_type.as_str(),
         action = action,
     );
+    (soap_action, envelope)
+}
+
+/// 发一个 SOAP 1.1 调用到 IGD 的 `controlURL`（`SOAPAction` 与 body 命名空间取
+/// `service_type`）。
+async fn soap_call(target: &IgdTarget, action: &str, args: &str) -> Option<(u16, String)> {
+    let control_url = parse_http_url(&target.control_url)?;
+    let (soap_action, envelope) = build_soap_request(target, action, args);
     let headers = [
         ("Content-Type", "text/xml; charset=\"utf-8\""),
         ("SOAPAction", soap_action.as_str()),
@@ -758,6 +983,24 @@ async fn soap_call(target: &IgdTarget, action: &str, args: &str) -> Option<(u16,
         HTTP_TIMEOUT,
     )
     .await
+}
+
+/// [`soap_call`] 的同步版本（进程退出钩子用，预算为 [`CLEANUP_TIMEOUT`]）。
+fn soap_call_blocking(target: &IgdTarget, action: &str, args: &str) -> Option<(u16, String)> {
+    let control_url = parse_http_url(&target.control_url)?;
+    let (soap_action, envelope) = build_soap_request(target, action, args);
+    let headers = [
+        ("Content-Type", "text/xml; charset=\"utf-8\""),
+        ("SOAPAction", soap_action.as_str()),
+    ];
+    http_request_blocking(
+        target.addr,
+        "POST",
+        &control_url.path,
+        &headers,
+        &envelope,
+        CLEANUP_TIMEOUT,
+    )
 }
 
 /// 求本机通往 `gateway_ip` 的本地 IPv4 地址。
@@ -857,7 +1100,70 @@ async fn try_natpmp(local_port: u16, gateway_ip: IpAddr) -> Option<MappedPort> {
         external: SocketAddr::new(IpAddr::V4(external_ip), mapping.external_port),
         local_port,
         lease,
+        cleanup: MappingCleanup::NatPmp {
+            gateway_ip,
+            local_port,
+        },
+        id: 0,
     })
+}
+
+/// 判定 NAT-PMP 响应是否成功（版本 0、opcode = 128 + `expected_op`、结果码 0）。
+#[must_use]
+fn natpmp_reply_succeeded(buf: &[u8], expected_op: u8) -> bool {
+    buf.len() >= 4
+        && buf.first() == Some(&NATPMP_VERSION)
+        && buf.get(1).copied() == expected_op.checked_add(128)
+        && read_u16_be(buf, 2) == Some(0)
+}
+
+/// 异步撤销 NAT-PMP 映射：向网关发 lifetime=0 的 UDP 映射请求。
+async fn release_natpmp_async(gateway_ip: IpAddr, local_port: u16) -> bool {
+    if !gateway_ip.is_ipv4() {
+        return false;
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return false;
+    };
+    if socket
+        .connect(SocketAddr::new(gateway_ip, NATPMP_PORT))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let request = encode_natpmp_request(NATPMP_OP_UDP, local_port, 0, 0);
+    let Some(reply) = udp_exchange(&socket, &request, CLEANUP_TIMEOUT, |packet| {
+        is_natpmp_reply(packet, NATPMP_OP_UDP, 16)
+    })
+    .await
+    else {
+        return false;
+    };
+    natpmp_reply_succeeded(&reply, NATPMP_OP_UDP)
+}
+
+/// [`release_natpmp_async`] 的同步版本（进程退出钩子用）。
+fn release_natpmp_blocking(gateway_ip: IpAddr, local_port: u16) -> bool {
+    if !gateway_ip.is_ipv4() {
+        return false;
+    }
+    let Ok(socket) = StdUdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if socket
+        .connect(SocketAddr::new(gateway_ip, NATPMP_PORT))
+        .is_err()
+    {
+        return false;
+    }
+    let request = encode_natpmp_request(NATPMP_OP_UDP, local_port, 0, 0);
+    let Some(reply) = udp_exchange_blocking(&socket, &request, CLEANUP_TIMEOUT, |packet| {
+        is_natpmp_reply(packet, NATPMP_OP_UDP, 16)
+    }) else {
+        return false;
+    };
+    natpmp_reply_succeeded(&reply, NATPMP_OP_UDP)
 }
 
 /// 判定一个 UDP 报文是否是 `op` 对应的 NAT-PMP 响应（版本 0，opcode = 128 + op）。
@@ -901,7 +1207,95 @@ async fn try_pcp(local_port: u16, gateway_ip: IpAddr) -> Option<MappedPort> {
         external: SocketAddr::new(IpAddr::V4(mapping.external_ip), mapping.external_port),
         local_port,
         lease,
+        cleanup: MappingCleanup::Pcp {
+            gateway_ip,
+            client_ip,
+            nonce,
+            local_port,
+        },
+        id: 0,
     })
+}
+
+/// 判定 PCP `MAP` 响应是否成功（版本 2、R=1/opcode=1、结果码 0、nonce 与内部端口一致）。
+#[must_use]
+fn pcp_reply_succeeded(buf: &[u8], nonce: &[u8; 12], internal_port: u16) -> bool {
+    if buf.len() < 60 {
+        return false;
+    }
+    if buf[0] != PCP_VERSION || buf[1] != PCP_MAP_RESPONSE_HEADER || buf[3] != 0 {
+        return false;
+    }
+    let Some(reply_nonce) = buf.get(24..36) else {
+        return false;
+    };
+    if reply_nonce != nonce || buf.get(36) != Some(&PCP_PROTOCOL_UDP) {
+        return false;
+    }
+    read_u16_be(buf, 40) == Some(internal_port)
+}
+
+/// 异步撤销 PCP 映射：发 lifetime=0 的 `MAP` 请求（同 nonce，RFC 6887 的删除语义）。
+async fn release_pcp_async(
+    gateway_ip: IpAddr,
+    client_ip: Ipv4Addr,
+    local_port: u16,
+    nonce: [u8; 12],
+) -> bool {
+    if !gateway_ip.is_ipv4() {
+        return false;
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return false;
+    };
+    if socket
+        .connect(SocketAddr::new(gateway_ip, NATPMP_PORT))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let request = encode_pcp_map_request(client_ip, local_port, 0, 0, nonce);
+    let Some(reply) = udp_exchange(&socket, &request, CLEANUP_TIMEOUT, |packet| {
+        packet.len() >= 24
+            && packet.first() == Some(&PCP_VERSION)
+            && packet.get(1) == Some(&PCP_MAP_RESPONSE_HEADER)
+    })
+    .await
+    else {
+        return false;
+    };
+    pcp_reply_succeeded(&reply, &nonce, local_port)
+}
+
+/// [`release_pcp_async`] 的同步版本（进程退出钩子用）。
+fn release_pcp_blocking(
+    gateway_ip: IpAddr,
+    client_ip: Ipv4Addr,
+    local_port: u16,
+    nonce: &[u8; 12],
+) -> bool {
+    if !gateway_ip.is_ipv4() {
+        return false;
+    }
+    let Ok(socket) = StdUdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if socket
+        .connect(SocketAddr::new(gateway_ip, NATPMP_PORT))
+        .is_err()
+    {
+        return false;
+    }
+    let request = encode_pcp_map_request(client_ip, local_port, 0, 0, *nonce);
+    let Some(reply) = udp_exchange_blocking(&socket, &request, CLEANUP_TIMEOUT, |packet| {
+        packet.len() >= 24
+            && packet.first() == Some(&PCP_VERSION)
+            && packet.get(1) == Some(&PCP_MAP_RESPONSE_HEADER)
+    }) else {
+        return false;
+    };
+    pcp_reply_succeeded(&reply, nonce, local_port)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1346,54 @@ async fn udp_exchange(
     }
 }
 
+/// [`udp_exchange`] 的同步版本（进程退出钩子用；在 `budget` 内按
+/// [`CLEANUP_UDP_RETRY_INTERVAL`] 重发请求并等待被 `accept` 接受的响应）。
+fn udp_exchange_blocking(
+    socket: &StdUdpSocket,
+    request: &[u8],
+    budget: Duration,
+    accept: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    if budget.is_zero() {
+        return None;
+    }
+    let start = std::time::Instant::now();
+    let deadline = start + budget;
+    let mut next_send = start;
+    let mut buf = [0u8; 512];
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        if now >= next_send {
+            if socket.send(request).is_err() {
+                return None;
+            }
+            next_send = now + CLEANUP_UDP_RETRY_INTERVAL;
+        }
+        let wait = deadline.min(next_send).saturating_duration_since(now);
+        // 超时不能传 0（部分平台视为永久阻塞），至少等 1ms。
+        let wait = wait.max(Duration::from_millis(1));
+        if socket.set_read_timeout(Some(wait)).is_err() {
+            return None;
+        }
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                if buf.get(..n).is_some_and(&accept) {
+                    return buf.get(..n).map(<[u8]>::to_vec);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// 极简 HTTP/1.1 请求（`TcpStream` 手写），`budget` 包住连接 + 写 + 读完。
 ///
 /// 返回 `(状态码, 响应体)`。请求固定带 `Connection: close`；`POST` 或非空 `body` 带
@@ -974,15 +1416,14 @@ async fn http_request(
     .flatten()
 }
 
-/// [`http_request`] 的实体（不含超时包裹）。
-async fn http_request_inner(
+/// 构造 HTTP/1.1 请求报文（异步/同步路径共用）。
+fn build_http_request(
     addr: SocketAddr,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: &str,
-) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(addr).await.ok()?;
+) -> String {
     let path = if path.is_empty() { "/" } else { path };
     let mut request = String::with_capacity(256 + body.len());
     request.push_str(method);
@@ -1001,6 +1442,34 @@ async fn http_request_inner(
     }
     request.push_str("\r\n");
     request.push_str(body);
+    request
+}
+
+/// 从已读到的 HTTP 原始响应里解析 `(状态码, 响应体)`。
+fn parse_http_response(raw: &[u8]) -> Option<(u16, String)> {
+    let pos = find_bytes(raw, b"\r\n\r\n")?;
+    let end = pos + 4;
+    let head = String::from_utf8_lossy(raw.get(..end)?);
+    let status = parse_status_code(&head)?;
+    let content_length = parse_content_length(&head);
+    let body_bytes = raw.get(end..)?;
+    let body = match content_length {
+        Some(len) => body_bytes.get(..len).unwrap_or(body_bytes),
+        None => body_bytes,
+    };
+    Some((status, String::from_utf8_lossy(body).into_owned()))
+}
+
+/// [`http_request`] 的实体（不含超时包裹）。
+async fn http_request_inner(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(addr).await.ok()?;
+    let request = build_http_request(addr, method, path, headers, body);
     stream.write_all(request.as_bytes()).await.ok()?;
     stream.flush().await.ok()?;
 
@@ -1032,16 +1501,55 @@ async fn http_request_inner(
             }
         }
     }
+    parse_http_response(&raw)
+}
 
-    let end = header_end?;
-    let head = String::from_utf8_lossy(raw.get(..end)?);
-    let status = parse_status_code(&head)?;
-    let body_bytes = raw.get(end..)?;
-    let body = match content_length {
-        Some(len) => body_bytes.get(..len).unwrap_or(body_bytes),
-        None => body_bytes,
-    };
-    Some((status, String::from_utf8_lossy(body).into_owned()))
+/// [`http_request`] 的同步版本（进程退出钩子用，连接/读写都受 `budget` 约束）。
+fn http_request_blocking(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    budget: Duration,
+) -> Option<(u16, String)> {
+    if budget.is_zero() {
+        return None;
+    }
+    let mut stream = StdTcpStream::connect_timeout(&addr, budget).ok()?;
+    stream.set_read_timeout(Some(budget)).ok()?;
+    stream.set_write_timeout(Some(budget)).ok()?;
+    let request = build_http_request(addr, method, path, headers, body);
+    std::io::Write::write_all(&mut stream, request.as_bytes()).ok()?;
+    std::io::Write::flush(&mut stream).ok()?;
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    loop {
+        if raw.len() >= HTTP_MAX_RESPONSE {
+            break;
+        }
+        let n = match std::io::Read::read(&mut stream, &mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = find_bytes(&raw, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                content_length = parse_content_length(&head);
+            }
+        }
+        if let (Some(end), Some(len)) = (header_end, content_length) {
+            if raw.len() >= end.saturating_add(len) {
+                break;
+            }
+        }
+    }
+    parse_http_response(&raw)
 }
 
 /// 从 HTTP 响应头文本解析状态行里的状态码（如 `HTTP/1.1 200 OK` → `200`）。
@@ -1736,5 +2244,106 @@ mod tests {
         // 1ms 总预算：远小于任何真实 SSDP/UPnP 往返，只验证总超时生效且不 panic。
         let result = map_udp_port(40000, Duration::from_millis(1)).await;
         assert!(result.is_none());
+    }
+
+    // ---- 退出清理 ----
+
+    #[test]
+    fn delete_port_mapping_args_contains_expected_fields() {
+        let args = build_delete_port_mapping_args(45678);
+        assert!(args.contains("<NewRemoteHost></NewRemoteHost>"));
+        assert!(args.contains("<NewExternalPort>45678</NewExternalPort>"));
+        assert!(args.contains("<NewProtocol>UDP</NewProtocol>"));
+        assert!(!args.contains("NewLeaseDuration"));
+    }
+
+    #[test]
+    fn delete_requests_use_zero_lifetime() {
+        let natpmp = encode_natpmp_request(NATPMP_OP_UDP, 45678, 0, 0);
+        let lifetime = read_u32_be(&natpmp, 8);
+        assert_eq!(lifetime, Some(0));
+        assert_eq!(read_u16_be(&natpmp, 4), Some(45678));
+
+        let client = Ipv4Addr::new(192, 168, 1, 10);
+        let nonce = [9u8; 12];
+        let pcp = encode_pcp_map_request(client, 45678, 0, 0, nonce);
+        assert_eq!(read_u32_be(&pcp, 4), Some(0));
+        assert_eq!(&pcp[24..36], &nonce);
+        assert_eq!(read_u16_be(&pcp, 40), Some(45678));
+        assert_eq!(read_u16_be(&pcp, 42), Some(0));
+    }
+
+    #[test]
+    fn cleanup_reply_success_rules() {
+        // NAT-PMP：op=129(回 1)、result=0 成功；result 非 0 / op 不符失败。
+        let mut natpmp = [0u8; 16];
+        natpmp[1] = 129;
+        assert!(natpmp_reply_succeeded(&natpmp, NATPMP_OP_UDP));
+        let mut refused = natpmp;
+        refused[3] = 2;
+        assert!(!natpmp_reply_succeeded(&refused, NATPMP_OP_UDP));
+        assert!(!natpmp_reply_succeeded(&natpmp, 2));
+        assert!(!natpmp_reply_succeeded(&natpmp[..3], NATPMP_OP_UDP));
+
+        // PCP：成功响应 + nonce / 内部端口一致；结果码非 0 或其他 nonce 失败。
+        let nonce = [7u8; 12];
+        let ok = pcp_map_response_bytes(nonce, 0, Ipv4Addr::UNSPECIFIED);
+        assert!(pcp_reply_succeeded(&ok, &nonce, 8080));
+        let mut failed = ok.clone();
+        failed[3] = 4;
+        assert!(!pcp_reply_succeeded(&failed, &nonce, 8080));
+        assert!(!pcp_reply_succeeded(&ok, &[8u8; 12], 8080));
+        assert!(!pcp_reply_succeeded(&ok, &nonce, 9090));
+        assert!(!pcp_reply_succeeded(&ok[..59], &nonce, 8080));
+    }
+
+    #[test]
+    fn blocking_cleanup_fails_fast_when_gateway_unreachable() {
+        // 127.0.0.1 上无监听端口：SOAP 连接立即被拒，不阻塞退出。
+        let target = IgdTarget {
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".to_owned(),
+            control_url: "http://127.0.0.1:1/ctl/IPConn".to_owned(),
+            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)),
+        };
+        let cleanup = MappingCleanup::Upnp {
+            target,
+            local_port: 45678,
+        };
+        assert!(!release_cleanup_blocking(&cleanup));
+    }
+
+    #[test]
+    fn registry_register_and_unregister() {
+        let target = IgdTarget {
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".to_owned(),
+            control_url: "http://127.0.0.1:1/ctl/IPConn".to_owned(),
+            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)),
+        };
+        let id = register_cleanup(MappingCleanup::Upnp {
+            target,
+            local_port: 40001,
+        });
+        assert!(registry().iter().any(|item| item.id == id));
+        unregister_cleanup(id);
+        assert!(registry().iter().all(|item| item.id != id));
+    }
+
+    #[test]
+    fn build_http_request_and_parse_response_roundtrip() {
+        let request = build_http_request(
+            "192.168.1.1:5000".parse().unwrap(),
+            "POST",
+            "/ctl/IPConn",
+            &[("SOAPAction", "\"urn:test#DeletePortMapping\"")],
+            "<xml/>",
+        );
+        assert!(request.starts_with("POST /ctl/IPConn HTTP/1.1\r\n"));
+        assert!(request.contains("Host: 192.168.1.1:5000\r\n"));
+        assert!(request.contains("SOAPAction: \"urn:test#DeletePortMapping\"\r\n"));
+        assert!(request.contains("Content-Length: 6\r\n"));
+
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(parse_http_response(raw), Some((200, "ok".to_owned())));
+        assert!(parse_http_response(b"garbage").is_none());
     }
 }

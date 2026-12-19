@@ -1151,19 +1151,21 @@ impl RemoteAccessTransport {
             let mapped_cancel = cancel.clone();
             let mapped_local_port = local_udp_port;
             drop(tokio::spawn(async move {
-                tokio::select! {
-                    () = mapped_cancel.cancelled() => {}
-                    mapped = mapped::map_udp_port(mapped_local_port, MAP_PORT_TIMEOUT) => {
-                        if let Some(mapped) = mapped {
-                            if mapped.local_port == mapped_local_port {
-                                if let Ok(mut guard) = mapped_state.mapped.lock() {
-                                    *guard = Some(mapped.external);
-                                }
-                                debug!(external = %mapped.external, local_port = mapped.local_port, "路由器端口映射成功，已加入候选");
-                            }
-                        }
+                let mapped = tokio::select! {
+                    () = mapped_cancel.cancelled() => return,
+                    mapped = mapped::map_udp_port(mapped_local_port, MAP_PORT_TIMEOUT) => mapped,
+                };
+                let Some(mapped) = mapped else { return };
+                if mapped.local_port == mapped_local_port {
+                    if let Ok(mut guard) = mapped_state.mapped.lock() {
+                        *guard = Some(mapped.external);
                     }
+                    debug!(external = %mapped.external, local_port = mapped.local_port, "路由器端口映射成功，已加入候选");
                 }
+                // 映射随传输生命周期存活：传输销毁（重建 / 程序退出）时主动撤销路由器规则，
+                // 不等 3600s 租约到期。进程直接退出时由 `mapped` 模块的 atexit 钩子同步兜底。
+                mapped_cancel.cancelled().await;
+                mapped.release().await;
             }));
         }
 
