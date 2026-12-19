@@ -121,6 +121,24 @@ pub fn show(ctx: &egui::Context, view: &Arc<Mutex<RemoteView>>, manager: &Arc<Re
     });
 }
 
+/// 关闭 / 隐藏会话窗口（标题栏 X 与工具条「隐藏窗口」共用）：**不结束会话**，只把窗口收起来。
+///
+/// 三步缺一不可：
+/// 1. 当场补发输入抬起（[`RemoteView::release_input`]）——回调随后不再运行，否则此刻按住的键
+///    会在远端一直按着（会话仍在，没人替它收尾）；
+/// 2. 置 `window_open = false`（同时关掉帧通道的唤醒闸门）并立刻 `Visible(false)` 隐藏原生
+///    窗口——不能只靠「父窗口停止注册 viewport」：egui 只能在父窗口的 pass 里摘掉视口、
+///    eframe 才会销毁窗口，而主窗口空闲时 600 ms 才重绘一帧、隐藏到托盘时干脆没有帧，
+///    关窗就会驻留成「点了 X 没反应」的僵尸窗口；
+/// 3. 叫醒根窗口跑一帧，让它停止注册本 viewport、egui 摘掉它、eframe 完成窗口销毁与
+///    swapchain 回收。
+fn hide_window(ctx: &egui::Context, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+    v.release_input(manager);
+    v.set_window_open(false);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
 /// 子窗口每个 pass 的入口。
 fn session_viewport_ui(
     ctx: &egui::Context,
@@ -147,8 +165,12 @@ fn session_viewport_ui(
     // 否则用户此刻按住的键会在远端一直按着（会话仍在，没人替它收尾）。
     let vp = ctx.input(|i| i.viewport().clone());
     if vp.close_requested() {
-        v.release_input(manager);
-        v.window_open = false;
+        hide_window(ctx, &mut v, manager);
+        return;
+    }
+    if !v.window_open {
+        // 窗口已隐藏/关闭（工具栏「隐藏窗口」刚置位，或关窗后、父窗口摘掉本 viewport 之前的
+        // 残余 pass）：不再渲染，也不把输入转给远端。会话本身仍在引擎里。
         return;
     }
 
@@ -201,7 +223,11 @@ fn session_viewport_ui(
 
     // 延迟胶囊恒可见、每秒都在刷新读数，所以**总是**安排定时重绘：否则静止画面下心跳更新
     // 不会唤醒视图，胶囊上的延迟会停在上一次重绘的时刻。工具条可见时同理需要它按时淡出。
-    ctx.request_repaint_after(Duration::from_millis(400));
+    // 窗口已在本帧隐藏/关闭（工具条「隐藏窗口」）时不再续约：父窗口下一帧就会摘掉本
+    // viewport，别为一个即将销毁的视口再排一次重绘。
+    if v.window_open {
+        ctx.request_repaint_after(Duration::from_millis(400));
+    }
 }
 
 /// 本端快捷键：`F11` 切全屏；全屏时 `Esc` 退出全屏（非全屏的 `Esc` 照常透传给远端，见
@@ -771,10 +797,7 @@ fn toolbar_actions(
     )
     .clicked()
     {
-        // 置 false 后父窗口就不再注册这个 viewport，回调从此不再跑——必须**当场**补发一次
-        // 输入抬起，否则用户此刻按住的键会在远端一直按着（会话仍在，没人替它收尾）。
-        v.release_input(manager);
-        v.window_open = false;
+        hide_window(ui.ctx(), v, manager);
     }
 
     widgets::toolbar_divider(ui);
