@@ -1787,10 +1787,10 @@ fn build_encode_config(
     // 这里只访问与 `kind` 一致的那个分支。
     match kind {
         CodecKind::H264 => {
-            configure_h264_config(&mut config, fps, intra_refresh_supported, four_four_four)
+            configure_h264_config(&mut config, fps, intra_refresh_supported, four_four_four);
         }
         CodecKind::H265 => {
-            configure_hevc_config(&mut config, fps, intra_refresh_supported, four_four_four)
+            configure_hevc_config(&mut config, fps, intra_refresh_supported, four_four_four);
         }
     }
 
