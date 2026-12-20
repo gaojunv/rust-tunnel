@@ -381,8 +381,8 @@ fn kbps_to_bps(kbps: u32) -> u32 {
 /// **但也不能压到两帧**：VBV 同时是**单帧比特上限**，而关键帧要编码整幅画面。两帧在
 /// 60 fps 下只有 33 ms 的预算——10 Mbps 档约 41 KB，内容上限收紧到 1.2 Mbps 时只剩
 /// 5 KB，1080p 文本必然糊；而静态画面的 P 帧没有残差，糊掉的参考帧不会自愈（现场表现
-/// 就是「静止一会儿字突然完全看不清」）。6 帧在 60 fps 下是 100 ms、30 fps 下 200 ms，
-/// 配合发送侧 32 KiB 分块 pacing（单间隙 ≤100 ms）不会再整段堵住后续帧。
+/// 就是「静止一会儿字突然完全看不清」）。6 帧在 60 fps 下是 100 ms、30 fps 下 200 ms；
+/// 高分辨率/高帧率下再被 [`VBV_BURST_PERMILLE`]（100 ms）封顶，避免 4K 整屏单帧吞掉整段链路时间。
 const VBV_FRAMES: u32 = 6;
 
 /// 单帧比特预算的**每像素上限**（2 bit/px）：整页重绘（切标签、最大化窗口）的清晰度下限。
@@ -394,11 +394,14 @@ const VBV_FRAMES: u32 = 6;
 /// （见 [`vbv_size`]），避免一帧吃掉半秒量级的链路时间。
 const VBV_BITS_PER_PIXEL: u32 = 2;
 
-/// 单帧比特预算的**时间上界**（千分比：350 = 0.35 秒码率，与 MFT 路径同口径）。
+/// 单帧比特预算的**时间上界**（千分比：100 = 0.1 秒码率）。
 ///
 /// VBV 同时是**单帧比特上限**，而一张 IDR 的写出时间直接决定它后面那些帧的排队延迟：
-/// 10 Mbps 链路上 518 KB（旧口径「1 秒码率」）要写约 414 ms，0.35 秒封顶后是 437 KB /
-/// 350 ms。真机上补丁模式每次进入都要重发一张基准 IDR（平均 223 KB、最大 417 KB）。
+/// 10 Mbps 链路上 518 KB（旧口径「1 秒码率」）要写约 414 ms，100 ms 封顶后是 125 KB。
+/// 真机 4K 整屏滚动/最大化场景（每帧整屏变化）实测 QP 20 单帧 0.5–1.2 MB：旧 0.35 s 口径
+/// 在 60 Mbps 下允许 2.07 MB 单帧（≈276 ms 链路时间），QoS 下发后更会堆出秒级队列并触发
+/// 编码预算跳帧（4K60 滚动实测只剩 5–8 fps）。单帧上限收到 100 ms 后，编码器必须先提 QP
+/// 压小单帧，而不是把整段链路时间押在一张帧上。
 ///
 /// 影响面（「六帧码率」这条口径都不受影响）：
 /// - 1080p/30fps/10 Mbps：2 bit/px 的 518 KB 被 0.35 s 封到 **437 KB**；
@@ -410,10 +413,10 @@ const VBV_BITS_PER_PIXEL: u32 = 2;
 /// **不是**真机「IDR 占 43% 字节」的主因：那是**频率**问题（补丁模式每 3 秒进入一次都要
 /// 一张基准 IDR），由 `controlled.rs` 的进入门槛与冷却退避解决。本项收益主要落在**低码率
 /// 档位**与 QoS 降档后的会话。
-const VBV_BURST_PERMILLE: u32 = 350;
+const VBV_BURST_PERMILLE: u32 = 100;
 
 /// `NV_ENC_RC_PARAMS` 的 VBV 缓冲大小（位）：
-/// `max(`[`VBV_FRAMES`] 帧的码率, min(每像素 [`VBV_BITS_PER_PIXEL`], 0.35 秒码率)`)`，至少 1 位。
+/// `max(`[`VBV_FRAMES`] 帧的码率, min(每像素 [`VBV_BITS_PER_PIXEL`], 0.10 秒码率)`)`，至少 1 位。
 ///
 /// `fps == 0` 按 1 处理（避免除零；正常构造路径已拒绝 0 帧率）。
 ///
@@ -509,6 +512,14 @@ struct AdaptiveQp {
     /// 起步目标是慢链路时，250 ms 窗口 + 3 的阶梯要约 1 秒才把 QP 抬到位，这 1 秒里
     /// 编码器仍按高码率出码，链路队列一直排不空）。
     hot: bool,
+    /// 超预算之后连续非超预算窗口数（见 [`QUIET_WINDOWS_TO_RECOVER`]）。
+    quiet_windows: u32,
+    /// 连续「静止/极小帧」窗口数：只有连续这么多个静止窗口才允许直接回画质地板。
+    /// 快速切换时的窗口里往往混着一次整屏变化（字节未超 1.25× 但远大于静止保活），
+    /// 不能算静止，否则回地板后下一次切换又出巨帧（QP 46↔20 周期振荡）。
+    static_streak: u32,
+    /// 当前窗口内最大单帧字节数（静止判定还要看它，见 [`STATIC_MAX_FRAME_BYTES`]）。
+    max_frame_bytes: usize,
 }
 
 /// 自适应 QP 的上限。
@@ -641,10 +652,39 @@ const CONTENT_TEXT_RATIO_MAX_PERMILLE: u128 = 1500;
 
 /// 高熵/运动的升 QP 阶梯（沿用旧实现 +3）与欠预算回落阶梯（-4）。
 const HIGH_ENTROPY_QP_STEP: u32 = 3;
+/// 严重超预算（> 2.5×）时的快速升档：4K 整屏滚动/切换首帧在 QP 20 下可达 5–10× 预算，
+/// 每窗 +3 要 0.5 s 以上才收敛，期间链路预算只能连跳帧；按 +6 两三个窗口压回预算内。
+const HIGH_ENTROPY_QP_STEP_FAST: u32 = 6;
+const RATIO_SEVERE_OVER_PERMILLE: u128 = 2500;
 const RECOVER_QP_STEP: u32 = 4;
 /// 文本/UI 的升 QP 阶梯（+1/窗）与相对画质地板的收紧上限（base + 12 = 32 @ 默认 20）。
 const TEXT_QP_STEP: u32 = 1;
 const TEXT_QP_CAP_ABOVE_FLOOR: u32 = 12;
+
+/// 超预算窗口之后，连续多少个**非超预算**窗口才允许重新降 QP/回画质地板。
+///
+/// 快速切换（最大化/最小化、网页滚动中的静止间隙）时，整屏变化帧之间会夹着 66 ms 的
+/// 静止保活帧（极小、远低于预算）。旧实现遇到这种「远欠预算」窗口立刻把 QP 上限打回
+/// 地板 20，下一次整屏变化又从 QP 20 编出 0.5–1.2 MB 巨帧，链路预算随即欠账跳帧——
+/// 现场 4K60 每 400 ms 切换一次实测只剩 5 fps。要求连续 4 个安静窗口（约 0.6–1 s）
+/// 才回落，既能扛住切换间隙，也能在真正静止后不到 1 秒恢复清晰。
+const QUIET_WINDOWS_TO_RECOVER: u32 = 4;
+
+/// 静止窗口里允许出现的最大单帧字节数（16 KiB）。
+///
+/// 只按「窗口总字节/预算比值 < 0.25」判静止会把高 QP 下的整屏切换帧也算成静止：
+/// 4K 整屏换色在 QP46 下约 20–40 KB，远低于 60 Mbps 档的 350 KB 窗口预算，但它**不是**
+/// 静止——若把它计入静止连续窗口，QP 会被打回 20，下次切换又冒出一张 0.5–1 MB 巨帧
+/// （4K60 每 400 ms 切换实测 QP 46↔20 周期振荡、e2e 周期尖峰 110+ ms）。静止保活帧
+/// （逐像素相同）在 4K 下也只有 1–8 KB，16 KiB 足够把它与任何真实内容变化区分开。
+const STATIC_MAX_FRAME_BYTES: usize = 16 * 1024;
+
+/// 静止窗口里允许的平均单帧字节数（4 KiB）。
+///
+/// 4K 真正逐像素相同的保活帧实测 0.5–3 KB；高 QP 下含一次整屏切换的窗口平均也有
+/// 5.7–12.8 KB（切换帧本身仅 5–15 KB，单帧上限拦不住它）。按**窗口均值**≤4 KiB 要求，
+/// 才能把「静止」与「高 QP 的小整屏切换」区分开。
+const STATIC_MAX_AVG_BYTES: u64 = 4 * 1024;
 
 /// 内容类别（按窗口内的字节/预算比值 + 驱动运动统计区分，见 [`AdaptiveQp`] 文档）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,9 +827,12 @@ fn next_qp_for_class(
             if ratio.0 < RATIO_VERY_UNDER_PERMILLE {
                 base_qp
             } else if over {
-                current_qp
-                    .saturating_add(HIGH_ENTROPY_QP_STEP)
-                    .min(hard_cap)
+                let step = if ratio.1 > RATIO_SEVERE_OVER_PERMILLE {
+                    HIGH_ENTROPY_QP_STEP_FAST
+                } else {
+                    HIGH_ENTROPY_QP_STEP
+                };
+                current_qp.saturating_add(step).min(hard_cap)
             } else if under {
                 current_qp.saturating_sub(RECOVER_QP_STEP).max(base_qp)
             } else {
@@ -804,9 +847,12 @@ fn next_qp_for_class(
 fn legacy_next_qp(ratio: (u128, u128), current_qp: u32, base_qp: u32, hard_cap: u32) -> u32 {
     let hard_cap = hard_cap.max(base_qp);
     if ratio.1 > RATIO_OVER_PERMILLE {
-        current_qp
-            .saturating_add(HIGH_ENTROPY_QP_STEP)
-            .min(hard_cap)
+        let step = if ratio.1 > RATIO_SEVERE_OVER_PERMILLE {
+            HIGH_ENTROPY_QP_STEP_FAST
+        } else {
+            HIGH_ENTROPY_QP_STEP
+        };
+        current_qp.saturating_add(step).min(hard_cap)
     } else if ratio.0 < RATIO_VERY_UNDER_PERMILLE {
         base_qp
     } else if ratio.0 < RATIO_UNDER_PERMILLE {
@@ -914,6 +960,9 @@ impl AdaptiveQp {
             motion: MotionSummary::default(),
             window_started: std::time::Instant::now(),
             hot: true,
+            quiet_windows: 0,
+            static_streak: 0,
+            max_frame_bytes: 0,
         }
     }
 
@@ -948,6 +997,7 @@ impl AdaptiveQp {
     fn reset_window(&mut self) {
         self.window = 0;
         self.bytes = 0;
+        self.max_frame_bytes = 0;
         self.motion = MotionSummary::default();
         self.window_started = std::time::Instant::now();
     }
@@ -981,6 +1031,7 @@ impl AdaptiveQp {
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(feedback.bytes).unwrap_or(u64::MAX));
+        self.max_frame_bytes = self.max_frame_bytes.max(feedback.bytes);
         if let Some(stats) = feedback.stats {
             self.motion.samples = self.motion.samples.saturating_add(1);
             self.motion.mv_abs_sum = self.motion.mv_abs_sum.saturating_add(stats.mv_abs);
@@ -1001,10 +1052,53 @@ impl AdaptiveQp {
         let over = ratio.1 > RATIO_OVER_PERMILLE;
         let motion = self.motion;
         let class = classify_content(ratio, motion);
-        let next = if self.content_adapt {
+        tracing::debug!(
+            bytes = self.bytes,
+            frames = self.window,
+            ratio = ratio.0,
+            class = ?class,
+            avg_mv = motion.avg_mv_abs(),
+            samples = motion.samples,
+            qp = self.current_qp,
+            over,
+            quiet = self.quiet_windows,
+            "NVENC 自适应 QP 窗口结算"
+        );
+        let candidate = if self.content_adapt {
             next_qp_for_class(class, ratio, self.current_qp, self.base_qp, self.hard_cap)
         } else {
             legacy_next_qp(ratio, self.current_qp, self.base_qp, self.hard_cap)
+        };
+        // 超预算后的安静窗口只计数、不让 QP 立刻回落：快速切换/滚动间隙里的保活帧不能把
+        // QP 上限推回画质地板（否则下一次整屏变化又出巨帧，见 [`QUIET_WINDOWS_TO_RECOVER`]）。
+        let next = if over {
+            self.quiet_windows = 0;
+            self.static_streak = 0;
+            candidate
+        } else {
+            self.quiet_windows = self.quiet_windows.saturating_add(1);
+            // 「静止」必须同时满足：字节足够小（类为 Static）且窗口内**没有任何一帧**超过
+            // 16 KiB——排除高 QP 下同样很小但内容其实整屏切换的帧。
+            let avg_bytes = self.bytes / u64::from(self.window.max(1));
+            let really_static = class == ContentClass::Static
+                && self.max_frame_bytes <= STATIC_MAX_FRAME_BYTES
+                && avg_bytes <= STATIC_MAX_AVG_BYTES;
+            if really_static {
+                self.static_streak = self.static_streak.saturating_add(1);
+            } else {
+                self.static_streak = 0;
+            }
+            // 「直接回画质地板」只给真正连续静止的画面：只要中间夹着一个非静止窗口
+            // （整屏切换帧/滚动帧——即便它在高 QP 下字节低于预算），就只允许按常规
+            // 恢复阶梯（-4）慢慢降，避免 QP 在高位与地板之间来回振荡。
+            let recover_allowed = !self.content_adapt
+                || class != ContentClass::Static
+                || (really_static && self.static_streak >= QUIET_WINDOWS_TO_RECOVER);
+            if recover_allowed && self.quiet_windows >= QUIET_WINDOWS_TO_RECOVER {
+                candidate
+            } else {
+                self.current_qp
+            }
         };
         self.reset_window();
         self.hot = over;
@@ -1577,7 +1671,11 @@ fn build_encode_config(
     // 分配比特。桌面文本的比特分配极不均匀（大片纯色 + 少量高频笔画），单遍 VBR 会把
     // 笔画一起量化掉。四分之一分辨率是延迟/画质的最佳折衷（增益接近全分辨率两遍，
     // 开销小一个量级）。
-    config.rcParams.multiPass = if crate::nvenc_multipass_enabled() {
+    //
+    // 高帧率（>60，如 4K120）关掉两遍：120 Hz 的帧间隔只有 8.33 ms，4K 单帧两遍编码
+    // 实测 p95 10.8–12.2 ms（吞吐撑不到 120 fps、每帧都超一档节拍）；单遍后 p95 7.6 ms，
+    // 重新落回 8.33 ms 预算内（实测 4K120 档位 enc p95 10.8→7.0 ms）。
+    config.rcParams.multiPass = if crate::nvenc_multipass_enabled() && fps <= 60 {
         sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
     } else {
         sys::_NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
@@ -3681,59 +3779,59 @@ mod tests {
         assert!(intra_refresh_frames(u32::MAX) > 0);
     }
 
-    /// VBV 取「六帧码率」与 `min(每像素 2 位, 0.35 秒码率)` 的较大者。
+    /// VBV 取「六帧码率」与 `min(每像素 2 位, 0.10 秒码率)` 的较大者。
     #[test]
     fn vbv_size_gives_keyframes_headroom() {
         // 10 Mbps @ 30fps、640×360：六帧 1_999_998 位 > 每像素额度 460_800 位。
         assert_eq!(vbv_size(10_000_000, 30, 640, 360), 1_999_998);
         // 2 Mbps @ 15fps、640×360：六帧 799_998 位 > 460_800 位。
         assert_eq!(vbv_size(2_000_000, 15, 640, 360), 799_998);
-        // 1080p、2 Mbps/15fps：每像素额度 4_147_200 位被 0.35 秒码率 700_000 位封顶，但
-        // 「六帧码率」799_998 位更高 → 仍是它生效。
+        // 1080p、2 Mbps/15fps：100 ms 码率 200_000 位被六帧 799_998 位盖过 → 仍是六帧。
         assert_eq!(vbv_size(2_000_000, 15, 1920, 1080), 799_998);
-        // 4K、60 Mbps/60fps：每像素额度 16_588_800 位低于 0.35 秒码率 21_000_000 位，
-        // 2 bit/px 仍是决定项（≈2 MB，整页重绘接近无损）。
-        assert_eq!(vbv_size(60_000_000, 60, 3840, 2160), 16_588_800);
+        // 4K、60 Mbps/60fps：六帧与 100 ms 码率同为 6 Mbit → 750 KB（不再是旧的 2 MB 单帧）。
+        assert_eq!(vbv_size(60_000_000, 60, 3840, 2160), 6_000_000);
         assert_eq!(VBV_FRAMES, 6);
         assert_eq!(VBV_BITS_PER_PIXEL, 2);
-        assert_eq!(VBV_BURST_PERMILLE, 350);
+        assert_eq!(VBV_BURST_PERMILLE, 100);
     }
 
-    /// 单帧预算的**时间上界**：低码率档位不再让一张 IDR 独占半秒以上的链路时间。
+    /// 单帧预算的**时间上界**：单帧不得吃掉超过 100 ms（或六帧）的链路时间。
     #[test]
     fn vbv_size_caps_single_frame_to_a_burst_window() {
-        // 1080p/30fps/10 Mbps：2 bit/px 的 4_147_200 位（≈518 KB）被 0.35 秒码率
-        // 3_500_000 位（437 500 字节）封顶。
-        assert_eq!(vbv_size(10_000_000, 30, 1920, 1080), 3_500_000);
-        assert_eq!(vbv_size(10_000_000, 30, 1920, 1080) / 8, 437_500);
-        // 2 Mbps 档（1080p/30fps）：旧「1 秒码率」250 KB → 现在 700_000 位 = 87 500 字节。
-        assert_eq!(vbv_size(2_000_000, 30, 1920, 1080), 700_000);
-        assert_eq!(vbv_size(2_000_000, 30, 1920, 1080) / 8, 87_500);
-        // 4K/60fps/40 Mbps：2 bit/px 的 2.07 MB 被封到 1.75 MB（1.69 bit/px），但「六帧
-        // 码率」只有 4 Mbit，所以仍是像素口径在起作用。
-        assert_eq!(vbv_size(40_000_000, 60, 3840, 2160), 14_000_000);
-        assert!(vbv_size(40_000_000, 60, 3840, 2160) > 4_000_000);
+        // 1080p/30fps/10 Mbps：六帧 1_999_998 位（≈250 KB）> 100 ms 的 1_000_000 位。
+        assert_eq!(vbv_size(10_000_000, 30, 1920, 1080), 1_999_998);
+        assert_eq!(vbv_size(10_000_000, 30, 1920, 1080) / 8, 249_999);
+        // 2 Mbps 档（1080p/30fps）：六帧 399_996 位封顶 → 50 KB。
+        assert_eq!(vbv_size(2_000_000, 30, 1920, 1080), 399_996);
+        // 4K/60fps/40 Mbps：六帧 = 100 ms = 4 Mbit → 500 KB。
+        assert_eq!(vbv_size(40_000_000, 60, 3840, 2160), 4_000_000);
+        // 4K/120fps/60 Mbps：六帧（50 ms）= 3 Mbit 低于 100 ms 码率 6 Mbit → 750 KB。
+        assert_eq!(vbv_size(60_000_000, 120, 3840, 2160), 6_000_000);
+        // 4K/60fps/10 Mbps：六帧 = 100 ms = 1 Mbit → 125 KB。
+        assert_eq!(vbv_size(10_000_000, 60, 3840, 2160), 1_000_000);
     }
 
-    /// 关键回归：整页重绘（切浏览器标签）时，4K 单帧必须拿到接近无损的预算。
+    /// 关键回归：整页重绘的单帧有界，4K60 不再允许 2 MB 单帧砸进链路。
     ///
-    /// 旧口径 `6 × bps/fps` 在 4K/60fps/40 Mbps 下只有 4 Mbit（≈0.5 bit/px），整页一换就被
-    /// 量化成一团——现场「切标签整页糊、过几秒才靠 GDR 恢复」。现在按几何给 2 bit/px
-    /// （≈2 MB），0.35 秒码率把低带宽档位的单帧时间压回去，但最低也保证 1.69 bit/px
-    /// （4K/40 Mbps），仍落在「1–2 bit/px 接近无损」区间内。
+    /// 代价是极端整屏变化时首帧需要更高 QP（清晰度由自适应 QP 在几个 60 ms 窗口内收敛，
+    /// 而不是让 2 MB 单帧把 60 Mbps 链路堵 276 ms 并触发编码预算连跳帧）。
     #[test]
-    fn vbv_size_covers_a_full_page_repaint() {
-        // 60 Mbps @ 60fps、4K：60 Mbps × 0.35 s = 21 Mbit > 16_588_800 位 = 2_073_600 字节
-        // （≈2 MB，2 bit/px，完全按几何给足）。
+    fn vbv_size_bounds_full_page_repaint_frame() {
+        // 60 Mbps @ 60fps、4K：6 Mbit = 750 KB = 100 ms 链路时间。
         let budget = vbv_size(60_000_000, 60, 3840, 2160);
-        assert_eq!(budget / 8, 2_073_600);
-        // 40 Mbps（Hd 档 × 4K 的 4000‰）：被封到 14_000_000 位 = 1_750_000 字节，合
-        // 1.69 bit/px——比旧的 2.07 MB 低 15.6%，但仍在「1–2 bit/px 接近无损」区间内。
-        assert_eq!(vbv_size(40_000_000, 60, 3840, 2160) / 8, 1_750_000);
-        // 低带宽（4.8 Mbps，4K）：0.35 秒码率 → 1_680_000 位 = 210 KB（远高于旧的 60 KB）。
-        assert_eq!(vbv_size(4_800_000, 60, 3840, 2160), 1_680_000);
-        // 1080p/10 Mbps：每像素额度 4_147_200 位被 0.35 秒码率 3_500_000 位封顶 → 437 KB。
-        assert_eq!(vbv_size(10_000_000, 60, 1920, 1080), 3_500_000);
+        assert_eq!(budget / 8, 750_000);
+        // 4K 40 Mbps：封到 100 ms = 500 KB。
+        assert_eq!(vbv_size(40_000_000, 60, 3840, 2160) / 8, 500_000);
+        // 低带宽（4.8 Mbps，4K60）：六帧 480_000 位 = 60 KB（与 100 ms 码率 480_000 位相同）。
+        assert_eq!(vbv_size(4_800_000, 60, 3840, 2160), 480_000);
+        // 1080p/10 Mbps/60fps：六帧 1_000_000 位 = 125 KB。
+        assert_eq!(vbv_size(10_000_000, 60, 1920, 1080), 1_000_000);
+        // 任何率下 VBV 不超过「六帧码率」与「2 bit/px」的较大者（不会无限放大单帧）。
+        for (bps, fps) in [(60_000_000u32, 60u32), (120_000_000, 120), (40_000_000, 30)] {
+            let frames = (bps / fps) * VBV_FRAMES;
+            let pixels = 1920 * 1080 * VBV_BITS_PER_PIXEL;
+            assert!(vbv_size(bps, fps, 1920, 1080) <= frames.max(pixels));
+        }
     }
 
     /// 帧率为 0 时按 1 处理（不除零），极小码率也不返回 0。
@@ -3869,7 +3967,11 @@ mod tests {
                 raises.push(qp);
             }
         }
-        assert_eq!(raises[..3], [23, 26, 29], "每 250 ms 窗口 +3");
+        assert_eq!(
+            raises[..3],
+            [26, 32, 38],
+            "严重超预算（>2.5×）按每窗 +6 快升"
+        );
         assert_eq!(
             raises.last().copied(),
             Some(ADAPTIVE_QP_CAP),
@@ -3877,22 +3979,23 @@ mod tests {
         );
     }
 
-    /// 低熵内容（静止/打字）：CF 远低于预算时逐窗回落，但绝不跌破画质地板。
+    /// 低熵内容（静止/打字）：超预算后要连续安静窗口才回落，但绝不跌破画质地板。
     #[test]
     fn adaptive_qp_recovers_toward_floor_but_never_below() {
         let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
-        // 先推到上限。
+        // 先推到上限（每个 60 ms 快窗 3 帧 +3）。
         for _ in 0..(10 * 15) {
             aqp.on_frame(162_000);
         }
         assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
-        // 静止画面每帧 2 KB（远低于 35 KB × 0.25）：**一个窗口直接回到地板 20**
-        // （60 fps 下窗口 15 帧 ≈ 250 ms；时间窗口语义下低帧率也按 250 ms 收敛）。
+        // 静止画面每帧 2 KB（远低于预算）：超预算后前 4 个安静窗口只计数、不回落
+        // （快窗 3 帧 + 常规窗 15 帧 × 3），第 4 个安静窗口（第 48 帧）直接回画质地板 20。
         let mut qp = None;
-        for _ in 0..15 {
-            qp = aqp.on_frame(2_000).or(qp);
+        for _ in 0..47 {
+            assert_eq!(aqp.on_frame(2_000), None, "冷却窗口内不得回落");
         }
-        assert_eq!(qp, Some(20), "静止/保活帧下直接回落到画质地板");
+        qp = qp.or(aqp.on_frame(2_000));
+        assert_eq!(qp, Some(20), "连续安静窗口后回落到画质地板");
         assert_eq!(aqp.current_qp(), 20);
         // 已在地板时继续低熵不再产出调整。
         for _ in 0..(2 * 15) {
@@ -3914,10 +4017,16 @@ mod tests {
         aqp.set_peak_bps(8_000_000);
         assert_eq!(aqp.on_frame(35_000), None);
         assert_eq!(aqp.on_frame(35_000), None);
-        assert_eq!(aqp.on_frame(35_000), Some(23), "超预算按 60 ms 快窗 +3");
-        // 连续低熵帧：快窗 3 帧结算后直接回到画质地板，hot 退出（回到 250 ms 常规窗）。
-        assert_eq!(aqp.on_frame(10), None);
-        assert_eq!(aqp.on_frame(10), None);
+        assert_eq!(aqp.on_frame(35_000), Some(26), "严重超预算按 60 ms 快窗 +6");
+        // 连续低熵帧：超预算后的前 4 个安静窗口保持 QP（3+15+15+15 帧），第 48 帧回地板。
+        let mut quiet = Vec::new();
+        for _ in 0..47 {
+            quiet.push(aqp.on_frame(10));
+        }
+        assert!(
+            quiet.iter().all(Option::is_none),
+            "冷却窗口不降档：{quiet:?}"
+        );
         assert_eq!(aqp.on_frame(10), Some(20));
         // 未满一个常规窗口（fps=60 → 15 帧）不调整。
         aqp.set_fps(60);
@@ -4140,7 +4249,7 @@ mod tests {
             }
         }
         let first_three: Vec<u32> = raises.iter().take(3).map(|&(_, qp)| qp).collect();
-        assert_eq!(first_three, [23, 26, 29]);
+        assert_eq!(first_three, [26, 32, 38]);
         assert!(
             raises[2].0 <= 60,
             "60 fps 下 1 秒内必须到 29，实际用了 {} 帧",
@@ -4159,9 +4268,9 @@ mod tests {
     }
 
     /// 文本/UI 轨迹：低运动 + 超预算 1.37× → 每窗只 +1，封顶收紧到 base+12 = 32；
-    /// 一旦欠预算（< 0.5×）一个窗口直接回地板 20。
+    /// 欠预算后需要连续安静窗口才回地板；回落时 QP 不会在切换间隙被保活帧打回 20。
     #[test]
-    fn content_adapt_text_ui_raises_slowly_is_capped_and_recovers_fast() {
+    fn content_adapt_text_ui_raises_slowly_is_capped_and_recovers_after_holdoff() {
         let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
         // 48 KB/帧 ÷ 35 KB/帧预算 = 1.37×（≤1.5×）且运动 0 → 文本/UI；快窗 3 帧。
         let mut raises = Vec::new();
@@ -4184,13 +4293,16 @@ mod tests {
             (expected_cap - 20) as usize,
             "到达收紧上限后不再升"
         );
-        // 欠预算（10 KB/帧 ÷ 35 KB = 0.29×，运动 2 → TextUi）：快窗 3 帧后直接回地板。
-        let mut recovered = None;
-        for _ in 0..3 {
-            recovered = aqp
-                .on_frame_feedback(stats_feedback(10_000, 2))
-                .or(recovered);
+        // 欠预算（10 KB/帧 ÷ 35 KB = 0.29×，运动 2 → TextUi）：前 47 帧是冷却窗口（保持），
+        // 第 4 个安静窗口（第 48 帧）才回地板。
+        for index in 0..47 {
+            assert_eq!(
+                aqp.on_frame_feedback(stats_feedback(10_000, 2)),
+                None,
+                "冷却窗口 {index} 不应降档"
+            );
         }
+        let recovered = aqp.on_frame_feedback(stats_feedback(10_000, 2));
         assert_eq!(
             recovered,
             Some(QpUpdate {
@@ -4206,53 +4318,35 @@ mod tests {
         assert_eq!(aqp.current_qp(), 20);
     }
 
-    /// 准静止（欠预算 + 平均运动 ≈0）：内容自适应一个窗口直接回地板；
-    /// 关闭开关（`RUST_TUNNEL_NVENC_CONTENT_ADAPT=0` 等价）时退回旧 -4 阶梯。
+    /// 准静止（欠预算 + 平均运动 ≈0）：内容自适应在连续安静窗口后直接回地板；
+    /// 关闭开关（`RUST_TUNNEL_NVENC_CONTENT_ADAPT=0` 等价）时退回 -4 阶梯。
     #[test]
-    fn content_adapt_static_recovers_in_one_window_legacy_steps_by_four() {
+    fn content_adapt_static_recovers_after_holdoff_legacy_steps_by_four() {
         let start = |enabled: bool| {
             AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 40).with_content_adapt(enabled)
         };
         // 15 KB/帧 ÷ 35 KB = 0.43×（落在 0.25–0.5× 的「欠预算」带）。
+        let feed_quiet = |aqp: &mut AdaptiveQp, bytes: usize, mv: u64| {
+            let mut last = None;
+            for _ in 0..48 {
+                last = aqp
+                    .on_frame_feedback(stats_feedback(bytes, mv))
+                    .map(|u| u.qp);
+            }
+            last
+        };
         let mut adapt = start(true);
         let mut legacy = start(false);
-        let mut adapt_updates = Vec::new();
-        let mut legacy_updates = Vec::new();
-        for _ in 0..3 {
-            adapt_updates.push(
-                adapt
-                    .on_frame_feedback(stats_feedback(15_000, 0))
-                    .map(|u| u.qp),
-            );
-            legacy_updates.push(
-                legacy
-                    .on_frame_feedback(stats_feedback(15_000, 0))
-                    .map(|u| u.qp),
-            );
-        }
-        assert_eq!(
-            adapt_updates.last().copied(),
-            Some(Some(20)),
-            "静止：一个快窗直接回地板"
-        );
-        assert_eq!(
-            legacy_updates.last().copied(),
-            Some(Some(36)),
-            "旧逻辑：欠预算 -4 阶梯"
-        );
+        // 真实静止保活帧是 0.5–4 KB（窗口均值 ≤4 KiB 才算连续静止）。
+        let adapt_last = feed_quiet(&mut adapt, 2_000, 0);
+        let legacy_last = feed_quiet(&mut legacy, 15_000, 0);
+        assert_eq!(adapt_last, Some(20), "静止：连续安静窗口后直接回地板");
+        assert_eq!(legacy_last, Some(36), "旧逻辑：欠预算 -4 阶梯");
         assert_eq!(adapt.current_qp(), 20);
         assert_eq!(legacy.current_qp(), 36);
         // 同样是欠预算但平均运动 30（有运动）：不当作静止，走 -4。
         let mut moving = start(true);
-        let mut updates = Vec::new();
-        for _ in 0..3 {
-            updates.push(
-                moving
-                    .on_frame_feedback(stats_feedback(15_000, 30))
-                    .map(|u| u.qp),
-            );
-        }
-        assert_eq!(updates.last().copied(), Some(Some(36)));
+        assert_eq!(feed_quiet(&mut moving, 15_000, 30), Some(36));
         assert_eq!(moving.current_qp(), 36);
         // `set_peak_bps` 重置窗口时必须一并清掉运动累加，陈旧统计不得把静止判成运动。
         let mut reset = start(true);
@@ -4260,14 +4354,79 @@ mod tests {
             assert_eq!(reset.on_frame_feedback(stats_feedback(15_000, 60)), None);
         }
         reset.set_peak_bps(24_000_000);
-        let mut qp = None;
-        for _ in 0..3 {
-            qp = reset
-                .on_frame_feedback(stats_feedback(15_000, 0))
-                .map(|u| u.qp)
-                .or(qp);
+        assert_eq!(
+            feed_quiet(&mut reset, 2_000, 0),
+            Some(20),
+            "重置窗口后旧运动统计不得残留"
+        );
+    }
+
+    /// 快速切换（最大化/最小化、滚动间隙）回归：整屏变化 → 一个极小保活帧 → 再整屏变化。
+    /// 保活帧的「远欠预算」窗口不得把 QP 上限打回画质地板 20。
+    #[test]
+    fn brief_static_gap_between_bursts_does_not_reset_qp_floor() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
+        // 一次整屏变化窗口（3 帧快窗，严重超预算 +6）把 QP 从 20 推到 26。
+        for _ in 0..2 {
+            assert_eq!(aqp.on_frame(100_000), None);
         }
-        assert_eq!(qp, Some(20), "重置窗口后旧运动统计不得残留");
+        assert_eq!(aqp.on_frame(100_000), Some(26));
+        assert_eq!(aqp.current_qp(), 26);
+        // 66 ms 静止保活：极小的几帧（可能跨 1–2 个安静窗口）只计数，不回地板。
+        // 3（快窗）+15+15 = 33 帧 = 3 个安静窗口；第 4 个窗口尚未结算，QP 保持 23。
+        for _ in 0..33 {
+            assert_eq!(aqp.on_frame(1_000), None, "切换间隙的保活帧不得重置 QP");
+        }
+        assert_eq!(aqp.current_qp(), 26);
+        // 下一次整屏变化：在已有 QP 26 的基础上继续 +6，而不是从 20 重新开始。
+        // （上一步没有超预算窗口，窗口已回到 15 帧的常规长度。）
+        let mut next = None;
+        for _ in 0..15 {
+            next = aqp.on_frame(100_000).or(next);
+        }
+        assert_eq!(next, Some(32));
+    }
+
+    /// 快速切换回归：高 QP 下整屏切换帧本身字节低于预算（HighEntropy under），不能把它
+    /// 当成静止去累积「静止连续窗口」；只有真正连续极小的保活窗口才允许回画质地板。
+    #[test]
+    fn alternating_static_and_switching_does_not_snap_qp_to_floor() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 46);
+        // 交替：一个 30 KB 的整屏切换帧窗口 + 若干极小保活帧窗口。
+        // 30 KB / 35 KB ≈ 0.86×（中间带但非静止），窗口按 60 ms 快窗 3 帧关闭 → 但这里
+        // 用时间不可控，改为直接按帧数花：每个窗口里先喂 2 个极小保活帧再喂 1 个 30 KB 帧。
+        for _round in 0..12 {
+            for _ in 0..2 {
+                assert_eq!(aqp.on_frame(1_500), None);
+            }
+            let _ = aqp.on_frame(30_000);
+        }
+        assert_eq!(aqp.current_qp(), 46, "交替切换期间 QP 不得被打回地板 20");
+        // 真正持续静止（连续极小帧窗口）才允许回地板：4 个非 hot 窗口（15 帧/窗），
+        // 起点可能带上一轮的半截窗口，60 帧内必回地板。
+        let mut snap = None;
+        for index in 1..=120 {
+            if aqp.on_frame(1_500) == Some(20) {
+                snap = Some(index);
+                break;
+            }
+        }
+        assert!(snap.is_some(), "连续静止窗口内应回画质地板");
+    }
+
+    /// 高 QP 下的小整屏切换窗口（均值 > 4 KiB、但总字节远低于预算 → 类为 Static）
+    /// 不得计入静止窗口，否则仍会周期性回地板并产生巨帧尖峰。
+    #[test]
+    fn small_switch_window_is_not_treated_as_static() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 46);
+        // 每个窗口 3 帧（hot 快窗）：4K 保活 4 KB ×2 + 高 QP 整屏切换 12 KB = 20 KB，
+        // 均值 6.7 KB > 4 KiB；相对 3×35 KB 预算的比值 0.19 < 0.25 → 类为 Static。
+        for _round in 0..12 {
+            assert_eq!(aqp.on_frame(4_000), None);
+            assert_eq!(aqp.on_frame(4_000), None);
+            let _ = aqp.on_frame(12_000);
+        }
+        assert_eq!(aqp.current_qp(), 46, "小切换窗口不得被当成连续静止而回地板");
     }
 
     /// 无统计（或开关关闭）时内容自适应路径与旧逻辑逐帧逐位一致；旧逻辑不因新增

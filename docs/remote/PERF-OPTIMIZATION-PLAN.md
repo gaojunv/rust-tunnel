@@ -587,3 +587,37 @@
 **验证**：`rust-tunnel-remote --lib` **649 passed / 2 ignored**（连跑两次；新增 `periodic_keyframe_due_respects_intra_refresh_and_guards`、`first_feedback_window_mismatch_is_not_severe_overrun`，扩展慢链路回归）；`rust-tunnel-win-video --lib` **202 passed / 3 ignored**（新增 `slow_link_keyframe_budget_boundaries` 纯逻辑 + `slow_link_keyframe_budget_relaxes_intra_qp_on_real_hardware` 真机验证「IDR 提交后 qpIntra=48、收集后恢复 inter-2」，实机打印 `intra_refresh=true`）；`win-audio` 26；`client-gui` MSVC+GNU check 通过；remote / win-video / client-gui `clippy -D warnings` 干净；`rustfmt --check` 通过。
 
 **残余**：强制 IDR 在 4K 慢链路放宽到 QP48 后仍约 1.0–1.2 MB（H.264 intra 下限），10 Mbps 上约 0.8–1.0 s，属于不可再压的分辨率/编码格式成本；起步 1 s 的首帧 IDR + 动态 QP 收敛仍有 max ~1.0–1.6 s 的冷启动尖峰；慢链路预算目前只在 NVENC 路径实现，QSV / 软件 MFT 的 4K 关键帧未放宽（且它们无 GDR，仍依赖 10 s 周期 IDR）。
+
+### 9.9 QoS 启用后的 4K60/120 快速变动场景回归与修复（2026-12-20 下午）
+
+**现象（用户反馈：最近优化后反而更卡，网页滚动 / 最大化最小化时明显）**：`7d736b2e` 启用 QoS 限速后，4K60 快速变动场景掉帧严重，且 120 档位编码 p95 超过 8.33 ms 节拍。
+
+**定位（RTX 5070 Ti，`loopback_bench` release，WGC-GPU + NVENC，native 3840，60 Mbps 档，`--delay-ms 4`）**
+
+| 场景（改前 7d736b2e） | 编码/解出 fps | e2e p50 / p95 / p99 / max (ms) | 关键证据 |
+|---|---|---|---|
+| 4K60 steady 12 s | 40.8 / 45.2 | 20 / 24 / 28 / 193 | 前 3 s 73 次「链路预算不足」跳帧；首帧后冻结 585 ms |
+| 4K60 滚动等效（burst `--switch-ms 16`，按帧整屏变化）8 s | 8.0 / 8.1 | 18 / 168 / 202 / 209 | 编码预算跳帧 264 次/5 s；QoS 被砍到 7.5–10 Mbps；≥500 ms 冻结 6 次、max 1317 ms |
+| 4K60 最大化/最小化等效（burst `--switch-ms 400`）12 s | 4.9 / 5.4 | 21 / 190 / 199 / 223 | 出码 72 MB；写阻塞 33 次；max 帧间隔 956 ms |
+| 4K120 档位（`--hz 120 --fps 120`）10 s | 52.2 / 56.8 | 19 / 22 / 23 / 151 | 编码 p95 10.8–12.2 ms > 120 Hz 的 8.33 ms（两遍编码）；显示器仅 4K60，采集上限 60 fps |
+
+根因：① NVENC VBV 旧口径 350 ms/2 bit/px 在 4K 60 Mbps 下允许单帧 2.07 MB；② 自适应 QP 的「静止/远欠预算」窗口会在切换间隙被 1–3 KB 保活帧命中，直接把上限打回 QP 20，下一次整屏变化再出 0.5–2.8 MB 巨帧，同时 EncodeBudget 令牌桶被单帧打成深欠账并持续跳帧（跳帧又减少自适应窗口能看到的帧数，收敛被拖到数秒），形成 QP 20↔46 周期振荡；③ QoS 探路用上一条瞬时 RTT 判「排空收油」，一次 30–40 ms 事件循环抖动即把探测钉死在 +5%/s（目标码率 4 s 停在 25–27 Mbps）；④ 大帧 ≥192 KiB 触发应用层 20 ms 分段 sleep；⑤ >60 fps 仍开 NVENC 四分之一分辨率两遍编码。
+
+**改动**
+
+- `win-video/src/nvenc/encoder.rs`：VBV 突发上界 350→100 ms（4K60 单帧上限 750 KB、4K120 同为 100 ms）；`AdaptiveQp` 新增超预算后连续安静窗口门槛（4 窗）+ 严重超预算（>2.5×）快速 +6 升档 + 静止判定要求窗口内最大单帧 ≤16 KiB 且均值 ≤4 KiB（区分保活帧与高 QP 下的小整屏切换帧），仅真正连续静止才回画质地板，非静止只按 -4 阶梯缓降；`fps > 60` 自动关闭两遍编码（实测 4K120 p95 10.8→7–8 ms）。
+- `remote/src/controlled.rs`：`EncodeBudget` 突发额度 150→500 ms；关键帧不再计入令牌桶欠账；`PACING_MAX_TOTAL_WAIT` 20 ms→0（取消大帧应用层 sleep，限速交给传输层）。
+- `remote/src/qos.rs`：`LINK_BUDGET_MAX_KBPS` 40→150 Mbps；探路加速（低于档位一半 ×2、过半 ×1.5，4K 原生 60 Mbps 档 12→24→48→60 用 3 tick）；`probe_queueing` 改用平滑 RTT（不再被单条尖峰钉死）。
+
+**改后实测（同机同参数）**
+
+| 场景 | 编码/解出 fps | e2e p50 / p95 / p99 / max (ms) | 备注 |
+|---|---|---|---|
+| 4K60 steady 10 s | 43.4 / 48.9 | 20 / 26 / 29 / 190 | 稳态 50–54 fps（GDI 源唯一帧上限约 53–55）；0 链路写阻塞、0 编码队列跳过 |
+| 4K60 滚动等效 6 s（两次） | 稳态 53–59 编码 | 21 / 30 / 48–53 / 178–190 | 稳态 p95 24–32 ms；启动前 ~1 s 仍有一次 QP 收敛尖峰 |
+| 4K60 最大化/最小化等效 8 s | 9.5 / 10.9 | 21 / 38 / 117 / 166 | 出码 9.8 MB（−86%）；稳态 p95 20–30 ms；p99 仅启动首帧 |
+| 4K120 档位 8 s（显示器 60 Hz 限制） | 54.2 / 61.4 | 17 / 20 / 22 / 107 | 编码均 5.8 / p95 8.0 ms、解码 p50 5.3 / p95 6.5 ms，落在 8.33 ms 节拍内 |
+
+**验证**：`rust-tunnel-remote --lib` 650 passed / 2 ignored；`rust-tunnel-win-video --lib` 205 passed / 3 ignored；`clippy --lib -D warnings` 通过（remote/win-video）；改动文件 `rustfmt --check` 通过。
+
+**残余**：本机显示器 4K 最高 60 Hz，无法产生真实 4K120 采集帧，120 档数据只覆盖编码/解码单帧耗时与 60 Hz 步进吞吐；真 120 Hz 屏仍需实机复测。冷启动前 ~0.5–1 s 仍有首帧 IDR + QP 收敛尖峰（e2e max 150–190 ms）；`samples=0`（驱动未填 MV/宏块统计）导致 TextUi 分类路径在 NVENC 上实际未生效，只依赖字节比值 + 绝对单帧阈值。

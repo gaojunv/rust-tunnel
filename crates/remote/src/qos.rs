@@ -264,11 +264,11 @@ const SHORT_FEEDBACK_GAP: Duration = Duration::from_millis(500);
 ///
 /// 预算 = 上次活跃实测交付峰值 × 1.25：慢链路（实测 ~20–25 Mbps 的 Wi-Fi 中继）自然被压在
 /// ~25–31 Mbps，不会把 80–120 KB/帧的整屏突发灌进解码队列；快链路（有线 / 5G Wi-Fi 6 实测
-/// 30 Mbps 以上）允许用到 40 Mbps，让 4K60 高熵内容在充足链路下保住质量与 60 fps，而不是
-/// 被一个固定 24 Mbps 天花板锁在十几帧。下限 4 Mbps：很小的实测峰值（打字桌面）不应把后续
-/// 内容突发压到几百 kbps。
+/// 30 Mbps 以上）按实测峰值放量，上限 150 Mbps 覆盖 4K60 原生 60 Mbps 档与 4K120 的突发
+/// （旧 40 Mbps 天花板会低于 60 Mbps 档的生效均值，快速整屏变化时把帧卡在预算外）。
+/// 下限 4 Mbps：很小的实测峰值（打字桌面）不应把后续内容突发压到几百 kbps。
 const LINK_BUDGET_MIN_KBPS: u32 = 4_000;
-const LINK_BUDGET_MAX_KBPS: u32 = 40_000;
+const LINK_BUDGET_MAX_KBPS: u32 = 150_000;
 
 /// 控制器回报的 QoS 观测量（[`crate::session::SessionMessage::QosFeedback`] 的引擎内表示）。
 ///
@@ -646,7 +646,8 @@ impl RateController {
     /// 会话起步用保守码率探路（见 [`STARTUP_PROBE_KBPS`]）。
     ///
     /// 只压低 AIMD 起始值，不改档位上限；链路充足时探测期（[`Self::capacity_known`] 为假）
-    /// 按 ×2 快升，2 秒内回到档位上限；慢链路上第一秒就只按 12 Mbps 编码，不会先灌满队列。
+    /// 按 ×2 快升（过半后 ×1.5），几秒内回到档位上限；慢链路上第一秒只按 12 Mbps 编码，
+    /// 不会先灌满队列。
     pub fn start_capacity_probe(&mut self, probe_kbps: u32) {
         let probe = probe_kbps
             .max(self.params.min_bitrate_kbps)
@@ -1503,25 +1504,29 @@ impl RateController {
                 .filter(|peak| *peak > 0)
                 .unwrap_or(INITIAL_DELIVERED_PEAK_KBPS);
             let ratio_percent = (u64::from(self.bitrate_kbps) * 100 / u64::from(peak)).min(1000);
-            // 队列已经开始形成（RTT 比基线高 15 ms 以上、但还没到拥塞阈值）：不再按
-            // 探测期的 ×1.5 猛冲，改用接近容量的 +5% 慢探。20 Mbps 链路上 12→18→27
-            // 之后若再 ×1.5→40，编码器平均码率会冲到 28 Mbps，一秒钟就堆 400–600 ms
-            // 队列（实测 p95 497 ms）；看到 RTT 抬到 26 ms 就收油，只探到 28 Mbps。
+            // 队列已经开始形成（平滑 RTT 比基线高 15 ms 以上、但还没到拥塞阈值）：不再按
+            // 探测期快升，改用接近容量的 +5% 慢探。20 Mbps 链路上爬到 27 Mbps 后若继续
+            // ×1.5→40，编码器平均码率会冲到 28 Mbps，一秒钟就堆 400–600 ms 队列（实测
+            // p95 497 ms）；看到排队时延就收油，只探到 28 Mbps。
+            //
+            // 必须看**平滑** RTT 而不是上一条瞬时样本：4K 整屏切换/滚动时事件循环偶发
+            // 30–40 ms 抖动，单条心跳 RTT 抬高 20–35 ms 就会把探测期钉死在 +5%/s（实测
+            // 4K60 切换场景目标码率卡在 25–27 Mbps 四秒不涨，链路预算始终低于内容需求）。
             let probe_queueing = self
-                .last_rtt_ms
+                .rtt_smooth_ms
                 .zip(self.baseline_rtt_ms)
-                .is_some_and(|(rtt, base)| rtt.saturating_sub(base) > 15);
+                .is_some_and(|(rtt, base)| rtt > f64::from(base) + 15.0);
             let factor = if probe_queueing {
                 NEAR_CAPACITY_INCREASE_FACTOR
             } else if !self.capacity_known {
-                // 探测期（还没见过拥塞证据）：低于档位一半按 ×1.5 快升（12→18→27）；
-                // 越过一半后收小到 ×1.25（→33.75→40）——档位 40 Mbps 时 27→40 会让
-                // 编码器均值码率从 18.9 冲到 28 Mbps，20 Mbps 链路一秒就堆 400–500 ms
-                // 队列；33.75 的均值 23.6 Mbps 只超 18%，一个反馈周期之内就能刹住。
+                // 探测期（还没见过拥塞证据）：低于档位一半按 ×2 快升（12→24→48），越过
+                // 一半后收小到 ×1.5（48→60）。4K 原生 60 Mbps 档从 12 Mbps 爬满由 5 tick
+                // 压到 3 tick；24 Mbps 这一拍低于旧序列的 27 Mbps，20 Mbps 链路上仍有
+                // 一个反馈周期刹车，不会重演 27→40 的过冲。
                 if self.bitrate_kbps.saturating_mul(2) >= self.ceiling.target_bitrate_kbps {
-                    1.25
-                } else {
                     1.5
+                } else {
+                    2.0
                 }
             } else if self.bitrate_kbps.saturating_mul(4) < self.ceiling.target_bitrate_kbps
                 || ratio_percent < 50
@@ -1789,8 +1794,8 @@ mod tests {
         assert_eq!(last.rates.bitrate_kbps, 40_000, "解码瓶颈路径不动码率");
     }
 
-    /// 会话起步探测：从 12 Mbps 按 ×1.5 快升；一旦 RTT 显示队列开始形成（高于基线 15 ms
-    /// 以上）就收油成 +5%，不再猛冲到档位上限把限速链路灌满。
+    /// 会话起步探测：从 12 Mbps 按 ×2 快升（过半后 ×1.5）；一旦 RTT 显示队列开始形成
+    /// （高于基线 15 ms 以上）就收油成 +5%，不再猛冲到档位上限把限速链路灌满。
     #[test]
     fn startup_probe_grows_fast_until_queue_forms() {
         let mut c = RateController::new(EncodeOptions {
@@ -1802,7 +1807,7 @@ mod tests {
         assert_eq!(c.current().bitrate_kbps, 12_000);
         assert!(!c.capacity_known());
         let t0 = Instant::now();
-        // 健康（RTT=5、队列空）→ ×1.5 = 18 Mbps。
+        // 健康（RTT=5、队列空）→ 低于档位一半 ×2 = 24 Mbps。
         let d = c.on_feedback_at(
             Feedback {
                 rtt_ms: 5,
@@ -1816,8 +1821,10 @@ mod tests {
             t0 + Duration::from_secs(1),
         );
         assert_eq!(d.action, QosAction::Increase);
-        assert_eq!(d.rates.bitrate_kbps, 18_000);
-        // RTT 抬到基线 +20 ms（仍在健康容限内，但已无拥塞）→ 只 +5% = 18 900。
+        assert_eq!(d.rates.bitrate_kbps, 24_000);
+        // 单条 RTT 瞬时尖峰（基线 5 → 25 ms）不触发「收油」：平滑 RTT 还没越过队列门槛，
+        // 仍按探测期规则快升（24 → 36 Mbps）。旧实现看上一条瞬时样本，单个 30–40 ms 的
+        // 事件循环抖动就会把探测钉死在 +5%/s（4K60 整屏切换实测目标码率四秒卡在 25 Mbps）。
         let d = c.on_feedback_at(
             Feedback {
                 rtt_ms: 25,
@@ -1831,7 +1838,38 @@ mod tests {
             t0 + Duration::from_secs(2),
         );
         assert_eq!(d.action, QosAction::Increase);
-        assert_eq!(d.rates.bitrate_kbps, 18_900);
+        assert_eq!(d.rates.bitrate_kbps, 36_000);
+    }
+
+    /// 4K 原生 60 Mbps 档的探测路径：12 → 24 → 48 → 60（3 个 tick 到顶，不再 5 tick）。
+    #[test]
+    fn startup_probe_reaches_4k_native_ceiling_in_three_ticks() {
+        let mut c = RateController::new(EncodeOptions {
+            target_bitrate_kbps: 60_000,
+            scale: 1.0,
+            max_fps: 60,
+        });
+        c.start_capacity_probe(STARTUP_PROBE_KBPS);
+        assert_eq!(c.current().bitrate_kbps, 12_000);
+        let mut now = Instant::now();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            now += Duration::from_secs(1);
+            let d = c.on_feedback_at(
+                Feedback {
+                    rtt_ms: 5,
+                    recv_kbps: 50_000,
+                    decode_ms: 10,
+                    backlog: 0,
+                    fps: 60,
+                },
+                0,
+                Some(50_000),
+                now,
+            );
+            seen.push(d.rates.bitrate_kbps);
+        }
+        assert_eq!(seen, vec![24_000, 48_000, 60_000, 60_000]);
     }
 
     /// 回归（2026-12-16 限速链路）：严重拥塞把码率降到实测容量后，后续反馈虽然 RTT 还高
@@ -2200,7 +2238,7 @@ mod tests {
         assert_eq!(fresh.current().bitrate_kbps, 18_000);
     }
 
-    /// 发送侧链路预算 = 实测交付峰值 × 1.25，钳在 [4, 24] Mbps；无样本时用保守初始峰值
+    /// 发送侧链路预算 = 实测交付峰值 × 1.25，钳在 [4, 150] Mbps；无样本时用保守初始峰值
     /// （8 Mbps → 10 Mbps）。它只读峰值、不改 AIMD 状态。
     #[test]
     fn link_budget_follows_measured_peak_with_bounds() {
@@ -2223,17 +2261,30 @@ mod tests {
             Some(16_000),
         );
         assert_eq!(c.link_budget_kbps(), 20_000);
-        // 极高交付峰值被 40 Mbps 封顶（预算不是码率上限，只是发送节奏）。
+        // 60 Mbps 档满速交付：峰值 60 Mbps → 预算 75 Mbps（旧上限 40 Mbps 会低于目标码率）。
         c.on_feedback(
             Feedback {
                 rtt_ms: 8,
-                recv_kbps: 40_000,
+                recv_kbps: 60_000,
                 decode_ms: 8,
                 backlog: 0,
                 fps: 60,
             },
             0,
-            Some(40_000),
+            Some(60_000),
+        );
+        assert_eq!(c.link_budget_kbps(), 75_000);
+        // 极高交付峰值被 150 Mbps 封顶（预算不是码率上限，只是发送节奏）。
+        c.on_feedback(
+            Feedback {
+                rtt_ms: 8,
+                recv_kbps: 140_000,
+                decode_ms: 8,
+                backlog: 0,
+                fps: 60,
+            },
+            0,
+            Some(140_000),
         );
         assert_eq!(c.link_budget_kbps(), LINK_BUDGET_MAX_KBPS);
     }
@@ -3286,13 +3337,13 @@ mod tests {
         assert_eq!(d.action, QosAction::Hold);
         assert_eq!(d.rates.bitrate_kbps, 9_000);
 
-        // 冷却结束：探测期按既有路径 ×1.5 比例回升（9000 → 13500），不置关键帧。
+        // 冷却结束：探测期低于档位一半按 ×2 回升（9000 → 18000），不置关键帧。
         let d = c.on_transport_estimate(
             &transport_est(20_000, TrendState::Normal),
             t0 + Duration::from_secs(1),
         );
         assert_eq!(d.action, QosAction::Increase);
-        assert_eq!(d.rates.bitrate_kbps, 13_500);
+        assert_eq!(d.rates.bitrate_kbps, 18_000);
         assert!(!d.force_keyframe);
 
         // 排空（Underuse）同样走回升路径，逐秒爬回档位上限且绝不越过。

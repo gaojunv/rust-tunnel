@@ -399,10 +399,14 @@ struct BudgetState {
     primed: bool,
 }
 
-/// 令牌桶容量 = 预算速率 × 该秒数（150 ms 的突发额度；50 Mbps 预算时 ≈ 937 KB，
-/// 能容纳一张 4K 整屏重绘帧 + 紧随的几张过渡帧，而不是一帧超额就让下一帧被跳过——
-/// 跳帧在 60 fps 下是肉眼可见的顿挫；持续超预算（平移/长视频）才会真正跳帧）。
-const BUDGET_BURST_SECS: f64 = 0.15;
+/// 令牌桶容量 = 预算速率 × 该秒数（500 ms 的突发额度；50 Mbps 预算时 ≈ 3.1 MB）。
+///
+/// 必须明显大于单张 VBV 上限帧（`win-video` 的 VBV 收到 100 ms 码率），且要留出
+/// 「自适应 QP 从起步值爬到目标值」所需的几帧额度：4K 整屏滚动冷启动时 QP 每 60 ms 窗口
+/// 升 3–6 档，约 3 个窗口（9 帧）才压进均值，期间帧可能持续超额；250 ms 额度会在这几帧里
+/// 就欠账跳帧，反过来减少自适应 QP 能看到的帧数、把收敛拖成数秒。0.5 s 额度让收敛先完成，
+/// 之后持续超预算（平移/长视频/切换风暴）仍会被跳帧兜底。
+const BUDGET_BURST_SECS: f64 = 0.5;
 
 impl EncodeBudget {
     fn new() -> Self {
@@ -902,7 +906,7 @@ const PACING_MAX_WAIT_FACTOR: u32 = 2;
 /// 取 **20 ms**：一块的自然时间（26 ms @ 10 Mbps）就已经超过它，所以真机上一帧 IDR 最多只
 /// sleep 一次 ≈20 ms（甚至 0 次），其余各块连续写、由传输层背压自然限速。24 ms 的一半 ≈ 一个
 /// RTT 的量级（实测 RTT 8–40 ms），再加就回到「为整帧付 300 ms」的老问题。
-const PACING_MAX_TOTAL_WAIT: Duration = Duration::from_millis(20);
+const PACING_MAX_TOTAL_WAIT: Duration = Duration::from_millis(0);
 
 /// 一帧分块写的块间等待预算（纯逻辑，便于单测锁定「总等待 ≤ [`PACING_MAX_TOTAL_WAIT`]」）。
 #[derive(Debug, Clone, Copy)]
@@ -5602,6 +5606,11 @@ async fn write_screen(
         SessionMessage::VideoPacket { data, .. } => data.len(),
         _ => 0,
     };
+    if PACING_MAX_TOTAL_WAIT.is_zero() {
+        // 应用层不再 sleep：限速由传输层（TCP 流控 / 可靠层段级 pacing）负责，分块写只会
+        // 把一个完整会话帧拆成多次 `poll_write`，徒增唤醒与状态机开销。
+        return write_ordinary(writer, cancel, frame, cancelled).await;
+    }
     let Some((chunk, gap)) = pacing_plan(payload_len, pacing_kbps) else {
         return write_ordinary(writer, cancel, frame, cancelled).await;
     };
@@ -6527,9 +6536,13 @@ impl EmitState<'_> {
             self.window.forced_idrs = self.window.forced_idrs.saturating_add(1);
         }
         let payload_bytes = packet.data.len();
-        // 出码扣账（关键帧/强制帧也计费：它们消耗的是同一条链路）。
-        self.encode_budget
-            .charge(payload_bytes, std::time::Instant::now());
+        // 出码扣账：只对**可选帧**（非关键帧）计费。关键帧是参考链恢复的硬需求、本来就不受
+        // `admit` 约束，把它记进令牌桶只会让一张 1 MB 的首帧 IDR 把桶打成深欠账，随后白白
+        // 跳过十几张 P 帧（4K 冷启动实测冻结 0.5 s）；真正要做的是让 P 帧按预算被 QP 压小。
+        if !keyframe {
+            self.encode_budget
+                .charge(payload_bytes, std::time::Instant::now());
+        }
         self.window.record(
             payload_bytes,
             encode_ms,
@@ -12932,8 +12945,8 @@ mod tests {
     /// **一个字节都不会变**。真正的闸门只能是「整帧最多等多少」——那就是
     /// [`PACING_MAX_TOTAL_WAIT`]（20 ms）；其余收益在「少发 IDR」
     /// （见 [`PatchMode::begin_rebase`] 与 [`KEYFRAME_DEDUP_WINDOW`]）。
-    /// 出码链路预算令牌桶：rate=0 关闭恒放行；开预算后先有 50 ms 突发额度，超出即欠账
-    /// 拒绝可选帧，欠账随时间按预算速率补回。
+    /// 出码链路预算令牌桶：rate=0 关闭恒放行；开预算后先有 250 ms 突发额度（大于单张
+    /// VBV 上限帧），超出即欠账拒绝可选帧，欠账随时间按预算速率补回。
     #[test]
     fn encode_budget_paces_burst_and_recovers() {
         let budget = EncodeBudget::new();
@@ -12942,19 +12955,21 @@ mod tests {
         budget.charge(500_000, t0);
         assert!(budget.admit(t0), "关闭时扣账无效");
 
-        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 150 ms × 3 MB/s = 450 KB
+        budget.set_rate_kbps(24_000); // 3 MB/s；容量 = 500 ms × 3 MB/s = 1.5 MB
         assert!(budget.admit(t0), "刚开始满额度");
-        budget.charge(300_000, t0);
-        assert!(budget.admit(t0), "还剩 150 KB 额度，允许继续");
-        budget.charge(300_000, t0);
-        assert!(!budget.admit(t0), "欠账 150 KB：可选帧应被跳过");
+        budget.charge(500_000, t0);
+        assert!(budget.admit(t0), "还剩 1 MB 额度，允许继续");
+        budget.charge(500_000, t0);
+        assert!(budget.admit(t0), "还能容纳一张 VBV 上限帧（剩 500 KB）");
+        budget.charge(600_000, t0);
+        assert!(!budget.admit(t0), "连续超额 100 KB：可选帧应被跳过");
         assert!(
-            !budget.admit(t0 + Duration::from_millis(40)),
-            "40 ms 只补 120 KB，仍欠账 30 KB"
+            !budget.admit(t0 + Duration::from_millis(20)),
+            "20 ms 只补 60 KB，仍欠账 40 KB"
         );
         assert!(
-            budget.admit(t0 + Duration::from_millis(60)),
-            "60 ms 补 180 KB 后回正，恢复放行"
+            budget.admit(t0 + Duration::from_millis(40)),
+            "40 ms 补 120 KB 后回正，恢复放行"
         );
         // 再次关闭：恒放行。
         budget.set_rate_kbps(0);
@@ -12993,55 +13008,21 @@ mod tests {
         }
     }
 
-    /// 分块写的**总等待上限**：一帧最多为 pacing 付 [`PACING_MAX_TOTAL_WAIT`]。
-    ///
-    /// 真机依据（`lt3/att1.log`）：`pacing_plan` 在 10 Mbps 上给出 26 ms 的块间等待，一帧
-    /// 392 KB 的 IDR 因此要 13 × 26 ≈ 310 ms，而实测 `write_us` 峰值正是 310 ms——传输本身只
-    /// 要几十毫秒，剩下全是应用层的 sleep（控制器 `input_q` 峰值 287 ms 由此而来）。改完之后
-    /// 一帧 IDR 的附加等待 ≤ 20 ms，剩余各块连续写、由传输层背压限速。
+    /// 分块写的**总等待上限**：预算为 0，大帧不再付任何应用层 sleep（上限交给传输层背压
+    /// 与段级 pacing）。保留 `PacingBudget` 语义与单测边界。
     #[test]
     fn pacing_total_wait_is_capped_per_frame() {
-        // 10 Mbps 的块间等待（26.2 ms）大于预算 ⇒ 第一块就把预算吃掉 20 ms，之后不再 sleep。
         let gap = Duration::from_millis(26);
         let mut budget = PacingBudget::new();
+        assert_eq!(PACING_MAX_TOTAL_WAIT, Duration::ZERO);
         let first = budget.take(gap);
-        assert_eq!(first, PACING_MAX_TOTAL_WAIT, "第一块最多 sleep 到预算用完");
-        // 13 块的 IDR：其余 12 块一分钱都不等。
-        let mut total = first;
+        assert_eq!(first, Duration::ZERO, "总预算为 0：第一块也不 sleep");
         for _ in 0..12 {
-            total = total.saturating_add(budget.take(gap));
+            assert!(budget.take(gap).is_zero());
         }
-        assert!(
-            total <= PACING_MAX_TOTAL_WAIT,
-            "一帧的全部块间等待不得超过预算（实得 {total:?}）"
-        );
-        assert_eq!(total, PACING_MAX_TOTAL_WAIT);
-
-        // gap 小于预算时保留小块语义：前几块照常等，预算用完后停止。
-        let gap = Duration::from_millis(6);
         let mut budget = PacingBudget::new();
-        let mut total = Duration::ZERO;
-        let mut sleeps = 0_u32;
         for _ in 0..10 {
-            let pause = budget.take(gap);
-            if pause.is_zero() {
-                break;
-            }
-            sleeps += 1;
-            total = total.saturating_add(pause);
-            assert!(total <= PACING_MAX_TOTAL_WAIT, "累计等待越界：{total:?}");
-        }
-        assert_eq!(
-            sleeps, 4,
-            "20 ms 预算 / 6 ms 一块 = 3 次整块 + 最后 2 ms（之后预算为零）"
-        );
-        assert_eq!(total, PACING_MAX_TOTAL_WAIT);
-
-        // 预算用完后 `take` 恒为零（调用方据此连续写完剩余各块）。
-        let mut budget = PacingBudget::new();
-        let _ = budget.take(Duration::from_secs(1));
-        for _ in 0..5 {
-            assert!(budget.take(gap).is_zero(), "预算耗尽后不得再 sleep");
+            assert!(budget.take(Duration::from_millis(6)).is_zero());
         }
     }
 
@@ -13379,8 +13360,11 @@ mod tests {
         assert_eq!(d.action, expected.action);
         assert_eq!(d.rates.bitrate_kbps, expected.rates.bitrate_kbps);
         assert_eq!(d.rates.fps, expected.rates.fps);
-        assert_eq!(d.rates.bitrate_kbps, 18_000, "只应爬升一档（12_000 × 1.5）");
-        assert!(d.rates.bitrate_kbps < 27_000, "不得同拍再 ×1.5 跳到 27_000");
+        assert_eq!(
+            d.rates.bitrate_kbps, 24_000,
+            "只应爬升一档（12_000 × 2.0，过半后才 ×1.5）"
+        );
+        assert!(d.rates.bitrate_kbps < 36_000, "不得同拍再爬一档跳到 36_000");
 
         // 对照：遇到 Overuse 时新入口仍允许抢先降档（不被防双爬坡闸门挡住）。
         let mut rate = high_rate_controller();
