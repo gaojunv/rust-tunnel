@@ -41,8 +41,11 @@
 //!
 //! # 写方向（`poll_write` / 后台发送任务）
 //!
-//! - `poll_write` 增量解析会话帧（4B 大端长度 + `len` 字节帧体），完整一帧后调用
-//!   `split_frame(frame_id, chunk_lane, &body, None)` 切片并整帧入队 [`ChunkScheduler`]。
+//! - `poll_write` 增量解析会话帧（4B 大端长度 + `len` 字节帧体），**边收边切**：拿到
+//!   4B 前缀与 lane 字节后按 `split_frame` 的等价规则预建各片 [`Chunk`]，帧体字节到达时
+//!   直接拷进对应分片载荷（每字节只拷一次，不再先汇入 `wr_acc` 再二次拷贝），收满即整帧
+//!   入队 [`ChunkScheduler`]。前缀跨多次 `poll_write`、帧体跨多次 `poll_write` 由
+//!   [`FrameBuilder`] 状态机拼接；已切好的分片在容量不足时整组暂存 `wr_pending`，不重拷。
 //!   容量上限按 lane 独立计：字节上限（生产配置为 [`MAX_QUEUED_BYTES_PER_LANE`] = 18 MiB，
 //!   必须 ≥ 单个最大会话帧 16 MiB，另留 2 MiB 吸收 4K 大帧）、帧上限
 //!   [`MAX_QUEUED_FRAMES_PER_LANE`]。超限时 `poll_write` 返回 `Pending` 并注册 waker
@@ -75,6 +78,12 @@
 //! → `Complete`/`Recovered` 的帧按 `frame_id` 进入重排缓冲，只有 `frame_id == next_expected`
 //! （从 1 开始）才把重建后的原始会话帧字节（`[u32 len][lane][payload]`）放进就绪缓冲交给
 //! 上层，严格保序。
+//!
+//! - **整帧零过渡拷贝（[`ReadyQueue`]）**：重组器产出的 `ReassembledFrame` 按 move 所有权
+//!   交接，帧体 `Vec<u8>` 直接成为重排条目或就绪段的 `body`；4 字节大端长度前缀内联在就绪
+//!   段（`prefix`）里、读出时先交付前缀再借出帧体。相比旧实现「分片拷进帧体 → 帧体拷进
+//!   `wire` → `wire` 拷进 `ready`」，分片帧只剩「分片 → 连续帧体」一次整帧拷贝（单分片帧
+//!   由重组器直接把分片 `Vec` move 出来，连这一次也没有）；原始握手首帧也整段 move 入队。
 //!
 //! - **被淘汰 / 超界**：字节流模式下不调用 `evict_expired`（无丢包，慢读不是丢帧）；若
 //!   重组器仍因在途预算淘汰了尚未交付的帧（`frame_id >= next_expected`），或重排缓冲超限，
@@ -114,9 +123,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf, ReadHalf, Wr
 use tokio::sync::{watch, Notify};
 
 use crate::chunk::{
-    split_frame, Chunk, ChunkHeader, ChunkLane, ChunkScheduler, InsertOutcome, ReassembledFrame,
-    Reassembler, ReassemblerConfig, TokenBucket, CHUNK_HEADER_LEN, MAX_CHUNKED_FRAME_BYTES,
-    MAX_CHUNK_PAYLOAD, MAX_DATAGRAM_BYTES,
+    data_chunk_count, Chunk, ChunkHeader, ChunkLane, ChunkScheduler, InsertOutcome,
+    ReassembledFrame, Reassembler, ReassemblerConfig, TokenBucket, CHUNK_HEADER_LEN,
+    MAX_CHUNKED_FRAME_BYTES, MAX_CHUNK_PAYLOAD, MAX_DATAGRAM_BYTES,
 };
 use crate::session::Lane;
 use crate::transport::BoxDuplex;
@@ -345,6 +354,213 @@ impl Shared {
     }
 }
 
+/// 就绪队列中的一段线上字节（恰好对应一条待交付上层的原始会话帧）。
+///
+/// - 分片帧：4 字节大端长度前缀内联在 `prefix` 里（零分配），帧体 `body` 是重组器 move
+///   出来的 owned `Vec<u8>`（入队、重排、出队全程不再整帧拷贝）。
+/// - 原始握手首帧：字节已自带长度前缀，整段放进 `body`（`prefix_len == 0`）。
+struct ReadySeg {
+    /// 内联的 4 字节大端长度前缀（仅分片帧使用）。
+    prefix: [u8; 4],
+    /// `prefix` 有效字节数（0 = 原始握手帧；4 = 分片帧）。
+    prefix_len: usize,
+    /// `prefix` 已交付字节数。
+    prefix_pos: usize,
+    /// 帧体字节（move 所有权入队）。
+    body: Vec<u8>,
+    /// `body` 已交付字节数。
+    body_pos: usize,
+}
+
+/// 多段就绪缓冲：按帧顺序保存已重建的线上字节，读侧逐段借出。
+///
+/// 不再把所有帧拼进单一 `Vec<u8>`：入队只是把 owned 帧体 push 进队尾，交付时先拷内联的
+/// 4 字节长度前缀、再从 `body` 的已交付偏移继续搬运，支持小 buffer 跨前缀/跨帧/跨多帧读取，
+/// 支持逐字节读；一段交付完即弹出并释放该帧内存。
+struct ReadyQueue {
+    /// 按交付顺序排列的段（队首 = 当前正在交付的帧）。
+    segs: VecDeque<ReadySeg>,
+}
+
+impl ReadyQueue {
+    fn new() -> Self {
+        Self {
+            segs: VecDeque::new(),
+        }
+    }
+
+    /// 追加一条分片帧：`len_be` 是帧体的大端长度前缀，`body` 是 move 进来的帧体（不拷贝）。
+    fn push_frame(&mut self, len_be: [u8; 4], body: Vec<u8>) {
+        self.segs.push_back(ReadySeg {
+            prefix: len_be,
+            prefix_len: len_be.len(),
+            prefix_pos: 0,
+            body,
+            body_pos: 0,
+        });
+    }
+
+    /// 追加一条原始握手首帧（字节已含自身 4 字节长度前缀，整段 move，不拷贝）。
+    fn push_raw(&mut self, raw: Vec<u8>) {
+        self.segs.push_back(ReadySeg {
+            prefix: [0; 4],
+            prefix_len: 0,
+            prefix_pos: 0,
+            body: raw,
+            body_pos: 0,
+        });
+    }
+
+    /// 是否已无待交付字节（单测观测用；生产路径以 `read_into` 返回值判断）。
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    /// 把就绪段里的后续字节搬进 `buf`（先补 4 字节长度前缀、再借出帧体），直到 `buf` 填满或
+    /// 所有就绪段交付完；返回本次写入 `buf` 的字节数。跨段搬运时上一段余量与下一段前缀/
+    /// 帧体可落在同一次调用里。
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) -> usize {
+        let mut written = 0_usize;
+        while buf.remaining() > 0 {
+            let Some(seg) = self.segs.front_mut() else {
+                break;
+            };
+            // 1) 内联的 4 字节大端长度前缀（未交付完时优先）。
+            let prefix = seg
+                .prefix
+                .get(seg.prefix_pos..seg.prefix_len)
+                .unwrap_or(&[]);
+            if !prefix.is_empty() {
+                let n = prefix.len().min(buf.remaining());
+                if let Some(part) = prefix.get(..n) {
+                    buf.put_slice(part);
+                }
+                seg.prefix_pos = seg.prefix_pos.saturating_add(n);
+                written = written.saturating_add(n);
+                if seg.prefix_pos < seg.prefix_len {
+                    break;
+                }
+            }
+            // 2) 帧体已交付偏移之后的字节。
+            let body = seg.body.get(seg.body_pos..).unwrap_or(&[]);
+            if !body.is_empty() {
+                let n = body.len().min(buf.remaining());
+                if let Some(part) = body.get(..n) {
+                    buf.put_slice(part);
+                }
+                seg.body_pos = seg.body_pos.saturating_add(n);
+                written = written.saturating_add(n);
+            }
+            // 3) 本段交付完即弹出（释放该帧内存），继续消费下一段。
+            let seg_done = seg.body_pos >= seg.body.len();
+            if seg_done {
+                self.segs.pop_front();
+            }
+        }
+        written
+    }
+
+    /// 尚未交付给上层的字节总数（单测观测用）。
+    #[cfg(test)]
+    fn pending_bytes(&self) -> usize {
+        self.segs.iter().fold(0_usize, |acc, seg| {
+            let prefix_left = seg.prefix_len.saturating_sub(seg.prefix_pos);
+            let body_left = seg.body.len().saturating_sub(seg.body_pos);
+            acc.saturating_add(prefix_left).saturating_add(body_left)
+        })
+    }
+}
+
+/// 写侧「边收边切」的帧构建器：预建一条会话帧的全部分片，帧体字节到达时直接拷进对应
+/// [`Chunk::payload`]（每字节只拷一次），收满后整组交给调度器（容量不足时整组进 `wr_pending`，
+/// 不重拷）。等价于对完整帧体调用 `split_frame(frame_id, lane, body, None)` 的结果。
+struct FrameBuilder {
+    /// 本帧的 `frame_id`（帧收满时才由 `wr_next_frame_id` 推进）。
+    frame_id: u32,
+    /// 会话帧体总字节数（= 长度前缀声明的 `len`，含首字节 lane）。
+    frame_len: usize,
+    /// 已切好的分片：头已填好，载荷按到达顺序填充（容量已预分配为规范载荷长度）。
+    chunks: Vec<Chunk>,
+    /// 已填入各分片的帧体字节数。
+    filled: usize,
+}
+
+impl FrameBuilder {
+    /// 把 `data` 中至多填满本帧所需的字节拷进各分片载荷，返回实际消费的字节数。
+    fn fill(&mut self, data: &[u8]) -> usize {
+        let remaining_frame = self.frame_len.saturating_sub(self.filled);
+        let total = remaining_frame.min(data.len());
+        let mut src = 0_usize;
+        while src < total {
+            let global = self.filled.saturating_add(src);
+            let chunk_idx = global / MAX_CHUNK_PAYLOAD;
+            let in_chunk = global % MAX_CHUNK_PAYLOAD;
+            let Some(chunk) = self.chunks.get_mut(chunk_idx) else {
+                break;
+            };
+            let expected = usize::try_from(chunk.header.frame_len)
+                .unwrap_or(0)
+                .saturating_sub(chunk_idx.saturating_mul(MAX_CHUNK_PAYLOAD))
+                .min(MAX_CHUNK_PAYLOAD);
+            let take = expected.saturating_sub(in_chunk).min(total - src);
+            if take == 0 {
+                break;
+            }
+            if let Some(part) = data.get(src..src + take) {
+                chunk.payload.extend_from_slice(part);
+            }
+            src += take;
+        }
+        self.filled = self.filled.saturating_add(src);
+        src
+    }
+
+    /// 帧体是否已全部填满。
+    fn is_complete(&self) -> bool {
+        self.filled >= self.frame_len
+    }
+}
+
+/// 为一条会话帧预建无 FEC 的数据分片（头齐备、载荷容量就位），规则与 `split_frame` 一致：
+/// 每片 ≤ [`MAX_CHUNK_PAYLOAD`]，末片可短，`chunk_count = ceil(frame_len / 1184)`。
+fn alloc_frame_chunks(
+    frame_id: u32,
+    lane: ChunkLane,
+    frame_len: usize,
+) -> Result<Vec<Chunk>, io::Error> {
+    let frame_len_u32 = u32::try_from(frame_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("会话帧长度超出 u32：{frame_len}"),
+        )
+    })?;
+    let count = data_chunk_count(frame_len);
+    let chunk_count = u16::try_from(count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("会话帧分片数超出 u16：{count}"),
+        )
+    })?;
+    let mut chunks = Vec::with_capacity(count);
+    let mut offset = 0_usize;
+    for idx in 0..count {
+        let chunk_idx = u16::try_from(idx).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("会话帧分片下标超出 u16：{idx}"),
+            )
+        })?;
+        let payload_len = frame_len.saturating_sub(offset).min(MAX_CHUNK_PAYLOAD);
+        chunks.push(Chunk {
+            header: ChunkHeader::new(frame_id, chunk_idx, chunk_count, frame_len_u32, lane, 0),
+            payload: Vec::with_capacity(payload_len),
+        });
+        offset = offset.saturating_add(MAX_CHUNK_PAYLOAD);
+    }
+    Ok(chunks)
+}
+
 /// 会话数据面的分片帧流适配层（详见模块文档）。
 pub(crate) struct ChunkStream {
     shared: Arc<Shared>,
@@ -373,14 +589,12 @@ pub(crate) struct ChunkStream {
     reassembler: Reassembler,
     /// 下一个应交付给上层的 `frame_id`（从 1 开始）。
     next_expected_frame_id: u32,
-    /// 已收齐但等待更早帧的完整线上帧字节（key = frame_id）。
+    /// 已收齐但等待更早帧的帧体字节（key = frame_id；4 字节长度前缀在交付时就地补回）。
     reorder: BTreeMap<u32, Vec<u8>>,
-    /// 重排缓冲当前字节数。
+    /// 重排缓冲当前字节数（按「前缀 4 字节 + 帧体」计，与历史上限语义一致）。
     reorder_bytes: usize,
-    /// 就绪的线上帧字节（已按顺序重建）。
-    ready: Vec<u8>,
-    /// `ready` 已交付偏移。
-    ready_pos: usize,
+    /// 多段就绪缓冲（按顺序重建好的原始会话帧字节，帧体 move 入队不再整帧拷贝）。
+    ready: ReadyQueue,
     /// 致命读错误。
     read_failure: Option<Failure>,
     /// 底层已 EOF。
@@ -389,11 +603,17 @@ pub(crate) struct ChunkStream {
     // ── 写侧状态 ──
     /// 是否已写出原始握手首帧（写侧不再有 raw 首帧时为 true）。
     wr_raw_done: bool,
-    /// 当前会话帧累积缓冲（含 4 字节长度前缀）。
-    wr_acc: Vec<u8>,
-    /// 当前会话帧总字节数（4 + len）；`None` 表示还在收长度前缀。
-    wr_target: Option<usize>,
-    /// 已切好但尚未入队的 chunk 列表（容量不足时暂存）。
+    /// 原始握手首帧累积缓冲（仅写首帧 raw 路径使用，含 4 字节长度前缀）。
+    wr_raw_acc: Vec<u8>,
+    /// 当前会话帧 4 字节大端长度前缀的累积（可能跨多次 `poll_write` 到达）。
+    wr_prefix: [u8; 4],
+    /// `wr_prefix` 已填充字节数（0..=4；帧完成后归零）。
+    wr_prefix_filled: usize,
+    /// 已解析长度前缀、正在收帧体时的帧体总长 `len`（含 lane 字节）；`None` = 还在收前缀。
+    wr_body_len: Option<usize>,
+    /// 分片帧的边收边切构建器（收到首个帧体字节、确定 lane 后建立）。
+    wr_builder: Option<FrameBuilder>,
+    /// 已切好但尚未入队的 chunk 列表（容量不足时暂存，重试时不重拷）。
     wr_pending: Option<Vec<Chunk>>,
     /// 下一个要分配的 `frame_id`（从 1 开始）。
     wr_next_frame_id: u32,
@@ -460,13 +680,15 @@ impl ChunkStream {
             next_expected_frame_id: 1,
             reorder: BTreeMap::new(),
             reorder_bytes: 0,
-            ready: Vec::new(),
-            ready_pos: 0,
+            ready: ReadyQueue::new(),
             read_failure: None,
             read_eof: false,
             wr_raw_done: !config.raw_handshake_write,
-            wr_acc: Vec::new(),
-            wr_target: None,
+            wr_raw_acc: Vec::new(),
+            wr_prefix: [0u8; 4],
+            wr_prefix_filled: 0,
+            wr_body_len: None,
+            wr_builder: None,
             wr_pending: None,
             wr_next_frame_id: 1,
             wr_local_failure: None,
@@ -549,8 +771,11 @@ impl ChunkStream {
         }
     }
 
-    /// 处理一条已收齐的完整帧：按 `frame_id` 严格顺序放入就绪缓冲或重排缓冲。
-    fn on_frame_complete(&mut self, frame: &ReassembledFrame) {
+    /// 处理一条已收齐的完整帧：按 `frame_id` 严格顺序放入就绪队列或重排缓冲。
+    ///
+    /// 帧字节以 move 方式交接：`frame.bytes` 直接成为就绪段 / 重排条目（旧实现里
+    /// 「新建 `wire` 拷前缀 + 整帧」与「拷进 `ready`」两次整帧拷贝均已消除）。
+    fn on_frame_complete(&mut self, frame: ReassembledFrame) {
         let frame_id = frame.frame_id;
         if frame_id < self.next_expected_frame_id {
             // 已交付过的旧帧（不应发生）：忽略。
@@ -560,17 +785,15 @@ impl ChunkStream {
             self.fail_read(io::ErrorKind::InvalidData, "重组帧长度超出 u32");
             return;
         };
-        // 重建原始会话帧字节（补回被分片时剥离的 4 字节长度前缀）。
-        let mut wire = Vec::with_capacity(4 + frame.bytes.len());
-        wire.extend_from_slice(&len.to_be_bytes());
-        wire.extend_from_slice(&frame.bytes);
+        let prefix = len.to_be_bytes();
+        let wire_len = frame.bytes.len().saturating_add(prefix.len());
         if frame_id == self.next_expected_frame_id {
-            self.ready.extend_from_slice(&wire);
+            self.ready.push_frame(prefix, frame.bytes);
             self.advance_expected();
             self.drain_reorder();
         } else {
             if self.reorder.len() >= REORDER_MAX_FRAMES
-                || self.reorder_bytes.saturating_add(wire.len()) > REORDER_MAX_BYTES
+                || self.reorder_bytes.saturating_add(wire_len) > REORDER_MAX_BYTES
             {
                 let waiting = self.next_expected_frame_id;
                 self.fail_read(
@@ -579,8 +802,8 @@ impl ChunkStream {
                 );
                 return;
             }
-            self.reorder_bytes = self.reorder_bytes.saturating_add(wire.len());
-            self.reorder.insert(frame_id, wire);
+            self.reorder_bytes = self.reorder_bytes.saturating_add(wire_len);
+            self.reorder.insert(frame_id, frame.bytes);
         }
     }
 
@@ -592,9 +815,15 @@ impl ChunkStream {
     }
 
     fn drain_reorder(&mut self) {
-        while let Some(buffered) = self.reorder.remove(&self.next_expected_frame_id) {
-            self.reorder_bytes = self.reorder_bytes.saturating_sub(buffered.len());
-            self.ready.extend_from_slice(&buffered);
+        while let Some(body) = self.reorder.remove(&self.next_expected_frame_id) {
+            let wire_len = body.len().saturating_add(4);
+            self.reorder_bytes = self.reorder_bytes.saturating_sub(wire_len);
+            let Ok(len) = u32::try_from(body.len()) else {
+                self.fail_read(io::ErrorKind::InvalidData, "重组帧长度超出 u32");
+                return;
+            };
+            // 直接把重排条目里的帧体 move 进就绪段，不再整帧拷贝。
+            self.ready.push_frame(len.to_be_bytes(), body);
             if self.read_failure.is_some() {
                 return;
             }
@@ -628,7 +857,7 @@ impl ChunkStream {
         match outcome {
             InsertOutcome::Stored | InsertOutcome::Duplicate | InsertOutcome::Stale => {}
             InsertOutcome::Complete(frame) | InsertOutcome::Recovered(frame) => {
-                self.on_frame_complete(&frame);
+                self.on_frame_complete(frame);
             }
         }
     }
@@ -680,8 +909,9 @@ impl ChunkStream {
                 self.rd_raw_acc.extend_from_slice(&data[pos..end]);
                 pos = end;
                 if self.rd_raw_acc.len() >= target {
+                    // 原始握手首帧整段 move 进就绪队列（字节序不变，不再拷进 `ready`）。
                     let frame = std::mem::take(&mut self.rd_raw_acc);
-                    self.ready.extend_from_slice(&frame);
+                    self.ready.push_raw(frame);
                     self.rd_raw_pending = false;
                     self.rd_raw_target = None;
                 }
@@ -754,50 +984,157 @@ impl ChunkStream {
         }
     }
 
-    /// 把一条完整的会话帧体切成分片并入队（必要时暂存为 `wr_pending`）。
-    ///
-    /// `WouldBlock` 表示容量不足、已暂存待重试（不是致命错误）。
-    fn dispatch_complete_frame(&mut self, cx: &mut Context<'_>) -> Result<(), io::Error> {
-        // 原始握手首帧（被控端 HelloAck，加密前写出）原样直发。
-        if !self.wr_raw_done {
-            let raw = std::mem::take(&mut self.wr_acc);
-            self.wr_target = None;
-            self.wr_raw_done = true;
-            {
-                let mut st = self.shared.lock();
-                st.raw_queue.push_back(raw);
-                st.enqueued_epoch = st.enqueued_epoch.wrapping_add(1);
-            }
-            self.shared.work.notify_one();
-            return Ok(());
-        }
-        let lane_byte =
-            self.wr_acc.get(4).copied().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "会话帧缺少 lane 字节")
-            })?;
-        let Some(lane) = Lane::from_u8(lane_byte) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("未知会话 lane 值：{lane_byte}"),
-            ));
-        };
-        let chunk_lane = chunk_lane_for(lane);
-        let frame_id = self.wr_next_frame_id;
-        let next_id = frame_id
+    /// 重置「当前帧」的写侧解析状态（原始首帧入队 / 分片帧收满后调用）。
+    fn reset_write_frame(&mut self) {
+        self.wr_prefix_filled = 0;
+        self.wr_body_len = None;
+    }
+
+    /// 把一条已收满的分片帧交给调度器：推进 `frame_id`，容量不足时整组暂存 `wr_pending`
+    /// （已是切好的分片，重试时不重拷）。仅 `frame_id` 耗尽时返回致命错误。
+    fn enqueue_completed_frame(
+        &mut self,
+        builder: FrameBuilder,
+        cx: &mut Context<'_>,
+    ) -> Result<(), io::Error> {
+        let next_id = builder
+            .frame_id
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk frame_id 序号耗尽"))?;
-        let body = self.wr_acc.get(4..).unwrap_or(&[]);
-        let chunks = split_frame(frame_id, chunk_lane, body, None).map_err(|err| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("会话帧分片失败：{err}"))
-        })?;
         self.wr_next_frame_id = next_id;
-        self.wr_acc.clear();
-        self.wr_target = None;
-        match self.try_enqueue_chunks(chunks, cx) {
+        match self.try_enqueue_chunks(builder.chunks, cx) {
             Ok(()) => Ok(()),
             Err(returned) => {
                 self.wr_pending = Some(returned);
-                Err(io::Error::new(io::ErrorKind::WouldBlock, "调度器容量不足"))
+                Ok(())
+            }
+        }
+    }
+
+    /// 推进写侧解析：把 `buf[*consumed..]` 喂进「4B 长度前缀 → 帧体」状态机。
+    ///
+    /// - 原始握手首帧：整帧字节累积进 `wr_raw_acc`，收满后整段 move 进 `raw_queue`。
+    /// - 其后每条会话帧：收到首个帧体字节（lane）后预建 [`FrameBuilder`]，帧体字节直接拷进
+    ///   各分片载荷（每字节只拷一次），收满即整帧入队；容量不足时把切好的分片放进
+    ///   `wr_pending` 并停止消费（返回 `Ok`，由调用方按 `wr_pending` 决定背压）。
+    ///
+    /// 返回 `Err` 表示本地致命错误（长度非法 / 未知 lane / `frame_id` 耗尽）。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "写侧是单字节流状态机：前缀 / 原始首帧 / 边收边切分片帧三个相位共享 consumed 游标，拆开更易错"
+    )]
+    fn advance_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        consumed: &mut usize,
+        buf: &[u8],
+    ) -> Result<(), io::Error> {
+        loop {
+            // 1) 4 字节大端长度前缀（可能跨多次 poll_write 到达）。
+            if self.wr_body_len.is_none() {
+                if *consumed >= buf.len() {
+                    return Ok(());
+                }
+                let need = 4_usize.saturating_sub(self.wr_prefix_filled);
+                let take = need.min(buf.len() - *consumed);
+                let start = *consumed;
+                let end = start.saturating_add(take);
+                let prefix_end = self.wr_prefix_filled.saturating_add(take);
+                if let (Some(dst), Some(src)) = (
+                    self.wr_prefix.get_mut(self.wr_prefix_filled..prefix_end),
+                    buf.get(start..end),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                self.wr_prefix_filled = prefix_end;
+                *consumed = end;
+                if self.wr_prefix_filled < 4 {
+                    return Ok(());
+                }
+                let len = usize::try_from(u32::from_be_bytes(self.wr_prefix)).unwrap_or(usize::MAX);
+                if len == 0 || len > MAX_CHUNKED_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("会话帧长度非法：{len}"),
+                    ));
+                }
+                self.wr_body_len = Some(len);
+                if !self.wr_raw_done {
+                    // 原始握手首帧：缓冲从这 4 字节前缀开始累积（整帧原样写出）。
+                    self.wr_raw_acc.clear();
+                    self.wr_raw_acc.reserve(len);
+                    self.wr_raw_acc.extend_from_slice(&self.wr_prefix);
+                }
+            }
+            let Some(body_len) = self.wr_body_len else {
+                return Ok(());
+            };
+            // 2) 原始握手首帧（被控端 HelloAck，加密前写出）：原样累积，收满整段 move 进 raw_queue。
+            if !self.wr_raw_done {
+                let target = 4_usize.saturating_add(body_len);
+                let need = target.saturating_sub(self.wr_raw_acc.len());
+                let take = need.min(buf.len() - *consumed);
+                let start = *consumed;
+                let end = start.saturating_add(take);
+                if let Some(src) = buf.get(start..end) {
+                    self.wr_raw_acc.extend_from_slice(src);
+                }
+                *consumed = end;
+                if self.wr_raw_acc.len() < target {
+                    return Ok(());
+                }
+                let raw = std::mem::take(&mut self.wr_raw_acc);
+                self.wr_raw_done = true;
+                self.reset_write_frame();
+                {
+                    let mut st = self.shared.lock();
+                    st.raw_queue.push_back(raw);
+                    st.enqueued_epoch = st.enqueued_epoch.wrapping_add(1);
+                }
+                self.shared.work.notify_one();
+                continue;
+            }
+            // 3) 分片帧：首个帧体字节到达后确定 lane 并预建分片，此后直接往分片载荷里填。
+            if self.wr_builder.is_none() {
+                if *consumed >= buf.len() {
+                    return Ok(());
+                }
+                let lane_byte = buf[*consumed];
+                let Some(lane) = Lane::from_u8(lane_byte) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("未知会话 lane 值：{lane_byte}"),
+                    ));
+                };
+                let frame_id = self.wr_next_frame_id;
+                let chunks = alloc_frame_chunks(frame_id, chunk_lane_for(lane), body_len)?;
+                self.wr_builder = Some(FrameBuilder {
+                    frame_id,
+                    frame_len: body_len,
+                    chunks,
+                    filled: 0,
+                });
+            }
+            let complete = match self.wr_builder.as_mut() {
+                Some(builder) => {
+                    let rest = buf.get(*consumed..).unwrap_or(&[]);
+                    let n = builder.fill(rest);
+                    *consumed = (*consumed).saturating_add(n);
+                    builder.is_complete()
+                }
+                None => return Ok(()),
+            };
+            if !complete {
+                return Ok(());
+            }
+            let Some(builder) = self.wr_builder.take() else {
+                return Ok(());
+            };
+            self.reset_write_frame();
+            self.enqueue_completed_frame(builder, cx)?;
+            if self.wr_pending.is_some() {
+                // 容量不足：整帧已暂存，停止消费（保留调用方 buf 里其后的帧）。
+                return Ok(());
             }
         }
     }
@@ -809,7 +1146,7 @@ impl ChunkStream {
             if let Some(err) = self.write_failure() {
                 return Poll::Ready(Err(err));
             }
-            // 1) 重试上一帧因容量不足被退回的 chunk 列表。
+            // 1) 重试上一帧因容量不足被退回的 chunk 列表（已是切好的分片，不重拷）。
             if let Some(chunks) = self.wr_pending.take() {
                 match self.try_enqueue_chunks(chunks, cx) {
                     Ok(()) => {}
@@ -820,60 +1157,16 @@ impl ChunkStream {
                 }
                 continue;
             }
-            // 2) 当前累计缓冲恰好是一条完整帧：分片入队。
-            if let Some(target) = self.wr_target {
-                if self.wr_acc.len() >= target {
-                    match self.dispatch_complete_frame(cx) {
-                        Ok(()) => continue,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err) => {
-                            self.wr_local_failure = Some(Failure::from_io(&err));
-                            return Poll::Ready(Err(err));
-                        }
-                    }
-                }
-            }
             if consumed >= buf.len() {
                 break;
             }
-            // 3) 收长度前缀 / 帧体。
-            match self.wr_target {
-                None => {
-                    let need = 4_usize.saturating_sub(self.wr_acc.len());
-                    let take = need.min(buf.len().saturating_sub(consumed));
-                    let end = consumed.saturating_add(take);
-                    self.wr_acc.extend_from_slice(&buf[consumed..end]);
-                    consumed = end;
-                    if self.wr_acc.len() == 4 {
-                        let Ok(len_bytes) = <[u8; 4]>::try_from(self.wr_acc.as_slice()) else {
-                            let err = io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "会话帧长度前缀读取失败",
-                            );
-                            self.wr_local_failure = Some(Failure::from_io(&err));
-                            return Poll::Ready(Err(err));
-                        };
-                        let len_u32 = u32::from_be_bytes(len_bytes);
-                        let len = usize::try_from(len_u32).unwrap_or(usize::MAX);
-                        if len == 0 || len > MAX_CHUNKED_FRAME_BYTES {
-                            let err = io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("会话帧长度非法：{len}"),
-                            );
-                            self.wr_local_failure = Some(Failure::from_io(&err));
-                            return Poll::Ready(Err(err));
-                        }
-                        self.wr_target = Some(4_usize.saturating_add(len));
-                        self.wr_acc.reserve(len);
-                    }
-                }
-                Some(target) => {
-                    let need = target.saturating_sub(self.wr_acc.len());
-                    let take = need.min(buf.len().saturating_sub(consumed));
-                    let end = consumed.saturating_add(take);
-                    self.wr_acc.extend_from_slice(&buf[consumed..end]);
-                    consumed = end;
-                }
+            // 2) 推进当前帧（前缀 / 原始首帧 / 边收边切分片帧），直到字节耗尽或整帧进 `wr_pending`。
+            if let Err(err) = self.advance_write(cx, &mut consumed, buf) {
+                self.wr_local_failure = Some(Failure::from_io(&err));
+                return Poll::Ready(Err(err));
+            }
+            if self.wr_pending.is_some() {
+                break;
             }
         }
         if self.wr_pending.is_some() {
@@ -907,17 +1200,8 @@ impl AsyncRead for ChunkStream {
             return Poll::Ready(Ok(()));
         }
         loop {
-            // 1) 就绪缓冲优先交付。
-            if me.ready_pos < me.ready.len() {
-                let avail = me.ready.len().saturating_sub(me.ready_pos);
-                let n = avail.min(buf.remaining());
-                let end = me.ready_pos.saturating_add(n);
-                buf.put_slice(&me.ready[me.ready_pos..end]);
-                me.ready_pos = end;
-                if me.ready_pos >= me.ready.len() {
-                    me.ready.clear();
-                    me.ready_pos = 0;
-                }
+            // 1) 就绪队列优先交付：先补内联的 4 字节长度前缀、再借出帧体，支持跨段/跨帧填充。
+            if me.ready.read_into(buf) > 0 {
                 return Poll::Ready(Ok(()));
             }
             // 2) 致命读错误。
@@ -938,13 +1222,12 @@ impl AsyncRead for ChunkStream {
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    if n == 0 {
+                    // 直接借用底层读暂存喂给状态机，省去每次读一次 `to_vec()` 中转拷贝。
+                    if rb.filled().is_empty() {
                         me.read_eof = true;
                         continue;
                     }
-                    let filled = rb.filled().to_vec();
-                    me.feed_bytes(&filled);
+                    me.feed_bytes(rb.filled());
                 }
             }
         }
@@ -970,24 +1253,13 @@ impl AsyncWrite for ChunkStream {
             return Poll::Ready(Err(err));
         }
         // flush 语义：只保证此前完整帧已入队，不等待底层发完（见模块文档）。
+        // 完整帧在 `poll_write` 内收满即入队（或进 `wr_pending`），这里只需重试暂存的整帧分片。
         if let Some(chunks) = me.wr_pending.take() {
             match me.try_enqueue_chunks(chunks, cx) {
                 Ok(()) => {}
                 Err(returned) => {
                     me.wr_pending = Some(returned);
                     return Poll::Pending;
-                }
-            }
-        }
-        if let Some(target) = me.wr_target {
-            if me.wr_acc.len() >= target {
-                match me.dispatch_complete_frame(cx) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                    Err(err) => {
-                        me.wr_local_failure = Some(Failure::from_io(&err));
-                        return Poll::Ready(Err(err));
-                    }
                 }
             }
         }
@@ -1315,6 +1587,7 @@ async fn shutdown_writer(write_half: &mut WriteHalf<BoxDuplex>) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::split_frame;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 构造一条会话帧线上字节：`[u32 BE len][lane][payload]`，`len = 1 + payload.len()`。
@@ -1656,5 +1929,335 @@ mod tests {
             .await
             .expect("读后续 chunk 帧");
         assert_eq!(got_later, later);
+    }
+
+    /// 用 `split_frame` 把单条会话帧编码成线上 chunk 字节流（`frame_id` 由调用方指定）。
+    fn encoded_chunks(frame_id: u32, frame: &[u8]) -> Vec<u8> {
+        let lane_byte = frame.get(4).copied().unwrap_or(0);
+        let lane = Lane::from_u8(lane_byte).expect("lane 合法");
+        let chunks = split_frame(frame_id, chunk_lane_for(lane), &frame[4..], None).expect("split");
+        let mut out = Vec::new();
+        for chunk in &chunks {
+            out.extend_from_slice(&chunk.encode());
+        }
+        out
+    }
+
+    /// ⑦ 多段就绪队列：4 字节长度前缀内联在段上、帧体 move 入队；逐字节读跨越
+    /// 前缀→帧体、段→段边界；大 buffer 可一次跨多帧填满。
+    #[test]
+    fn ready_queue_delivers_inline_prefix_and_moved_body_across_segments() {
+        let mut q = ReadyQueue::new();
+        assert!(q.is_empty());
+        let body_a = b"hello".to_vec();
+        q.push_frame([0, 0, 0, 5], body_a);
+        let raw = vec![0_u8, 0, 0, 2, 0xAA, 0xBB];
+        q.push_raw(raw.clone());
+        let body_c: Vec<u8> = (0..10_u8).collect();
+        let len_c = u32::try_from(body_c.len()).expect("u32").to_be_bytes();
+        q.push_frame(len_c, body_c.clone());
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0, 0, 0, 5]);
+        expected.extend_from_slice(b"hello");
+        expected.extend_from_slice(&raw);
+        expected.extend_from_slice(&len_c);
+        expected.extend_from_slice(&body_c);
+        assert_eq!(q.pending_bytes(), expected.len());
+
+        // 逐字节读：每一步只交出 1 字节，覆盖前缀内 / 前缀→帧体 / 段→段边界。
+        let mut got = Vec::new();
+        for i in 0..expected.len() {
+            let mut one = [0_u8; 1];
+            let mut rb = ReadBuf::new(&mut one);
+            let n = q.read_into(&mut rb);
+            assert_eq!(n, 1, "第 {i} 字节应恰好交付 1 字节");
+            got.extend_from_slice(rb.filled());
+            assert_eq!(q.pending_bytes(), expected.len() - (i + 1));
+            // 第一帧（4 字节前缀 + 5 字节帧体）读完只剩后两段；原始段读完只剩最后一段。
+            if i == 8 {
+                assert_eq!(q.segs.len(), 2);
+            }
+            if i == 14 {
+                assert_eq!(q.segs.len(), 1);
+            }
+        }
+        assert_eq!(got, expected, "跨段逐字节读必须逐字节一致");
+        assert!(q.is_empty());
+
+        // 大 buffer 一次跨多帧填满。
+        let mut q2 = ReadyQueue::new();
+        let mut expected2 = Vec::new();
+        for i in 0..5_u8 {
+            let body = vec![i; 7];
+            let len = u32::try_from(body.len()).expect("u32").to_be_bytes();
+            expected2.extend_from_slice(&len);
+            expected2.extend_from_slice(&body);
+            q2.push_frame(len, body);
+        }
+        let mut out = vec![0_u8; expected2.len() + 8];
+        let mut rb = ReadBuf::new(&mut out);
+        let n = q2.read_into(&mut rb);
+        assert_eq!(n, expected2.len(), "应一次交付所有帧的全部字节");
+        assert_eq!(rb.filled(), expected2.as_slice());
+        assert!(q2.is_empty());
+        let mut empty = [0_u8; 4];
+        let mut rb = ReadBuf::new(&mut empty);
+        assert_eq!(q2.read_into(&mut rb), 0, "空队列应交付 0 字节");
+    }
+
+    /// ⑧ 接收侧多帧（含大帧）喂入后用 1 字节 buffer 逐字节读：跨前缀 / 跨段 / 跨多帧
+    /// 正确推进，就绪段 body 为 move 进来的帧体（不含长度前缀）。
+    #[tokio::test]
+    async fn receiver_serves_frames_across_tiny_reads_with_owned_segments() {
+        let (under, _peer) = tokio::io::duplex(1024);
+        let mut stream = ChunkStream::new(Box::new(under), plain_config()).expect("receiver");
+        let frames = [
+            session_frame(Lane::Control, b"hi"),
+            session_frame(
+                Lane::Audio,
+                &(0..3_000_usize)
+                    .map(|i| u8::try_from(i % 251).expect("模 251"))
+                    .collect::<Vec<u8>>(),
+            ),
+            session_frame(
+                Lane::Screen,
+                &(0..7_000_usize)
+                    .map(|i| u8::try_from(i % 247).expect("模 247"))
+                    .collect::<Vec<u8>>(),
+            ),
+        ];
+        let mut wire = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let id = u32::try_from(i + 1).expect("u32");
+            wire.extend_from_slice(&encoded_chunks(id, frame));
+        }
+        // 线上字节按 23 字节小片喂给读侧状态机（跨 chunk 头/载荷边界）。
+        for part in wire.chunks(23) {
+            stream.feed_bytes(part);
+        }
+        assert!(stream.read_failure.is_none(), "合法 chunk 流不应置读错误");
+        // 就绪队列应为每帧一段：前缀内联 4 字节大端长度、body 是 move 进来的帧体。
+        assert_eq!(stream.ready.segs.len(), frames.len());
+        for (seg, frame) in stream.ready.segs.iter().zip(frames.iter()) {
+            let body_len = u32::try_from(frame.len() - 4).expect("u32");
+            assert_eq!(seg.prefix, body_len.to_be_bytes(), "前缀应为帧体大端长度");
+            assert_eq!(seg.prefix_len, 4);
+            assert_eq!(seg.body.as_slice(), &frame[4..], "段体应为不含前缀的帧体");
+        }
+        let expected: Vec<u8> = frames.concat();
+        assert_eq!(stream.ready.pending_bytes(), expected.len());
+
+        // 逐字节读回：跨越 4 字节前缀→帧体、段→段、帧→帧边界。
+        let mut got = Vec::with_capacity(expected.len());
+        let mut one = [0_u8; 1];
+        while got.len() < expected.len() {
+            let n = stream.read(&mut one).await.expect("逐字节读");
+            assert_eq!(n, 1, "就绪数据未排空前每次应交付 1 字节");
+            got.push(one[0]);
+        }
+        assert_eq!(got, expected, "逐字节读必须逐字节还原");
+        assert!(stream.ready.is_empty());
+    }
+
+    /// ⑨ 乱序完成的帧先按 owned 帧体存进 `reorder`（不再包长度前缀），补齐更早帧后按
+    /// `frame_id` 顺序 move 进就绪段，读回字节逐字节一致。
+    #[tokio::test]
+    async fn reorder_keeps_owned_bodies_and_drains_in_order_without_copy() {
+        let (under, _peer) = tokio::io::duplex(1024);
+        let mut stream = ChunkStream::new(Box::new(under), plain_config()).expect("receiver");
+        let frame1 = session_frame(
+            Lane::Screen,
+            &(0..3_000_usize)
+                .map(|i| u8::try_from(i % 233).expect("模 233"))
+                .collect::<Vec<u8>>(),
+        );
+        let frame2 = session_frame(Lane::Control, b"second");
+        let frame3 = session_frame(Lane::Audio, &[0x3C_u8; 200]);
+
+        // 先喂 frame_id=2、3（乱序完成），此时它们只能进重排缓冲。
+        stream.feed_bytes(&encoded_chunks(2, &frame2));
+        stream.feed_bytes(&encoded_chunks(3, &frame3));
+        assert!(stream.ready.is_empty(), "缺少 frame_id=1，就绪队列应为空");
+        assert_eq!(stream.reorder.len(), 2);
+        assert_eq!(
+            stream.reorder_bytes,
+            frame2.len() + frame3.len(),
+            "重排字节数按「4 字节前缀 + 帧体」计"
+        );
+        assert_eq!(
+            stream.reorder.get(&2).map(Vec::as_slice),
+            Some(&frame2[4..]),
+            "重排条目应直接保存 owned 帧体（不含长度前缀）"
+        );
+        assert_eq!(
+            stream.reorder.get(&3).map(Vec::as_slice),
+            Some(&frame3[4..])
+        );
+        assert!(stream.read_failure.is_none());
+
+        // 补上 frame_id=1：三帧按 1→2→3 顺序 move 进就绪队列，重排缓冲清空。
+        stream.feed_bytes(&encoded_chunks(1, &frame1));
+        assert!(stream.reorder.is_empty());
+        assert_eq!(stream.reorder_bytes, 0);
+        assert!(stream.read_failure.is_none());
+        let ordered = [&frame1, &frame2, &frame3];
+        assert_eq!(stream.ready.segs.len(), 3);
+        for (seg, frame) in stream.ready.segs.iter().zip(ordered.iter()) {
+            let body_len = u32::try_from(frame.len() - 4).expect("u32");
+            assert_eq!(seg.prefix, body_len.to_be_bytes());
+            assert_eq!(seg.body.as_slice(), &frame[4..]);
+        }
+        let expected: Vec<u8> = ordered.iter().flat_map(|f| f.iter().copied()).collect();
+        let mut got = vec![0_u8; expected.len()];
+        stream.read_exact(&mut got).await.expect("读出重排后的帧");
+        assert_eq!(got, expected, "重排后字节流必须逐字节还原");
+        assert!(stream.ready.is_empty());
+    }
+
+    /// ⑩ 大帧经 send→receive 字节级 round-trip 一致：写入侧按不规则碎片切分（前缀跨 write、
+    /// 帧体跨 write、一次 write 跨帧边界），接收侧按 1 字节小缓冲逐字节读回。
+    #[tokio::test]
+    async fn large_frames_roundtrip_byte_exact_across_fragmented_writes_and_tiny_reads() {
+        let (up_a, recv_under) = tokio::io::duplex(16 * 1024);
+        let sender = ChunkStream::new(Box::new(up_a), plain_config()).expect("sender");
+        let receiver = ChunkStream::new(Box::new(recv_under), plain_config()).expect("receiver");
+        let (_sender_rd, mut sender_wr) = tokio::io::split(Box::new(sender) as BoxDuplex);
+        let (mut receiver_rd, receiver_wr) = tokio::io::split(Box::new(receiver) as BoxDuplex);
+
+        let frames = [
+            session_frame(
+                Lane::Screen,
+                &(0..200_000_usize)
+                    .map(|i| u8::try_from(i % 251).expect("模 251"))
+                    .collect::<Vec<u8>>(),
+            ),
+            session_frame(Lane::Audio, &[0x5A_u8]),
+            session_frame(
+                Lane::File,
+                &(0..20_000_usize)
+                    .map(|i| u8::try_from(i % 241).expect("模 241"))
+                    .collect::<Vec<u8>>(),
+            ),
+            session_frame(Lane::Control, &[0xC3_u8; 1_500]),
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            wire.extend_from_slice(frame);
+        }
+
+        // 写入侧以不规则碎片尺寸切分，覆盖前缀跨 write / 帧体跨 write / 一次 write 跨帧边界。
+        let pieces = [
+            1_usize, 1, 1, 1, 7, 63, 1_184, 1_185, 4_096, 17, 2, 33_000, 3, 5_000,
+        ];
+        let writer_wire = wire.clone();
+        let writer = tokio::spawn(async move {
+            let mut off = 0_usize;
+            let mut idx = 0_usize;
+            while off < writer_wire.len() {
+                let size = pieces.get(idx % pieces.len()).copied().unwrap_or(1);
+                idx += 1;
+                let end = off.saturating_add(size).min(writer_wire.len());
+                if let Some(part) = writer_wire.get(off..end) {
+                    sender_wr.write_all(part).await.expect("写帧片段");
+                }
+                off = end;
+            }
+            sender_wr.flush().await.expect("flush 写侧");
+            sender_wr
+        });
+
+        // 接收侧用 1 字节 buffer 逐字节读回（跨前缀 / 跨段 / 跨帧 / 跨底层多次读取）。
+        let mut got = Vec::with_capacity(wire.len());
+        let mut one = [0_u8; 1];
+        let read_all = async {
+            while got.len() < wire.len() {
+                let n = receiver_rd.read(&mut one).await.expect("逐字节读");
+                assert_eq!(n, 1, "wire 未读完前每次读应交付 1 字节");
+                got.push(one[0]);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read_all)
+            .await
+            .expect("大帧 round-trip 读侧不应超时");
+        assert_eq!(got, wire, "send→receive 字节级 round-trip 必须逐字节一致");
+
+        let writer = tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("写任务不应挂起")
+            .expect("写任务不应 panic");
+        drop(writer);
+        drop(receiver_wr);
+    }
+
+    /// ⑪ 写入侧边收边切的分片与 `split_frame` 结果逐字节一致（前缀 1+2+1 跨 3 次 write、
+    /// 帧体跨多次 write 跨分片边界），且帧完成后状态复位、下一帧 `frame_id` 正常推进。
+    #[tokio::test]
+    async fn fragmented_writes_match_split_frame_chunks_exactly() {
+        let (up, mut raw_peer) = tokio::io::duplex(64 * 1024);
+        let mut sender = ChunkStream::new(Box::new(up), plain_config()).expect("sender");
+        let payload: Vec<u8> = (0..5_000_usize)
+            .map(|i| u8::try_from(i % 239).expect("模 239"))
+            .collect();
+        let frame = session_frame(Lane::Audio, &payload);
+        let expected = split_frame(1, ChunkLane::Audio, &frame[4..], None).expect("split_frame");
+        assert!(expected.len() > 4, "测试帧应切成多片");
+
+        // 前缀按 1+2+1 字节写入（跨 3 次 write_all），帧体按不规则片段写入（跨分片边界）。
+        let mut off = 0_usize;
+        for size in [1_usize, 2, 1, 1, 1_183, 2, 700, 1, 5_000] {
+            let end = off.saturating_add(size).min(frame.len());
+            if let Some(part) = frame.get(off..end) {
+                sender.write_all(part).await.expect("写帧片段");
+            }
+            off = end;
+        }
+        assert_eq!(off, frame.len(), "测试应覆盖整帧");
+        sender.flush().await.expect("flush 第一帧");
+
+        for (idx, chunk) in expected.iter().enumerate() {
+            let (hdr, raw) = read_raw_chunk(&mut raw_peer).await;
+            assert_eq!(hdr, chunk.header, "第 {idx} 片头应与 split_frame 一致");
+            assert_eq!(
+                raw,
+                chunk.encode(),
+                "第 {idx} 片线上字节应与 split_frame 一致"
+            );
+        }
+
+        // 再写一帧：前缀/帧体状态应已复位，frame_id 推进到 2。
+        let frame2 = session_frame(Lane::Control, b"next");
+        sender.write_all(&frame2).await.expect("写第二帧");
+        sender.flush().await.expect("flush 第二帧");
+        let (hdr2, raw2) = read_raw_chunk(&mut raw_peer).await;
+        assert_eq!(hdr2.frame_id, 2, "frame_id 应从 1 递增到 2");
+        assert_eq!(hdr2.lane, ChunkLane::Control);
+        assert_eq!(&raw2[CHUNK_HEADER_LEN..], &frame2[4..]);
+    }
+
+    /// ⑫ 写入侧错误路径：长度 0 / 未知 lane 报 `InvalidData`，且失败状态保持。
+    #[tokio::test]
+    async fn write_rejects_invalid_length_and_unknown_lane_stickily() {
+        let (up, _peer) = tokio::io::duplex(1024);
+        let mut sender = ChunkStream::new(Box::new(up), plain_config()).expect("sender");
+        let err = sender
+            .write_all(&[0, 0, 0, 0])
+            .await
+            .expect_err("长度 0 应报错");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (up2, _peer2) = tokio::io::duplex(1024);
+        let mut sender2 = ChunkStream::new(Box::new(up2), plain_config()).expect("sender");
+        let err = sender2
+            .write_all(&[0, 0, 0, 1, 9])
+            .await
+            .expect_err("未知 lane 应报错");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // 失败状态应保持：后续写入继续返回同一类错误。
+        let again = sender2
+            .write_all(&[0, 0, 0, 1, 0])
+            .await
+            .expect_err("失败状态应保持");
+        assert_eq!(again.kind(), io::ErrorKind::InvalidData);
     }
 }

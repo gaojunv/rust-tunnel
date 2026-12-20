@@ -784,14 +784,26 @@ impl FrameEntry {
         EntryStep::Stored
     }
 
-    /// 拼接数据片并按 `frame_len` 截断。
-    fn assemble(&self) -> ReassembledFrame {
+    /// 拼出完整帧：多数据片时把各片拷进一个连续 `Vec`（整帧一次拷贝）；单数据片时直接把该片
+    /// `Vec` move 出来（≤1184 字节的小帧零拷贝），并按 `frame_len` 截断。
+    fn assemble(&mut self) -> ReassembledFrame {
         let frame_len = usize::try_from(self.frame_len).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(frame_len.min(MAX_CHUNKED_FRAME_BYTES));
-        for shard in self.shards.iter().take(self.data_count).flatten() {
-            bytes.extend_from_slice(shard);
-        }
-        bytes.truncate(frame_len);
+        let bytes = if self.data_count == 1 {
+            let mut bytes = self
+                .shards
+                .first_mut()
+                .and_then(Option::take)
+                .unwrap_or_default();
+            bytes.truncate(frame_len);
+            bytes
+        } else {
+            let mut bytes = Vec::with_capacity(frame_len.min(MAX_CHUNKED_FRAME_BYTES));
+            for shard in self.shards.iter().take(self.data_count).flatten() {
+                bytes.extend_from_slice(shard);
+            }
+            bytes.truncate(frame_len);
+            bytes
+        };
         ReassembledFrame {
             frame_id: self.frame_id,
             lane: self.lane,
