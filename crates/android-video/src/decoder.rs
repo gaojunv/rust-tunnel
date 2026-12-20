@@ -42,6 +42,9 @@ impl Engine {
         Self { _syntax: syntax }
     }
 
+    /// 非 Android 平台没有帧率档位可调（桩实现直接忽略）。
+    fn set_frame_rate(&mut self, _fps: u32) {}
+
     /// 非 Android 平台无法配置 MediaCodec。
     fn configure(&mut self, _width: u32, _height: u32) -> RemoteResult<()> {
         Err(RemoteError::Encode(
@@ -122,6 +125,10 @@ impl MediaCodecAdapter {
 impl VideoDecoderApi for MediaCodecAdapter {
     fn configure(&mut self, width: u32, height: u32) -> RemoteResult<()> {
         self.engine.configure(width, height)
+    }
+
+    fn set_frame_rate(&mut self, fps: u32) {
+        self.engine.set_frame_rate(fps);
     }
 
     fn decode(&mut self, data: &[u8]) -> RemoteResult<Option<DecodedVideoFrame>> {

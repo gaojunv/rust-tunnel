@@ -393,6 +393,9 @@ enum DecodeJob {
     /// 解码器实例与参考链/序号状态，等下一张关键帧时重建。与「解码失败」走同一条恢复路径，
     /// 只是它由主循环主动发起（解码器对象归解码任务所有，只能经队列把命令递过去）。
     Reset,
+    /// 目标帧率变化（用户切换 30/60/120 档位）：通知解码器更新 `operating-rate`/PTS 节奏。
+    /// 与 `SelectCodec`/`Reset` 同类，队列截断时永不丢弃。
+    SetFrameRate(u32),
 }
 
 /// [`DecodeJob`] 的类别（截断策略只关心类别，不需要整条载荷）。
@@ -411,7 +414,7 @@ enum JobKind {
 impl DecodeJob {
     fn kind(&self) -> JobKind {
         match self {
-            Self::SelectCodec(_) | Self::Reset => JobKind::Codec,
+            Self::SelectCodec(_) | Self::Reset | Self::SetFrameRate(_) => JobKind::Codec,
             Self::Packet { flags, .. } if flags & VIDEO_FLAG_KEYFRAME != 0 => JobKind::Keyframe,
             Self::Packet { .. } => JobKind::Frame,
             Self::Region { .. } => JobKind::Patch,
@@ -426,7 +429,9 @@ impl DecodeJob {
     fn seq(&self) -> Option<u64> {
         match self {
             Self::Packet { seq, .. } => Some(*seq),
-            Self::SelectCodec(_) | Self::Region { .. } | Self::Reset => None,
+            Self::SelectCodec(_) | Self::Region { .. } | Self::Reset | Self::SetFrameRate(_) => {
+                None
+            }
         }
     }
 }
@@ -532,10 +537,10 @@ impl DecodeQueue {
     }
 
     /// 解码完成时的队列视图（一次加锁取全；供呈现节流判定）。
-    fn pending_view(&self) -> PendingView {
+    fn pending_view(&self, backlog_threshold: usize) -> PendingView {
         let jobs = self.lock();
         PendingView {
-            backlogged: jobs.len() >= STALE_BACKLOG_MIN,
+            backlogged: jobs.len() >= backlog_threshold,
             patch_pending: jobs.iter().any(|job| job.kind() == JobKind::Patch),
             latest_capture_ts_us: self.latest_capture_ts_us.load(Ordering::Relaxed),
         }
@@ -1773,6 +1778,9 @@ pub(crate) async fn run_controller_inner(
                         {
                             break Err(err);
                         }
+                        // 同时告知解码任务更新 operating-rate/PTS 节奏（Android MediaCodec
+                        // 按期望帧率选解码性能档位；120 档位沿用 60 档配置会掉到 ~90 fps）。
+                        let _ = decode_queue.push(DecodeJob::SetFrameRate(u32::from(fps)));
                     }
                     ControllerCommand::Clipboard(text) => {
                         if let Err(err) = queues
@@ -3095,6 +3103,8 @@ async fn decode_loop(
     let mut present_throttle = PresentThrottle::new();
     // 慢解码健康兜底（W4-3）：通常只观察，异常持续时触发一次「重建解码器 + 请求关键帧」。
     let mut slow_decode = SlowDecodeWatch::default();
+    // 目标帧率（解码器 operating-rate/PTS 节奏提示；由 `DecodeJob::SetFrameRate` 更新）。
+    let mut target_fps: u32 = 60;
     // 本任务只发「断链 / IDR 解出」通知；请求的去重、限频与重试全部在主循环的
     // [`KeyframeGate`] 里（本任务会卡在 `spawn_blocking` 中，放这里的 tick 会被一起挡住）。
     loop {
@@ -3147,6 +3157,13 @@ async fn decode_loop(
                 // 第 2 级冻结自愈（主循环发起）：解码器实例与参考链状态一律作废，等下一张关键帧
                 // 时按下方 `decoder.is_none()` 分支重建并 configure。与「解码失败 / 配置失败」
                 // 完全同一条恢复路径，只是触发源是主循环的 `DecodeJob::Reset`。
+                DecodeJob::SetFrameRate(fps) => {
+                    target_fps = fps.clamp(1, 240);
+                    if let Some(dec) = decoder.as_mut() {
+                        dec.set_frame_rate(target_fps);
+                    }
+                    continue;
+                }
                 DecodeJob::Reset => {
                     info!(?codec, "画面冻结自愈：按主循环要求重置解码器与参考链");
                     decoder = None;
@@ -3385,7 +3402,10 @@ async fn decode_loop(
         // 尺寸来源是**本包**的 `width`/`height`（编码尺寸）；`ScreenConfig` 不经过解码队列。
         if configured_dims != Some((width, height)) {
             let result = match decoder.as_mut() {
-                Some(dec) => dec.configure(width, height),
+                Some(dec) => {
+                    dec.set_frame_rate(target_fps);
+                    dec.configure(width, height)
+                }
                 None => Err(RemoteError::Platform("解码器不存在".to_owned())),
             };
             match result {
@@ -3508,7 +3528,30 @@ async fn decode_loop(
                 // [`STALE_BACKLOG_MIN`] / [`STALE_PRESENT_EVERY`]）。解码已照常完成（参考链
                 // 不断），这一步只决定是否调用 `FrameSink::on_frame`：无积压/IDR/补丁基底/
                 // 队列排空后的最新帧立即呈现；积压时陈旧帧每 4 帧强制呈现一次、其余跳过。
-                let view = queue.pending_view();
+                // 积压阈值按当前帧间隔折算成「≈80 ms 的待解队列」：60 fps 下约 5 帧，
+                // 120 fps 下约 10 帧。旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把
+                // 正常的 30–60 ms 抖动尾巴误判成陈旧，导致解码正常却每 3–4 帧才上屏一次
+                // （实测 4K120 上屏只有 22–52 fps，而收包/解码有 80–94 fps）；真正的长
+                // 停顿（>120 ms）仍由 `STALE_AGE_US` 与积压阈值兜住。
+                // 高刷新率（>60）单独折算：阈值 = ≈80 ms 的待解队列（120 fps 下约 10 帧）。
+                // 旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把正常的 30–60 ms 抖动
+                // 尾巴误判成陈旧，解码正常却每 3–4 帧才上屏一次（实测 4K120 上屏只有
+                // 22–52 fps，而收包/解码有 80–94 fps）；60 fps 及以下保持旧口径不变。
+                // 必须用**目标帧率**折算，不能用相邻采集时间戳差：后者是逐帧瞬时值，被控端
+                // QoS 换档/暂停时会出现 30–50 ms 的大间隔，折算阈值掉到 2–3 帧，正常流水线
+                // 也会被误判陈旧（实测上屏 fps 秒级掉到 23–29）。
+                let threshold = if target_fps > 60 {
+                    let interval_us = 1_000_000 / u64::from(target_fps);
+                    usize::try_from(
+                        (80_000_u64.saturating_add(interval_us.saturating_sub(1))
+                            / interval_us.max(1))
+                        .clamp(2, 16),
+                    )
+                    .unwrap_or(8)
+                } else {
+                    STALE_BACKLOG_MIN
+                };
+                let view = queue.pending_view(threshold);
                 let ctx = PresentContext::for_frame(keyframe, capture_ts_us, view);
                 match present_throttle.decide(ctx) {
                     PresentOutcome::Skipped => {

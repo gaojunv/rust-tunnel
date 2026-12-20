@@ -68,8 +68,6 @@ const DEQUEUE_TIMEOUT_US: i64 = 10_000;
 const OUTPUT_WAIT_US: i64 = 20_000;
 /// 输入缓冲不可用时最多重试的次数（每次等待 [`DEQUEUE_TIMEOUT_US`]）。
 const MAX_INPUT_ATTEMPTS: u32 = 10;
-/// 名义帧间隔（微秒，60 fps）；只用于 `pts` 单调递增，不影响解码正确性。
-const FRAME_INTERVAL_US: u64 = 16_667;
 /// `max-input-size`：4 MiB，覆盖 4K IDR（单帧预算约 2 MiB）。
 const MAX_INPUT_SIZE: i32 = 4 * 1024 * 1024;
 
@@ -100,10 +98,11 @@ const KEY_MAX_INPUT_SIZE: &[u8] = b"max-input-size\0";
 const KEY_LOW_LATENCY: &[u8] = b"low-latency\0";
 /// `csd-0` 键（参数集）。
 const KEY_CSD0: &[u8] = b"csd-0\0";
-/// `operating-rate` 键（期望解码帧率，float）：告诉解码器以 60 fps 的节奏供给输入。
+/// `operating-rate` 键（期望解码帧率，float）：按当前目标帧率（30/60/120）动态填写。
 ///
-/// 部分 SoC 的解码器默认按「视频播放」的保守节奏调度，输出缓冲会多攒几帧才交；
-/// 显式给出 60 后它才按实时流配置内部流水线，降低单帧出帧延迟。
+/// 部分 SoC 的解码器按该值选择解码性能档位与内部流水线：固定写 60 时，4K 120 档位
+/// 会被按 60 fps 档运行（实测单帧解码 p50 从 10.7 ms 降到 …，吞吐不足 120）；必须随
+/// 控制器下发的帧率设置更新。
 const KEY_OPERATING_RATE: &[u8] = b"operating-rate\0";
 /// `priority` 键（int32）：0 = 实时优先级，让解码线程在系统负载下仍按时出帧。
 const KEY_PRIORITY: &[u8] = b"priority\0";
@@ -290,6 +289,11 @@ pub(crate) struct MediaCodecEngine {
     row_stride: Option<usize>,
     /// 输出切片高度（缺省回退到紧凑高度）。
     slice_height: Option<usize>,
+    /// 目标帧率（来自控制器 `SetFrameRate`；决定 `operating-rate` 与输入 PTS 步长）。
+    fps: u32,
+    /// 帧率在解码器运行期间变化、已拆掉旧实例：下一次 `decode` 直接返回错误，交给
+    /// 控制器既有的「解码器失败 → 等关键帧重建」路径用新帧率重新 configure。
+    fps_changed_reset: bool,
     /// 下一个输入缓冲的展示时间戳（单调递增）。
     next_pts_us: u64,
     /// 上次 `decode` 的子阶段耗时。
@@ -323,6 +327,8 @@ impl MediaCodecEngine {
             color: ColorFormat::Flexible,
             row_stride: None,
             slice_height: None,
+            fps: 60,
+            fps_changed_reset: false,
             next_pts_us: 0,
             timings: DecodeTimings::default(),
             surface,
@@ -330,6 +336,27 @@ impl MediaCodecEngine {
             mode: DecodeMode::ByteBuffer,
             surface_fallback: false,
         }
+    }
+
+    /// 更新目标帧率（MediaCodec `operating-rate` 与输入 PTS 步长）。
+    ///
+    /// 解码器已在运行时帧率变化意味着旧实例按旧档位配置：拆掉它并置重置标志，下一次
+    /// `decode` 返回错误让控制器走「等下一张关键帧重建」路径（新实例按新帧率 configure）。
+    pub(crate) fn set_frame_rate(&mut self, fps: u32) {
+        let fps = fps.clamp(1, 240);
+        if fps == self.fps {
+            return;
+        }
+        self.fps = fps;
+        if !self.codec.is_null() {
+            self.teardown();
+            self.fps_changed_reset = true;
+        }
+    }
+
+    /// 输入 PTS 的步长（微秒）：按目标帧率递增，保证 `pts` 单调且节奏与真实帧率一致。
+    fn frame_interval_us(&self) -> u64 {
+        1_000_000 / u64::from(self.fps.max(1))
     }
 
     /// 记录即将解码的编码尺寸；尺寸变化会释放旧实例（下次 `decode` 重建）。
@@ -371,6 +398,14 @@ impl MediaCodecEngine {
     /// 尚未 `configure`、码流非法、输出模式/窗口变化、或 MediaCodec 处理失败时返回错误。
     pub(crate) fn decode(&mut self, data: &[u8]) -> RemoteResult<Option<DecodedVideoFrame>> {
         self.timings = DecodeTimings::default();
+        if self.fps_changed_reset {
+            self.fps_changed_reset = false;
+            return Err(RemoteError::Encode(format!(
+                "{} 目标帧率变更，重建解码器（operating-rate={}）",
+                self.syntax.label(),
+                self.fps
+            )));
+        }
         if data.is_empty() {
             return Ok(None);
         }
@@ -513,7 +548,15 @@ impl MediaCodecEngine {
         };
         if let Some((window, generation)) = target {
             let codec = self.spawn_codec()?;
-            match configure_and_start(codec, self.syntax, width, height, csd, Some(window.raw())) {
+            match configure_and_start(
+                codec,
+                self.syntax,
+                width,
+                height,
+                csd,
+                Some(window.raw()),
+                self.fps,
+            ) {
                 Ok(()) => {
                     self.install_codec(
                         codec,
@@ -544,7 +587,9 @@ impl MediaCodecEngine {
             }
         }
         let codec = self.spawn_codec()?;
-        if let Err(err) = configure_and_start(codec, self.syntax, width, height, csd, None) {
+        if let Err(err) =
+            configure_and_start(codec, self.syntax, width, height, csd, None, self.fps)
+        {
             // SAFETY: codec 由 spawn_codec 返回且尚未 start，可直接 delete。
             unsafe { AMediaCodec_delete(codec) };
             return Err(err);
@@ -583,7 +628,7 @@ impl MediaCodecEngine {
         unsafe { ptr::copy_nonoverlapping(unit.as_ptr(), buffer, unit.len()) };
         self.timings.submit_us = self.timings.submit_us.saturating_add(elapsed_us(started));
         let pts = self.next_pts_us;
-        self.next_pts_us = self.next_pts_us.saturating_add(FRAME_INTERVAL_US);
+        self.next_pts_us = self.next_pts_us.saturating_add(self.frame_interval_us());
         // SAFETY: index 来自 dequeueInputBuffer；offset 0、size 已校验。
         let status = unsafe { AMediaCodec_queueInputBuffer(codec, index, 0, unit.len(), pts, 0) };
         if status != AMEDIA_OK {
@@ -888,6 +933,7 @@ fn configure_and_start(
     height: u32,
     csd: &[u8],
     surface: Option<*mut c_void>,
+    fps: u32,
 ) -> RemoteResult<()> {
     let width_i = i32::try_from(width)
         .map_err(|_| RemoteError::Encode("解码宽度超过 i32 上限".to_owned()))?;
@@ -927,9 +973,13 @@ fn configure_and_start(
         }
         AMediaFormat_setInt32(fmt, KEY_MAX_INPUT_SIZE.as_ptr().cast(), MAX_INPUT_SIZE);
         AMediaFormat_setInt32(fmt, KEY_LOW_LATENCY.as_ptr().cast(), 1);
-        // 60 fps 的期望节奏 + 实时优先级：不保证被所有解码器接受（不支持时静默忽略），
-        // 但在按播放节奏调度的解码器上能把输出流水线压到单帧延迟。
-        AMediaFormat_setFloat(fmt, KEY_OPERATING_RATE.as_ptr().cast(), 60.0);
+        // 按目标帧率声明期望节奏 + 实时优先级：不保证被所有解码器接受（不支持时静默忽略），
+        // 但 120 档位必须填 120，否则按 60 fps 档调度会让 4K 单帧解码耗时翻倍。
+        AMediaFormat_setFloat(
+            fmt,
+            KEY_OPERATING_RATE.as_ptr().cast(),
+            f32::from(u16::try_from(fps.clamp(1, 240)).unwrap_or(120)),
+        );
         AMediaFormat_setInt32(fmt, KEY_PRIORITY.as_ptr().cast(), 0);
         if !csd.is_empty() {
             AMediaFormat_setBuffer(

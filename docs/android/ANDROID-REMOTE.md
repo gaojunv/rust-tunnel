@@ -648,3 +648,63 @@ I/rt_audio: 音频播放线程退出（解码=2167 丢包=0 欠载=0）
   `SetAudioEnabled{true}`、不采集、不占带宽。
 - 说明：平板当时前台是另一个应用（ToDesk），所以没有自动点按验证工具条按钮本身；按钮接线
   经 Gradle 编译，开关逻辑与偏好/引擎下发路径分别由上述两轮日志覆盖。
+
+## 11. 2026-12-20 4K120 极端高速画面（每帧 >50% 像素变化）测试与优化
+
+**场景**：平板 M367FC（2272×3408@120 Hz）控制端，Windows 被控端（RTX 5070 Ti，无头 `--instance`，
+H.265 / NVENC，native 3840×2160，quality=2，60 Mbps 档），路径 relay（本机服务端 + 中继）。
+负载为确定性极端滚动页 `extreme_scroll.html`：每帧纵向位移 1300 px（>4K 高度的 60%），
+被控端实测 `changed_permille` 608–856‰（**每帧 61%–86% 像素变化**，比 B 站首页高速滑动更极端）；
+另测最大化/最小化切换与 `anim120.html`。Rust 侧用 **release**（Gradle debug 签名包），
+debug Rust 的基线数据无效（首轮误用 debug APK 只有 ~7–30 fps）。
+
+### 11.1 基线（改前）
+
+| 场景（4K120 H.265） | 上屏 fps | 收包/解码 | 关键问题 |
+|---|---|---|---|
+| 极端滚动（>60%/帧变化） | 20–59，均 ~27–43 | 65–134 pkts/s，`decode_ms` 11.5–12.6 ms | 解码 12.6 ms/帧（~80 fps 能力）；积压峰值 23–35；e2e 均 124 / max 320 ms；上屏帧数远低于收包数 |
+| 4K120 低熵动画 | 20–79，均 ~50 | 81 pkts/s，`decode_ms` 10–12 ms | `PresentThrottle` 在 backlog≥2 时每 4 帧才上屏一次；QoS 在 66↔120 锯齿 |
+| 最大化/最小化切换 | 周期尖峰 | — | 同上，切换后 100–250 ms 延迟 |
+
+根因（Android 侧）：
+1. `crates/android-video/src/ffi.rs` 把 MediaCodec `operating-rate` 与输入 PTS 步长**写死 60 fps**；
+   4K120 档位被 SoC 按 60 fps 档调度，H.265 单帧解码 p50 12.6 ms（H.264 约 9.9 ms）。
+2. `crates/remote/src/controller.rs` 呈现节流阈值 `STALE_BACKLOG_MIN=2`（60 fps 的 33 ms）在 120 fps
+   下只相当于 16 ms 待解队列；被控端 QoS 每秒换档造成 2–10 帧临时积压时，解码其实正常、却每 3–4 帧
+   才上屏一次（上屏 22–52 fps，收包/解码 80–94 fps），并让 QoS 的实测吞吐读数偏低而继续冲高 fps。
+
+### 11.2 改动（本端/控制器侧，4 个文件）
+
+- `crates/remote/src/codec.rs`：`VideoDecoderApi::set_frame_rate(fps)` 默认空操作；`crates/remote/src/controller.rs`
+  新增 `DecodeJob::SetFrameRate(u32)`（控制类、不入截断），`ControllerCommand::SetFrameRate` 同时投给解码任务，
+  新解码器 configure 前也按当前目标帧率设置。
+- `crates/android-video/src/ffi.rs` / `decoder.rs`：`MediaCodecEngine` 保存目标帧率，`operating-rate`
+  按它动态填写、输入 PTS 步长 = `1_000_000 / fps`；运行中帧率变化时拆掉旧实例并让下一帧走既有
+  「解码失败 → 等关键帧重建」路径用新帧率重建。
+- `crates/remote/src/controller.rs`：呈现节流积压阈值只在 `target_fps > 60` 时按目标帧率折算成
+  **≈80 ms 待解队列**（120 fps ≈ 10 帧，60 fps 及以下保持旧 `STALE_BACKLOG_MIN=2`）；必须用目标帧率
+  而不是相邻采集时间戳差（后者受 QoS 换档抖动影响会掉到 2–3 帧）。
+
+### 11.3 复测（release APK，10–12 s）
+
+| 场景 | 指标 | 改前 | 改后 |
+|---|---|---|---|
+| 极端滚动 4K120 H.265 | 上屏 fps | 20–59（均 27–43） | **66–94**（稳态 88–94；被控 QoS 按解码占用率回落后 66–68） |
+| | 收包/被控 fps | 65–134 / — | 66–95 / 59–94 |
+| | `decode_ms` | 11.5–12.6 ms | **均 9.6，6–12 ms** |
+| | e2e | 均 124 / max 320 ms | **均 58.8 / max 100 ms** |
+| | 丢帧 / 积压峰值 | 3 次/s（max 43）/ 35 | **0 / 9** |
+| | 变化面积 | 608–857‰ | 608–856‰ |
+| 最大化/最小化切换（极端页） | 上屏 fps | 周期 100–250 ms 延迟尖峰 | 活跃段 **90–116 fps**，e2e 22–82 ms |
+| 4K120 低熵动画 | 上屏 fps / e2e | 20–79 / 均 86，max 199 ms | **均 82、max 104 / 均 52、max 119 ms** |
+
+- H.264 对照：4K120 同内容解码约 9.9 ms（与 H.265 接近），但码率 60–94 Mbps 显著高于 H.265 的
+  25–50 Mbps，极端场景更容易打满链路；**4K120 仍应优先 H.265**。
+- 回环 `loopback_bench` 实测本机 H.265 4K120 极端页编码 118 fps、enc 4.7 ms、出码 44–48 Mbps，
+  说明主机编码器本身不是瓶颈；被控实例里的 `encode_ms` 9–16 ms 主要是链路/对端背压。
+- **残余瓶颈**：平板硬件 MediaCodec 解 4K H.265 约 9–10 ms/帧（能力 ~100–105 fps），120 fps 需要
+  ≤8.33 ms/帧，物理上不足以全帧率解 4K120 高熵画面；当前被控 QoS 的解码占用率预算（0.8）把目标帧率
+  稳定在可持续的 ~75–95 fps，优先保证 0 丢帧、e2e 30–100 ms、画面连续，而不是冲高 120 后周期性积压
+  300–400 ms。要真 4K120 全帧率需更低解码耗时（更小分辨率/码率或不同解码器）或允许有界丢帧。
+- 验证：`rust-tunnel-remote --lib` 650 passed / 2 ignored；`rust-tunnel-android-video --lib` 36 passed；
+  `clippy -D warnings`、`rustfmt --check` 通过。
