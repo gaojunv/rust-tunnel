@@ -621,3 +621,25 @@
 **验证**：`rust-tunnel-remote --lib` 650 passed / 2 ignored；`rust-tunnel-win-video --lib` 205 passed / 3 ignored；`clippy --lib -D warnings` 通过（remote/win-video）；改动文件 `rustfmt --check` 通过。
 
 **残余**：本机显示器 4K 最高 60 Hz，无法产生真实 4K120 采集帧，120 档数据只覆盖编码/解码单帧耗时与 60 Hz 步进吞吐；真 120 Hz 屏仍需实机复测。冷启动前 ~0.5–1 s 仍有首帧 IDR + QP 收敛尖峰（e2e max 150–190 ms）；`samples=0`（驱动未填 MV/宏块统计）导致 TextUi 分类路径在 NVENC 上实际未生效，只依赖字节比值 + 绝对单帧阈值。
+
+### 9.10 真 4K120 复测：WGC 默认最小更新间隔 16 ms 把采集锁在 60 fps（2026-12-20 晚）
+
+**条件**：显示器已切到 3840×2160 @160 Hz（DWM 实测合成 159.7 Hz），`loopback_bench --capture wgc-gpu --encoder nvenc --codec h264 --native --hz 120 --fps 120 --delay-ms 4`。
+
+**定位过程**
+
+1. 自绘 GDI 窗口（`--scenario steady`）在 4K120 档位只编出 **53 fps**，且 `WM_PAINT` 实测 130–168 Hz；`skipped≈33–60/s` 全部是「无变化跳过」，不是预算/队列丢帧。
+2. 对照 `--capture dxgi`：同一负载能到 **80+ fps**（采集 115 次/s，其中约 30% 像素相同）；WGC 轨迹里所有检测都是 `changed=true`，但 WGC 新帧只以 ~53 个/秒交付（等待 6.3 ms 与 12 ms 超时交替）。
+3. 细分耗时显示等待新帧 ~6.5 ms/次、拷贝 0.01 ms、变化检测 1.0 ms；把帧池从 2 加到 4 无效。
+4. 读取 `GraphicsCaptureSession.MinUpdateInterval()`：**默认 160000（100 ns 单位）= 16 ms**，即 WGC 默认把交付速率限制在 ~60 fps——这就是此前所有 4K60/120 档「GDI/动画源唯一帧上限只有 53–55 fps」的真因；**显式 `SetMinUpdateInterval(0)`** 后同一负载采集即时升到 ~115 新帧/秒。
+
+**改动**（仅 `crates/win-video/src/capture/wgc.rs`）：打开 WGC 会话后显式 `SetMinUpdateInterval(TimeSpan::ZERO)`（失败仅 debug，老系统维持默认）。
+
+**改后实测**
+
+| 场景（4K 原生，60 Mbps 档，`--delay-ms 4`） | 改前 | 改后 |
+|---|---|---|
+| 4K120 自绘 GDI 源（`steady`，160 Hz 桌面） | 编码 53 fps · 解出 52 fps · e2e p50 18 / p95 20 | 编码 81–85 fps · 解出 80–81 fps · e2e p50 18 / p95 21 · 0 丢包/0 停顿（残余 ~81 是 GDI 窗口在 160 Hz 桌面上的可见更新节奏，不是管线丢帧） |
+| 4K120 WebGL 高刷动画源（Edge 全屏 `anim120.html`，rAF 160 Hz，采集目标 120） | 被 60 fps 上限锁住（同源只能 ~53） | **编码 117–118 fps · 解出 ~112（稳态 117）fps** · e2e p50 16–18 / p95 19–21 / max 138–150 · enc 均 3.9 / p95 6 ms · dec 均 6.2 / p95 7.1 ms · 丢包 0 · 停顿 0 · ≥100 ms 帧间隔 0 |
+
+**验证**：`rust-tunnel-win-video --lib` 205 passed / 3 ignored；`clippy --lib -D warnings` 与 `rustfmt --check` 通过。

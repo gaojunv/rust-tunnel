@@ -445,6 +445,14 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
     if let Err(err) = session.SetIsBorderRequired(false) {
         tracing::debug!(error = %err, "WGC 无法禁用捕获边框（继续）");
     }
+    // **必须显式把最小更新间隔设为 0**：Windows 默认值是 16 ms（`MinUpdateInterval`
+    // 返回 160000 个 100 ns 单位），WGC 因此最多每 16 ms 交付一帧。4K120 实测（160 Hz
+    // 显示器）：默认值下采集只有 ~53 个新帧/秒、编码被硬压在 53 fps；设为 0 后同一
+    // WebGL 120 Hz 源编码 117–118 fps、e2e p50 16 ms / p95 19–20 ms。该限制与帧池大小
+    // 无关（4 帧池同样只有 53 fps），只由这个会话属性卡住。
+    if let Err(err) = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 }) {
+        tracing::debug!(error = %err, "WGC 设置 MinUpdateInterval=0 失败（老系统可能不支持）");
+    }
     session
         .StartCapture()
         .map_err(|err| WinVideoError::Capture(format!("StartCapture 失败: {err}")))?;
