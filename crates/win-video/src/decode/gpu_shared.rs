@@ -1439,14 +1439,22 @@ mod tests {
         );
 
         // b) 对照（NV12 回读）+ GpuShared 两个硬件解码器（同 MFT、同输入）。
-        let mut reference = MfVideoDecoder::new_with_codec_preference_and_output(
+        // CI 的 Windows runner 没有 GPU（只有 WARP/基础显示适配器，DXVA 建不起来
+        // 返回 `DXGI_ERROR_UNSUPPORTED`）：与 capture 层的真机测试同口径，硬件不可用
+        // 就跳过，不 panic。
+        let mut reference = match MfVideoDecoder::new_with_codec_preference_and_output(
             WIDTH,
             HEIGHT,
             CodecKind::H264,
             H264HardwarePreference::RequireHardware,
             H264OutputMode::Nv12,
-        )
-        .expect("DXVA 硬件解码器（NV12 对照）应可用");
+        ) {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                eprintln!("跳过 GPU 共享直出真机测试：本机没有可用的 DXVA 硬件解码器（{err}）");
+                return;
+            }
+        };
         let mut gpu_decoder = MfVideoDecoder::new_with_codec_preference_and_output(
             WIDTH,
             HEIGHT,
