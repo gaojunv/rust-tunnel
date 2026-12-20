@@ -54,7 +54,10 @@ name = "rust-tunnel-client-gui"
 #          会合协议新增候选字段/消息均向后兼容，数据面仍是 v12，与 0.32.2 可互控。
 # 0.32.4 = 修复 QoS 启用后 4K60/120 快速变动场景卡顿（NVENC VBV/自适应 QP/编码预算/QoS 探路），
 #          并解除 WGC 默认 16ms 最小更新间隔（4K120 实测编码 117fps）。数据面仍是 v12，与 0.32.3 可互控。
-version = "0.32.4"
+# 0.32.5 = 数据面 v15（`CodecOffer` 末尾追加 `h265_444`：文字优先时协商 HEVC 4:4:4 硬件编码，两端必须
+#          同版本）；同批含可靠层分级降窗/1024 段接收窗口 + 丢包反馈、解码/编码常驻线程与编码看门狗、
+#          分片流减少整帧拷贝、WGC 事件驱动采集、音频 A/V 同步、剪贴板序列号门控。与 0.32.4 不可互控。
+version = "0.32.5"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

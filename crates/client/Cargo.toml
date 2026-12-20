@@ -42,7 +42,8 @@ name = "rust-tunnel-client"
 # 0.32.3 = 打洞策略升级（P0-P6，与 client-gui 同版本列车）；会合协议新字段向后兼容，数据面 v12 未变。
 # 0.32.4 = 修复 QoS 启用后 4K60/120 快速变动场景卡顿（编码预算/自适应 QP/QoS 探路）；解除 WGC
 #          默认 16ms 最小更新间隔（4K120 实测编码 117fps）。数据面协议未变。
-version = "0.32.4"
+# 0.32.5 = 数据面 v15（与 client-gui 同版本列车）；含编码看门狗/可靠层/分片流/音频同步等。
+version = "0.32.5"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

@@ -758,3 +758,74 @@
 - 分阶段计时（临时在 `submit_texture_async` 埋点，已还原）抓到两次：`[SUBMIT STALL] total=82.4ms register=0.0ms(hit=true) map=0.0ms encode_picture=82.3ms`、`total=151.0ms register=0.0ms map=0.0ms encode_picture=151.0ms`；同帧探针侧 `collect_wait=4–10ms`、`lat≈submit_us`。
 - 结论：慢帧全部耗在驱动调用 `nvEncEncodePicture`（异步提交）**内部阻塞**，与纹理注册/映射/事件等待无关；提交返回后 4–10 ms 即出码流，无超时、无丢帧、不累积。对照：同机并发第二个 4K120 NVENC 会话 120 s、`nvidia-smi` 高频查询 120 s 均 0 慢帧；但采样显示探针运行期间 GPU 在 P0（显存 14001 MHz）↔ P3（7001 MHz）间频繁切换（桌面合成、Edge、ToDesk、WorkBuddy UI 与探针共用同一块 GPU），推测为驱动在 GPU 时钟/电源仲裁或 WDDM 调度下的瞬时提交阻塞（宿主/驱动侧现象，非编码器代码问题）。
 - 影响：单帧延迟尖峰 ≤ ~0.23 s，被流水与 QoS 吸收；编码器侧无需也无可改。
+
+### 9.14 剩余 P0/P1 六项落地 + 硬件 4:4:4 实现 + HDR 直通阻塞记录（2026-12-21）
+
+分支 `perf/remote-p0-p1-advanced`（版本抬到 **0.32.5**，`SESSION_PROTO_VERSION` 14→15）。7 个并行 worktree 分别实现后合入，集成分支全量验证：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p rust-tunnel-remote --lib --target x86_64-pc-windows-gnu` | **671 passed / 0 failed / 2 ignored** |
+| `cargo test -p rust-tunnel-win-video --lib`（MSVC，真机 RTX 5070 Ti） | **211 passed / 0 failed / 5 ignored** |
+| `cargo test -p rust-tunnel-win-audio --lib`（MSVC / GNU 带 opus） | **26 / 31 passed** |
+| `cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui --target x86_64-pc-windows-gnu` | **319 passed / 0 failed / 2 ignored** |
+| `cargo clippy -p rust-tunnel-remote --lib --target x86_64-pc-windows-gnu -- -D warnings`；`-p rust-tunnel-win-video -p rust-tunnel-win-audio --lib`；`-p rust-tunnel-client-gui --bin rust-tunnel-client-gui` | 全部通过 |
+| `cargo fmt -p rust-tunnel-remote -p rust-tunnel-win-video -p rust-tunnel-win-audio -p rust-tunnel-client-gui -- --check` | 通过 |
+
+**P0-1 可靠层丢包后吞吐塌陷 + 丢包信号接入 QoS（`reliable.rs`、`controller.rs`）**
+
+- `Conn` 跟踪 `min_rtt`（只取非重传样本，Karn 不变）；`rtt_indicates_congestion()` = `srtt > min_rtt×1.5` **且** `srtt-min_rtt > 5ms`（避免亚毫秒链路的延迟确认抖动误判）。
+- `retransmit_oldest` 分级降窗：首次 RTO 且无拥塞证据 → `ssthresh = cwnd = max(cwnd/2, 4 段)`（`MIN_CWND_FLOOR_SEGMENTS=4`）；连续 ≥2 次超时或 RTT 抬升 → 保持旧的 2 段地板 + 指数退避；`RTO_MAX=800ms`/`MAX_RETRANSMITS`/TLP/批量重传/快速重传语义不变。`grow_cwnd` 慢启动上限/快速重传降窗自洽。
+- 控制器 QoS tick 每窗口用 `ReliableSnapshot` 增量 `loss_sample = (Δretransmitted, Δsent+Δretransmitted)` 喂 `BandwidthEstimator::on_loss`（`loss_permille` 不再恒 0，>10% 时实测钳制激活并随 `QosFeedback` 上报）；只对直连/打洞路径（有可靠层句柄）生效。
+
+**P0-2 被控端编码线程看门狗（`controlled.rs`）**
+
+- `EncodeWorker` 封装 `rt-encode` 线程（每代独立通道 + 每项独立 oneshot；`restart` 关旧通道、受控分离旧线程、起新线程；迟到的旧回执无处可送）；`ENCODE_REPLY_TIMEOUT = 3s` 覆盖 `encode_loop` 与 `flush_deferred` 的回执等待（正常 p99 <30ms、慢帧 ≤236ms、控制器 3s 无帧才判冻结/10s 断会话）。
+- 超时：`warn!` + `abandon_pending_metas`（保留 keyframe/force_encode 请求）+ `encoder_live/deferred_active=false` + 清 `prev_rgba/sent_dims/applied_rates` + `worker.restart()` + 本帧 `pending_keyframe/pending_encode` 保留 → 下一帧 `create` 重建编码器并强制 IDR；`idr_in_flight` 由本帧守卫 Drop 销一次、不重复扣账。
+- 虚拟时钟测试（`start_paused`）不能注册真实 3s 定时器：看门狗时限参数化为 `Option<Duration>`，生产恒 `Some(3s)`，仅该既有测试传 `None`。
+
+**P0-3 高 RTT 接收窗口（`reliable.rs`）**
+
+- `MAX_RECV_WINDOW` 256 → **1024 段**（≈1.23 MB 在途硬上界；`recv_ooo+recv_deliver` 同步，`window()` 仍 u16）。200/400 ms RTT 的窗口吞吐上限由 ≈12.3/6.1 Mbps 抬到 ≈49.2/24.6 Mbps；发送侧背压内存上界相应 <2 MiB。`controlled.rs`/`codec.rs` 的过时注释同步。
+
+**P1-4 解码改用常驻 `rt-decode` 线程（`controller.rs`）**
+
+- 会话级 `DecodeWorker`：`decode_loop` 把 `(Box<dyn VideoDecoderApi>, data)` 经通道送入固定 OS 线程执行 `decode()`、oneshot 取回 `(decoder, result, elapsed)`；`catch_unwind` 兜 panic（解码器随栈展开丢弃、线程继续接单）；`shutdown` 关通道短等后分离、`Drop` 兜底、通道断开后下次 submit 自动重建。消除每帧 `spawn_blocking` 派发与 MFT 每帧跨池线程的 COM 重初始化；状态机/补丁/慢解码看门狗/呈现节流语义不变。
+
+**P1-5 分片帧流减少整帧拷贝（`chunk_stream.rs`、`chunk.rs`）**
+
+- 接收：`ReadyQueue` 多段就绪队列（4B 前缀内联段 + **move** 进来的 owned 帧体），`Reassembler` 单分片帧直接 move、多分片帧只在组装时拷 1 次；原「拼 `wire` → 拷进 `ready`」两次整帧拷贝消失（多分片 3→1，单分片帧 0 次整帧拷贝）。握手原始首帧同样 move。
+- 发送：`poll_write` 改「4B 前缀 + 帧级状态机 + 边收边切」，字节直接写入 `Chunk.payload`（2→1 次；握手首帧与 `wr_pending` 原语义保留）。线上格式/容量背压/重排上限/错误类型不变。
+
+**P1-6 WGC 采集改 `FrameArrived` 事件驱动（`win-video/capture/wgc.rs`）**
+
+- 打开采集源时 `CreateEventW`（自动复位、未触发）+ `pool.FrameArrived(...)` 回调只做 `SetEvent`；事件句柄以 `isize` 存 `Arc`，`WgcSource` 与回调共同持有，`Drop` 先 `RemoveFrameArrived` 再释放（Arc 保证句柄在回调返回前不被关闭）。注册/创建失败回退原 1 ms sleep 轮询。
+- 两个采集循环统一 `wait_next_frame(deadline)`：`drain → 判 deadline → ResetEvent → 再 drain（防丢唤醒）→ WaitForSingleObject(min(剩余, 4ms))`；`WAIT_FAILED` 退 1 ms sleep；`event_wait_millis` 纯函数（剩余 <1ms 返回 None，不以 0 忙等）；`DisplayStalled`/`no_new_frame`/复用上一帧语义不变。
+- **未改** `capture-pacer` 的 1 ms 轮询（`controlled.rs`）：tokio `Sleep` 实测 ~15 ms 粒度、`Condvar::wait_timeout` ~15.6 ms 粒度，精确 8–16 ms 节拍只能靠 `thread::sleep` 分片 + 末尾自旋；再降唤醒需要 Windows 高精度可等待定时器/`timeBeginPeriod` 平台分支，单列为后续项。
+
+**P1-7 音频 A/V 同步（`win-audio/jitter.rs`、`playback.rs`、`client-gui`）**
+
+- `Playback::push(seq, capture_ts_us, data)` 透传采集时间戳（旧 `EncodedAudio.capture_ts_us` 不再被丢弃）。
+- `JitterBuffer::push_ts` + `CaptureTimeline`：首包 `play_at = 到达 + 生效 target`；之后按「采集时钟→本地播放时刻」映射排期，连续帧间隔 = 采集时间戳间隔（20 ms），到达抖动不进播放节奏；迟到阈值 `LATE_DROP_MS = 20ms` 丢弃并计数（后续走 PLC/FEC）；漂移由余量 EWMA（1/16）校正，仅高水位（>target+25ms、预热 32 包后）按每包 ≤200µs 缓慢提前锚点；欠载/断流重启清映射重锚，target 每档 +20ms 封顶 120ms、8s 健康回落。
+- 基线 `DEFAULT_SYNC_BASE_MS = 50ms`（对齐视频编码/传输/解码/呈现管线数十 ms 延迟并吸收 ±15–20ms 抖动）；`buffer_ms` 反映生效 target；`capture_ts_us == 0` 完全退化旧到达节奏路径（默认 80ms）。
+
+**P1-8 剪贴板序列号门控（`client-gui/clipboard_sync.rs`、`mod.rs`）**
+
+- 新增纯逻辑 `ClipboardSequenceGate`（首次/变化/回到旧值放行；`seq==0` 始终放行且不写 last_seen）；Windows `request_local_clipboard` 先查 `GetClipboardSequenceNumber()`，未变直接返回（不 spawn 线程、不递增 `clipboard_read_gen`、不丢在途结果），变化才记序列号并起线程；读取失败 reset 门控、`reset_session` 复位。
+- `POLL_INTERVAL`：Windows 400ms（探测零成本，同步延迟 ≤400ms），非 Windows 保持 1500ms；`windows-sys` 加 `Win32_System_DataExchange` feature（同时为 0.32.5 依赖）。
+
+**P2 硬件 4:4:4（已实现，HEVC only）：`win-video/nvenc`、`decode`、`remote`、`client-gui`**
+
+- 本机探测（RTX 5070 Ti，NVENC 13.1）：`yuv444_encode=1`；profile 含 `H264_HIGH_444`、`HEVC_FREXT`；输入格式含 `AYUV`/`YUV444`；`ARGB/ABGR/AYUV` 输入编码 H.264 High 444 / HEVC Rext 均成功（ffprobe: `yuv444p`）；`Y410/Y416` + `YUV444_10BIT` 被 `nvEncRegisterResource` 拒（`INVALID_PARAM`）。
+- 解码：`MSH264DecoderMFT` 只能输出 NV12/YV12/IYUV/YUY2，H.264 444 报 `CopyDecodedFrame failed 0x80004005` → **H.264 444 不参与产品协商**（仅 `win-video` 底层单测保留能力）；HEVC 444：`CLSID_MSH265DecoderMFT` 本机未注册，但 `MFTEnumEx` 枚举到 `HEVCVideoExtension`，`STREAM_CHANGE` 后输出 AYUV（软件 MFT 与 DXVA 均实测解出 4/5 帧）；本机 4 色块 640×360 闭环 RGB 误差在容差内。
+- 实现：`SESSION_PROTO_VERSION = 15`，`CodecOffer` 末尾追加 `h265_444`（沿用 `CodecId::H265`，控制器按码流 SPS 自动切 AYUV 输出）；协商条件 `prefer_444 && prefer_h265 && offer.h265_444 && 有 444 编码器` → `H265444EncoderFactory`（NVENC FREXT 444，Bgra 输入），否则仍 VP9 4:4:4；创建失败沿 H265→H264→VP9 回退。解码端新增 AYUV→RGBA（BT.709 limited）与 DXVA AYUV staging 回读；4:4:4 帧不压 NV12，统一 CPU RGBA（与 VP9 同一条上屏路径），GpuShared 自动降级 CPU。
+- 限制：需控制器 HEVC MFT 可解 4:4:4（HEVC 扩展且输出 AYUV；DXVA 不吐 AYUV 的驱动依赖软件 MFT）；4K AYUV→RGBA CPU 转换耗时未单独压测；旧版（v14）对端握手被干净拒绝。
+
+**P2 HDR 直通：硬阻塞在控制端 GUI 上屏（只探测、未保留任何代码；worktree 已还原到基线）**
+
+本机（Win10 Pro 26H2 Build 26300，RTX 5070 Ti，HDR10 4K160 显示器，SDR 白点 280 nits）逐环实测：
+- NVENC HEVC Main10 + P010 直通 **可行**：`bounds api (12,1)/driver (13,1)`；Main10 会话创建成功，`DXGI_FORMAT_P010` 纹理注册/编码成功，682 字节 IDR（SPS: profile_idc=2 Main10、10-bit、1280×736 crop 720）。
+- 采集 **可行**：WGC `CreateFreeThreaded`/`Create` 用 `R16G16B16A16_FLOAT` 帧池在普通会话拿到 scRGB FP16（1.0=80 nits，全图 max≈3.5，采样 129600 中 85737 像素有 >1.0 高光）；DXGI Duplication FP16 在普通会话取不到帧（仅作 SYSTEM/无人值守回退）。注意 `wgc.rs` 现硬编码 `B8G8R8A8UIntNormalized`，HDR 需改帧池格式并检测 HDR 桌面回退。
+- 解码 **可行**：`HEVCVideoExtension`（`MFTEnumEx`）可设输出 P010（首次 `ProcessOutput` 触发 `STREAM_CHANGE` 后再设 P010）；DXVA 输出 `IMF2DBuffer` 纹理 `DXGI_FORMAT_P010`（coded 1280×736 需按 720 裁剪；软件缓冲 < w×h×4 会 `0xC00D36B1`）；D3D11 解码 profile 表含 `HEVC_VLD_MAIN10`（P010 支持=2）。本机 `CLSID_MSH265DecoderMFT` 未注册（0x80040154），只能走枚举。
+- 上屏 **硬阻塞**：OS/硬件层 DXGI 可建 HDR 交换链（`R10G10B10A2_UNORM` + `G2084_P2020` + HDR10 metadata 实测 OK；`R16G16B16A16_FLOAT` + `G10_P709`(scRGB) OK），但仓库 GUI 栈 **eframe 0.31.1 / egui-wgpu 0.31.1 / wgpu 24.0.5** 无 HDR surface 能力：`egui-wgpu preferred_framebuffer_format` 仅接受 `Rgba8Unorm|Bgra8Unorm`；`WgpuConfiguration`/`SurfaceConfiguration` 无 surface 格式/色彩空间/HDR 元数据入口；wgpu 24 全量源码无 `SetColorSpace1`/`SetHDRMetaData`/`CheckColorSpaceSupport` 调用（DX12 `Surface::configure` 建链后从不设色彩空间）→ 即使改 surface 格式也会被 DWM 按 SDR 解释。
+- 结论：在「不改换 GUI 框架、不 fork/patch egui-wgpu/wgpu、不接管窗口 swapchain」约束下无法把 HDR 真正输出到 HDR 显示器；**未写半成品**。解除路径（择一，需立项）：A. 升级/打补丁 wgpu（暴露 surface 色彩空间 + HDR 元数据）+ egui-wgpu 支持 HDR surface 且 UI 按 SDR 白点合成；B. 客户端自建/接管 HDR 窗口交换链；C. 独立 HDR 视频窗口自有 swapchain。可选的完整中间阶段（不碰 HDR swapchain）：HDR 采集→Main10/P010 透传→控制端 Main10 解码→现有 8-bit SDR surface 内本地色调映射，技术可行、可作为独立里程碑。
