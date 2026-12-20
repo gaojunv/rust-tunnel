@@ -33,10 +33,15 @@
 //!   [`EncodeWork`] 发过去并 `await` 对应的 oneshot 结果；去重、几何重建判定、码率/帧率
 //!   在线重配置决策、关键帧去重、静止保活退避、统计窗口、出站背压与 `send_video` 全部留在
 //!   tokio 侧。
+//! - **编码线程看门狗**：[`encode_loop`] 等编码回执带 [`ENCODE_REPLY_TIMEOUT`]（3 s）上限。
+//!   驱动调用挂死（NVENC 提交/收集、重配置等永不返回）时按编码失败处理：放弃在飞挂起元数据
+//!   （保留关键帧/强制编码请求）、清空去重基准与已下发状态，并 [`EncodeWorker::restart`] 换
+//!   一条新线程；下一帧带 `create` 重建编码器并强制 IDR，会话无需等控制器冻结看门狗断线
+//!   重连即可恢复出帧。
 //! - **虚拟时钟测试**：所有时间判据（`tokio::time::Instant`、`advance`、保活/退避计时、
 //!   看门狗）都留在 tokio 任务里；两条常驻线程只做阻塞调用与通道收发，**不读时钟也不
-//!   sleep**，由主循环派发/编码任务逐帧请求驱动，故 `start_paused` 下的时间语义与改造前
-//!   完全一致。
+//!   sleep**，由主循环派发/编码任务逐帧请求驱动。`start_paused` 单测给编码回执看门狗传
+//!   `None`（不注册定时器，避免 tokio 自动推进虚拟时间），故其时间语义与改造前完全一致。
 //!
 //! 采集结果回传后，主循环做补丁状态机/带宽预算/入队，再经有界 [`EncodeJob`] 队列（深度 2）
 //! 交给编码任务。背压与丢弃语义不变：见下文「丢弃策略」与 [`encode_loop`]。
@@ -3235,6 +3240,7 @@ pub(crate) async fn run_controlled_inner(
         encode_rx,
         queues.screen_sender(),
         cancel.clone(),
+        Some(ENCODE_REPLY_TIMEOUT),
         config.stats.clone(),
         codec,
         encoder_factory,
@@ -6427,6 +6433,16 @@ const DEFERRED_TOPOFF_MAX_ROUNDS: usize = 4;
 /// 编码任务正常退出（任务队列关闭且会话未取消）时，收尾 flush 的总体时限。
 const DEFERRED_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// 编码任务等待 `rt-encode` 回执的看门狗时限（见 [`encode_loop`]）。
+///
+/// 正常一帧「提交 → 回执」的耗时远小于它：NVENC/MFT 同步编码典型 5–20 ms（真机 p99 < 30 ms，
+/// 驱动偶发慢帧簇也 ≤ 236 ms）；deferred 一次工作最多等一轮 `DEFERRED_COLLECT_TIMEOUT`
+/// （200 ms）；创建编码器/在线重配置同样在百毫秒级。而控制器 3 s 无帧就判定冻结并打
+/// `RequestKeyframe`、冻结看门狗 10 s 才断会话要求重连：3 s 既给足驱动瞬时阻塞的余量，
+/// 又能在会话被判定冻结前截住挂死的编码线程——重启线程后由下一帧带 `create` 重建编码器
+/// 并强制 IDR，会话无需重连即可恢复出帧。
+const ENCODE_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// 解析排障开关的取值：`Some("0")` / `Some("false")`（不分大小写）关闭 deferred 流水，
 /// 未设置或其它取值保持启用。
 fn deferred_env_value_enabled(value: Option<&str>) -> bool {
@@ -6661,16 +6677,50 @@ fn abandon_pending_metas(
     }
 }
 
+/// 等待 `rt-encode` 回执的结果（见 [`wait_encode_reply`]）。
+enum EncodeWait {
+    /// 收到回执。
+    Reply(EncodeReply),
+    /// 编码线程未回执就丢弃了回执通道（panic/退出）。
+    Closed(tokio::sync::oneshot::error::RecvError),
+    /// 超过看门狗时限（线程疑似挂死在驱动调用里），携带本次时限。
+    TimedOut(Duration),
+}
+
+/// 等待一项 [`EncodeWork`] 的 [`EncodeReply`]；`limit == Some` 时启用回执看门狗。
+///
+/// 生产路径恒传 `Some`（[`ENCODE_REPLY_TIMEOUT`]）：线程挂死时不能永久等待。只有
+/// `start_paused` 的虚拟时钟单测传 `None`——该用例约定不注册任何定时器（否则 tokio 会在
+/// 等待真实编码线程回执期间把虚拟时间自动推进到超时点，破坏确定性的时间断言）。
+async fn wait_encode_reply(
+    reply_rx: tokio::sync::oneshot::Receiver<EncodeReply>,
+    limit: Option<Duration>,
+) -> EncodeWait {
+    let Some(limit) = limit else {
+        return match reply_rx.await {
+            Ok(reply) => EncodeWait::Reply(reply),
+            Err(err) => EncodeWait::Closed(err),
+        };
+    };
+    match tokio::time::timeout(limit, reply_rx).await {
+        Ok(Ok(reply)) => EncodeWait::Reply(reply),
+        Ok(Err(err)) => EncodeWait::Closed(err),
+        Err(_) => EncodeWait::TimedOut(limit),
+    }
+}
+
 /// deferred 排空：让 `rt-encode` 收集全部已提交输出，并按 FIFO 与 `pending_metas` 配对发送。
 ///
 /// 用于：循环退出收尾、去重跳过的尾帧排空、重建编码器 / 在线重配置之前。
-/// 排空失败（编码线程报错）时挂起元数据在内部销账并保留请求，返回 [`FlushOutcome::Failed`]。
+/// 排空失败（编码线程报错/无响应/超时）时挂起元数据在内部销账并保留请求，返回
+/// [`FlushOutcome::Failed`]；超时/回执丢失还会重启编码线程。
 #[expect(
     clippy::too_many_arguments,
-    reason = "排空一步要同时操作编码工作通道、画面队列与编码循环的全部输出状态；打包成临时结构体反而要来回搬借用"
+    reason = "排空一步要同时操作编码线程句柄、画面队列与编码循环的全部输出状态；打包成临时结构体反而要来回搬借用"
 )]
 async fn flush_deferred(
-    work_tx: &std::sync::mpsc::Sender<EncodeWork>,
+    worker: &mut EncodeWorker,
+    encode_reply_timeout: Option<Duration>,
     out: &mpsc::Sender<SessionFrame>,
     cancel: &CancellationToken,
     pending_metas: &mut VecDeque<FrameMeta>,
@@ -6697,15 +6747,32 @@ async fn flush_deferred(
         collect: CollectPlan::All,
         reply: reply_tx,
     };
-    if work_tx.send(work).is_err() {
+    if !worker.send(work) {
         warn!("编码线程已退出，结束编码任务");
         return FlushOutcome::Stop;
     }
-    let reply = match reply_rx.await {
-        Ok(reply) => reply,
-        Err(err) => {
-            warn!(error = %err, "deferred 排空时编码工作线程无响应");
+    // 看门狗：排空同样可能撞上挂死在驱动调用里的编码线程（见 [`ENCODE_REPLY_TIMEOUT`]），
+    // 无超时会永久停住编码任务。超时/回执丢失一律放弃挂起帧（保留请求）并重启编码线程。
+    let reply = match wait_encode_reply(reply_rx, encode_reply_timeout).await {
+        EncodeWait::Reply(reply) => reply,
+        EncodeWait::Closed(err) => {
+            warn!(error = %err, "deferred 排空时编码工作线程无响应，放弃挂起帧并重启编码线程");
             abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+            if !worker.restart() {
+                return FlushOutcome::Stop;
+            }
+            return FlushOutcome::Failed;
+        }
+        EncodeWait::TimedOut(limit) => {
+            warn!(
+                timeout = ?limit,
+                pending = pending_metas.len(),
+                "deferred 排空超过看门狗时限未收到编码回执，放弃挂起帧并重启编码线程"
+            );
+            abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+            if !worker.restart() {
+                return FlushOutcome::Stop;
+            }
             return FlushOutcome::Failed;
         }
     };
@@ -6755,6 +6822,89 @@ fn apply_online_rates(enc: &mut dyn VideoEncoderApi, rates: &EncodeRates) -> Rem
         enc.set_fps(rates.fps)?;
     }
     Ok(())
+}
+
+/// 每会话常驻编码线程（`rt-encode`）的句柄（见模块文档）。
+///
+/// 线程独占 [`encode_worker`] 的全部阻塞调用（创建编码器、在线重配置、编码/提交/收集）；
+/// 编码任务经标准库通道投递 [`EncodeWork`]，每项工作自带一个 oneshot 回执。看门狗判定某次
+/// 回执超时（线程挂死在驱动调用里，见 [`ENCODE_REPLY_TIMEOUT`]）时调用 [`Self::restart`]：
+/// 旧线程受控分离（阻塞调用返回后回执无接收者/通道已关闭即自行退出），换一条新线程继续
+/// 下一项工作；旧线程的迟到回执随旧 oneshot 一起作废，绝不可能送进新循环。
+struct EncodeWorker {
+    /// 工作投递端；`None` = 线程缺失（创建失败，或重启前的占位）。
+    tx: Option<std::sync::mpsc::Sender<EncodeWork>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EncodeWorker {
+    /// 启动会话的编码线程（创建失败时返回 `tx = None` 的句柄，由调用方结束编码任务）。
+    fn spawn() -> Self {
+        let mut worker = Self {
+            tx: None,
+            handle: None,
+        };
+        if !worker.restart() {
+            warn!("编码线程创建失败，编码任务退出");
+        }
+        worker
+    }
+
+    /// 是否有一条可投递工作的编码线程。
+    fn is_alive(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// 投递一项编码工作。返回 `false` = 线程缺失或通道已断开（调用方应结束编码任务）。
+    fn send(&self, work: EncodeWork) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(work).is_ok())
+    }
+
+    /// 放弃当前线程（受控分离）并换一条新线程；线程创建失败返回 `false`。
+    ///
+    /// 用于看门狗判定回执超时（线程可能挂死在驱动调用里）或通道已断开。先关旧通道
+    /// （`tx = None`）：旧线程完成当前阻塞调用后因回执无接收者/通道关闭自行退出；即使它
+    /// 侥幸回传，也送不到新循环（新循环的每项工作都有自己的 oneshot）。
+    fn restart(&mut self) -> bool {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<EncodeWork>();
+        match std::thread::Builder::new()
+            .name("rt-encode".into())
+            .spawn(move || encode_worker(&rx))
+        {
+            Ok(handle) => {
+                self.tx = Some(tx);
+                self.handle = Some(handle);
+                true
+            }
+            Err(err) => {
+                warn!(error = %err, "编码线程创建失败");
+                false
+            }
+        }
+    }
+
+    /// 会话收尾：关通道并回收空闲线程；若线程仍阻塞在编码调用里则受控分离（阻塞调用无法
+    /// 打断，返回后因通道关闭自行退出，与采集线程收尾语义一致）。
+    fn shutdown(mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            // 空闲线程在通道关闭后只需微秒级即可退出：给它一个小让让窗口再决定 join/分离。
+            for _ in 0..256 {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            warn!("编码线程收尾未及时退出，受控分离（阻塞调用返回后自行退出）");
+        }
+    }
 }
 
 /// 交给常驻编码线程 `rt-encode` 的一次工作：可选的「创建/重建编码器」+ 码率/帧率在线重配置
@@ -6984,6 +7134,14 @@ fn encode_worker_item(
 /// 去重、保活退避（`Instant::now()`）、统计窗口、`send_video` 的取消等待都在本 tokio 任务里，
 /// 故 `tokio::test(start_paused = true)` + `time::advance` 的时间语义与旧实现逐位一致；
 /// `rt-encode` 线程只做阻塞调用与通道收发，不读时钟、不 sleep。
+///
+/// # 编码线程看门狗
+///
+/// 等待 `rt-encode` 回执带 [`ENCODE_REPLY_TIMEOUT`] 上限：驱动调用挂死（线程永久不回执）时
+/// 超时按「编码失败」处理——放弃本帧与全部在飞挂起元数据（保留它们的关键帧/强制编码请求）、
+/// 清空基准与已下发状态，并用 [`EncodeWorker::restart`] 换一条新线程；下一帧因此带 `create`
+/// 重建编码器并强制 IDR，会话无需重连即可恢复出帧。此前的错误路径（编码出错/线程退出）同样
+/// 会重启线程，保证后续帧不会投进已死的通道。
 #[expect(
     clippy::too_many_lines,
     reason = "去重 → 几何重建 → 在线重配置 → 编码 → 投递是一条不可分割的流水线，拆成多个函数反而要来回传编码器与基准状态"
@@ -6996,6 +7154,9 @@ async fn encode_loop(
     mut rx: mpsc::Receiver<EncodeJob>,
     out: mpsc::Sender<SessionFrame>,
     cancel: CancellationToken,
+    // 等待 `rt-encode` 回执的看门狗时限：生产路径传 `Some(ENCODE_REPLY_TIMEOUT)`，测试可注入
+    // 短值（不必真的等满 3 s）；`None` 仅用于 `start_paused` 虚拟时钟用例（不设定时器）。
+    encode_reply_timeout: Option<Duration>,
     stats: SessionStatsReporter,
     mut codec: CodecId,
     mut encoder_factory: Arc<dyn VideoEncoderFactory>,
@@ -7026,21 +7187,12 @@ async fn encode_loop(
     // 运行时回退链（H265 → H264 → Vp9，**仅**编码器创建失败时触发）。
     mut fallback: EncodeFallback,
 ) {
-    // 每会话一条常驻编码线程 `rt-encode`（见 [`encode_worker`]）：编码器实例与阻塞编码调用
-    // 都留在它上面，不再每帧 `spawn_blocking`。工作项经标准库通道单向投递，结果用每帧一个
-    // oneshot 回传（同一时刻只 await 一个，顺序天然 FIFO）。
-    let (work_tx, work_rx) = std::sync::mpsc::channel::<EncodeWork>();
-    let encode_thread = match std::thread::Builder::new()
-        .name("rt-encode".into())
-        .spawn(move || encode_worker(&work_rx))
-    {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            warn!(error = %err, "编码线程创建失败，编码任务退出");
-            None
-        }
-    };
-    if encode_thread.is_none() {
+    // 每会话一条常驻编码线程 `rt-encode`（见 [`EncodeWorker`] / [`encode_worker`]）：编码器
+    // 实例与阻塞编码调用都留在它上面，不再每帧 `spawn_blocking`。工作项经标准库通道单向
+    // 投递，结果用每帧一个 oneshot 回传（同一时刻只 await 一个，顺序天然 FIFO）；回执超时
+    // 由看门狗重启线程（见上方「编码线程看门狗」）。
+    let mut worker = EncodeWorker::spawn();
+    if !worker.is_alive() {
         return;
     }
     // 编排侧只记编码器是否存活；实例本身在 `rt-encode` 线程上。`false` 时下一个工作项带
@@ -7174,7 +7326,8 @@ async fn encode_loop(
         if screen_config_changed && deferred_active && encoder_live && !pending_metas.is_empty() {
             let flush_rates = applied_rates.unwrap_or(rates);
             match flush_deferred(
-                &work_tx,
+                &mut worker,
+                encode_reply_timeout,
                 &out,
                 &cancel,
                 &mut pending_metas,
@@ -7275,7 +7428,8 @@ async fn encode_loop(
             if deferred_active && encoder_live && !pending_metas.is_empty() {
                 let flush_rates = applied_rates.unwrap_or(rates);
                 match flush_deferred(
-                    &work_tx,
+                    &mut worker,
+                    encode_reply_timeout,
                     &out,
                     &cancel,
                     &mut pending_metas,
@@ -7368,7 +7522,8 @@ async fn encode_loop(
         {
             let flush_rates = applied_rates.unwrap_or(rates);
             match flush_deferred(
-                &work_tx,
+                &mut worker,
+                encode_reply_timeout,
                 &out,
                 &cancel,
                 &mut pending_metas,
@@ -7458,15 +7613,18 @@ async fn encode_loop(
             collect,
             reply: reply_tx,
         };
-        if work_tx.send(work).is_err() {
+        if !worker.send(work) {
             warn!("编码线程已退出，结束编码任务");
             break;
         }
-        let reply = match reply_rx.await {
-            Ok(reply) => reply,
-            Err(err) => {
-                // 线程无回执（panic/退出）：按编码任务失败处理，丢弃基准并保留请求。
-                warn!(error = %err, "编码工作线程无响应");
+        // 看门狗：线程可能挂死在驱动调用（NVENC 提交/收集等）里永不回执，没有超时整条
+        // 编码任务就会永久停住、被控端不再出帧（见 [`ENCODE_REPLY_TIMEOUT`]）。`reply_rx`
+        // 按值交给 `wait_encode_reply`：超时即丢弃接收端，旧线程的迟到回执将因发送失败被丢弃。
+        let reply = match wait_encode_reply(reply_rx, encode_reply_timeout).await {
+            EncodeWait::Reply(reply) => reply,
+            EncodeWait::Closed(err) => {
+                // 线程无回执（panic/退出）：按编码任务失败处理，丢弃基准并保留请求，换新线程。
+                warn!(error = %err, "编码工作线程无响应，重启编码线程");
                 if !pending_metas.is_empty() {
                     abandon_pending_metas(
                         &mut pending_metas,
@@ -7481,6 +7639,40 @@ async fn encode_loop(
                 applied_rates = None;
                 pending_keyframe |= idr;
                 pending_encode |= force_encode && !idr;
+                if !worker.restart() {
+                    break;
+                }
+                continue;
+            }
+            EncodeWait::TimedOut(limit) => {
+                // 超时（疑似驱动调用挂死）：与编码失败同口径——放弃本帧与全部在飞挂起元数据
+                // 并保留它们的关键帧/强制编码请求，清空去重基准与已下发状态，重启编码线程；
+                // 下一帧带 `create` 重建编码器并强制 IDR（见上方「编码线程看门狗」）。
+                warn!(
+                    timeout = ?limit,
+                    idr,
+                    deferred_active,
+                    pending_frames = pending_metas.len(),
+                    "编码线程超过看门狗时限未回执（疑似驱动调用挂死），放弃在飞帧并重启编码线程"
+                );
+                abandon_pending_metas(
+                    &mut pending_metas,
+                    &mut pending_keyframe,
+                    &mut pending_encode,
+                );
+                encoder_live = false;
+                deferred_active = false;
+                prev_rgba = None;
+                sent_dims = None;
+                applied_rates = None;
+                pending_keyframe |= idr;
+                pending_encode |= force_encode && !idr;
+                // 本帧的 IDR 承诺守卫还在局部：随分支结束由 `Drop` 销账一次（从未进入挂起
+                // 元数据）；挂起元数据里的守卫也随 `abandon_pending_metas` 各自销账，不重叠。
+                let _ = idr_in_flight.take();
+                if !worker.restart() {
+                    break;
+                }
                 continue;
             }
         };
@@ -7665,7 +7857,8 @@ async fn encode_loop(
         let flushed = tokio::time::timeout(
             DEFERRED_EXIT_FLUSH_TIMEOUT,
             flush_deferred(
-                &work_tx,
+                &mut worker,
+                encode_reply_timeout,
                 &out,
                 &cancel,
                 &mut pending_metas,
@@ -7697,12 +7890,10 @@ async fn encode_loop(
     }
     pending_metas.clear();
     // 收尾：关掉工作通道，让 `rt-encode` 线程读到通道关闭后退出并回收（此刻没有在途工作项
-    // ——循环只在收到回执/跳过之后才回到 `rx.recv()`）。若本任务被 abort 在等待回执处，
-    // 局部 `work_tx` 随 future 丢弃，线程完成当前编码后同样因通道关闭而自行退出。
-    drop(work_tx);
-    if let Some(handle) = encode_thread {
-        let _ = handle.join();
-    }
+    // ——循环只在收到回执/超时/跳过之后才回到 `rx.recv()`）。若线程仍阻塞在编码调用里，
+    // `shutdown` 只给它很短窗口后受控分离（返回后因通道关闭自行退出）；若本任务被 abort 在
+    // 等待回执处，`worker` 随 future 丢弃，同样关闭通道并分离线程。
+    worker.shutdown();
 }
 
 /// 先在线重配置码率/帧率（若与编码器当前值不同），再编码。
@@ -8259,10 +8450,38 @@ mod tests {
         job_rx: mpsc::Receiver<EncodeJob>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        spawn_encode_with(
+            ENCODE_REPLY_TIMEOUT,
+            IdrTracker::new(),
+            codec,
+            factory,
+            fallback,
+            out_tx,
+            job_rx,
+            cancel,
+        )
+    }
+
+    /// 同 [`spawn_encode`]，但可注入看门狗时限与 IDR 在途跟踪点（看门狗用例需要短时限与观测）。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "测试接线要同时注入看门狗时限、IDR 跟踪点与常规编码依赖，打包成结构体反而多一层"
+    )]
+    fn spawn_encode_with(
+        encode_reply_timeout: Duration,
+        idr_tracker: Arc<IdrTracker>,
+        codec: CodecId,
+        factory: Arc<dyn VideoEncoderFactory>,
+        fallback: EncodeFallback,
+        out_tx: mpsc::Sender<SessionFrame>,
+        job_rx: mpsc::Receiver<EncodeJob>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(encode_loop(
             job_rx,
             out_tx,
             cancel,
+            Some(encode_reply_timeout),
             SessionStatsReporter::noop(),
             codec,
             factory,
@@ -8278,7 +8497,7 @@ mod tests {
             Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
-            IdrTracker::new(),
+            idr_tracker,
             fallback,
         ))
     }
@@ -8977,6 +9196,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::Vp9,
             vp9_encoder_factory(),
@@ -9071,6 +9291,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::Vp9,
             vp9_encoder_factory(),
@@ -9300,6 +9521,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(EmptyFirstKeyframeFactory),
@@ -9383,6 +9605,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(factory),
@@ -9466,6 +9689,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(FakeH264EncoderFactory::default()),
@@ -9964,6 +10188,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::Vp9,
             vp9_encoder_factory(),
@@ -10072,6 +10297,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(FakeH264EncoderFactory::default()),
@@ -10177,6 +10403,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(FakeH264EncoderFactory::default()),
@@ -10270,6 +10497,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(FakeH264EncoderFactory::default()),
@@ -10370,6 +10598,8 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            // 虚拟时钟用例约定不设定时器（见上方注释）：不启用回执看门狗。
+            None,
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(FakeH264EncoderFactory::default()),
@@ -10546,6 +10776,7 @@ mod tests {
             job_rx,
             out_tx,
             cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
             SessionStatsReporter::noop(),
             CodecId::H264,
             Arc::new(CountingEncoderFactory {
@@ -14426,5 +14657,543 @@ mod tests {
         assert!(!deferred_env_value_enabled(Some("false")));
         assert!(!deferred_env_value_enabled(Some("FALSE")));
         assert!(!deferred_env_value_enabled(Some("False")));
+    }
+
+    // ───────────────── 编码线程看门狗：驱动调用挂死 → 超时重启 → 自动恢复 ─────────────────
+
+    /// 可控阻塞闸门：放行前阻塞调用它的编码线程（模拟驱动调用永不返回）。
+    #[derive(Debug, Default)]
+    struct EncodeGate {
+        open: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl EncodeGate {
+        /// 阻塞到 [`Self::release`] 被调用（只应在编码线程上调用）。
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*open {
+                open = self.cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        /// 放行所有等待者。
+        fn release(&self) {
+            *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// 同步编码看门狗用例的共享记录。
+    #[derive(Debug, Default)]
+    struct HangingEncodeLog {
+        creates: Vec<std::thread::ThreadId>,
+        /// 每次 `encode` 真正开始时的 `(线程, 帧标签)`（标签 = RGBA 首字节）。
+        encodes: Vec<(std::thread::ThreadId, u8)>,
+    }
+
+    /// 首个实例的 `encode` 会阻塞在闸门上的假编码器工厂（模拟驱动调用挂死）。
+    #[derive(Debug)]
+    struct HangingEncoderFactory {
+        log: Arc<Mutex<HangingEncodeLog>>,
+        gate: Arc<EncodeGate>,
+        creates: Arc<AtomicUsize>,
+    }
+
+    impl VideoEncoderFactory for HangingEncoderFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn create(
+            &self,
+            width: u32,
+            height: u32,
+            target_bitrate_kbps: u32,
+            max_fps: u8,
+        ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+            let index = self.creates.fetch_add(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .creates
+                .push(std::thread::current().id());
+            Ok(Box::new(HangingEncoder {
+                width,
+                height,
+                bitrate: target_bitrate_kbps,
+                fps: u32::from(max_fps),
+                hang: index == 0,
+                log: Arc::clone(&self.log),
+                gate: Arc::clone(&self.gate),
+            }))
+        }
+    }
+
+    /// 与 [`HangingEncoderFactory`] 配套的假编码器：`hang == true` 时 `encode` 永久阻塞在
+    /// 闸门上；否则吐 `[0,0,0,1, 帧标签, 关键帧标志]`。
+    struct HangingEncoder {
+        width: u32,
+        height: u32,
+        bitrate: u32,
+        fps: u32,
+        hang: bool,
+        log: Arc<Mutex<HangingEncodeLog>>,
+        gate: Arc<EncodeGate>,
+    }
+
+    impl VideoEncoderApi for HangingEncoder {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            self.bitrate
+        }
+
+        fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        fn set_bitrate(&mut self, kbps: u32) -> RemoteResult<()> {
+            self.bitrate = kbps;
+            Ok(())
+        }
+
+        fn set_fps(&mut self, fps: u8) -> RemoteResult<()> {
+            self.fps = u32::from(fps);
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            rgba: &[u8],
+            _src_width: u32,
+            _src_height: u32,
+            force_keyframe: bool,
+        ) -> RemoteResult<EncodedVideo> {
+            let tag = rgba.first().copied().unwrap_or(0);
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .encodes
+                .push((std::thread::current().id(), tag));
+            if self.hang {
+                self.gate.wait();
+            }
+            Ok(EncodedVideo {
+                data: vec![0, 0, 0, 1, tag, if force_keyframe { 0x65 } else { 0x41 }],
+                keyframe: force_keyframe,
+            })
+        }
+    }
+
+    /// 编码线程挂死（驱动调用永不返回）→ 看门狗超时 → 放弃在飞帧（IDR 计数归零、保留关键帧
+    /// 请求）→ 重启 `rt-encode` 线程 → 新编码器创建并强制 IDR 恢复出帧；旧线程的迟到回执被
+    /// 丢弃，不影响后续帧。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "挂死→超时→恢复→迟到回执丢弃是一条连续时序，拆开反而要把同一组通道/工厂反复传参"
+    )]
+    #[tokio::test]
+    async fn encode_watchdog_timeout_restarts_thread_and_recovers_with_new_encoder() {
+        let log = Arc::new(Mutex::new(HangingEncodeLog::default()));
+        let gate = Arc::new(EncodeGate::default());
+        let creates = Arc::new(AtomicUsize::new(0));
+        let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+        let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(4);
+        let cancel = CancellationToken::new();
+        let tracker = IdrTracker::new();
+        let task = spawn_encode_with(
+            Duration::from_millis(100),
+            Arc::clone(&tracker),
+            CodecId::H264,
+            Arc::new(HangingEncoderFactory {
+                log: Arc::clone(&log),
+                gate: Arc::clone(&gate),
+                creates: Arc::clone(&creates),
+            }),
+            no_fallback(CodecId::H264),
+            out_tx,
+            job_rx,
+            cancel,
+        );
+
+        // 首帧：创建编码器后在 `encode` 里挂死（模拟驱动调用永不返回）。
+        job_tx
+            .send(encode_job(shaded(0, 64, 48, 0xA1), true))
+            .await
+            .expect("投递首帧");
+        assert!(matches!(
+            next_frame(&mut out_rx).await,
+            SessionMessage::ScreenConfig { .. }
+        ));
+        wait_for(|| {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .encodes
+                .len()
+                == 1
+        })
+        .await;
+        assert_eq!(tracker.in_flight(), 1, "挂起首帧的 IDR 应已登记在途");
+
+        // 看门狗超时：放弃在飞帧、IDR 守卫由 Drop 销账一次（计数归零），编码线程重启。
+        wait_for(|| tracker.in_flight() == 0).await;
+        assert_eq!(
+            creates.load(Ordering::SeqCst),
+            1,
+            "超时前只创建过一次编码器"
+        );
+
+        // 第二帧：在**新**线程上重建编码器（create），并因保留的关键帧请求强制 IDR。
+        job_tx
+            .send(encode_job(shaded(0, 64, 48, 0xB2), false))
+            .await
+            .expect("投递恢复帧");
+        assert!(
+            matches!(
+                next_frame(&mut out_rx).await,
+                SessionMessage::ScreenConfig { .. }
+            ),
+            "超时清空已下发状态后应重发 ScreenConfig"
+        );
+        let (flags, width, height, _, data) = next_packet(&mut out_rx).await;
+        assert_eq!((width, height), (64, 48));
+        assert_ne!(
+            flags & VIDEO_FLAG_KEYFRAME,
+            0,
+            "重建后的首帧必须补上保留的关键帧请求（IDR）"
+        );
+        assert_eq!(data[4], 0xB2, "恢复帧必须来自第二帧内容（不是挂死那一帧）");
+        assert_eq!(creates.load(Ordering::SeqCst), 2, "超时恢复应重建编码器");
+        assert_eq!(
+            tracker.in_flight(),
+            1,
+            "只有恢复帧这一张 IDR 交到写任务（旧帧的已销账，不重复/不泄漏）"
+        );
+        tracker.on_idr_written(crate::clock::now_us());
+        assert_eq!(tracker.in_flight(), 0, "写任务完成后 IDR 计数应归零");
+
+        // 放行挂死的旧线程：它迟到的回执必须被丢弃，且不干扰后续帧。
+        gate.release();
+        job_tx
+            .send(encode_job(shaded(0, 64, 48, 0xC3), false))
+            .await
+            .expect("投递后续帧");
+        let (flags, _, _, _, data) = next_packet(&mut out_rx).await;
+        assert_eq!(
+            flags & VIDEO_FLAG_KEYFRAME,
+            0,
+            "后续帧同几何且无关键帧请求，应是 P 帧"
+        );
+        assert_eq!(data[4], 0xC3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), out_rx.recv())
+                .await
+                .is_err(),
+            "旧线程迟到回执不得变成出站帧"
+        );
+
+        drop(job_tx);
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("编码任务应退出")
+            .expect("编码任务不应 panic");
+        let log = log.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(log.encodes.len(), 3, "三帧各自只应进入 encode 一次");
+        assert_eq!(
+            log.encodes.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(),
+            [0xA1, 0xB2, 0xC3]
+        );
+        assert_ne!(
+            log.encodes[1].0, log.encodes[0].0,
+            "恢复后的编码必须在重启后的新 rt-encode 线程上执行"
+        );
+        assert_eq!(
+            log.encodes[2].0, log.encodes[1].0,
+            "恢复后的后续帧复用同一条新线程"
+        );
+        assert_eq!(log.creates.len(), 2);
+        assert_eq!(
+            log.creates[1], log.encodes[1].0,
+            "新编码器必须在新 rt-encode 线程上创建"
+        );
+        assert_eq!(tracker.in_flight(), 0, "收尾后不应残留 IDR 在途计数");
+    }
+
+    /// deferred 编码看门狗用例的共享记录。
+    #[derive(Debug, Default)]
+    struct HangingDeferredLog {
+        creates: Vec<std::thread::ThreadId>,
+        events: Vec<String>,
+    }
+
+    /// 首个实例在第一次阻塞收集（`deferred_collect`）里挂死在闸门上的假 deferred 编码器工厂。
+    #[derive(Debug)]
+    struct HangingDeferredFactory {
+        log: Arc<Mutex<HangingDeferredLog>>,
+        gate: Arc<EncodeGate>,
+    }
+
+    impl VideoEncoderFactory for HangingDeferredFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn create(
+            &self,
+            width: u32,
+            height: u32,
+            target_bitrate_kbps: u32,
+            max_fps: u8,
+        ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+            let index = {
+                let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+                let index = log.creates.len();
+                log.creates.push(std::thread::current().id());
+                index
+            };
+            Ok(Box::new(HangingDeferredEncoder {
+                width,
+                height,
+                bitrate: target_bitrate_kbps,
+                fps: u32::from(max_fps),
+                hang: index == 0,
+                hung: false,
+                log: Arc::clone(&self.log),
+                gate: Arc::clone(&self.gate),
+                in_flight: VecDeque::new(),
+            }))
+        }
+    }
+
+    /// 与 [`HangingDeferredFactory`] 配套的假 deferred 编码器：`deferred_submit` 进在飞队列，
+    /// 阻塞 `deferred_collect` 弹出最老一帧；首个实例的第一次阻塞收集挂死在闸门上。
+    struct HangingDeferredEncoder {
+        width: u32,
+        height: u32,
+        bitrate: u32,
+        fps: u32,
+        hang: bool,
+        hung: bool,
+        log: Arc<Mutex<HangingDeferredLog>>,
+        gate: Arc<EncodeGate>,
+        in_flight: VecDeque<(u8, bool)>,
+    }
+
+    impl VideoEncoderApi for HangingDeferredEncoder {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            self.bitrate
+        }
+
+        fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        fn set_bitrate(&mut self, kbps: u32) -> RemoteResult<()> {
+            self.bitrate = kbps;
+            Ok(())
+        }
+
+        fn set_fps(&mut self, fps: u8) -> RemoteResult<()> {
+            self.fps = u32::from(fps);
+            Ok(())
+        }
+
+        fn encode(
+            &mut self,
+            rgba: &[u8],
+            _src_width: u32,
+            _src_height: u32,
+            force_keyframe: bool,
+        ) -> RemoteResult<EncodedVideo> {
+            let tag = rgba.first().copied().unwrap_or(0);
+            Ok(EncodedVideo {
+                data: vec![0, 0, 0, 1, tag, if force_keyframe { 0x65 } else { 0x41 }],
+                keyframe: force_keyframe,
+            })
+        }
+
+        fn supports_deferred_output(&self) -> bool {
+            true
+        }
+
+        fn deferred_pending(&self) -> usize {
+            self.in_flight.len()
+        }
+
+        fn deferred_submit(&mut self, frame: &RawFrame, force_keyframe: bool) -> RemoteResult<()> {
+            let tag = frame.rgba.first().copied().unwrap_or(0);
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .events
+                .push(format!("submit:{tag:02x}:{force_keyframe}"));
+            self.in_flight.push_back((tag, force_keyframe));
+            Ok(())
+        }
+
+        fn deferred_collect(&mut self, timeout: Duration) -> RemoteResult<DeferredCollect> {
+            if self.hang && !self.hung {
+                self.hung = true;
+                self.log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .events
+                    .push("collect-hang".to_owned());
+                self.gate.wait();
+            }
+            if timeout.is_zero() {
+                return Ok(DeferredCollect::Pending);
+            }
+            match self.in_flight.pop_front() {
+                Some((tag, keyframe)) => Ok(DeferredCollect::Ready(EncodedVideo {
+                    data: vec![0, 0, 0, 1, tag, if keyframe { 0x65 } else { 0x41 }],
+                    keyframe,
+                })),
+                None => Ok(DeferredCollect::Pending),
+            }
+        }
+    }
+
+    /// deferred 流水下编码线程在收集输出时挂死：看门狗超时放弃**挂起元数据**并保留其关键帧
+    /// 请求（IDR 计数归零），重启线程；重建后的新编码器以 IDR 提交首帧，后续配对/收尾 flush
+    /// 均正常，旧线程迟到回执被丢弃。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deferred 挂死→超时放弃挂起元数据→重建→配对/收尾 flush 是一条连续时序，拆开反而要反复传参"
+    )]
+    #[tokio::test]
+    async fn encode_watchdog_timeout_abandons_deferred_metas_and_rearms_keyframe() {
+        let log = Arc::new(Mutex::new(HangingDeferredLog::default()));
+        let gate = Arc::new(EncodeGate::default());
+        let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(16);
+        let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(8);
+        let cancel = CancellationToken::new();
+        let tracker = IdrTracker::new();
+        let task = spawn_encode_with(
+            Duration::from_millis(100),
+            Arc::clone(&tracker),
+            CodecId::H264,
+            Arc::new(HangingDeferredFactory {
+                log: Arc::clone(&log),
+                gate: Arc::clone(&gate),
+            }),
+            no_fallback(CodecId::H264),
+            out_tx,
+            job_rx,
+            cancel,
+        );
+        let rates = EncodeRates::ceiling(EncodeOptions::default());
+
+        // 首帧（IDR）：只提交不出包，元数据与 IDR 守卫挂在 `pending_metas`。
+        job_tx
+            .send(deferred_job(shaded(0, 64, 48, 0xA1), true, 11, rates))
+            .await
+            .expect("投递首帧");
+        assert!(matches!(
+            next_frame(&mut out_rx).await,
+            SessionMessage::ScreenConfig { .. }
+        ));
+        wait_for(|| {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .events
+                .iter()
+                .any(|event| event == "submit:a1:true")
+        })
+        .await;
+        assert_eq!(tracker.in_flight(), 1, "挂起首帧的 IDR 应已入账");
+
+        // 第二帧：提交后进入阻塞收集，挂死在闸门上。
+        job_tx
+            .send(deferred_job(shaded(0, 64, 48, 0xB2), false, 12, rates))
+            .await
+            .expect("投递第二帧");
+        wait_for(|| {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .events
+                .iter()
+                .any(|event| event == "collect-hang")
+        })
+        .await;
+        // 看门狗超时：挂起元数据（首帧 IDR）的守卫被销账，计数归零。
+        wait_for(|| tracker.in_flight() == 0).await;
+        assert_eq!(
+            tracker.in_flight(),
+            0,
+            "超时放弃挂起元数据后 IDR 计数必须归零"
+        );
+
+        // 放行旧线程：它迟到回执里的首帧输出必须被丢弃。
+        gate.release();
+
+        // 第三帧：重发 ScreenConfig → 新线程重建编码器 → 以保留的关键帧请求（IDR）提交。
+        job_tx
+            .send(deferred_job(shaded(0, 64, 48, 0xC3), false, 13, rates))
+            .await
+            .expect("投递重建帧");
+        assert!(matches!(
+            next_frame(&mut out_rx).await,
+            SessionMessage::ScreenConfig { .. }
+        ));
+        // 第四帧：提交本帧并取回上一帧（第三帧）的输出。
+        job_tx
+            .send(deferred_job(shaded(0, 64, 48, 0xD4), false, 14, rates))
+            .await
+            .expect("投递第四帧");
+        let (flags, width, height, ts, data) = next_packet(&mut out_rx).await;
+        assert_eq!(
+            (width, height, ts),
+            (64, 48, 13),
+            "取回的必须是重建后首帧（不是旧帧）"
+        );
+        assert_ne!(
+            flags & VIDEO_FLAG_KEYFRAME,
+            0,
+            "被放弃的挂起帧曾要求 IDR，重建首帧必须补上"
+        );
+        assert_eq!(data[4], 0xC3, "重建首帧的码流必须属于第三帧内容");
+        assert_eq!(tracker.in_flight(), 1, "只有重建首帧的 IDR 交到写任务");
+        tracker.on_idr_written(crate::clock::now_us());
+        assert_eq!(tracker.in_flight(), 0);
+
+        // 收尾 flush 取回第四帧（普通 P 帧）。
+        drop(job_tx);
+        let (flags, _, _, ts, data) = next_packet(&mut out_rx).await;
+        assert_eq!(ts, 14);
+        assert_eq!(flags & VIDEO_FLAG_KEYFRAME, 0);
+        assert_eq!(data[4], 0xD4);
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("编码任务应退出")
+            .expect("编码任务不应 panic");
+        assert_eq!(tracker.in_flight(), 0, "收尾后不应残留 IDR 在途计数");
+        let log = log.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            log.creates.len(),
+            2,
+            "超时恢复必须重建编码器（且只重建一次）"
+        );
+        assert_ne!(
+            log.creates[0], log.creates[1],
+            "重建编码器必须在新 rt-encode 线程上"
+        );
+        assert!(
+            log.events.iter().any(|event| event == "submit:c3:true"),
+            "重建首帧必须以 IDR 提交：{:?}",
+            log.events
+        );
+        assert!(
+            log.events.iter().any(|event| event == "submit:d4:false"),
+            "第四帧应正常提交：{:?}",
+            log.events
+        );
     }
 }
