@@ -52,7 +52,9 @@ name = "rust-tunnel-client-gui"
 # 0.32.3 = 打洞策略升级（P0-P6）：多套接字候选交换 + 并行连通性检查、中继先行 + 后台迁移升级、
 #          对称 NAT 不再零尝试、有界端口预测、TCP P2P 同时打开、UPnP/NAT-PMP/PCP 端口映射；
 #          会合协议新增候选字段/消息均向后兼容，数据面仍是 v12，与 0.32.2 可互控。
-version = "0.32.3"
+# 0.32.4 = 修复 QoS 启用后 4K60/120 快速变动场景卡顿（NVENC VBV/自适应 QP/编码预算/QoS 探路），
+#          并解除 WGC 默认 16ms 最小更新间隔（4K120 实测编码 117fps）。数据面仍是 v12，与 0.32.3 可互控。
+version = "0.32.4"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

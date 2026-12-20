@@ -294,7 +294,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
   `RemoteSessionIncoming` 阶段只放行 `ViewOnly`，平台层再装空注入器与无剪贴板实现。
   安装/验证/限制见 `docs/macos/MACOS-LOGIN-AGENT.md`。
 - **发布**：功能完成时把 `client`/`client-gui`/`win-platform`/`win-service` 同步抬到
-  **0.32.3**（`v0.32.3` 与 `gui-v0.32.3` 同一版本）；服务端门控无需改动。
+  **0.32.4**（`v0.32.4` 与 `gui-v0.32.4` 同一版本）；服务端门控无需改动。
 
 #### 客户端 GUI 自更新（控制通道内传输）
 
