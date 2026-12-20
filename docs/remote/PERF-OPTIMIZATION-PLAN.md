@@ -507,3 +507,83 @@
 - **真机验证（RTX 5070 Ti）**：win-video 新增 pooled ring 真机测试（4K→1080p 3 张互异 COM 指针、slot 0,1,2,0 轮转、staging 回读四象限颜色正确、改源只影响对应 slot；`new()` ring=1 兼容）；client-gui 新增 `nvenc_adapter_scaled_ring_async_pipeline_on_real_hardware`：3 帧不 collect 时 `in_flight==3`、队列全 Async slots [0,1,2]（证明真走异步而非旧同步 Ready）、软件解码 1920×1080 红/绿/蓝顺序正确；连投 4 帧复用 slot0 按序取回、混合缩放/同尺寸/缩放 slots [Some(1),None,Some(2)] 正确、全程未禁用零拷贝。
 - **验证汇总**：`rust-tunnel-win-video --lib` **199 passed / 3 ignored**；client-gui `remote::win_video::` 13 passed/1 ignored、`zero_copy` 13 passed；`rust-tunnel-remote --lib` 646 passed/2 ignored；win-video / client-gui `clippy -D warnings` 干净；改动文件 `rustfmt --check` 通过。
 - 遗留：slot 复用等待上限 500ms（超时回退读回本帧，不丢帧）；`nvenc/encoder.rs` 多遍/缩放等其余能力不变。
+
+### 9.6 性能回归 A/B 实测（2026-12-20，本机回环压测）
+
+环境：Windows 11 + NVIDIA RTX 5070 Ti + Intel Graphics（20 逻辑核，3840×2160@160 Hz 主屏）。工具：`crates/remote/examples/loopback_bench.rs`（release，`--target x86_64-pc-windows-gnu`），A/B = 优化前 `6e240b4f` 与优化后 `a2c216d3`；每场景 20 s（单次 + 关键场景复测）。资源占用由 `typeperf` 1 s 采样：CPU 为整机 20 核的百分比，GPU 为该进程所有 GPU Engine 利用率之和，内存为工作集（Working Set）。脚本与原始日志：`F:/Projects/rust-tunnel-perf/`。
+
+| 场景 | 指标 | 优化前 6e240b4f | 优化后 a2c216d3 |
+|---|---|---|---|
+| S1 1080p30 DXGI + Intel QSV MFT + DXVA | 编码/解出 fps · e2e p50/p95/p99/max | 28.2 / 29.5 · 45/47/56/253 ms · enc 30.8/33/45 ms | 28.2 / 29.5 · 44/46/52/256 ms（复测 44/46/50/258）· enc 30.9/32/36 ms |
+| | CPU · GPU · 工作集 | 7.1% · 21.9% · 358 MB | 6.9% · 20.7% · 340 MB |
+| S2 1080p30 WGC（CPU 回读）+ QSV | 编码/解出 fps · e2e p50/p95/p99/max | 27.2 / 28.6 · 23/25/28/237 ms · 采集均 35.65 ms | 27.3 / 28.8 · 23/25/30/233 ms · 采集均 32.32 ms（−9%） |
+| | CPU · GPU · 工作集 | 8.1% · 20.6% · 294 MB | 7.7% · 20.7% · 300 MB |
+| S3 1080p30 WGC-GPU 零拷贝 + NVENC | 编码/解出 fps · e2e p50/p95/p99/max | 28.4 / 29.7 · 39/41/61/161 ms · enc max 37 ms | 28.4 / 29.7 · 39/41/49/147 ms · enc max 33 ms · 采集均 0.92→0.83 ms |
+| | CPU · GPU · 工作集 | 6.3% · 14.6% · 254 MB | 6.2% · 14.8% · 264 MB |
+| S4 4K60 WGC-GPU + NVENC（native 3840，fullscreen，20 Mbps 档） | 编码/解出 fps · e2e p50/p95/p99/max | 50.1 / 52.9 · 23/27/84/301 ms · 出码 93.8 MB/20s | 50.2 / 53.0 · 23/26/78/251 ms（复测 23/27/89/306，p99/max 在噪声内）· 出码 93.0 MB/20s |
+| | CPU · GPU · 工作集 · 写阻塞 | 5.9% · 69.5% · 284 MB · 47 次 | 5.3% · 69.3% · 321 MB（+37 MB）· 32 次 |
+| S5 1080p30 WGC `idle`（每 500 ms 小改动） | 出码 · e2e p95 | 1026 KB/20s · 25 ms | 1028 KB/20s · 24 ms（变化未停 ≥1.5 s，退避未触发） |
+| S6 1080p30 WGC `mixed` + 2 Mbps 限速 | e2e p50/p95/p99/max | 1429/3469/3626/3691 ms | 1297/3356/3537/3609 ms（仍 ~3.4 s：`NETWORK_LIMITS_ENABLED=false`，QoS 不降档，30 fps 2.5 Mbps 灌 2 Mbps 队列） |
+| S7 静态桌面（`--no-window`）+ S9 `burst` 每 5 s 切换 | 编码 fps · 出码 | 27–29 fps · 761 KB/20s（S9 1488 KB） | 27–29 fps · 791 KB/20s（S9 1500 KB）· **编码前跳过 0 帧**（本机桌面始终有变化，静止退避未触发） |
+| S8 4K60 + 10 Mbps 限速 | 首帧 IDR ~8.9 MB 即占满 10 Mbps 队列（写阻塞 ~1000 ms/s），两版均未形成出帧，无有效读数 | — | — |
+
+**读法与结论**
+
+- 可确认的改善：DXGI/WGC/NVENC 三条路径的 E2E p95/p99 小幅下降（p95 1–2 ms、p99 4–10 ms，S4 复测中 p99/max 波动落在噪声内，±10–30 ms）；WGC CPU 回读采集耗时 −9%；NVENC 与 WGC-GPU 路径编码 p95/max 与写阻塞次数下降；CPU 整机占比 −0.2~−0.6 个百分点；4K60 出码 −0.8%。
+- 内存：4K60 场景工作集 284→321 MB（+37 MB，ChunkStream/统计缓冲等），1080p 基本持平，需在长稳里观察是否有增长。
+- **本压测未覆盖的优化**：loopback_bench 不走 client-gui 窗口（零拷贝直出上屏、`present_stats`、GUI 刷新不在内）；解码固定 `H264OutputMode::Nv12`（CPU 回读路径，不走 GPU 共享纹理）；NVENC 走同步 adapter（不走 deferred 异步流水与 4K→1080p ring 缩放直通）；链路是 `tokio::duplex` 字节流（无丢包/乱序/重传，可靠层 pacing/即时 ACK/SACK 快重传与 FEC/NACK 模块不在内）；WGC CPU 回读下补丁模式关闭。这些项的收益目前只有各自的硬件/单元测试数字（GPU 解码 CPU 侧 233 µs vs 回读 588 µs、NVENC 异步 submit/collect 毫秒级等），仍需真实双端 GUI 会话复测。
+- 静止保活退避未在压测里复现（`编码前跳过 0 帧`），只有单测覆盖；S8 也暴露 4K 首帧 IDR ~9 MB 在 10 Mbps 链路上会长时间写阻塞（两版相同，属既有问题，非本次回归）。
+
+### 9.7 启用 QoS 限速与 4K 首帧 IDR 修复（2026-12-20）
+
+**1) 启用网络流量限制（`NETWORK_LIMITS_ENABLED = true`）**
+
+- `crates/remote/src/controlled.rs`：开关翻开，QoS 闭环（AIMD + 延迟梯度估计）、内容上限（仅 VP9）、大帧分块 pacing、链路预算令牌桶、`start_capacity_probe(12 Mbps)` 起步探路全部生效。
+- 同一拍防「双爬坡」：`apply_qos_feedback` 中旧入口（`on_feedback_at`）已 `Increase` 时，新入口在 `Normal/Underuse` 下不再叠一次爬坡（冷却只挂在降档上，不设闸门健康探路期一秒内 12→18→27 连跳两档，20 Mbps 上限链路会越界）；`Overuse` 仍允许新入口抢先降档。
+- 测试：原先断言「关闭时忽略反馈」的 `native_quality_and_disabled_network_limits_hold_the_ceiling` 改为 `native_quality_ceiling_with_qos_downshifts_under_congestion`（原生档 + 连续严重拥塞/解码饱和反馈 → 必须压到上限之下）；新增 `healthy_feedback_does_not_double_increase_with_transport_normal`。
+- 实测 2 Mbps 限速 `mixed` 场景（1080p30，WGC+QSV）：e2e p50 **1429 → 46–400 ms**、p95 **3469 → 1282–2133 ms**（`mixed` 含每 2 s 整屏切换的 burst 相位，p95 被它主导且轮次波动大）；`v4b` 1080p30 常规链路无回归（e2e p50/95/99 22/24/27 ms，出码 7.4 MB/20 s 与开关前一致）。
+
+**2) 4K 首帧 IDR 修复（`crates/win-video/src/nvenc/encoder.rs`）**
+
+问题：`MAX_QP=20`（intra 上限 18）强制画质地板，4K 整屏首帧 IDR 达 8925 KB；10 Mbps 链路上写阻塞 ~1000 ms/s，20 s 压测 5 s 内就无帧可用。
+
+- 首帧放宽 intra QP：新增 `startup_relaxed_intra_qp(width, height, base_qp)`——编码尺寸 > 1080p 时首个关键帧用 `max(48, base_qp+2)`（封顶 51）作为 `qpIntra`；首个输出帧产出后 `restore_startup_intra_if_needed()` 把 `qpIntra` 恢复为 `qpInterP-2`（不重建、不插 IDR；异步会话若仍有在飞帧先排空成 `Ready` 再重配置，失败保留标志下一帧重试）。
+- 起步 QP 估计落到初始 `maxQP`：创建会话时 `qpInterP/qpInterB = estimate_initial_qp(bitrate, fps, w, h, base, 46)`（此前只喂了 `AdaptiveQp` 状态，配置仍是地板 20——低码率 4K60 在 QoS 已降到 6 Mbps 时 P 帧仍按 QP 20 出到 38 Mbps，队列堆 3 s 触发强制关键帧）。
+- 实测（4K60 native/fullscreen，WGC-GPU + NVENC）：
+  - 首帧 IDR：**8925 KB → 1024–1025 KB**（约 8.8×）。
+  - 4K60 + 10 Mbps 限速：修复前 5 s 内写阻塞卡死（无有效出帧）→ 修复后 20 s 完整跑通，出码 23.8 MB/20 s（≈9.5 Mbps，贴着 10 Mbps 上限），e2e p50/p95/p99 303/489/619 ms、max 1283 ms，解码 p50 8 ms。
+  - 4K60 无限速（20 Mbps 档）：e2e p99 84→53 ms、max 301→170 ms；编码 fps 50–59 不变。
+- 残余：首帧后恢复画质地板，**10 s 周期 IDR / 强制 IDR 在 4K 仍约 2.0–2.5 MB**（10 Mbps 下 t≈12 s 出现一次 1283 ms 尖峰）——属「后续关键帧受画质地板约束」的下一议题，不在本次「首帧」范围。
+
+**验证**：`rust-tunnel-remote --lib` **647 passed / 2 ignored**（连跑两次）；`rust-tunnel-win-video --lib` **200 passed / 3 ignored**；`win-audio` 26；`client-gui` `cargo check`（MSVC + GNU）通过；remote / win-video / client-gui `clippy -D warnings` 干净；改动文件 `rustfmt --check` 通过。
+
+### 9.8 慢链路关键帧预算 + 周期 IDR 抑制（2026-12-20 晚）
+
+**慢链路预算规则（NVENC 编码器内，`crates/win-video/src/nvenc/encoder.rs`）**
+
+- 预算：`KEYFRAME_LINK_BUDGET_MS = 300 ms`；单张关键帧的码率预算 = `当前目标码率(bps) × 300 ms`；画质地板整帧估计 = `宽 × 高 × 2 bit/px`（与 VBV 同口径）。预算 < 估计即「慢链路」（4K 约 < 55 Mbps 触发：10/20/40 Mbps 放宽，60 Mbps 不放宽；1080p ≥14 Mbps 不触发）。
+- 动作：任何 `force_idr`（首帧 / 控制器 `RequestKeyframe` / 切档位等）命中预算时，把 `qpIntra` 放宽到 48（`startup_relaxed_intra_qp` 同规则、仅 >1080p 几何），让码控按目标码率/VBV 量化整帧关键帧（4K 约 1.0–1.2 MB vs QP18 的 2–9 MB）；该帧输出后 `restore_relaxed_intra_if_needed()` 恢复 `qpIntra = qpInterP - 2`。异步会话重配置前先排空在飞帧成 `Ready`（保序、不丢帧、限时）；失败只 debug 并保留状态下帧重试。
+- 1080p 及以下不触发此规则（首帧 IDR 约 0.2–0.4 MB，慢链路档位由目标码率与 VBV 约束）。
+
+**10 s 周期 IDR 抑制（GDR 编码器不再发兜底 IDR）**
+
+- `VideoEncoderApi::intra_refresh_active()`（`crates/remote/src/codec.rs`，默认 `false`）：NVENC 暴露 `NvencEncoder::intra_refresh_enabled()`（驱动支持 GDR 时配置 `intraRefreshPeriod/Cnt` 即 `true`）；NVIDIA MFT 用 `MfVideoEncoder::intra_refresh_enabled()`（回读确认才 `true`）；QSV / 软件 MFT / VP9 / 旧桩均 `false`。
+- `controlled.rs`：`EncodeReply` / `EncodeSnapshot` 携带 `intra_refresh`；主循环周期判定抽成纯函数 `periodic_keyframe_due(...)`——在 Video 模式 + 无待发关键帧 + 未处补丁冷却 + 距上个关键帧 ≥10 s + **编码器未启用 GDR** 时才发。GDR 编码器（NVENC / NVIDIA MFT）彻底省掉 10 s 周期 IDR；真正的参考链断裂由控制器 `RequestKeyframe` 走强制 IDR（受上面的慢链路预算约束）。
+
+**QoS 启动误判修复（压测发现，`crates/remote/src/qos.rs`）**
+
+- 会话首条反馈的发送/接收统计窗口起点不同、不可比：不参与投递率与 `queue_overrun` 判据。
+- 无写队列证据（`local_backlog` 未满）的「出码 ≥ 1.3× 收码」要求连续 2 个可比窗口才判严重拥塞（4K60 起步实测曾把 18 Mbps 一步砍到 3.6 Mbps，健康链路白花 ~10 s 才爬回）。写队列满 / RTT 抬升的即时降档语义不变。
+
+**实测（4K60 native/fullscreen，WGC-GPU + NVENC，RTX 5070 Ti）**
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| 4K60 + 10 Mbps 限速 14–20 s | 首帧 IDR 8925 KB；5 s 内写阻塞卡死无帧（a2c216d3）；v4 首帧 1025 KB 但 10 s 周期 IDR 2069 KB → max 1283 ms | 首帧 1025 KB、**IDR 仅 1 张（周期 IDR 消失）**；出码 16.8–19.9 MB/14–16 s（≈9.6–10 Mbps）；e2e p50 289–312 / p95 390–492 / p99 631–642 / max 1024–1633 ms |
+| 4K60 无限速 | e2e p50/p95/p99 23/27/84、max 301；IDR 2 张（共 11.3 MB 级） | 23/26/47（另一次 22/25/35）、max 159–189；IDR 1 张 1025 KB；出码 57.5 MB/16 s ≈ 28.8 Mbps（与改前持平，无画质退化）；QoS 目标健康爬坡 18→27→40.5→50.6→60 Mbps |
+| 1080p30 NVENC（GDR 生效） | IDR 2 张（首帧 + 10 s 周期）、e2e p99 49–61 | IDR **1 张**、e2e p50/95/99 39/41/43、出码 11.5 MB/20 s |
+| 1080p30 WGC + QSV（GDR 未生效） | IDR 2 张、e2e 23/25/28 | IDR 2 张、23/25/26（周期 IDR 保留，无回归） |
+
+**验证**：`rust-tunnel-remote --lib` **649 passed / 2 ignored**（连跑两次；新增 `periodic_keyframe_due_respects_intra_refresh_and_guards`、`first_feedback_window_mismatch_is_not_severe_overrun`，扩展慢链路回归）；`rust-tunnel-win-video --lib` **202 passed / 3 ignored**（新增 `slow_link_keyframe_budget_boundaries` 纯逻辑 + `slow_link_keyframe_budget_relaxes_intra_qp_on_real_hardware` 真机验证「IDR 提交后 qpIntra=48、收集后恢复 inter-2」，实机打印 `intra_refresh=true`）；`win-audio` 26；`client-gui` MSVC+GNU check 通过；remote / win-video / client-gui `clippy -D warnings` 干净；`rustfmt --check` 通过。
+
+**残余**：强制 IDR 在 4K 慢链路放宽到 QP48 后仍约 1.0–1.2 MB（H.264 intra 下限），10 Mbps 上约 0.8–1.0 s，属于不可再压的分辨率/编码格式成本；起步 1 s 的首帧 IDR + 动态 QP 收敛仍有 max ~1.0–1.6 s 的冷启动尖峰；慢链路预算目前只在 NVENC 路径实现，QSV / 软件 MFT 的 4K 关键帧未放宽（且它们无 GDR，仍依赖 10 s 周期 IDR）。

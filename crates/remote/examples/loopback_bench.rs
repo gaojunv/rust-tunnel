@@ -1498,6 +1498,10 @@ mod bench {
             self.encoder.dimensions()
         }
 
+        fn intra_refresh_active(&self) -> bool {
+            self.encoder.intra_refresh_enabled()
+        }
+
         fn bitrate_kbps(&self) -> u32 {
             self.encoder.bitrate_kbps()
         }
@@ -1673,6 +1677,10 @@ mod bench {
     impl VideoEncoderApi for NvencBenchAdapter {
         fn dimensions(&self) -> (u32, u32) {
             self.encoder.size()
+        }
+
+        fn intra_refresh_active(&self) -> bool {
+            self.encoder.intra_refresh_enabled()
         }
 
         fn bitrate_kbps(&self) -> u32 {

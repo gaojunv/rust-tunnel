@@ -509,6 +509,11 @@ pub struct RateController {
     decode_bound_streak: u32,
     /// 连续「出/收码率比过低」的 tick 数。
     delivery_bad_streak: u32,
+    /// 连续「出码明显高于收码」（queue_overrun 候选）的可比窗口数。
+    ///
+    /// 无写队列证据时要求连续 2 个可比窗口，过滤启动/窗口错位造成的一次性假象
+    /// （会话起步第二个反馈曾出现 sent=9818/recv=4223 被误判成严重拥塞）。
+    overrun_streak: u32,
     /// 平滑后的 RTT（毫秒，EWMA）；尚无样本时为 `None`。见 [`RTT_EWMA_ALPHA`]。
     rtt_smooth_ms: Option<f64>,
     /// 连续「平滑 RTT 越过拥塞阈值」的 tick 数。
@@ -599,6 +604,7 @@ impl RateController {
             backlog_streak: 0,
             decode_bound_streak: 0,
             delivery_bad_streak: 0,
+            overrun_streak: 0,
             rtt_smooth_ms: None,
             rtt_congested_streak: 0,
             last_action: QosAction::Hold,
@@ -924,6 +930,7 @@ impl RateController {
         self.backlog_streak = 0;
         self.decode_bound_streak = 0;
         self.delivery_bad_streak = 0;
+        self.overrun_streak = 0;
         self.rtt_congested_streak = 0;
         self.burst_cap = None;
         self.next_decision_at = None;
@@ -985,6 +992,11 @@ impl RateController {
         let short_feedback = self
             .last_feedback_at
             .is_some_and(|at| now.saturating_duration_since(at) < SHORT_FEEDBACK_GAP);
+        // 会话首条反馈：两端的发送/接收统计窗口起点不同（控制器从首帧到达才开窗、被控端
+        // 从首帧发出就开窗），`sent_kbps` 与 `recv_kbps` 不可比——按短窗反馈同等处理，
+        // 不参与投递率与 queue_overrun 判据（4K60 首条反馈 sent=7085/recv=4054 曾被误判成
+        // 严重拥塞，把 18 Mbps 目标一步砍到 3.6 Mbps，健康链路白花 ~10 秒才爬回来）。
+        let first_feedback = self.last_feedback_at.is_none();
         self.last_feedback_at = Some(now);
         if fb.rtt_ms > 0 {
             self.last_rtt_ms = Some(fb.rtt_ms);
@@ -1048,9 +1060,9 @@ impl RateController {
                 && f64::from(fb.recv_kbps) / f64::from(sent)
                     < f64::from(self.params.delivery_ratio_threshold)
         });
-        // 短窗即时反馈的 recv_kbps 与 sent_kbps（上一整秒窗口）不可比：不计入也不清零
+        // 短窗即时反馈 / 首条反馈的 recv_kbps 与 sent_kbps 窗口不可比：不计入也不清零
         // 投递率 streak，等下一个 1 s 节拍再判。
-        if !short_feedback {
+        if !short_feedback && !first_feedback {
             if delivery_bad {
                 self.delivery_bad_streak = self.delivery_bad_streak.saturating_add(1);
             } else {
@@ -1118,17 +1130,29 @@ impl RateController {
             && fb.rtt_ms >= u32::try_from(SEVERE_RTT_FLOOR_MS).unwrap_or(u32::MAX)
             && u64::from(fb.rtt_ms)
                 >= u64::from(self.baseline_rtt_ms.unwrap_or(0)).saturating_mul(3);
-        // 短窗反馈的 recv 与 sent 窗口不可比，不据此判严重拥塞（RTT 判据不受影响）。
-        let queue_overrun = !short_feedback
-            && sent_kbps.is_some_and(|sent| {
-                sent >= 1_000
-                    && fb.recv_kbps > 0
-                    && (sent >= 3_000
+        // 短窗反馈 / 首条反馈的 recv 与 sent 窗口不可比，不据此判严重拥塞（RTT 判据不受影响）。
+        // 无写队列证据的「出码 ≥ 1.3×收码」还要求连续两个可比窗口：启动期两端统计窗口
+        // 错位会出现一次性 2× 差值（4K60 起步实测 sent=9818/recv=4223），不能一刀砍半。
+        let comparable_window = !short_feedback && !first_feedback;
+        let mut overrun_with_backlog = false;
+        let mut overrun_bare = false;
+        if comparable_window {
+            if let Some(sent) = sent_kbps {
+                if sent >= 1_000 && fb.recv_kbps > 0 {
+                    overrun_with_backlog = local_backlog >= self.params.local_backlog_frames
+                        && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV;
+                    overrun_bare = sent >= 3_000
                         && fb.recv_kbps >= 1_000
-                        && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.3
-                        || (local_backlog >= self.params.local_backlog_frames
-                            && f64::from(sent) >= f64::from(fb.recv_kbps) * SEVERE_SENT_OVER_RECV))
-            });
+                        && f64::from(sent) >= f64::from(fb.recv_kbps) * 1.3;
+                }
+            }
+            if overrun_with_backlog || overrun_bare {
+                self.overrun_streak = self.overrun_streak.saturating_add(1);
+            } else {
+                self.overrun_streak = 0;
+            }
+        }
+        let queue_overrun = overrun_with_backlog || (overrun_bare && self.overrun_streak >= 2);
         let severe = severe_rtt || queue_overrun;
         // 发送侧**已经在排空旧队列**：本窗口实测交给链路（`sent_kbps`，上一整秒窗口）已低于
         // 控制器实测收到（`recv_kbps`）的 98%。
@@ -1982,6 +2006,107 @@ mod tests {
         assert_eq!(d.rates.bitrate_kbps, 3000);
         assert_eq!(d.rates.fps, 30);
         assert!(!d.force_keyframe);
+    }
+
+    /// 会话首条反馈的发送/接收窗口起点不同、不可比：出/收比高也不得判严重拥塞
+    /// （4K60 启动首条反馈 sent=7085 / recv=4054 曾把 18 Mbps 一步砍到 3.6 Mbps）。
+    #[test]
+    fn first_feedback_window_mismatch_is_not_severe_overrun() {
+        let t0 = Instant::now();
+        let mut c = balanced();
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 4054,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 0,
+            },
+            2,
+            Some(7085),
+            t0,
+        );
+        assert_eq!(d.action, QosAction::Hold, "首条反馈不得按出/收比判严重拥塞");
+        assert_eq!(d.rates.bitrate_kbps, 6000, "目标码率不得被误降");
+
+        // 建立收纳窗口后，同样的出/收比 + 写队列满 → 严重拥塞照常触发。
+        let mut c2 = balanced();
+        let t1 = Instant::now();
+        let first = c2.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 5000,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 0,
+            },
+            0,
+            Some(5000),
+            t1,
+        );
+        assert_eq!(first.action, QosAction::Hold);
+        let later = c2.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 4054,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 0,
+            },
+            2,
+            Some(7085),
+            t1 + Duration::from_secs(1),
+        );
+        assert_eq!(later.action, QosAction::Decrease);
+        assert_eq!(later.rates.bitrate_kbps, 3000);
+
+        // 没有写队列证据（local_backlog=0）的「出码 ≥1.3×收码」：单次可比窗口不算严重
+        // 拥塞（启动窗口错位），连续第二个可比窗口才判。
+        let mut c3 = balanced();
+        let t2 = Instant::now();
+        let first3 = c3.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 5000,
+                decode_ms: 10,
+                backlog: 0,
+                fps: 0,
+            },
+            0,
+            Some(5000),
+            t2,
+        );
+        assert_eq!(first3.action, QosAction::Hold);
+        let single = c3.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 4223,
+                decode_ms: 6,
+                backlog: 0,
+                fps: 0,
+            },
+            0,
+            Some(9818),
+            t2 + Duration::from_secs(1),
+        );
+        assert_eq!(single.action, QosAction::Hold, "单次无积压超发不判严重拥塞");
+        let sustained = c3.on_feedback_at(
+            Feedback {
+                rtt_ms: 50,
+                recv_kbps: 4200,
+                decode_ms: 6,
+                backlog: 0,
+                fps: 0,
+            },
+            0,
+            Some(9800),
+            t2 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            sustained.action,
+            QosAction::Decrease,
+            "连续两拍超发必须降档"
+        );
     }
 
     /// 写队列没满、或出/收码率接近时**不得**走严重路径（否则流水线正常深度会被误判）。

@@ -221,11 +221,12 @@ const PATCH_MODE_ENABLED: bool = false;
 
 /// 是否启用远程控制画面的网络流量限制。
 ///
-/// **当前关闭**：不跑 QoS 闭环（AIMD 不降码率/帧率/分辨率）、不启用内容面积上限、
-/// 不做大帧分块 pacing、不启用出码链路预算令牌桶——始终按档位上限编码与发送。
-/// 保留 `RateController` / `pacing_plan` / `EncodeBudget` 是实现与单测的既有资产，
-/// 生产路径统一在此开关处短路。
-const NETWORK_LIMITS_ENABLED: bool = false;
+/// **已启用**：QoS 闭环（AIMD + 延迟梯度估计）按控制器反馈下调/回升码率与帧率（解码
+/// 饱和时降分辨率）；内容面积上限仅对 VP9 生效（H.264/H.265 是峰值受限 VBR，见
+/// [`RateController::set_content_caps_enabled`]）；大帧分块 pacing 与出码链路预算令牌桶
+/// 按生效码率动态收紧，避免大帧在慢上行上堆出秒级排队。起步用 `start_capacity_probe`
+/// 按 [`crate::qos::STARTUP_PROBE_KBPS`] 保守探路，健康反馈再逐秒爬回档位上限。
+const NETWORK_LIMITS_ENABLED: bool = true;
 
 /// 等待 `Hello` 的超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -828,6 +829,34 @@ const IDLE_BACKOFF_STEP: Duration = Duration::from_millis(250);
 /// 控制端持续有画面，正常会话里这个定时器几乎不会命中；命中时也只多一个 150–400 KB 的 IDR
 /// 尖峰（pacing 会把它摊开）。
 const PERIODIC_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 周期兜底 IDR 是否到期（纯函数，便于锁定各抑制条件）。
+///
+/// 只有**全帧视频模式 + 没有其它待发关键帧 + 不在补丁退出冷却 + 距上个关键帧超过间隔 +
+/// 编码器未启用帧内渐进刷新**时才发。最后一条是关键：启用 GDR（NVENC / NVIDIA MFT）的
+/// 编码器每帧刷新一小条宏块、约 1 秒覆盖整屏，参考链持续自愈——再叠 10 秒一张整幅 IDR
+/// 只会制造 4K 2 MB 级尖峰（10 Mbps 链路约 1.6 s 写阻塞）。真正的参考链断裂由控制器
+/// `RequestKeyframe` 触发强制 IDR 恢复，不依赖这条兜底。
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "纯谓词把五个独立条件摊开传入，便于单测逐条锁定抑制条件"
+)]
+fn periodic_keyframe_due(
+    in_video_mode: bool,
+    force_keyframe: bool,
+    patch_recent: bool,
+    intra_refresh_active: bool,
+    last_keyframe_us: u64,
+    now_us: u64,
+    interval_us: u64,
+) -> bool {
+    in_video_mode
+        && !force_keyframe
+        && !patch_recent
+        && !intra_refresh_active
+        && last_keyframe_us != 0
+        && now_us.saturating_sub(last_keyframe_us) >= interval_us
+}
 
 /// 大帧 pacing 的最小帧载荷（192 KiB）。
 ///
@@ -1942,6 +1971,12 @@ fn apply_qos_feedback(
     now: std::time::Instant,
 ) -> QosDecision {
     let base = rate.on_feedback_at(*feedback, local_backlog, sent_kbps, now);
+    // 同一拍防「双爬坡」：旧入口刚升过码率/帧率时，新入口在 Normal/Underuse 下不能再叠一次
+    // 同方向爬坡（冷却只挂在降档上；不设这道闸，健康探路期 1 s 内会 12→27→60 连跳两档，
+    // 20 Mbps 档实测会一口气越过链路容量）。过载（Overuse）证据仍允许新入口抢先降档。
+    if base.action == QosAction::Increase && estimate.state != TrendState::Overuse {
+        return base;
+    }
     let transport = rate.on_transport_estimate(estimate, now);
     let action = if transport.action == QosAction::Hold {
         base.action
@@ -3623,12 +3658,20 @@ pub(crate) async fn run_controlled_inner(
                     .unwrap_or(u64::MAX);
                 let patch_recent =
                     screen_mode.recently_exited(PERIODIC_KEYFRAME_INTERVAL, std::time::Instant::now());
-                if screen_mode.mode == ScreenMode::Video
-                    && !force_keyframe
-                    && !patch_recent
-                    && last_kf_us != 0
-                    && crate::clock::now_us().saturating_sub(last_kf_us) >= periodic_us
-                {
+                let intra_refresh_active = encode_snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|snap| snap.intra_refresh_active))
+                    .unwrap_or(false);
+                if periodic_keyframe_due(
+                    screen_mode.mode == ScreenMode::Video,
+                    force_keyframe,
+                    patch_recent,
+                    intra_refresh_active,
+                    last_kf_us,
+                    crate::clock::now_us(),
+                    periodic_us,
+                ) {
                     force_keyframe = true;
                     debug!(
                         age_ms = crate::clock::now_us().saturating_sub(last_kf_us) / 1000,
@@ -6054,6 +6097,8 @@ struct EncodeSnapshot {
     encode_dims: Option<(u32, u32)>,
     /// 当前编码器的平台信息（后端/名称/适配器/零拷贝）。
     encoder_info: EncoderInfo,
+    /// 当前编码器是否启用帧内渐进刷新（GDR）：为真时主循环跳过 10 s 周期兜底 IDR。
+    intra_refresh_active: bool,
 }
 
 /// 编码侧读数累加器：按 [`STATS_INTERVAL`] 汇总一次，经进程内 [`SessionStatsReporter`] 送到 UI。
@@ -6091,6 +6136,8 @@ struct EncodeStatsWindow {
     out_queue_depth: u32,
     /// 最近一次采样到的编码尺寸（几何；主循环据此填 `HostStats.encode_width/height`）。
     encode_dims: Option<(u32, u32)>,
+    /// 当前编码器是否启用帧内渐进刷新（GDR）。
+    intra_refresh_active: bool,
     /// 当前编码器的平台信息（只在创建成功时更新）。
     encoder_info: EncoderInfo,
 }
@@ -6113,6 +6160,7 @@ impl EncodeStatsWindow {
             out_queue_skips: 0,
             out_queue_depth: 0,
             encode_dims: None,
+            intra_refresh_active: false,
             encoder_info: EncoderInfo::default(),
         }
     }
@@ -6224,6 +6272,7 @@ impl EncodeStatsWindow {
                 out_queue_depth: self.out_queue_depth,
                 encode_dims: self.encode_dims,
                 encoder_info: self.encoder_info.clone(),
+                intra_refresh_active: self.intra_refresh_active,
             });
         }
         self.start = Instant::now();
@@ -6735,6 +6784,9 @@ struct EncodeReply {
     deferred: bool,
     /// 同步编码/重配置错误，或 deferred 提交/收集错误；无错误为 `None`。
     error: Option<RemoteError>,
+    /// 当前编码器是否启用帧内渐进刷新（GDR；见 `VideoEncoderApi::intra_refresh_active`）。
+    /// 无编码器时为 `false`。
+    intra_refresh: bool,
     /// 原样送回原始帧（未随工作项提交帧时为 `None`）。
     frame: Option<RawFrame>,
 }
@@ -6754,6 +6806,7 @@ struct EncodeReply {
 fn encode_worker(rx: &std::sync::mpsc::Receiver<EncodeWork>) {
     let mut encoder: Option<Box<dyn VideoEncoderApi>> = None;
     let mut deferred = false;
+    let mut intra_refresh = false;
     while let Ok(work) = rx.recv() {
         let EncodeWork {
             create,
@@ -6775,6 +6828,7 @@ fn encode_worker(rx: &std::sync::mpsc::Receiver<EncodeWork>) {
                 Ok(Ok(enc)) => {
                     created = Some(Ok(enc.info()));
                     deferred = deferred_encode_env_enabled() && enc.supports_deferred_output();
+                    intra_refresh = enc.intra_refresh_active();
                     encoder = Some(enc);
                 }
                 Ok(Err(err)) => created = Some(Err(err)),
@@ -6797,11 +6851,13 @@ fn encode_worker(rx: &std::sync::mpsc::Receiver<EncodeWork>) {
                     error = Some(err);
                     encoder = None;
                     deferred = false;
+                    intra_refresh = false;
                 }
                 Err(_) => {
                     error = Some(RemoteError::Platform("画面编码 panic".to_owned()));
                     encoder = None;
                     deferred = false;
+                    intra_refresh = false;
                 }
             }
         }
@@ -6811,6 +6867,7 @@ fn encode_worker(rx: &std::sync::mpsc::Receiver<EncodeWork>) {
                 outputs,
                 deferred,
                 error,
+                intra_refresh,
                 frame,
             })
             .is_err()
@@ -7419,9 +7476,11 @@ async fn encode_loop(
             outputs,
             deferred,
             error,
+            intra_refresh,
             frame,
         } = reply;
         deferred_active = deferred;
+        window.intra_refresh_active = intra_refresh;
         if let Some(created) = created {
             match created {
                 Ok(info) => {
@@ -11901,6 +11960,36 @@ mod tests {
         ));
     }
 
+    /// 周期兜底 IDR 的判定：GDR 生效时必须抑制；无 GDR 时按 10 s 间隔到期。
+    #[test]
+    fn periodic_keyframe_due_respects_intra_refresh_and_guards() {
+        let interval = 10_000_000_u64;
+        // 无 GDR：距上个关键帧 ≥10 s → 到期。
+        assert!(periodic_keyframe_due(
+            true, false, false, false, 1_000_000, 11_500_000, interval
+        ));
+        // 启用 GDR：同样的时间/模式也绝不发周期 IDR。
+        assert!(!periodic_keyframe_due(
+            true, false, false, true, 1_000_000, 60_000_000, interval
+        ));
+        // 未到间隔、无关键帧记录、非 Video 模式、刚退出补丁、已有待发关键帧：都不发。
+        assert!(!periodic_keyframe_due(
+            true, false, false, false, 1_000_000, 5_000_000, interval
+        ));
+        assert!(!periodic_keyframe_due(
+            true, false, false, false, 0, 60_000_000, interval
+        ));
+        assert!(!periodic_keyframe_due(
+            false, false, false, false, 1_000_000, 60_000_000, interval
+        ));
+        assert!(!periodic_keyframe_due(
+            true, false, true, false, 1_000_000, 60_000_000, interval
+        ));
+        assert!(!periodic_keyframe_due(
+            true, true, false, false, 1_000_000, 60_000_000, interval
+        ));
+    }
+
     /// 造一条补丁消息：`seed` 写进 `data`，便于断言暂存区/投递的 FIFO 顺序。
     fn patch_message(seed: u8, bytes: usize) -> SessionMessage {
         SessionMessage::RegionUpdate {
@@ -12462,10 +12551,10 @@ mod tests {
             .expect("被控端应结束");
     }
 
-    /// 「原生」档把上限切到最高码率 + 60 fps；且网络流量限制关闭时，QoS 反馈不得把
-    /// 生效码率/帧率压下来（始终按档位上限编码）。
+    /// 「原生」档把上限切到最高码率 + 60 fps；启用网络流量限制后，持续严重拥塞 + 解码饱和的
+    /// QoS 反馈必须把生效值压到档位上限之下（不再像关闭开关时那样一律忽略）。
     #[tokio::test]
-    async fn native_quality_and_disabled_network_limits_hold_the_ceiling() {
+    async fn native_quality_ceiling_with_qos_downshifts_under_congestion() {
         let (a, b) = tokio::io::duplex(256 * 1024);
         let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
         let screen = Arc::new(PatchyScreen::quiet());
@@ -12531,7 +12620,7 @@ mod tests {
             assert_eq!(fps, 60, "原生档帧率上限应为 60");
         }
 
-        // 喂连续三条「严重拥塞 / 解码饱和」反馈：关闭流量限制时全部忽略，不得降档。
+        // 喂连续三条「严重拥塞 / 解码饱和」反馈：启用流量限制后必须触发降档。
         for _ in 0..3 {
             peer_writer
                 .send(SessionFrame::control(SessionMessage::QosFeedback {
@@ -12561,14 +12650,20 @@ mod tests {
             let recorded = log
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let recent = recorded.iter().rev().take(3);
-            for &(bitrate, fps, _) in recent {
-                assert_eq!(
-                    (bitrate, fps),
-                    (crate::screen::NATIVE_MAX_BITRATE_KBPS, 60),
-                    "关闭流量限制后 QoS 反馈不得压低码率/帧率"
+            let recent: Vec<_> = recorded.iter().rev().take(3).copied().collect();
+            assert_eq!(recent.len(), 3, "应至少有 3 帧编码记录");
+            for &(bitrate, fps, _) in &recent {
+                assert!(
+                    bitrate <= crate::screen::NATIVE_MAX_BITRATE_KBPS,
+                    "生效码率不得超过原生档上限（实得 {bitrate}）"
                 );
+                assert!(fps <= 60, "生效帧率不得超过原生档上限（实得 {fps}）");
             }
+            assert!(
+                recent.iter().any(|&(bitrate, fps, _)| (bitrate, fps)
+                    != (crate::screen::NATIVE_MAX_BITRATE_KBPS, 60)),
+                "启用网络流量限制后 QoS 反馈必须压低码率或帧率（实得 {recent:?}）"
+            );
         }
 
         cancel.cancel();
@@ -13264,6 +13359,35 @@ mod tests {
         assert_eq!(d.rates.fps, 60);
         assert!(!d.force_keyframe);
         assert_eq!(rate.current().bitrate_kbps, 4_500);
+    }
+
+    /// 同一拍防双爬坡：健康反馈经旧入口升过一档后，新入口的 Normal/Underuse 不得再叠一次
+    /// （否则健康探路期一秒内 12→18→27 连跳两档，20 Mbps 链路会直接越界）。
+    #[test]
+    fn healthy_feedback_does_not_double_increase_with_transport_normal() {
+        let mut combined = high_rate_controller();
+        combined.start_capacity_probe(12_000);
+        let mut base_only = high_rate_controller();
+        base_only.start_capacity_probe(12_000);
+
+        let fb = healthy_feedback();
+        let est = transport_estimate_from_wire(30_000, 0, crate::session::QOS_TREND_NORMAL, 0);
+        let t0 = Instant::now();
+        let d = apply_qos_feedback(&mut combined, &fb, 0, None, &est, t0);
+        let expected = base_only.on_feedback_at(fb, 0, None, t0);
+
+        assert_eq!(d.action, expected.action);
+        assert_eq!(d.rates.bitrate_kbps, expected.rates.bitrate_kbps);
+        assert_eq!(d.rates.fps, expected.rates.fps);
+        assert_eq!(d.rates.bitrate_kbps, 18_000, "只应爬升一档（12_000 × 1.5）");
+        assert!(d.rates.bitrate_kbps < 27_000, "不得同拍再 ×1.5 跳到 27_000");
+
+        // 对照：遇到 Overuse 时新入口仍允许抢先降档（不被防双爬坡闸门挡住）。
+        let mut rate = high_rate_controller();
+        let over = transport_estimate_from_wire(10_000, 500, crate::session::QOS_TREND_OVERUSE, 0);
+        let d = apply_qos_feedback(&mut rate, &fb, 0, None, &over, t0);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
     }
 
     /// 传输层入口刚降过档时，冷却内即使旧入口看到解码饱和/深积压也不能补刀（共享冷却）。

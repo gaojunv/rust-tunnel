@@ -849,6 +849,56 @@ fn estimate_initial_qp(
     qp.clamp(base_qp, hard_cap.max(base_qp))
 }
 
+/// 首帧 IDR 放宽 QP 的像素阈值：超过 1080p（1920×1080）的编码尺寸才放宽。
+///
+/// 1080p 及以下首个 IDR 约 0.2–0.4 MB，慢速上行几百毫秒就能送完，画质优先不放宽。
+/// 2560×1440 / 4K 整屏内容在 `MAX_QP=20`（intra 上限 18）下首个 IDR 可达 5–9 MB：
+/// 10 Mbps 上链要 4–7 秒才送出第一帧，期间写阻塞把整条会话卡住（真机 4K60 实测 8.9 MB）。
+const STARTUP_RELAX_MIN_PIXELS: u64 = 1920 * 1080;
+
+/// 高档分辨率首帧 IDR 使用的放宽 intra QP 上限（`4K 整屏实测 ≈1.0–1.2 MB`，比
+/// QP 18 的 ~8.9 MB 小一个数量级）。只作用于编码器创建后的**第一帧**，随后立刻恢复
+/// 常规上限（[`NvencEncoder::restore_startup_intra_if_needed`]），后续帧仍按画质地板编码。
+const STARTUP_RELAX_INTRA_QP: u32 = 48;
+
+/// 编码器首个关键帧是否使用放宽的 intra QP 上限（纯函数，返回 `Some(qp)` = 放宽到该值）。
+///
+/// - 编码像素 ≤ 1080p：`None`（沿用 `base_qp - 2` 的常规 intra 上限）；
+/// - 更高分辨率：取 `max(48, base_qp + 2)` 并封顶 51，且必须严格高于常规上限才放宽
+///   （`RUST_TUNNEL_MAX_QP` 本身已被调高到 ≥48 时不会倒挂）。
+fn startup_relaxed_intra_qp(width: u32, height: u32, base_qp: u32) -> Option<u32> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= STARTUP_RELAX_MIN_PIXELS {
+        return None;
+    }
+    let normal = base_qp.saturating_sub(2).max(1);
+    let relaxed = STARTUP_RELAX_INTRA_QP
+        .max(base_qp.saturating_add(2))
+        .min(51);
+    (relaxed > normal).then_some(relaxed)
+}
+
+/// 慢链路关键帧预算：单张 IDR 允许占用的链路时间（毫秒）。
+///
+/// 超过它说明当前目标码率撑不起「画质地板」的整幅关键帧（例如 4K 整屏在 QP 18 下
+/// 约 2–9 MB，10 Mbps 要 1.6–7 秒才送完）——此时让关键帧放宽 intra QP，由码控按
+/// VBV/目标码率量化，宁可首帧糊一点、随后 P 帧用画质地板补齐，也不把链路堵死。
+const KEYFRAME_LINK_BUDGET_MS: u64 = 300;
+
+/// 画质地板下 IDR 的码率密度估计（bit/像素），与 `VBV_BITS_PER_PIXEL` 同口径。
+const KEYFRAME_ESTIMATE_BITS_PER_PIXEL: u64 = 2;
+
+/// 当前目标码率是否撑不起画质地板的关键帧（纯函数）。
+///
+/// 预算位 = `bitrate_bps × 300 ms`；画质地板 IDR 的估计位数 = `宽 × 高 × 2 bit/px`。
+/// 4K（3840×2160）：预算 < 16.6 Mbit 即码率 < ~55 Mbps 时放宽（10/20/40 Mbps 均放宽，
+/// 60 Mbps 档不放宽）；1080p 的整帧估计为 4.15 Mbit，≥ ~14 Mbps 不放宽。
+fn slow_link_wants_relaxed_idr(bitrate_bps: u32, width: u32, height: u32) -> bool {
+    let budget_bits = u64::from(bitrate_bps) * KEYFRAME_LINK_BUDGET_MS / 1000;
+    let expected_bits = u64::from(width) * u64::from(height) * KEYFRAME_ESTIMATE_BITS_PER_PIXEL;
+    budget_bits < expected_bits
+}
+
 impl AdaptiveQp {
     fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32, initial_qp: u32) -> Self {
         let hard_cap = hard_cap.max(base_qp);
@@ -1464,7 +1514,7 @@ fn build_encode_config(
     fps: u32,
     width: u32,
     height: u32,
-) -> Result<sys::NV_ENC_CONFIG, WinVideoError> {
+) -> Result<(sys::NV_ENC_CONFIG, bool), WinVideoError> {
     let get_preset = session
         .api()
         .fns
@@ -1542,12 +1592,25 @@ fn build_encode_config(
     // 需要的比特你自己拿」，这是 RDP RemoteFX/Parsec 这类实现的共同做法（按质量目标
     // 编码，码率当预算）。需要更多比特时仍受上面的 VBV 约束，不会无限放大。
     // 关键帧（I）再低 2 档：它是整幅参考，后续 P 帧都靠它。
+    //
+    // 例外：编码尺寸 > 1080p 的**首帧**用放宽的 intra 上限（[`startup_relaxed_intra_qp`]），
+    // 把 4K 首帧 IDR 从 ~9 MB 压到 ~1 MB 量级，避免慢上行开局写阻塞数秒；首帧输出后立刻
+    // 恢复常规上限（[`NvencEncoder::restore_startup_intra_if_needed`]），P 帧与后续 IDR
+    // 仍按画质地板编码。
     let max_qp = crate::max_qp();
+    // 起步 QP 上限：低 bpp（高分辨率 / 低码率 / 高帧率）的会话不要先按画质地板 20 出码——
+    // 那会在慢上行上首秒就灌满链路（2026-12-20 4K60@10Mbps 实测：QoS 已把目标码率降到
+    // 6 Mbps，P 帧仍因 QP 地板出到 38 Mbps，队列堆 3 秒并触发关键帧请求）。这里把
+    // `estimate_initial_qp` 的结果直接作为**初始 maxQP**，后续由 `AdaptiveQp` 窗口继续微调。
+    let initial_inter_qp =
+        estimate_initial_qp(bitrate_bps, fps, width, height, max_qp, ADAPTIVE_QP_CAP);
+    let intra_qp = startup_relaxed_intra_qp(width, height, max_qp)
+        .unwrap_or_else(|| initial_inter_qp.saturating_sub(2).max(1));
     config.rcParams.set_enableMaxQP(1);
     config.rcParams.maxQP = sys::NV_ENC_QP {
-        qpInterP: max_qp,
-        qpInterB: max_qp,
-        qpIntra: max_qp.saturating_sub(2).max(1),
+        qpInterP: initial_inter_qp,
+        qpInterB: initial_inter_qp,
+        qpIntra: intra_qp,
     };
 
     // **渐进式刷新（intra refresh / GDR）**：每帧把一小条宏块编成 intra，约
@@ -1578,6 +1641,8 @@ fn build_encode_config(
     tracing::info!(
         codec = kind.label(),
         max_qp,
+        initial_inter_qp,
+        intra_qp,
         vbv_bits = config.rcParams.vbvBufferSize,
         intra_refresh = intra_refresh_supported,
         intra_refresh_frames = intra_refresh_frames(fps),
@@ -1586,7 +1651,7 @@ fn build_encode_config(
         "NVENC 编码配置就绪（QP 地板 / 单帧预算 / 渐进刷新）"
     );
 
-    Ok(config)
+    Ok((config, intra_refresh_supported))
 }
 
 /// 写入 BT.709 + limited range 的 VUI 标签（H.264 与 HEVC 共用同一结构）。
@@ -1651,6 +1716,10 @@ fn configure_hevc_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refres
 /// 一个可复用的 NVENC H.264 编码器。
 ///
 /// 生命周期绑定到 [`NvencApi`]：函数表必须比会话活得久。
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "会话级布尔状态（异步启用/回退/帧内刷新/关键帧 QP 放宽）各自独立，枚举化反而割裂语义"
+)]
 pub struct NvencEncoder<'a> {
     session: NvencSession<'a>,
     /// 当前生效配置（pre-set 默认值 + 本模块覆盖）。重配置时驱动会读它。
@@ -1699,6 +1768,11 @@ pub struct NvencEncoder<'a> {
     next_seq: u64,
     /// 自适应 QP 的挂起重配置（在飞帧排空后才对会话生效）。
     deferred_qp: Option<QpUpdate>,
+    /// 当前配置的 `qpIntra` 是否处于「放宽」状态（首帧 / 慢链路关键帧临时放宽，该帧
+    /// 输出后恢复，见 [`Self::restore_relaxed_intra_if_needed`]）。
+    intra_relaxed: bool,
+    /// 是否已启用帧内渐进刷新（GDR / intra-refresh；驱动声明支持时在配置里写入）。
+    intra_refresh: bool,
     /// 累计 `submit_*_async` 成功次数。
     async_submitted: u64,
     /// 累计 `collect_*` 取出帧数。
@@ -1798,7 +1872,7 @@ impl<'a> NvencEncoder<'a> {
     ) -> Result<Self, WinVideoError> {
         let session = api.open_session(&d3d)?;
         let bitrate_bps = kbps_to_bps(config.bitrate_kbps);
-        let encode_config = build_encode_config(
+        let (encode_config, intra_refresh) = build_encode_config(
             &session,
             config.codec,
             bitrate_bps,
@@ -2005,6 +2079,9 @@ impl<'a> NvencEncoder<'a> {
             pending: VecDeque::new(),
             next_seq: 0,
             deferred_qp: None,
+            intra_relaxed: startup_relaxed_intra_qp(config.width, config.height, crate::max_qp())
+                .is_some(),
+            intra_refresh,
             async_submitted: 0,
             async_collected: 0,
             fell_back: false,
@@ -2344,6 +2421,10 @@ impl<'a> NvencEncoder<'a> {
             .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncEncodePicture".to_owned()))?;
         let bitstream = self.bitstream;
         let completion_event = self.completion_event_raw();
+        if force_idr {
+            // 慢链路关键帧预算：需要时先把 intra QP 放宽（同步路径调用前已排空在飞帧）。
+            self.ensure_relaxed_intra_for_keyframe();
+        }
 
         // **不重建参数结构体**：`self.pic_params` 在 `new()` 里已完整初始化（版本、
         // 输入尺寸、`inputDuration`、`pictureStruct` 等常量字段），这里只刷新每帧变化的
@@ -2383,7 +2464,100 @@ impl<'a> NvencEncoder<'a> {
                 );
             }
         }
+        // 关键帧已产出：恢复常规 intra QP 上限（自适应重配置已写过则自然成为空操作）。
+        self.restore_relaxed_intra_if_needed();
         Ok(keyframe)
+    }
+
+    /// 慢链路关键帧预算：编码 `force_idr` 帧前，若当前目标码率撑不起画质地板的关键帧
+    /// （[`slow_link_wants_relaxed_idr`]）且几何 >1080p（[`startup_relaxed_intra_qp`]），
+    /// 把 `qpIntra` 放宽到该值——IDR 由码控按目标码率/VBV 量化，不再强出 2–9 MB 大帧。
+    ///
+    /// 异步会话若仍有在飞帧，先排空成 `Ready`（保序、不丢帧、限时）再重配置；失败只记
+    /// debug 并继续用当前配置编码（不阻断出帧）。放宽后由
+    /// [`Self::restore_relaxed_intra_if_needed`] 在该关键帧输出后恢复。
+    fn ensure_relaxed_intra_for_keyframe(&mut self) {
+        if self.intra_relaxed {
+            return;
+        }
+        let Some(relaxed) = startup_relaxed_intra_qp(self.width, self.height, crate::max_qp())
+        else {
+            return;
+        };
+        if !slow_link_wants_relaxed_idr(self.bitrate_bps, self.width, self.height) {
+            return;
+        }
+        let normal_intra = self.config.rcParams.maxQP.qpInterP.saturating_sub(2).max(1);
+        if relaxed <= normal_intra {
+            return;
+        }
+        if self.hardware_in_flight() > 0 {
+            if let Err(err) = self.drain_in_flight_to_ready(ASYNC_RECONFIG_DRAIN_TIMEOUT) {
+                tracing::debug!(
+                    error = %err,
+                    "慢链路关键帧预算：在飞帧未排空，本帧保持常规 intra QP"
+                );
+                return;
+            }
+        }
+        let previous = self.config.rcParams.maxQP;
+        self.config.rcParams.maxQP.qpIntra = relaxed;
+        match self.reconfigure() {
+            Ok(()) => {
+                self.intra_relaxed = true;
+                tracing::debug!(
+                    bitrate_bps = self.bitrate_bps,
+                    from = previous.qpIntra,
+                    to = relaxed,
+                    "慢链路关键帧预算：放宽本帧 intra QP（输出后恢复）"
+                );
+            }
+            Err(err) => {
+                self.config.rcParams.maxQP = previous;
+                tracing::debug!(error = %err, "慢链路关键帧预算：放宽 intra QP 失败，继续用常规上限");
+            }
+        }
+    }
+
+    /// 放宽状态下的恢复：把 `qpIntra` 改回 `qpInterP - 2`（不重建、不插 IDR）。
+    ///
+    /// 在放宽的那一帧输出后调用；若异步会话仍有在飞帧，先把它们排空成 `Ready`
+    /// （保序、不丢帧，限时）——`nvEncReconfigureEncoder` 要求会话里没有在飞帧。失败只
+    /// 记 debug 并保留标志，下一次收集再试，不影响出帧。
+    fn restore_relaxed_intra_if_needed(&mut self) {
+        if !self.intra_relaxed {
+            return;
+        }
+        if self.hardware_in_flight() > 0 {
+            if let Err(err) = self.drain_in_flight_to_ready(ASYNC_RECONFIG_DRAIN_TIMEOUT) {
+                tracing::debug!(
+                    error = %err,
+                    "恢复 intra QP：在飞帧未排空，稍后重试"
+                );
+                return;
+            }
+        }
+        let previous = self.config.rcParams.maxQP;
+        let normal_intra = previous.qpInterP.saturating_sub(2).max(1);
+        if previous.qpIntra <= normal_intra {
+            self.intra_relaxed = false;
+            return;
+        }
+        self.config.rcParams.maxQP.qpIntra = normal_intra;
+        match self.reconfigure() {
+            Ok(()) => {
+                self.intra_relaxed = false;
+                tracing::debug!(
+                    from = previous.qpIntra,
+                    to = normal_intra,
+                    "关键帧已送出：恢复常规 intra QP 上限"
+                );
+            }
+            Err(err) => {
+                self.config.rcParams.maxQP = previous;
+                tracing::debug!(error = %err, "恢复 intra QP 失败，下一输出帧重试");
+            }
+        }
     }
 
     /// 在线调整 QP 上限（不重建编码器、不插 IDR）。
@@ -2396,6 +2570,8 @@ impl<'a> NvencEncoder<'a> {
         };
         match self.reconfigure() {
             Ok(()) => {
+                // 重配置写入了完整的 maxQP（含常规 intra），放宽状态随之结束。
+                self.intra_relaxed = false;
                 tracing::info!(
                     from = previous.qpInterP,
                     to = qp,
@@ -2615,6 +2791,13 @@ impl<'a> NvencEncoder<'a> {
         self.async_enabled
     }
 
+    /// 是否已启用帧内渐进刷新（GDR / intra-refresh）。为 `true` 时参考帧每帧由 strip 刷新
+    /// 自愈，被控端可省掉 10 秒周期兜底 IDR（见 remote `VideoEncoderApi::intra_refresh_active`）。
+    #[must_use]
+    pub fn intra_refresh_enabled(&self) -> bool {
+        self.intra_refresh
+    }
+
     /// 尚未被 `collect_*` 取走的帧数（在飞 + 已就绪，即待取包队列长度）。
     #[must_use]
     pub fn in_flight(&self) -> usize {
@@ -2666,6 +2849,10 @@ impl<'a> NvencEncoder<'a> {
         }
         // 空闲且存在挂起的自适应 QP 更新：先应用，让本帧用上新上限。
         self.flush_deferred_qp(false);
+        if force_idr {
+            // 慢链路关键帧预算：需要时先排空在飞帧并放宽本帧 intra QP（输出后恢复）。
+            self.ensure_relaxed_intra_for_keyframe();
+        }
         self.ensure_pending_room()?;
         if self.hardware_in_flight() >= ASYNC_MAX_IN_FLIGHT {
             self.collect_oldest_to_ready(ASYNC_SUBMIT_DRAIN_TIMEOUT)?;
@@ -2775,6 +2962,10 @@ impl<'a> NvencEncoder<'a> {
             });
         }
         self.flush_deferred_qp(false);
+        if force_idr {
+            // 慢链路关键帧预算：需要时先排空在飞帧并放宽本帧 intra QP（输出后恢复）。
+            self.ensure_relaxed_intra_for_keyframe();
+        }
         self.ensure_pending_room()?;
         if self.hardware_in_flight() >= ASYNC_MAX_IN_FLIGHT {
             self.collect_oldest_to_ready(ASYNC_SUBMIT_DRAIN_TIMEOUT)?;
@@ -3105,6 +3296,7 @@ impl<'a> NvencEncoder<'a> {
                 );
                 // Ready 帧不产生新反馈；若此前有挂起的 QP 更新且现在在飞为空，顺手应用。
                 self.flush_deferred_qp(false);
+                self.restore_relaxed_intra_if_needed();
                 Ok(Some(keyframe))
             }
             Some(PendingFrame::InFlight { .. }) => {
@@ -3123,6 +3315,8 @@ impl<'a> NvencEncoder<'a> {
                 // 应用/挂起自适应 QP 更新：必要时先把其余在飞帧排空成 Ready（保序、
                 // 不丢帧）再重配置，确保 reconfigure 时没有在飞帧。
                 self.flush_deferred_qp(true);
+                // 关键帧已产出：若仍处于放宽 intra 状态则恢复常规上限。
+                self.restore_relaxed_intra_if_needed();
                 tracing::debug!(
                     seq = collected.seq,
                     in_flight = self.hardware_in_flight(),
@@ -3462,13 +3656,14 @@ mod tests {
     use super::{
         classify_content, estimate_initial_qp, first_free, first_true, frame_stats_from_counts,
         intra_refresh_frames, is_lock_busy, next_qp_for_class, parse_async_switch,
-        parse_content_adapt, sys, vbr_average, vbv_size, wait_slice_ms, window_ratio, write_packet,
-        AdaptiveQp, ContentClass, FrameFeedback, FrameStats, LruCache, MotionSummary, QpUpdate,
-        ADAPTIVE_QP_CAP, ASYNC_MAX_IN_FLIGHT, ASYNC_MAX_PENDING, ASYNC_WAIT_SLICE,
-        CONTENT_STATIC_MV_MAX, CONTENT_TEXT_MV_MAX, CONTENT_TEXT_RATIO_MAX_PERMILLE,
-        DEFAULT_ASYNC_COLLECT_TIMEOUT, INTRA_REFRESH_SECONDS, RATIO_OVER_PERMILLE,
-        RATIO_UNDER_PERMILLE, RATIO_VERY_UNDER_PERMILLE, TEXT_QP_CAP_ABOVE_FLOOR,
-        VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
+        parse_content_adapt, slow_link_wants_relaxed_idr, startup_relaxed_intra_qp, sys,
+        vbr_average, vbv_size, wait_slice_ms, window_ratio, write_packet, AdaptiveQp, ContentClass,
+        FrameFeedback, FrameStats, LruCache, MotionSummary, QpUpdate, ADAPTIVE_QP_CAP,
+        ASYNC_MAX_IN_FLIGHT, ASYNC_MAX_PENDING, ASYNC_WAIT_SLICE, CONTENT_STATIC_MV_MAX,
+        CONTENT_TEXT_MV_MAX, CONTENT_TEXT_RATIO_MAX_PERMILLE, DEFAULT_ASYNC_COLLECT_TIMEOUT,
+        INTRA_REFRESH_SECONDS, RATIO_OVER_PERMILLE, RATIO_UNDER_PERMILLE,
+        RATIO_VERY_UNDER_PERMILLE, TEXT_QP_CAP_ABOVE_FLOOR, VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE,
+        VBV_FRAMES,
     };
     use crate::WinVideoError;
 
@@ -3548,6 +3743,37 @@ mod tests {
         assert_eq!(vbv_size(0, 30, 0, 0), 1);
         // 极大值走饱和乘法，不 panic。
         assert!(vbv_size(u32::MAX, 1, u32::MAX, u32::MAX) > 0);
+    }
+
+    /// 首帧 IDR 放宽 QP：≤1080p 不放宽；>1080p 放到 48（且不低于 `base+2`、封顶 51）。
+    #[test]
+    fn startup_relaxed_intra_qp_only_for_above_1080p() {
+        assert_eq!(startup_relaxed_intra_qp(1920, 1080, 20), None);
+        assert_eq!(startup_relaxed_intra_qp(1280, 720, 20), None);
+        assert_eq!(startup_relaxed_intra_qp(3840, 2160, 20), Some(48));
+        assert_eq!(startup_relaxed_intra_qp(2560, 1440, 20), Some(48));
+        // base_qp 被调高时放宽值随之抬升并封顶 51；仍高于常规 intra（base - 2）。
+        assert_eq!(startup_relaxed_intra_qp(3840, 2160, 46), Some(48));
+        assert_eq!(startup_relaxed_intra_qp(3840, 2160, 50), Some(51));
+        assert_eq!(startup_relaxed_intra_qp(3840, 2160, 51), Some(51));
+        // 极端 base_qp 也不会返回高于 51 的 QP。
+        assert!(startup_relaxed_intra_qp(7680, 4320, 51).is_some_and(|qp| qp <= 51));
+    }
+
+    /// 慢链路关键帧预算：300 ms 码率预算 < 2 bit/px × 像素数时要求放宽 intra QP。
+    #[test]
+    fn slow_link_keyframe_budget_boundaries() {
+        // 4K：60 Mbps（300 ms = 18 Mbit ≥ 16.59 Mbit）不放宽；40 / 20 / 10 Mbps 放宽。
+        assert!(!slow_link_wants_relaxed_idr(60_000_000, 3840, 2160));
+        assert!(slow_link_wants_relaxed_idr(40_000_000, 3840, 2160));
+        assert!(slow_link_wants_relaxed_idr(20_000_000, 3840, 2160));
+        assert!(slow_link_wants_relaxed_idr(10_000_000, 3840, 2160));
+        assert!(slow_link_wants_relaxed_idr(4_000_000, 3840, 2160));
+        // 1080p（估计 4.15 Mbit）：预算 300 ms × 码率，14 Mbps（4.2 Mbit）够用不再放宽，
+        // 12 Mbps 及以下不够（实际是否放宽还受 >1080p 几何门槛约束，见 `startup_relaxed_intra_qp`）。
+        assert!(!slow_link_wants_relaxed_idr(14_000_000, 1920, 1080));
+        assert!(slow_link_wants_relaxed_idr(12_000_000, 1920, 1080));
+        assert!(slow_link_wants_relaxed_idr(10_000_000, 1920, 1080));
     }
 
     #[test]
@@ -4764,6 +4990,110 @@ mod async_runtime_tests {
 
         eprintln!(
             "NVENC 真机同步回退路径测试通过（is_async_enabled=false，同步/两段式 API 均可用）"
+        );
+    }
+
+    /// 慢链路关键帧预算（真机 4K@10 Mbps）：任何 `force_idr` 都临时放宽 intra QP 到 48，
+    /// 输出后恢复为 `qpInterP - 2`；非关键帧不动。
+    #[test]
+    fn slow_link_keyframe_budget_relaxes_intra_qp_on_real_hardware() {
+        let api: &'static NvencApi = match NvencApi::load() {
+            Ok(api) => Box::leak(Box::new(api)),
+            Err(err) => {
+                eprintln!("跳过真机慢链路关键帧预算测试：驱动不可用（{err}）");
+                return;
+            }
+        };
+        let d3d = match d3d11::create_nvidia() {
+            Ok(d3d) => Arc::new(d3d),
+            Err(err) => {
+                eprintln!("跳过真机慢链路关键帧预算测试：无可用 NVIDIA 适配器（{err}）");
+                return;
+            }
+        };
+        // 4K @ 30 fps / 10 Mbps：300 ms 预算 3 Mbit < 2 bit/px × 8.29 MP = 16.6 Mbit。
+        let config = EncoderConfig::new(3840, 2160, 30, 10_000)
+            .expect("4K 测试配置参数合法")
+            .with_input_format(InputFormat::Bgra)
+            .with_codec(CodecKind::H264);
+        let mut encoder = match NvencEncoder::new_with_async_preference(api, d3d, config, true) {
+            Ok(encoder) => encoder,
+            Err(err) => {
+                eprintln!("跳过真机慢链路关键帧预算测试：无法创建 4K 会话（{err}）");
+                return;
+            }
+        };
+        eprintln!(
+            "慢链路预算真机：intra_refresh={} qp_inter={} qp_intra={}",
+            encoder.intra_refresh_enabled(),
+            encoder.config.rcParams.maxQP.qpInterP,
+            encoder.config.rcParams.maxQP.qpIntra
+        );
+        // 首帧按启动放宽规则直接是 48。
+        assert_eq!(
+            encoder.config.rcParams.maxQP.qpIntra, 48,
+            "4K 首帧 intra 上限应为 48"
+        );
+        assert!(encoder.intra_relaxed);
+
+        let frame = vec![0x40u8; (3840 * 2160 * 4) as usize];
+        let read_caps = |enc: &NvencEncoder<'_>| {
+            (
+                enc.config.rcParams.maxQP.qpInterP,
+                enc.config.rcParams.maxQP.qpIntra,
+            )
+        };
+
+        // 帧 1（IDR）：提交 → 收集；收集后恢复常规 intra。
+        encoder
+            .submit_bgra_async(&frame, true)
+            .expect("首帧 IDR 提交");
+        let pkt1 = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("首帧 IDR 收集")
+            .expect("首帧应有输出");
+        assert!(pkt1.keyframe);
+        let (inter, intra) = read_caps(&encoder);
+        assert!(
+            intra <= inter.saturating_sub(2),
+            "首帧输出后 intra 应恢复为 inter-2（inter={inter} intra={intra}）"
+        );
+        assert!(!encoder.intra_relaxed);
+
+        // 帧 2（P 帧，不 force）：不得放宽。
+        encoder.submit_bgra_async(&frame, false).expect("P 帧提交");
+        let (_, intra_p) = read_caps(&encoder);
+        assert!(
+            intra_p <= 48 && !encoder.intra_relaxed,
+            "非关键帧不得触发关键帧预算放宽"
+        );
+        let _ = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("P 帧收集")
+            .expect("P 帧应有输出");
+
+        // 帧 3（强制 IDR）：提交时同步放宽到 48；输出后再次恢复。
+        encoder
+            .submit_bgra_async(&frame, true)
+            .expect("第二个 IDR 提交");
+        let (_, intra_relaxed) = read_caps(&encoder);
+        assert_eq!(intra_relaxed, 48, "慢链路强制 IDR 提交后应放宽 intra 到 48");
+        assert!(encoder.intra_relaxed);
+        let pkt3 = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("第二个 IDR 收集")
+            .expect("第二个 IDR 应有输出");
+        assert!(pkt3.keyframe, "force_idr 输出必须是关键帧");
+        let (inter3, intra3) = read_caps(&encoder);
+        assert!(
+            intra3 <= inter3.saturating_sub(2),
+            "第二个 IDR 输出后 intra 应恢复（inter={inter3} intra={intra3}）"
+        );
+        assert!(!encoder.intra_relaxed);
+        eprintln!(
+            "慢链路关键帧预算真机测试通过：idr1={}KB idr3={}KB intra_restored={intra3} (inter={inter3})",
+            pkt1.payload_len() / 1024,
+            pkt3.payload_len() / 1024
         );
     }
 }

@@ -1730,6 +1730,12 @@ impl VideoEncoderApi for NvencAdapter {
         self.encoder.size()
     }
 
+    /// NVENC 在驱动支持时已启用 GDR（帧内渐进刷新）：被控端据此省掉 10 s 周期兜底 IDR
+    /// （4K 上那是 2 MB 级尖峰），真正的参考链断裂仍由 `RequestKeyframe` 强制 IDR 恢复。
+    fn intra_refresh_active(&self) -> bool {
+        self.encoder.intra_refresh_enabled()
+    }
+
     /// 被控端遥测用的编码器口径。
     ///
     /// 适配器名取自编码器**实际所在**的 D3D11 设备（采集设备是 NVIDIA 时就是采集
@@ -2345,6 +2351,12 @@ fn encoder_backend_name(mft_name: &str, software: bool) -> &'static str {
 impl VideoEncoderApi for MftAdapter {
     fn dimensions(&self) -> (u32, u32) {
         self.encoder.dimensions()
+    }
+
+    /// MFT 只在驱动确实接受并回读确认 `GradualIntraRefresh` 时返回 `true`（NVIDIA MFT
+    /// 生效；QSV/软件 MFT 返回 `false`，继续靠 10 s 周期 IDR 兜底）。
+    fn intra_refresh_active(&self) -> bool {
+        self.encoder.intra_refresh_enabled()
     }
 
     /// 被控端遥测用的编码器口径。

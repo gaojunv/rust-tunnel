@@ -169,6 +169,17 @@ pub trait VideoEncoderApi: Send {
             "该编码器不支持 deferred 输出".to_owned(),
         ))
     }
+
+    /// 编码器是否已启用**帧内渐进刷新**（GDR / intra-refresh）：每帧自动把一小条宏块编成
+    /// intra，约 1 秒覆盖整屏，参考帧持续自愈。默认 `false`（只有周期 IDR 兜底）。
+    ///
+    /// 被控端为 `true` 时**不再发 10 秒周期的兜底 IDR**：4K 上一张整幅 IDR 在慢链路是
+    /// 2 MB 级尖峰（10 Mbps 约 1.6 s 写阻塞），而 GDR 已承担刷新职责；真正的参考链断裂
+    /// 仍由控制器 `RequestKeyframe` → 强制 IDR 恢复。实现按「驱动确实生效」返回（例如
+    /// NVIDIA MFT 写 `GradualIntraRefresh` 失败时仍返回 `false`，继续靠周期 IDR）。
+    fn intra_refresh_active(&self) -> bool {
+        false
+    }
 }
 
 /// 一次 `decode()` 内部子阶段的耗时（微秒），**纯诊断**用。
