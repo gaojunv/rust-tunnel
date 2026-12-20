@@ -1546,6 +1546,24 @@ pub(crate) async fn run_controller_inner(
                 feedback_recv_bytes = recv_bytes_total;
                 let decode_ms = decode_shared.decode_ms.load(Ordering::Relaxed);
                 let backlog = decode_queue.backlog();
+                // 链路丢包率反馈（P0-1）：把可靠层上一个统计窗口的**新增重传段 / 新增发送段**
+                // 喂给 `BandwidthEstimator::on_loss`。只有直连/打洞路径有可靠层句柄；中继/直连 TCP
+                // 没有应用层重传计数（`reliable_metrics == None`），保持 `loss_permille = 0`。
+                //
+                // 口径：`retransmitted_segments` 是 TLP / 快速重传 / RTO 批量重传实际重发的段数，
+                // `sent_segments` 是新数据段数。重传一次说明对端大概率丢了一段，故
+                // `loss ≈ 重传段 / (新发段 + 重传段)`；这个比值经 `on_loss` 写入
+                // `BandwidthEstimate::loss_permille`，超过 10% 时估计器会把带宽估计钳到实测值
+                // （见 `crate::bw::LOSS_CLAMP_PERMILLE`），并随 `QosFeedback.loss_permille` 上报。
+                if let Some(metrics) = &reliable_metrics {
+                    let now_snapshot = metrics.snapshot();
+                    let (lost, total) = match last_transport {
+                        Some(prev) => loss_sample(prev, now_snapshot),
+                        // 会话首个窗口（或迁移切换后首窗）没有可比的上一份快照。
+                        None => (0, 0),
+                    };
+                    bw_estimator.on_loss(lost, total);
+                }
                 let (bw_kbps, trend_permille, trend_state, loss_permille) =
                     feedback_bandwidth_fields(&bw_estimator.estimate());
                 let feedback = SessionMessage::QosFeedback {
@@ -3863,6 +3881,25 @@ fn report_decoder_info(
 ///
 /// `saturating_sub`：计数器理论上单调，但会话重建/快照竞争下出现倒退时宁可给 0，也不 panic
 /// 或回绕成天文数字。
+/// 一份可靠层快照增量 → `(重传段数, 发送段总数)`，供 `BandwidthEstimator::on_loss` 估算丢包率。
+///
+/// `sent_segments` 只计新数据段、`retransmitted_segments` 计实际重传段（TLP / 快速重传 /
+/// RTO 批量重传逐段累加），两者互不重叠，所以「总发送量 = 新发 + 重传」、丢包数的下界就是
+/// 触发重传的段数。所有差值都用 `saturating_sub`：快照是 `Relaxed` 独立读取的，极端情况下
+/// 后一份的某个字段可能暂时领先（例如迁移切换后的第一份），这里只保证不 panic。
+fn loss_sample(prev: ReliableSnapshot, now: ReliableSnapshot) -> (u32, u32) {
+    let sent = now.sent_segments.saturating_sub(prev.sent_segments);
+    let retx = now
+        .retransmitted_segments
+        .saturating_sub(prev.retransmitted_segments);
+    let total = sent.saturating_add(retx);
+    let lost = retx.min(total);
+    (
+        u32::try_from(lost).unwrap_or(u32::MAX),
+        u32::try_from(total).unwrap_or(u32::MAX),
+    )
+}
+
 fn transport_delta(prev: ReliableSnapshot, now: ReliableSnapshot) -> TransportStats {
     let delta = |now: u64, prev: u64| u32::try_from(now.saturating_sub(prev)).unwrap_or(u32::MAX);
     TransportStats {
@@ -7025,6 +7062,40 @@ mod tests {
             loss_permille: 0,
         });
         assert_eq!(clamp_lo.1, -1_000);
+    }
+
+    /// 可靠层快照增量 → 丢包率样本：重传段计入丢失、新发段+重传段计入总量；
+    /// 首个窗口（`None` 由调用方给 (0,0)）、零增量与字段回退都不能 panic 或产生负值。
+    #[test]
+    fn loss_sample_from_reliable_snapshot_delta() {
+        let base = ReliableSnapshot {
+            sent_segments: 100,
+            retransmitted_segments: 4,
+            ..ReliableSnapshot::default()
+        };
+        // 一个 RTT 窗口内新发 100 段、重传 8 段 → 丢包率样本 8 / 108。
+        let next = ReliableSnapshot {
+            sent_segments: 200,
+            retransmitted_segments: 12,
+            ..base
+        };
+        assert_eq!(loss_sample(base, next), (8, 108));
+        // 无流量（两份快照相同）：total=0，调用方喂 on_loss 后丢包率归零。
+        assert_eq!(loss_sample(next, next), (0, 0));
+        // 只有重传没有新数据（窗口内纯恢复）：仍能反映丢包，且 lost ≤ total。
+        let retx_only = ReliableSnapshot {
+            sent_segments: 200,
+            retransmitted_segments: 14,
+            ..next
+        };
+        assert_eq!(loss_sample(next, retx_only), (2, 2));
+        // 字段「倒退」（Relaxed 独立读取或切换后第一份）不能 panic。
+        let regressed = ReliableSnapshot {
+            sent_segments: 50,
+            retransmitted_segments: 1,
+            ..base
+        };
+        assert_eq!(loss_sample(next, regressed), (0, 0));
     }
 
     // ───────────────── 常驻解码线程 rt-decode（P1-4） ─────────────────
