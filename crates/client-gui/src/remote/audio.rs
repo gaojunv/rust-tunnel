@@ -194,7 +194,9 @@ impl AudioSink for WinAudioSink {
             return;
         }
         if let Some(playback) = state.playback.as_ref() {
-            playback.push(packet.seq, packet.data);
+            // 带上采集时间戳：播放侧据此按采集时钟定节奏（A/V 同步）；
+            // 旧端 / 缺失时为 0，播放侧自动退化为按到达节奏播放。
+            playback.push(packet.seq, packet.capture_ts_us, packet.data);
         }
     }
 
@@ -223,6 +225,7 @@ impl AudioSink for WinAudioSink {
             received: stats.received,
             dropped: stats.dropped,
             underruns: stats.underruns,
+            // 生效目标缓冲：时间戳感知路径基线 50 ms（对齐视频链路 e2e），欠载时自适应上调。
             buffer_ms: stats.buffer_ms,
         }
     }

@@ -7,6 +7,14 @@
 //!
 //! 引擎侧只调用 [`Playback::push`]（非阻塞 `try_send`）。队列满/未起播时丢包由
 //! [`crate::jitter`] 的 PLC 抹平。
+//!
+//! # 时间戳感知节奏（A/V 同步）
+//!
+//! `push` 会带上被控端的采集时间戳 `capture_ts_us`（微秒，0 = 缺失/旧端）。
+//! [`crate::jitter::JitterBuffer`] 在非 0 时间戳下以采集时钟定节奏：首包锚定
+//! 「采集时钟 → 本地播放时刻」映射，起播延迟 = 生效目标（基线 50 ms，与视频链路
+//! 数十 ms 的端到端延迟对齐，欠载时仍按 20 ms 一档自适应上调、封顶 120 ms），
+//! 之后每帧的播放间隔等于其采集时间戳间隔，到达抖动不会进入播放节奏。
 
 use crate::error::{AudioError, AudioResult};
 use crate::format::{CHANNELS, FRAME_FLOATS, FRAME_MS, SAMPLE_RATE};
@@ -38,7 +46,8 @@ pub struct PlaybackSnapshot {
     pub late: u64,
     /// 抖动缓冲溢出时裁掉的包数。
     pub overflow: u64,
-    /// 当前目标缓冲（毫秒）。
+    /// 当前生效目标缓冲（毫秒）：时间戳感知路径基线 50 ms，欠载时自适应上调
+    /// （封顶 120 ms）、健康播放 8 秒后逐档回落；旧端（时间戳为 0）沿用 80 ms 基线。
     pub buffer_ms: u32,
 }
 
@@ -53,7 +62,11 @@ struct Stats {
 }
 
 enum Command {
-    Packet { seq: u64, data: Vec<u8> },
+    Packet {
+        seq: u64,
+        capture_ts_us: u64,
+        data: Vec<u8>,
+    },
     Stop,
 }
 
@@ -93,8 +106,14 @@ impl Playback {
     }
 
     /// 投递一个编码包（非阻塞；满则丢弃并计数）。
-    pub fn push(&self, seq: u64, data: Vec<u8>) {
-        match self.tx.try_send(Command::Packet { seq, data }) {
+    ///
+    /// `capture_ts_us` 是被控端的采集时间戳（微秒；`0` = 缺失 / 旧端，退化为按到达节奏播放）。
+    pub fn push(&self, seq: u64, capture_ts_us: u64, data: Vec<u8>) {
+        match self.tx.try_send(Command::Packet {
+            seq,
+            capture_ts_us,
+            data,
+        }) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(_)) => {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -163,9 +182,13 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(2));
         match rx.recv_timeout(wait) {
-            Ok(Command::Packet { seq, data }) => {
+            Ok(Command::Packet {
+                seq,
+                capture_ts_us,
+                data,
+            }) => {
                 stats.received.fetch_add(1, Ordering::Relaxed);
-                match jitter.push(seq, data, Instant::now()) {
+                match jitter.push_ts(seq, capture_ts_us, data, Instant::now()) {
                     crate::jitter::Push::Late => {
                         stats.late.fetch_add(1, Ordering::Relaxed);
                     }

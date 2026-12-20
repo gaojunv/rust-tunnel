@@ -70,6 +70,9 @@ mod mac_video;
 mod mac_capture;
 
 pub use clipboard_sync::{ClipboardAction, ClipboardSync};
+// 剪贴板序列号门控只在 Windows 的轮询路径使用（其它平台没有廉价的序列号探测）。
+#[cfg(target_os = "windows")]
+use clipboard_sync::ClipboardSequenceGate;
 pub use reconnect::{ReconnectState, ReconnectStep, ReconnectTarget};
 pub use view_scale::{display_size, initial_window_size, ViewScale, WindowSize, MIN_INNER};
 
@@ -2282,6 +2285,11 @@ pub struct RemoteView {
     /// 剪贴板读取的「代」：每次发起请求 +1；[`Self::reset_session`] 也 +1 以作废在途读取。
     /// 取回时只认当前代的结果，从而丢弃跨会话 / 被后续请求取代的陈旧结果。
     clipboard_read_gen: u64,
+    /// 本机剪贴板序列号门控（仅 Windows）：`GetClipboardSequenceNumber()` 返回值与上次
+    /// 放行读取时一致就直接跳过读取——不起线程、不新建 `arboard` 平台连接，也不推进
+    /// 上面的「代」（不会作废在途结果）。
+    #[cfg(target_os = "windows")]
+    clipboard_seq_gate: ClipboardSequenceGate,
     /// 子窗口是否应存在。回调收到关闭请求、或用户点「最小化窗口」时置 false；新会话开始时置 true，
     /// 「远程」Tab 的「显示窗口」也可拉回。
     ///
@@ -2441,6 +2449,8 @@ impl RemoteView {
             wheel: WheelAccumulator::default(),
             clipboard_read: Arc::new(Mutex::new(None)),
             clipboard_read_gen: 0,
+            #[cfg(target_os = "windows")]
+            clipboard_seq_gate: ClipboardSequenceGate::default(),
             window_open: false,
             window_visible: Arc::new(AtomicBool::new(false)),
             capture_this_frame: false,
@@ -2661,6 +2671,10 @@ impl RemoteView {
             *guard = None;
         }
         self.clipboard_read_gen = self.clipboard_read_gen.wrapping_add(1);
+        // Windows 剪贴板序列号门控一并复位：新会话第一次轮询必须真正读一次本机剪贴板
+        // （即使系统剪贴板内容与上一会话结束时相同）。
+        #[cfg(target_os = "windows")]
+        self.clipboard_seq_gate.reset();
     }
 
     /// 当前显示器列表（引擎下发）。
@@ -3396,7 +3410,13 @@ impl RemoteView {
                         }
                     }
                 }
-                Err(err) => tracing::warn!("读取本机剪贴板失败：{err}"),
+                Err(err) => {
+                    tracing::warn!("读取本机剪贴板失败：{err}");
+                    // Windows：读取失败不把该序列号记为已读，复位门控让下一次轮询重试
+                    // （否则一次瞬时失败会让这份内容在剪贴板再次变化前永远不同步）。
+                    #[cfg(target_os = "windows")]
+                    self.clipboard_seq_gate.reset();
+                }
             }
         }
     }
@@ -3468,7 +3488,24 @@ impl RemoteView {
     /// 都要新建平台连接，X11 下若别的进程正持有 selection 可能长时间阻塞，会直接卡死 UI 线程。
     /// 故丢到短命线程里读，结果经共享槽交回 UI 线程。每次请求推进「代」，后发起的读取胜出；被
     /// [`Self::reset_session`] 作废的旧请求即使晚到也不会被取回。
+    ///
+    /// Windows 上先用 `GetClipboardSequenceNumber()` 做序列号门控（见
+    /// [`clipboard_sync::ClipboardSequenceGate`]）：序列号与上次放行读取时一致就直接返回——不 spawn 线程、
+    /// 不新建 `arboard` 连接，也不推进「代」（避免把在途读取的结果作废）。序列号在请求时
+    /// 就记下：若读取期间剪贴板又变了，下一次轮询会看到新序列号而重读；若读取失败，
+    /// [`Self::poll_clipboard`] 会复位门控让下次重试。非 Windows 平台没有这套廉价探测，
+    /// 保持每次调用都起后台线程的旧逻辑（轮询间隔也更保守，见 [`clipboard_sync::POLL_INTERVAL`]）。
     pub fn request_local_clipboard(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: `GetClipboardSequenceNumber` 无参数、无指针、无副作用；失败返回 0，
+            // 门控对 0 保守放行。
+            let seq =
+                unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+            if !self.clipboard_seq_gate.observe(seq) {
+                return;
+            }
+        }
         self.clipboard_read_gen = self.clipboard_read_gen.wrapping_add(1);
         let gen = self.clipboard_read_gen;
         let slot = Arc::clone(&self.clipboard_read);
@@ -4764,6 +4801,18 @@ mod tests {
         assert_eq!(view.take_clipboard_read(), Some(Ok("当前会话".to_owned())));
         // 取走即清，第二次取回为空。
         assert_eq!(view.take_clipboard_read(), None);
+    }
+
+    /// Windows：会话复位必须复位剪贴板序列号门控，保证新会话第一次轮询真正读一次本机
+    /// 剪贴板（即使系统剪贴板内容与上一会话结束时相同）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reset_session_resets_clipboard_sequence_gate() {
+        let mut view = RemoteView::new();
+        assert!(view.clipboard_seq_gate.observe(42));
+        assert!(!view.clipboard_seq_gate.observe(42));
+        view.reset_session();
+        assert!(view.clipboard_seq_gate.observe(42));
     }
 
     /// 会话复位必须清掉共享槽里的上一场画面（RGBA `latest` 与 NV12 `composite`）：

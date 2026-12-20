@@ -16,6 +16,14 @@
 //! - **丢包不等于卡顿**：中间序号缺失时 [`Pull::Missing`] 让调用方做 Opus PLC
 //!   （丢包隐藏），播放时间轴照常前进；[`JitterBuffer::pull_fec`] 额外给出紧邻的
 //!   下一包，供调用方优先用 Opus in-band FEC 恢复缺失帧、失败再回退 PLC。
+//! - **时间戳感知节奏（A/V 同步）**：包携带采集时间戳（微秒，非 0）时，首包把
+//!   「采集时钟 → 本地播放时刻」映射锚定在 `到达时刻 + 生效 target`，之后每帧的
+//!   播放时刻由映射直接给出——连续帧的播放间隔严格等于其采集时间戳间隔（20 ms），
+//!   到达抖动不会变成播放抖动，也不会累积漂移。到达时计划播放时刻已过去超过
+//!   [`LATE_DROP_MS`] 的包丢弃并计入 `late_dropped`（由后续 PLC 抹平）。两端单调时钟
+//!   存在微小频差，故用到达余量的 EWMA 做带死区的缓慢漂移校正（只把偏晚的映射按
+//!   每包至多 [`SLEW_STEP_US`] 提前），延迟有界。时间戳为 0（旧端 / 缺失）时完全退化
+//!   为旧的到达节奏路径。
 //! - **长时间无数据即重新起播**：距上次 `push` 超过 500 ms 时清空旧帧、重置
 //!   `next_seq` 与起播时刻，避免一恢复就把积压的陈旧帧一股脑吐出来。
 
@@ -57,6 +65,29 @@ const DEFAULT_MIN_MS: u32 = 60;
 const DEFAULT_MAX_MS: u32 = 120;
 /// 默认最大缓冲深度（帧，25 × 20 ms = 500 ms）。
 const DEFAULT_MAX_DEPTH: usize = 25;
+
+/// 时间戳感知（A/V 同步）路径的默认基线目标延迟（毫秒）：**50 ms**。
+///
+/// 取值依据：视频链路（采集/编码 → 传输 → 解码 → 呈现）端到端典型在数十毫秒，
+/// 音频在「采集/编码 → 传输 → 解码」之后额外缓冲 50 ms 与视频 e2e 大致对齐；
+/// 同时 50 ms 足以吸收常见的到达抖动（±15–20 ms）而不触发欠载。欠载时仍沿用原有
+/// 自适应机制每档 +20 ms（封顶 `max_ms`），连续 8 秒健康播放再逐档回落到该基线。
+const DEFAULT_SYNC_BASE_MS: u32 = 50;
+
+/// 迟到阈值：时间戳感知路径下，包到达时其计划播放时刻已过去超过一帧（20 ms）
+/// 即视为迟到，丢弃并计入 `late_dropped`——由后续 PLC 抹平，不追赶、不破坏节奏。
+const LATE_DROP_MS: u32 = 20;
+
+/// 漂移校正高水位：到达余量（计划播放时刻 − 到达时刻）的 EWMA 超过
+/// `生效 target + 该值` 才缓慢提前映射（缩短延迟）。死区保证到达抖动不会调制播放间隔。
+const SLACK_HIGH_WATER_MS: u32 = 25;
+
+/// 漂移校正每包最多移动映射的步长（微秒）：200 µs / 20 ms = 1% 速率微调。
+/// 例：映射偏晚 15 ms 时约 1.5 秒收敛，期间每包间隔只缩短 1%，听感无感。
+const SLEW_STEP_US: i64 = 200;
+
+/// 漂移校正前先累计的余量样本数：避开起播头几包（首包本身可能带到达抖动）。
+const SLACK_WARMUP_SAMPLES: u32 = 32;
 
 /// [`JitterBuffer::pull`] 的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,17 +132,21 @@ pub enum Push {
     Trimmed,
 }
 
-/// 抖动缓冲配置。默认 target 80 ms / min 60 / max 120，最大深度 25 帧（500 ms）。
+/// 抖动缓冲配置。默认 target 80 ms / min 60 / max 120，最大深度 25 帧（500 ms）；
+/// 时间戳感知路径的基线延迟由 [`Self::sync_base_ms`] 单独给出（默认 50 ms）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitterConfig {
-    /// 起播缓冲深度（毫秒），随欠载 / 健康播放自适应调整。
+    /// 起播缓冲深度（毫秒），随欠载 / 健康播放自适应调整（时间戳为 0 的旧路径）。
     pub target_ms: u32,
-    /// 自适应延迟的下限（毫秒）。
+    /// 自适应延迟的下限（毫秒，旧路径）。
     pub min_ms: u32,
-    /// 自适应延迟的上限（毫秒）。
+    /// 自适应延迟的上限（毫秒，两条路径共用）。
     pub max_ms: u32,
     /// 缓冲内最多保留的帧数（重排窗口的硬上限）。
     pub max_depth: usize,
+    /// 时间戳感知（A/V 同步）路径的基线目标延迟（毫秒）：起播延迟与回落下限。
+    /// 仅当流携带非零采集时间戳时生效；旧端（时间戳为 0）仍用 `target_ms` / `min_ms`。
+    pub sync_base_ms: u32,
 }
 
 impl Default for JitterConfig {
@@ -121,16 +156,115 @@ impl Default for JitterConfig {
             min_ms: DEFAULT_MIN_MS,
             max_ms: DEFAULT_MAX_MS,
             max_depth: DEFAULT_MAX_DEPTH,
+            sync_base_ms: DEFAULT_SYNC_BASE_MS,
         }
     }
 }
 
-/// 按序号重排、按固定节拍出帧的抖动缓冲。
+/// 缓冲里的一帧：编码数据 + 采集时间戳。
+#[derive(Debug)]
+struct Packet {
+    /// 不透明编码数据（Opus 包）。
+    data: Vec<u8>,
+    /// 采集时间戳（被控端单调时钟，微秒）；`0` = 未携带 / 旧端。
+    capture_ts_us: u64,
+}
+
+/// 在 `Instant` 上加减有符号微秒（饱和，不 panic）。
+fn add_signed_us(at: Instant, delta_us: i64) -> Instant {
+    let magnitude = Duration::from_micros(delta_us.unsigned_abs());
+    if delta_us >= 0 {
+        at.checked_add(magnitude).unwrap_or(at)
+    } else {
+        at.checked_sub(magnitude).unwrap_or(at)
+    }
+}
+
+/// `a − b` 的有符号微秒差（`a` 早于 `b` 时为负，极端值饱和）。
+fn signed_instant_diff(a: Instant, b: Instant) -> i64 {
+    if a >= b {
+        i64::try_from(a.saturating_duration_since(b).as_micros()).unwrap_or(i64::MAX)
+    } else {
+        i64::try_from(b.saturating_duration_since(a).as_micros())
+            .unwrap_or(i64::MAX)
+            .saturating_neg()
+    }
+}
+
+/// 时间戳差 `a − b`（微秒）转有符号，极端值饱和。
+fn signed_us_diff(a: u64, b: u64) -> i64 {
+    if a >= b {
+        i64::try_from(a - b).unwrap_or(i64::MAX)
+    } else {
+        i64::try_from(b - a).unwrap_or(i64::MAX).saturating_neg()
+    }
+}
+
+/// 「采集时钟 → 本地播放时钟」的映射（纯逻辑，可无设备单测）。
+///
+/// `play_at(ts) = anchor_local + (ts − anchor_ts_us)`：首包锚定后，连续包的播放时刻
+/// 间隔严格等于其采集时间戳间隔，到达抖动不会进入播放节奏。两端单调时钟存在微小
+/// 频差（长时间会话会累积），因此另用到达余量（`due − arrival`）的 EWMA 做带死区的
+/// 缓慢校正：只有余量持续高于 `target + SLACK_HIGH_WATER_MS`（映射偏晚、延迟在累积）
+/// 时，才按每包至多 [`SLEW_STEP_US`] 把锚点提前，把延迟收敛回有界范围。
+#[derive(Debug, Clone, Copy)]
+struct CaptureTimeline {
+    /// 锚点采集时间戳（微秒）。
+    anchor_ts_us: u64,
+    /// 该采集时间戳对应的本地播放时刻。
+    anchor_local: Instant,
+    /// 到达余量（`due − arrival`，微秒）的 EWMA；正 = 包早于计划到达。
+    slack_ema_us: i64,
+    /// 已累计的余量样本数（达到 [`SLACK_WARMUP_SAMPLES`] 前不做漂移校正）。
+    slack_samples: u32,
+}
+
+impl CaptureTimeline {
+    /// 以 `(capture_ts_us → local_play_at)` 为锚点建立映射。
+    fn new(capture_ts_us: u64, local_play_at: Instant, target_ms: u32) -> Self {
+        Self {
+            anchor_ts_us: capture_ts_us,
+            anchor_local: local_play_at,
+            slack_ema_us: i64::from(target_ms).saturating_mul(1_000),
+            slack_samples: 0,
+        }
+    }
+
+    /// 采集时间戳 `capture_ts_us` 对应的本地播放时刻。
+    fn play_at(&self, capture_ts_us: u64) -> Instant {
+        add_signed_us(
+            self.anchor_local,
+            signed_us_diff(capture_ts_us, self.anchor_ts_us),
+        )
+    }
+
+    /// 记录一个包到达时的余量（`due − now`，微秒），必要时缓慢提前锚点。
+    fn observe_arrival(&mut self, due: Instant, now: Instant, target_ms: u32) {
+        let slack_us = signed_instant_diff(due, now);
+        // 1/16 指数滑动平均：与到达抖动估计同量级，平滑掉单包抖动。
+        self.slack_ema_us += (slack_us - self.slack_ema_us) / 16;
+        self.slack_samples = self.slack_samples.saturating_add(1);
+        if self.slack_samples < SLACK_WARMUP_SAMPLES {
+            return;
+        }
+        let high_water_us =
+            i64::from(target_ms.saturating_add(SLACK_HIGH_WATER_MS)).saturating_mul(1_000);
+        if self.slack_ema_us > high_water_us {
+            // 包持续比计划早到很多：映射偏晚，按步长把锚点提前（缩短延迟）。
+            let step = (self.slack_ema_us - high_water_us).min(SLEW_STEP_US);
+            self.anchor_local = add_signed_us(self.anchor_local, -step);
+            // 同步扣掉已校正的余量，避免下一包重复计同一段误差。
+            self.slack_ema_us -= step;
+        }
+    }
+}
+
+/// 按序号重排、按固定节拍（或采集时间戳）出帧的抖动缓冲。
 #[derive(Debug)]
 pub struct JitterBuffer {
     config: JitterConfig,
     /// 已到达但还没播出的帧，按序号排序；键恒 ≥ `next_seq`。
-    packets: BTreeMap<u64, Vec<u8>>,
+    packets: BTreeMap<u64, Packet>,
     /// 下一次要播的序号。
     next_seq: u64,
     /// 下一次允许出帧的时刻；`None` 表示尚未起播。
@@ -142,6 +276,10 @@ pub struct JitterBuffer {
     /// 欠载上调 / 无欠载回落维护的**基础**起播缓冲（毫秒）；生效目标还要与
     /// [`Self::jitter_target_ms`] 取较大者。
     target_ms: u32,
+    /// 当前流是否走时间戳感知节奏（起播时由首包采集时间戳是否非 0 决定）。
+    sync_mode: bool,
+    /// 采集时钟 → 本地播放时刻映射；`None` 表示尚未锚定（起播/欠载后等下一帧）。
+    timeline: Option<CaptureTimeline>,
     /// 到达间隔抖动的 EWMA（固定点：1/256 µs）。
     jitter_fp: u64,
     /// 最近一次参与抖动估计的（序号, 到达时刻）。
@@ -163,6 +301,8 @@ impl JitterBuffer {
             last_push_at: None,
             last_underrun_at: None,
             target_ms: config.target_ms,
+            sync_mode: false,
+            timeline: None,
             jitter_fp: 0,
             last_arrival: None,
             underruns: 0,
@@ -171,7 +311,7 @@ impl JitterBuffer {
         }
     }
 
-    /// 收到一帧。`now` 是本地单调时钟。
+    /// 收到一帧（不携带采集时间戳，走旧的到达节奏路径）。
     ///
     /// 首次 `push` 时起播时刻 = `now + target`；若距上次 `push` 超过 500 ms
     /// （重新开始），清空旧帧并把起播时刻与 `next_seq` 重置为当前 `seq`。
@@ -179,19 +319,33 @@ impl JitterBuffer {
     /// 重复序号（缓冲里已有同一 `seq`）**按已存处理、不覆盖**：返回
     /// [`Push::Stored`]，保留先到的那份数据（重复包通常是重传，先到的不会更差）。
     pub fn push(&mut self, seq: u64, data: Vec<u8>, now: Instant) -> Push {
-        self.push_at(seq, data, now)
+        self.push_ts(seq, 0, data, now)
     }
 
     /// 同 [`Self::push`]，显式表达「带到达时刻的投递」：同时更新到达间隔抖动
     /// EWMA（`|实际到达间隔 − 序号差 × 20 ms|` 的 1/16 指数滑动平均），供
     /// [`Self::jitter_target_ms`] 调整目标缓冲。
     pub fn push_at(&mut self, seq: u64, data: Vec<u8>, now: Instant) -> Push {
+        self.push_ts(seq, 0, data, now)
+    }
+
+    /// 收到一帧并携带采集时间戳（被控端单调时钟，微秒；`0` = 缺失 / 旧端）。
+    ///
+    /// 时间戳感知路径（当前流首包时间戳非 0）：
+    /// - 首包（以及欠载/断流重同步后的首包）把映射锚定在 `now + 生效 target`；
+    /// - 之后每帧的计划播放时刻由映射给出，连续帧间隔 = 采集时间戳间隔；
+    /// - 到达时计划播放时刻已过去超过 [`LATE_DROP_MS`] 的包直接丢弃并计入
+    ///   `late_dropped`（由后续 PLC 抹平），不追赶、不破坏节奏；
+    /// - 流内个别 `capture_ts_us == 0` 的帧按上一帧 + 20 ms 兜底。
+    ///
+    /// 时间戳为 0 的流完全走旧的到达节奏路径，行为与 [`Self::push`] 一致。
+    pub fn push_ts(&mut self, seq: u64, capture_ts_us: u64, data: Vec<u8>, now: Instant) -> Push {
         let restart = match self.last_push_at {
             Some(last) => now.saturating_duration_since(last) > RESET_GAP,
             None => true,
         };
         if restart {
-            self.restart(seq, now);
+            self.restart(seq, now, capture_ts_us);
         }
         self.last_push_at = Some(now);
 
@@ -200,12 +354,41 @@ impl JitterBuffer {
             return Push::Late;
         }
         if self.packets.contains_key(&seq) {
-            // 重复包：不覆盖已存内容，见方法文档。
+            // 重复包：不覆盖已存内容，见 `push` 文档。
             return Push::Stored;
         }
 
+        if self.sync_mode && capture_ts_us > 0 {
+            let target_ms = self.effective_target_ms();
+            match self.timeline {
+                None => {
+                    // 首包 / 欠载或断流后的首包：锚定映射，使其在 `now + 生效 target` 播放。
+                    let local = now + self.target_duration();
+                    self.play_at = Some(local);
+                    self.timeline = Some(CaptureTimeline::new(capture_ts_us, local, target_ms));
+                }
+                Some(timeline) => {
+                    let due = timeline.play_at(capture_ts_us);
+                    let late_limit = Duration::from_millis(u64::from(LATE_DROP_MS));
+                    if due.checked_add(late_limit).is_some_and(|limit| now > limit) {
+                        self.late_dropped = self.late_dropped.saturating_add(1);
+                        return Push::Late;
+                    }
+                    if let Some(timeline) = self.timeline.as_mut() {
+                        timeline.observe_arrival(due, now, target_ms);
+                    }
+                }
+            }
+        }
+
         self.update_jitter(seq, now);
-        self.packets.insert(seq, data);
+        self.packets.insert(
+            seq,
+            Packet {
+                data,
+                capture_ts_us,
+            },
+        );
         if self.packets.len() > self.config.max_depth {
             self.trim_to_target();
             return Push::Trimmed;
@@ -249,8 +432,24 @@ impl JitterBuffer {
                 .is_some_and(|last| now.saturating_duration_since(last) > IDLE_STOP)
         {
             self.play_at = None;
+            self.timeline = None;
             self.packets.clear();
             return PullFec::Idle;
+        }
+
+        // 时间戳感知路径：队首帧带采集时间戳时，播放时刻直接由映射给出——漂移校正
+        // 立刻生效，且连续帧间隔严格等于采集时间戳间隔（缺帧时仍按 20 ms 推进）。
+        if self.play_at.is_some() {
+            if let Some(timeline) = self.timeline {
+                if let Some(ts) = self
+                    .packets
+                    .get(&self.next_seq)
+                    .map(|packet| packet.capture_ts_us)
+                    .filter(|ts| *ts > 0)
+                {
+                    self.play_at = Some(timeline.play_at(ts));
+                }
+            }
         }
 
         let Some(play_at) = self.play_at else {
@@ -266,19 +465,19 @@ impl JitterBuffer {
         let head = self.packets.keys().next().copied();
         match head {
             Some(seq) if seq == self.next_seq => {
-                let Some(data) = self.packets.remove(&seq) else {
+                let Some(packet) = self.packets.remove(&seq) else {
                     // 刚看到的键不可能在这一刻消失；保守按 Idle 处理，不推进时间轴。
                     return PullFec::Idle;
                 };
                 self.next_seq = self.next_seq.saturating_add(1);
                 self.advance_play_at();
-                PullFec::Packet(data)
+                PullFec::Packet(packet.data)
             }
             Some(seq) => {
                 // 队首序号大于 next_seq：中间有丢包。
                 // 紧邻下一包（next_seq + 1）才带有本帧的 in-band FEC 冗余；只窥视不消费。
                 let fec = if self.next_seq.saturating_add(1) == seq {
-                    self.packets.get(&seq).cloned()
+                    self.packets.get(&seq).map(|packet| packet.data.clone())
                 } else {
                     None
                 };
@@ -308,16 +507,22 @@ impl JitterBuffer {
         self.jitter_fp.div_ceil(JITTER_FP_SCALE)
     }
 
-    /// 抖动感知目标缓冲（毫秒）：`clamp(2 × jitter + 20, min_ms, max_ms)`。
+    /// 抖动感知目标缓冲（毫秒）：`clamp(2 × jitter + 20, 下限, max_ms)`。
     ///
-    /// `jitter` 取 [`Self::jitter_us`] 向上取整到毫秒。
+    /// `jitter` 取 [`Self::jitter_us`] 向上取整到毫秒。下限：旧路径为 `min_ms`，
+    /// 时间戳感知路径为 `sync_base_ms`（不把基线拉低到 60 ms 以下）。
     #[must_use]
     pub fn jitter_target_ms(&self) -> u32 {
         let jitter_ms = u32::try_from(self.jitter_us().div_ceil(1_000)).unwrap_or(u32::MAX);
+        let floor = if self.sync_mode {
+            self.sync_base_ms()
+        } else {
+            self.config.min_ms
+        };
         jitter_ms
             .saturating_mul(JITTER_TARGET_FACTOR)
             .saturating_add(JITTER_TARGET_BASE_MS)
-            .clamp(self.config.min_ms, self.config.max_ms)
+            .clamp(floor.min(self.config.max_ms), self.config.max_ms)
     }
 
     /// 累计欠载次数（缓冲为空且到点）。
@@ -338,10 +543,25 @@ impl JitterBuffer {
         self.overflow_dropped
     }
 
-    /// 重新起播：清掉旧帧、重置序号、抖动估计与起播时刻。
-    fn restart(&mut self, seq: u64, now: Instant) {
+    /// 重新起播：清掉旧帧、重置序号、抖动估计、节奏映射与起播时刻。
+    ///
+    /// `capture_ts_us` 非 0 表示新流走时间戳感知路径；路径切换时把基础 target 复位到
+    /// 对应基线（旧路径保持原有自适应 target 不被重启清零的行为）。
+    fn restart(&mut self, seq: u64, now: Instant, capture_ts_us: u64) {
         self.packets.clear();
         self.next_seq = seq;
+        let was_sync = self.sync_mode;
+        let now_sync = capture_ts_us > 0;
+        self.sync_mode = now_sync;
+        if now_sync != was_sync {
+            self.target_ms = if now_sync {
+                self.sync_base_ms()
+            } else {
+                self.config.target_ms
+            };
+        }
+        // 映射在本次 `push` 里由首包重新锚定（此时还不知道首包是否带时间戳）。
+        self.timeline = None;
         self.play_at = Some(now + self.target_duration());
         // 起播同时作为「无欠载窗口」的起点。
         self.last_underrun_at = Some(now);
@@ -381,6 +601,11 @@ impl JitterBuffer {
         self.target_ms.max(self.jitter_target_ms())
     }
 
+    /// 时间戳感知路径的基线目标（毫秒）：不高于 `max_ms`，避免异常配置下超过上限。
+    fn sync_base_ms(&self) -> u32 {
+        self.config.sync_base_ms.min(self.config.max_ms)
+    }
+
     /// 出帧后把播放时刻推进一帧。
     fn advance_play_at(&mut self) {
         if let Some(play_at) = self.play_at.as_mut() {
@@ -389,13 +614,15 @@ impl JitterBuffer {
     }
 
     /// 缓冲为空且已到点：记欠载、上调**基础** target、把起播时刻重设到
-    /// `now + 生效 target`。
+    /// `now + 生效 target`；时间戳感知路径同时丢弃旧映射，等下一帧重新锚定
+    /// （延迟有界，不追赶旧时间轴）。
     fn on_underrun(&mut self, now: Instant) -> PullFec {
         self.underruns = self.underruns.saturating_add(1);
         self.target_ms = self
             .target_ms
             .saturating_add(FRAME_MS)
             .min(self.config.max_ms);
+        self.timeline = None;
         self.play_at = Some(now + self.target_duration());
         self.last_underrun_at = Some(now);
         PullFec::Idle
@@ -409,10 +636,15 @@ impl JitterBuffer {
         if now.saturating_duration_since(last) < RELAX_WINDOW {
             return;
         }
+        let floor = if self.sync_mode {
+            self.sync_base_ms()
+        } else {
+            self.config.min_ms
+        };
         self.target_ms = self
             .target_ms
             .saturating_sub(FRAME_MS)
-            .max(self.config.min_ms);
+            .max(floor.min(self.config.max_ms));
         // 重置窗口起点：每 8 秒最多回落一档。
         self.last_underrun_at = Some(now);
     }
@@ -846,5 +1078,214 @@ mod tests {
         assert_eq!(jb.jitter_us(), 0);
         assert_eq!(jb.jitter_target_ms(), 60);
         assert_eq!(jb.target_ms(), 80);
+    }
+
+    // ── 时间戳感知节奏（A/V 同步）────────────────────────────────────
+
+    /// 采集时间戳起点（微秒）：取非 0 的较大值，确认映射只看时间戳差值。
+    const TS_BASE_US: u64 = 5_000_000;
+
+    /// `ms` 毫秒对应的采集时间戳（微秒）。
+    fn ts_ms(ms: u64) -> u64 {
+        TS_BASE_US + ms * 1_000
+    }
+
+    /// 从载荷还原测试用的序号（[`packet`] 把序号写进了载荷）。
+    fn seq_of(data: &[u8]) -> u64 {
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(data);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// 恒定 20 ms 采集间隔 + ±15 ms 到达抖动（含乱序）：
+    /// 播放时刻必须严格按采集时间戳间隔推进（20 ms），不随到达抖动漂移。
+    #[test]
+    fn timestamped_packets_keep_20ms_playout_interval_under_arrival_jitter() {
+        let base = Instant::now();
+        let mut jb = roomy_buffer();
+        let jitter_ms: [i64; 8] = [0, 12, -15, 10, -12, 14, -8, 6];
+        let count = 40_u64;
+
+        // 生成（到达时刻, 帧下标）并按到达顺序投递（相邻帧会乱序）。
+        let mut arrivals: Vec<(i64, u64)> = (0..count)
+            .map(|i| {
+                let jitter = jitter_ms[usize::try_from(i % 8).unwrap()];
+                let arrival = i64::try_from(i * 20).unwrap() + jitter;
+                (arrival, i)
+            })
+            .collect();
+        arrivals.sort_unstable();
+        for (arrival_ms, i) in arrivals {
+            assert!(arrival_ms >= 0, "到达时刻不应为负");
+            let seq = i + 1;
+            let now = at(base, u64::try_from(arrival_ms).unwrap());
+            assert_eq!(
+                jb.push_ts(seq, ts_ms(i * 20), packet(seq), now),
+                Push::Stored,
+                "seq={seq}"
+            );
+        }
+
+        // 按 1 ms 网格拉取，记录每帧实际播出的本地时刻。
+        let mut played: Vec<(u64, u64)> = Vec::new();
+        let mut t_ms = 0_u64;
+        while played.len() < usize::try_from(count).unwrap() && t_ms < 3_000 {
+            match jb.pull_fec(at(base, t_ms)) {
+                PullFec::Packet(data) => played.push((seq_of(&data), t_ms)),
+                PullFec::Missing { .. } => panic!("不应出现缺帧（t={t_ms} ms）"),
+                PullFec::Idle => {}
+            }
+            t_ms += 1;
+        }
+
+        assert_eq!(
+            played.len(),
+            usize::try_from(count).unwrap(),
+            "所有帧都应播出"
+        );
+        for (index, &(seq, _)) in played.iter().enumerate() {
+            assert_eq!(seq, index as u64 + 1, "必须按序号顺序播放");
+        }
+        // 首帧在首包到达 + 基线 50 ms 播放。
+        assert_eq!(played[0].1, u64::from(DEFAULT_SYNC_BASE_MS));
+        // 相邻帧间隔严格等于采集时间戳间隔 20 ms：无到达抖动、无累积漂移。
+        for pair in played.windows(2) {
+            assert_eq!(pair[1].1 - pair[0].1, 20, "播放间隔必须稳定为 20 ms");
+        }
+        assert_eq!(jb.underruns(), 0);
+        assert_eq!(jb.late_dropped(), 0);
+        assert!(jb.target_ms() >= DEFAULT_SYNC_BASE_MS);
+    }
+
+    /// 采集时间戳为 0（旧端 / 缺失）：完全退化为旧的到达节奏路径（80 ms 起播、20 ms 一拍）。
+    #[test]
+    fn zero_timestamp_uses_legacy_arrival_pacing() {
+        let base = Instant::now();
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        for seq in 1..=4 {
+            assert_eq!(jb.push_ts(seq, 0, packet(seq), base), Push::Stored);
+        }
+        assert_eq!(jb.pull_fec(at(base, 79)), PullFec::Idle);
+        assert_eq!(jb.pull_fec(at(base, 80)), PullFec::Packet(packet(1)));
+        assert_eq!(jb.pull_fec(at(base, 100)), PullFec::Packet(packet(2)));
+        assert_eq!(jb.pull_fec(at(base, 120)), PullFec::Packet(packet(3)));
+        assert_eq!(jb.pull_fec(at(base, 140)), PullFec::Packet(packet(4)));
+        assert_eq!(jb.target_ms(), 80);
+        assert_eq!(jb.underruns(), 0);
+    }
+
+    /// 迟到超过阈值的包被丢弃并计数，不影响后续帧的 20 ms 节奏。
+    #[test]
+    fn late_timestamped_packet_is_dropped_and_counted_without_breaking_rhythm() {
+        let base = Instant::now();
+        let mut jb = roomy_buffer();
+        for i in 0..4_u64 {
+            let seq = i + 1;
+            assert_eq!(
+                jb.push_ts(seq, ts_ms(i * 20), packet(seq), at(base, i * 20)),
+                Push::Stored
+            );
+        }
+        // 序号 5 带着早已过期的采集时间戳到达：计划播放时刻在 200 ms 前，远超阈值 → 丢弃。
+        assert_eq!(
+            jb.push_ts(5, ts_ms(0).saturating_sub(200_000), packet(5), at(base, 70)),
+            Push::Late
+        );
+        assert_eq!(jb.late_dropped(), 1);
+        assert_eq!(jb.depth(), 4);
+
+        // 同一序号随后带着正确时间戳到达：正常入队，节奏不受前面迟到包影响。
+        assert_eq!(
+            jb.push_ts(5, ts_ms(80), packet(5), at(base, 75)),
+            Push::Stored
+        );
+        assert_eq!(jb.depth(), 5);
+
+        for i in 0..5_u64 {
+            let due = u64::from(DEFAULT_SYNC_BASE_MS) + i * 20;
+            assert_eq!(jb.pull_fec(at(base, due - 1)), PullFec::Idle, "i={i}");
+            assert_eq!(jb.pull_fec(at(base, due)), PullFec::Packet(packet(i + 1)));
+        }
+        assert_eq!(jb.late_dropped(), 1);
+        assert_eq!(jb.underruns(), 0);
+    }
+
+    /// 欠载后重同步：下一帧在「到达 + 新 target」起播，target 封顶 max_ms，延迟不无限放大。
+    #[test]
+    fn underrun_resyncs_timestamp_mapping_without_unbounded_latency() {
+        let base = Instant::now();
+        let mut jb = roomy_buffer();
+        let max_ms = JitterConfig::default().max_ms;
+
+        // 首帧锚定在到达 + 基线 50 ms。
+        assert_eq!(jb.push_ts(1, ts_ms(0), packet(1), base), Push::Stored);
+        assert_eq!(jb.target_ms(), DEFAULT_SYNC_BASE_MS);
+        assert_eq!(jb.pull_fec(at(base, 49)), PullFec::Idle);
+        assert_eq!(jb.pull_fec(at(base, 50)), PullFec::Packet(packet(1)));
+
+        // 缓冲为空且到点 → 欠载：target 上调一档，映射清空等下一帧重锚。
+        assert_eq!(jb.pull_fec(at(base, 70)), PullFec::Idle);
+        assert_eq!(jb.underruns(), 1);
+        assert_eq!(jb.target_ms(), DEFAULT_SYNC_BASE_MS + 20);
+
+        // 断流一段时间后恢复：新帧在「到达 + 新 target」播放，不立刻播也不沿用旧映射。
+        let resume = at(base, 1_000);
+        assert_eq!(jb.push_ts(2, ts_ms(1_000), packet(2), resume), Push::Stored);
+        let delay = u64::from(jb.target_ms());
+        assert_eq!(
+            jb.pull_fec(resume + Duration::from_millis(delay - 1)),
+            PullFec::Idle
+        );
+        assert_eq!(
+            jb.pull_fec(resume + Duration::from_millis(delay)),
+            PullFec::Packet(packet(2))
+        );
+
+        // 反复欠载：target 封顶 max_ms，延迟不会无限放大；每轮都能重新起播。
+        let mut now = resume + Duration::from_millis(delay + 100);
+        for round in 0..8_u32 {
+            assert_eq!(jb.pull_fec(now), PullFec::Idle, "round={round}");
+            let target = u64::from(jb.target_ms());
+            assert!(target <= u64::from(max_ms), "target={target}");
+            let seq = 3 + u64::from(round);
+            let ts = ts_ms(2_000 + u64::from(round) * 500);
+            assert_eq!(jb.push_ts(seq, ts, packet(seq), now), Push::Stored);
+            assert_eq!(
+                jb.pull_fec(now + Duration::from_millis(target)),
+                PullFec::Packet(packet(seq)),
+                "round={round}"
+            );
+            now += Duration::from_millis(target + 40);
+        }
+        assert!(jb.underruns() >= 8);
+        assert_eq!(jb.target_ms(), max_ms);
+        assert_eq!(jb.late_dropped(), 0);
+    }
+
+    /// 漂移校正：到达余量持续高于高水位（映射偏晚）时锚点按步长缓慢提前，
+    /// 延迟收敛到有界范围；映射本身的斜率仍等于采集时间戳间隔。
+    #[test]
+    fn timeline_slews_earlier_when_arrivals_are_consistently_early() {
+        let base = Instant::now();
+        let target_ms = DEFAULT_SYNC_BASE_MS;
+        // 首包锚在 base + 90 ms；后续帧都在 base + i*20 ms 到达（比映射早 40 ms）。
+        let mut timeline = CaptureTimeline::new(ts_ms(0), at(base, 90), target_ms);
+        for i in 1..=400_u64 {
+            let due = timeline.play_at(ts_ms(i * 20));
+            let now = at(base, i * 20);
+            timeline.observe_arrival(due, now, target_ms);
+        }
+        let last_due = timeline.play_at(ts_ms(400 * 20));
+        let last_arrival = at(base, 400 * 20);
+        let slack = signed_instant_diff(last_due, last_arrival);
+        // 余量从 90 ms 收敛到高水位附近（50 + 25 = 75 ms），不会无限提前。
+        assert!(
+            (70_000..=80_000).contains(&slack),
+            "校正后余量应在高水位附近，实际 {slack} us"
+        );
+        // 映射斜率仍等于采集时间戳间隔：相邻两帧的播放间隔严格 20 ms。
+        let a = timeline.play_at(ts_ms(7_980));
+        let b = timeline.play_at(ts_ms(8_000));
+        assert_eq!(b.saturating_duration_since(a), Duration::from_millis(20));
     }
 }

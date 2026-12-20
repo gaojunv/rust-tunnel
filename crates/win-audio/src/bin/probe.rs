@@ -210,7 +210,9 @@ fn playtest(seconds: u64) -> rust_tunnel_win_audio::AudioResult<()> {
         let pcm = sine_block(index, blocks);
         let written = encoder.encode(&pcm, &mut packet)?;
         seq = seq.wrapping_add(1);
-        playback.push(seq, packet[..written].to_vec());
+        // 采集时间戳取本次合成的起始时刻（与真实采集同口径：20 ms 递增）。
+        let capture_ts_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        playback.push(seq, capture_ts_us, packet[..written].to_vec());
         let due = std::time::Duration::from_millis(
             u64::from(FRAME_MS).saturating_mul(u64::try_from(index + 1).unwrap_or(u64::MAX)),
         );
@@ -221,7 +223,7 @@ fn playtest(seconds: u64) -> rust_tunnel_win_audio::AudioResult<()> {
             std::thread::sleep(wait);
         }
     }
-    // 等抖动缓冲与设备缓冲把尾巴播完（80 ms + 200 ms 缓冲，留足余量）。
+    // 等抖动缓冲与设备缓冲把尾巴播完（目标缓冲 + 200 ms 设备缓冲，留足余量）。
     std::thread::sleep(std::time::Duration::from_millis(500));
     let stats = playback.snapshot();
     println!(
@@ -249,7 +251,7 @@ fn bridge(seconds: u64) -> rust_tunnel_win_audio::AudioResult<()> {
     while std::time::Instant::now() < deadline {
         if let Some(frame) = source.read(&stop)? {
             seq = seq.wrapping_add(1);
-            playback.push(seq, frame.data);
+            playback.push(seq, frame.capture_ts_us, frame.data);
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
