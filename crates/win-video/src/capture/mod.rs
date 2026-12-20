@@ -51,8 +51,9 @@
 //!   首帧、检测器不可用、读网格失败时第三项为 `None`，调用方据此退回全帧；超时复用上一帧
 //!   时同样为 `None`（复用帧没有新网格，补丁模式不能拿陈旧网格去覆盖控制器画面）。
 //!
-//! `capture()` 是同步阻塞调用（内部用短睡眠轮询），不要直接放在 Tokio 运行时的
-//! 核心线程上；`client-gui` 的应用层采集循环应把它放进 `spawn_blocking`。
+//! `capture()` 是同步阻塞调用（内部等 WGC `FrameArrived` 事件，注册失败时回退短睡眠
+//! 轮询），不要直接放在 Tokio 运行时的核心线程上；`client-gui` 的应用层采集循环应把它
+//! 放进 `spawn_blocking`。
 
 mod change;
 mod dxgi;
@@ -107,7 +108,8 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// 同时未命中时 4 ms 的阻塞很短，输入/心跳不受影响。
 const NEXT_FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(4);
 
-/// 轮询间隔。WGC 没有同步等待原语（只有事件回调），所以用短睡眠轮询。
+/// 轮询间隔。WGC 优先等 `FrameArrived` 事件（见 `wgc.rs`），只有事件创建/注册失败时
+/// 才回退到这个短睡眠轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// 一块显示器的静态信息。

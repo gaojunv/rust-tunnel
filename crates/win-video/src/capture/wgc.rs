@@ -2,7 +2,8 @@
 //!
 //! 用 `IGraphicsCaptureItemInterop::CreateForMonitor` 直接按显示器创建捕获项，
 //! 不弹系统选择器。帧池用 `CreateFreeThreaded`：`capture()` 由调用方在任意线程
-//! 同步轮询，不做事件回调。
+//! 同步调用，等待下一帧时以 `FrameArrived` 事件驱动（注册失败时回退 1 ms 睡眠
+//! 轮询），而不是靠固定节拍的忙轮询。
 //!
 //! # 前置条件
 //!
@@ -38,15 +39,19 @@ use crate::d3d11;
 use crate::WinVideoError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::Interface as _;
+use windows::core::{IInspectable, Interface as _};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_EVENT, WAIT_FAILED,
+};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -76,9 +81,101 @@ fn is_stalled(since_last_new_frame: Duration) -> bool {
     since_last_new_frame >= STALE_FRAME_TIMEOUT
 }
 
+/// 等待 `FrameArrived` 事件时的单次超时上限。
+///
+/// 与 [`NEXT_FRAME_POLL_TIMEOUT`] 相同（4 ms）：事件等待只用来兜住「恰好在拍点前
+/// 几毫秒到达」的新帧，绝不能把采集周期拖长；短上限同时保证 deadline 判定与取消
+/// 语义及时生效。真正到达的新帧由 `FrameArrived` 立即唤醒，不依赖这个超时。
+const FRAME_EVENT_WAIT_CAP: Duration = NEXT_FRAME_POLL_TIMEOUT;
+
+/// 把「距离 deadline 的剩余时间」换算成 `WaitForSingleObject` 的毫秒超时。
+///
+/// 结果被 `cap` 截断（单次最多等 `cap`），并按整毫秒向下取整。剩余预算不足 1 ms
+/// 时返回 `None`：**绝不**用 `0` 调 `WaitForSingleObject`（0 表示立即返回，会变成
+/// 忙等），调用方应直接结束等待。抽成纯函数便于单测钉住边界。
+fn event_wait_millis(remaining: Duration, cap: Duration) -> Option<u32> {
+    let millis = u32::try_from(remaining.min(cap).as_millis()).unwrap_or(u32::MAX);
+    (millis > 0).then_some(millis)
+}
+
 // 编译期断言：排空上限必须覆盖帧池的 2 张缓冲，否则一次「池被填满」的采集仍会
 // 留下旧帧，排空就失去了意义。
 const _: () = assert!(MAX_DRAIN_FRAMES >= 2);
+
+/// WGC `FrameArrived` 事件句柄（匿名、自动复位）。
+///
+/// 句柄以 `isize` 保存（`HANDLE` 是 `*mut c_void`，本身不满足 `Send`/`Sync`；按仓库
+/// 既有做法 `zero_copy_dx12.rs` 存成整数），因此 `FrameEventHandle` 天然 `Send + Sync`，
+/// 可以放进 `Arc` 同时被采集线程与 WinRT 线程池上的回调使用。
+///
+/// 生命周期由 `Arc` 引用计数兜底：回调闭包持有一份 `Arc`，只要还有回调在执行，
+/// 句柄就不会被 `CloseHandle`（见 [`WgcSource`] 的 `Drop`）。
+struct FrameEventHandle {
+    /// `CreateEventW` 返回的句柄原始值；仅在 `Self` 存活期间有效。
+    raw: isize,
+}
+
+impl FrameEventHandle {
+    /// 创建匿名自动复位事件（初始未触发）。
+    fn create() -> Result<Arc<Self>, windows::core::Error> {
+        // SAFETY: 匿名事件、无安全属性、自动复位、初始未触发；`CreateEventW` 已校验
+        // 无效句柄（失败会返回 Err）。
+        let handle = unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }?;
+        Ok(Arc::new(Self {
+            raw: handle.0 as isize,
+        }))
+    }
+
+    /// 还原 Win32 句柄；只在 `Self` 存活期间调用，此时句柄必然有效。
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.raw as *mut std::ffi::c_void)
+    }
+
+    /// 回调里调用：置位事件，唤醒正在 `WaitForSingleObject` 的采集线程。
+    ///
+    /// 这条路径**绝不能 panic**（在 `extern "system"` 回调里展开会直接终止进程），
+    /// 因此只调用 Win32 API 并忽略失败——失败只意味着唤醒丢失，由等待超时兜底。
+    fn signal(&self) {
+        let _ = unsafe { SetEvent(self.handle()) };
+    }
+
+    /// 清除事件残留信号（自动复位事件在等待返回时也会自动清除，这里显式清理）。
+    fn reset(&self) {
+        // SAFETY: 句柄在 `self` 存活期间有效。
+        if let Err(err) = unsafe { ResetEvent(self.handle()) } {
+            tracing::debug!(error = %err, "WGC FrameArrived 事件复位失败");
+        }
+    }
+
+    /// 最多等待 `wait_ms` 毫秒，返回 `WAIT_OBJECT_0` / `WAIT_TIMEOUT` / `WAIT_FAILED`。
+    ///
+    /// `wait_ms` 由调用方保证非 0（见 [`event_wait_millis`]），避免立即返回的忙等。
+    fn wait(&self, wait_ms: u32) -> WAIT_EVENT {
+        // SAFETY: 句柄在 `self` 存活期间有效；`wait_ms` 非 0。
+        unsafe { WaitForSingleObject(self.handle(), wait_ms) }
+    }
+}
+
+impl Drop for FrameEventHandle {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由 `CreateEventW` 创建；`Arc` 归零说明采集源与回调闭包都已
+        // 释放（回调不存在正在执行的可能），这里只关闭一次。
+        if let Err(err) = unsafe { CloseHandle(self.handle()) } {
+            tracing::debug!(error = %err, "WGC FrameArrived 事件句柄关闭失败");
+        }
+    }
+}
+
+/// 已注册的 `FrameArrived` 事件。
+///
+/// `WgcSource` 持有它；`Drop` 时先用 `token` 注销回调（`RemoveFrameArrived`），
+/// 再释放事件引用。
+struct FrameArrivedRegistration {
+    /// 帧池返回的注册令牌，用于 [`Direct3D11CaptureFramePool::RemoveFrameArrived`]。
+    token: i64,
+    /// 事件句柄（回调闭包也持有一份 `Arc` 克隆，保证回调执行期间句柄有效）。
+    event: Arc<FrameEventHandle>,
+}
 
 /// WGC 采集源。
 struct WgcSource {
@@ -89,6 +186,8 @@ struct WgcSource {
     _session: GraphicsCaptureSession,
     /// 自由线程帧池。
     pool: Direct3D11CaptureFramePool,
+    /// `FrameArrived` 事件注册；`None` 表示事件创建/注册失败，等待逻辑回退 1 ms 轮询。
+    frame_arrived: Option<FrameArrivedRegistration>,
     /// D3D11 设备（帧纹理由它创建，读回/GPU 拷贝也要用它）。
     d3d: Arc<d3d11::D3d11>,
     /// BGRA 读回器（staging 纹理缓存）。
@@ -115,19 +214,14 @@ impl CaptureSource for WgcSource {
 
     fn capture(&mut self) -> Result<CapturedFrame, WinVideoError> {
         let deadline = Instant::now() + self.capture_timeout();
-        loop {
-            // 排空到最新帧：帧池里排着的更旧帧已经过时，读回它们只会把
-            // 端到端延迟拖后 1–2 个合成器周期（模块文档「排空到最新帧」）。
-            if let Some(frame) = self.drain_latest_frame()? {
-                let captured = self.read_frame(&frame)?;
-                self.last_new_frame_at = Instant::now();
-                self.last = Some(captured.clone());
-                return Ok(captured);
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
+        // 排空到最新帧：帧池里排着的更旧帧已经过时，读回它们只会把
+        // 端到端延迟拖后 1–2 个合成器周期（模块文档「排空到最新帧」）。
+        // 没有就绪帧时由 `wait_next_frame` 等 `FrameArrived` 事件（或回退轮询）。
+        if let Some(frame) = self.wait_next_frame(deadline)? {
+            let captured = self.read_frame(&frame)?;
+            self.last_new_frame_at = Instant::now();
+            self.last = Some(captured.clone());
+            return Ok(captured);
         }
         match &self.last {
             Some(frame) => {
@@ -163,26 +257,20 @@ impl CaptureSource for WgcSource {
     ) -> Result<(CapturedTexture, ChangeReport, Option<DirtyGrid>), WinVideoError> {
         let timeout = self.capture_timeout();
         let deadline = Instant::now() + timeout;
-        loop {
-            // 与 CPU 路径同一策略：先排空，只拷最新一帧（更旧的帧已在
-            // `drain_latest_frame` 里 Close 归还缓冲）。
-            if let Some(frame) = self.drain_latest_frame()? {
-                let result = self.copy_surface(&frame);
-                // 最新帧处理完也要归还缓冲（失败只影响归还时机，不影响已拷贝数据）。
-                close_frame(&frame);
-                let captured = result?;
-                self.last_new_frame_at = Instant::now();
-                // **像素级**变化检测：WGC 在基本静止的桌面上仍按合成器节奏产新帧
-                // （实测 120 次采集 119 次有新帧），所以「有新帧」不等于「有变化」。
-                // 同时拿到脏格点网格，供上层决定是否走补丁模式。
-                let (report, grid) = self.change.changed_with_grid(&self.d3d, &captured);
-                self.last_texture = Some(captured.clone());
-                return Ok((captured, report, grid));
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
+        // 与 CPU 路径同一策略：先排空，只拷最新一帧（更旧的帧已在
+        // `drain_latest_frame` 里 Close 归还缓冲）；没有就绪帧时等事件。
+        if let Some(frame) = self.wait_next_frame(deadline)? {
+            let result = self.copy_surface(&frame);
+            // 最新帧处理完也要归还缓冲（失败只影响归还时机，不影响已拷贝数据）。
+            close_frame(&frame);
+            let captured = result?;
+            self.last_new_frame_at = Instant::now();
+            // **像素级**变化检测：WGC 在基本静止的桌面上仍按合成器节奏产新帧
+            // （实测 120 次采集 119 次有新帧），所以「有新帧」不等于「有变化」。
+            // 同时拿到脏格点网格，供上层决定是否走补丁模式。
+            let (report, grid) = self.change.changed_with_grid(&self.d3d, &captured);
+            self.last_texture = Some(captured.clone());
+            return Ok((captured, report, grid));
         }
         // 超时：直接复用上一张纹理，**不做 CopyResource**（画面没变，拷贝纯属浪费）。
         // 返回「无变化」让上层跳过编码/发送；旧语义（恒为「有变化」）由默认实现保留。
@@ -213,6 +301,20 @@ impl CaptureSource for WgcSource {
     }
 }
 
+impl Drop for WgcSource {
+    fn drop(&mut self) {
+        // 先注销 `FrameArrived` 回调，再释放本结构持有的事件引用（字段随后按声明
+        // 顺序释放）：回调闭包自己持有 `Arc<FrameEventHandle>` 克隆，即使注销时
+        // 恰好有一次回调在 WinRT 线程池上执行，句柄也会等这次回调返回、闭包销毁后
+        // 才 `CloseHandle`，不存在「句柄已关闭仍在 SetEvent」的 use-after-close。
+        if let Some(reg) = self.frame_arrived.take() {
+            if let Err(err) = self.pool.RemoveFrameArrived(reg.token) {
+                tracing::debug!(error = %err, "WGC 注销 FrameArrived 回调失败（帧池释放时会一并回收）");
+            }
+        }
+    }
+}
+
 impl WgcSource {
     /// 连续 [`STALE_FRAME_TIMEOUT`] 没有新帧则报 [`WinVideoError::DisplayStalled`]。
     ///
@@ -234,6 +336,58 @@ impl WgcSource {
             NEXT_FRAME_POLL_TIMEOUT
         } else {
             FIRST_FRAME_TIMEOUT
+        }
+    }
+
+    /// 等到一帧「可用」的新帧或 deadline 到期；返回 `Ok(None)` 表示超时内没有新帧。
+    ///
+    /// 每轮先 [`Self::drain_latest_frame`]（排空到最新帧）。没有就绪帧时：
+    ///
+    /// - 已注册 `FrameArrived` 事件：`ResetEvent` → **再次**排空 → `WaitForSingleObject`
+    ///   等事件。复位后必须复查：在排空与复位之间到达的新帧，其 `SetEvent` 信号会被
+    ///   `ResetEvent` 清掉，只有再排空一次才不会丢唤醒。等待时长取
+    ///   `min(剩余时间, FRAME_EVENT_WAIT_CAP)`（≤4 ms），新帧到达时立即唤醒，超时
+    ///   则回到循环顶部重新排空；
+    /// - 事件未注册（创建/注册失败）：保持原来的 `1 ms` 睡眠轮询。
+    ///
+    /// deadline 判定与原轮询循环一致：先排空再判超时，所以恰好在超时点已就绪的帧
+    /// 仍会被取走；剩余预算不足 1 ms 时直接结束等待（不会用 0 调
+    /// `WaitForSingleObject` 空转）。真正的 HRESULT 失败仍向上报。
+    fn wait_next_frame(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<Direct3D11CaptureFrame>, WinVideoError> {
+        loop {
+            if let Some(frame) = self.drain_latest_frame()? {
+                return Ok(Some(frame));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let Some(reg) = self.frame_arrived.as_ref() else {
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            };
+            reg.event.reset();
+            if let Some(frame) = self.drain_latest_frame()? {
+                return Ok(Some(frame));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let Some(wait_ms) = event_wait_millis(
+                deadline.saturating_duration_since(now),
+                FRAME_EVENT_WAIT_CAP,
+            ) else {
+                return Ok(None);
+            };
+            let waited = reg.event.wait(wait_ms);
+            if waited == WAIT_FAILED {
+                // 事件异常（理论上只在句柄失效时出现）：退回短睡眠避免空转。
+                tracing::debug!("WGC FrameArrived 事件等待失败，回退 1 ms 睡眠");
+                std::thread::sleep(POLL_INTERVAL);
+            }
         }
     }
 
@@ -343,6 +497,13 @@ impl WgcSource {
     }
 }
 
+// 编译期断言：`WgcSource` 必须保持 `Send`（`CaptureSource: Send` 契约，采集源会被
+// 移进 `spawn_blocking`）；新增的事件注册字段也必须线程安全。
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<WgcSource>();
+};
+
 /// 关闭 WGC 帧对象、把缓冲立即还给帧池。
 ///
 /// 帧对象的 `Drop` 只释放 COM 引用，**不会**调用 `IClosable::Close`；不显式关闭的话
@@ -382,6 +543,43 @@ fn drain_newest<T, E>(
         }
     }
     Ok(latest)
+}
+
+/// 创建自动复位事件并向帧池注册 `FrameArrived`。
+///
+/// 回调由 WinRT 线程池线程调用，只做 [`FrameEventHandle::signal`]（`SetEvent`：
+/// 不分配、不记日志、不会 panic），把「有新帧」变成对 `WaitForSingleObject` 的
+/// 立即唤醒，空闲时不再有 1 ms 一次的无效唤醒。
+///
+/// 事件创建或注册失败都返回 `None`：等待逻辑回退到原来的 1 ms 睡眠轮询，
+/// 保证老系统/受限环境仍能采集。
+fn register_frame_arrived(pool: &Direct3D11CaptureFramePool) -> Option<FrameArrivedRegistration> {
+    let event = match FrameEventHandle::create() {
+        Ok(event) => event,
+        Err(err) => {
+            tracing::debug!(error = %err, "WGC 创建 FrameArrived 事件失败，回退 1 ms 轮询");
+            return None;
+        }
+    };
+    // 回调闭包持有 `Arc<FrameEventHandle>` 克隆：回调在执行期间句柄一定存活，
+    // 采集源销毁与回调并发时也不会 use-after-close（见 `WgcSource::drop`）。
+    let callback_event = Arc::clone(&event);
+    let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+        move |_sender, _args| {
+            callback_event.signal();
+            Ok(())
+        },
+    );
+    match pool.FrameArrived(&handler) {
+        Ok(token) => {
+            tracing::info!("WGC 已启用 FrameArrived 事件等待（替代 1 ms 轮询）");
+            Some(FrameArrivedRegistration { token, event })
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "WGC 注册 FrameArrived 失败，回退 1 ms 轮询");
+            None
+        }
+    }
 }
 
 /// 打开指定显示器的 WGC 采集源。
@@ -453,6 +651,9 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
     if let Err(err) = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 }) {
         tracing::debug!(error = %err, "WGC 设置 MinUpdateInterval=0 失败（老系统可能不支持）");
     }
+    // 在 StartCapture 之前注册 `FrameArrived`：注册失败只降级为 1 ms 轮询，
+    // 不影响采集本身（见 `register_frame_arrived`）。
+    let frame_arrived = register_frame_arrived(&pool);
     session
         .StartCapture()
         .map_err(|err| WinVideoError::Capture(format!("StartCapture 失败: {err}")))?;
@@ -467,6 +668,7 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
         _item: item,
         _session: session,
         pool,
+        frame_arrived,
         d3d,
         reader: BgraReader::default(),
         last: None,
@@ -511,9 +713,13 @@ fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, WinVideoError>
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_newest, is_stalled, MAX_DRAIN_FRAMES, STALE_FRAME_TIMEOUT};
+    use super::{
+        drain_newest, event_wait_millis, is_stalled, FrameEventHandle, FRAME_EVENT_WAIT_CAP,
+        MAX_DRAIN_FRAMES, STALE_FRAME_TIMEOUT,
+    };
     use std::collections::VecDeque;
     use std::time::Duration;
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 
     /// 停滞阈值边界：阈值之前照常复用上一帧，达到阈值即判停滞。
     #[test]
@@ -585,5 +791,90 @@ mod tests {
         );
         assert_eq!(result, Err("boom"));
         assert_eq!(recycled, vec![7]);
+    }
+
+    /// 事件等待时长：受上限截断、按整毫秒向下取整，剩余预算不足 1 ms 返回 `None`
+    /// （绝不用 0 调 `WaitForSingleObject`，否则会变成立即返回的忙等）。
+    #[test]
+    fn event_wait_millis_clamps_and_avoids_zero() {
+        assert_eq!(FRAME_EVENT_WAIT_CAP, Duration::from_millis(4));
+        // 超过上限：截到上限，不能拖长采集周期。
+        assert_eq!(
+            event_wait_millis(Duration::from_millis(100), FRAME_EVENT_WAIT_CAP),
+            Some(4)
+        );
+        assert_eq!(
+            event_wait_millis(Duration::from_secs(2), FRAME_EVENT_WAIT_CAP),
+            Some(4)
+        );
+        // 恰好等于上限 / 小于上限：按剩余时间等。
+        assert_eq!(
+            event_wait_millis(Duration::from_millis(4), FRAME_EVENT_WAIT_CAP),
+            Some(4)
+        );
+        assert_eq!(
+            event_wait_millis(Duration::from_millis(3), FRAME_EVENT_WAIT_CAP),
+            Some(3)
+        );
+        assert_eq!(
+            event_wait_millis(Duration::from_millis(1), FRAME_EVENT_WAIT_CAP),
+            Some(1)
+        );
+        // 亚毫秒向下取整（2.5 ms → 2 ms），不足 1 ms 一律返回 None。
+        assert_eq!(
+            event_wait_millis(Duration::from_micros(2_500), FRAME_EVENT_WAIT_CAP),
+            Some(2)
+        );
+        assert_eq!(
+            event_wait_millis(Duration::from_micros(999), FRAME_EVENT_WAIT_CAP),
+            None
+        );
+        assert_eq!(
+            event_wait_millis(Duration::ZERO, FRAME_EVENT_WAIT_CAP),
+            None
+        );
+        // 上限为 0 同样不能退化成忙等。
+        assert_eq!(
+            event_wait_millis(Duration::from_millis(3), Duration::ZERO),
+            None
+        );
+    }
+
+    /// 真实 Win32 自动复位事件：未置位时等待超时；`SetEvent` 后立刻唤醒；
+    /// `ResetEvent` 能清掉尚未被等待消耗的信号。
+    #[test]
+    fn frame_event_wait_wakes_on_signal_and_resets() {
+        let event = FrameEventHandle::create().expect("创建匿名自动复位事件应成功");
+        assert_eq!(event.wait(1), WAIT_TIMEOUT, "初始未置位应超时");
+        event.signal();
+        assert_eq!(event.wait(0), WAIT_OBJECT_0, "置位后应立即返回");
+        // 自动复位：上一次等待已消费信号，再次等待应超时。
+        assert_eq!(event.wait(1), WAIT_TIMEOUT, "信号被消费后应超时");
+        // 显式复位：置位后立刻复位，等待不应被唤醒（避免陈旧信号造成无效唤醒）。
+        event.signal();
+        event.reset();
+        assert_eq!(event.wait(1), WAIT_TIMEOUT, "复位后应超时");
+    }
+
+    /// 真机验证：打开 WGC 采集源并采到一帧（走事件等待 + Drop 注销路径）。
+    ///
+    /// 需要真实显示器与 DWM，默认不跑；真机上用
+    /// `cargo test -p rust-tunnel-win-video --lib wgc_capture_produces_frame -- --ignored` 手动运行。
+    #[test]
+    #[ignore = "真机 WGC 采集测试：需要真实显示器与 DWM，手动 --ignored 运行"]
+    fn wgc_capture_produces_frame() {
+        use super::super::{enumerate_monitors, open_wgc};
+        let monitors = enumerate_monitors().expect("应能枚举到显示器");
+        let monitor = monitors.first().expect("至少应有一块显示器");
+        let mut source = open_wgc(monitor).expect("WGC 采集源应能打开");
+        let frame = source.capture().expect("应能采到一帧");
+        assert!(frame.width > 0 && frame.height > 0);
+        let expected = usize::try_from(frame.width).expect("宽度应能放进 usize")
+            * usize::try_from(frame.height).expect("高度应能放进 usize")
+            * 4;
+        assert_eq!(frame.bgra.len(), expected);
+        // 再采一帧走已注册事件等待路径（首帧之后 timeout 变成 4 ms）。
+        let second = source.capture().expect("应能采到第二帧");
+        assert_eq!(second.bgra.len(), expected);
     }
 }
