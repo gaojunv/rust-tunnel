@@ -643,3 +643,111 @@
 | 4K120 WebGL 高刷动画源（Edge 全屏 `anim120.html`，rAF 160 Hz，采集目标 120） | 被 60 fps 上限锁住（同源只能 ~53） | **编码 117–118 fps · 解出 ~112（稳态 117）fps** · e2e p50 16–18 / p95 19–21 / max 138–150 · enc 均 3.9 / p95 6 ms · dec 均 6.2 / p95 7.1 ms · 丢包 0 · 停顿 0 · ≥100 ms 帧间隔 0 |
 
 **验证**：`rust-tunnel-win-video --lib` 205 passed / 3 ignored；`clippy --lib -D warnings` 与 `rustfmt --check` 通过。
+
+### 9.11 Direct 打洞可靠层（reliable.rs）秒级卡顿修复（2026-12-20 晚）
+
+**症状（用户反馈：安卓连本机时"隔一会儿卡死一下、变成 0 fps"）**：平板（M367FC）连本机 Windows 客户端时，画面每隔数秒到数十秒整段停 2.5–3.5 秒，随后恢复；不是每次都发生，背景播放/操作时明显。
+
+**定位**
+
+- 当前实际路径为 **Direct 打洞直连**（`path=Direct`，IPv6 同前缀，自研 UDP 可靠层 `reliable.rs`），不是中继（Relay/TCP）。此前所有 4K120 基准测试都走 Relay，没覆盖这条路径。
+- 平板 logcat 抓到多次同一形态：停 2.5–3.5 秒后恢复的首帧是 **IDR**，且 `capture_to_recv_ms` 就是 2.5–3.4 秒（帧在停顿开始时已捕获）；卡顿期间本机网卡发送几乎为 0（约 1 KB/0.5 s），被控实例 CPU 无异常；有几次同时 `rtt_ms=861`、`input_q=972 ms`（双向心跳与输入回显一起停）。
+- 根因全部在可靠层的丢包恢复策略：
+  1. `RTO_MAX = 2 s` + 指数退避（200→400→800→1600→2000 ms），连续丢包时累计 3–5 秒；
+  2. 同一 `send_base` 只允许**一次**快速重传（`fast_retx_base` 闸门），重传副本再丢就只能等 RTO；
+  3. RTO 只重传 `send_base` 一段，丢包簇（Wi-Fi 突发丢多段）时后面每段各等一轮 RTO；
+  4. 只有非重传 RTT 样本才重算 `rto`：丢包簇里部分确认前进后 `rto` 仍停在退避上限（2 s），后续每段都按 2 s 计时；
+  5. 低 RTT 链路 `pacing_gap < 1 ms` 时完全不做 pacing：一帧 4K IDR（100+ KB = 85+ 段）在一次 `pump` 里整窗突发灌进 Wi-Fi，本身又是丢包簇的诱因。
+
+**改动（`crates/remote/src/reliable.rs`，段格式不变）**
+
+- `RTO_MAX` 2 s → **800 ms**（覆盖高 RTT 链路，同时压掉最坏恢复时间）。
+- 新增 `base_rto()`；`process_ack` 收到**任何新确认**（ACK 前进）即把 `rto` 复原到基础值（连续超时计数已清零），不再依赖下一枚非重传 RTT 样本。
+- 快速重传允许同一 `send_base` 多次（上限 `MAX_FAST_RETX_PER_BASE=4`）：首次 SACK 空洞立即重传，之后每满 3 个 dup-ack 再重传一次；同一 base 的后续重传不再降 `cwnd`。
+- RTO 改为**批量重传**：一次最多补发 `MAX_RTO_RETX_SEGMENTS=12` 个未确认段，跳过最近 SACK 位图已证明收到的段（`sack_base/sack_bits`）。
+- TLP 同一 base 允许 2 次（`MAX_TLP_PER_BASE=2`），第二次从上一次探测时刻起算，不立刻到期。
+- 段级 pacing：`gap < 1 ms` 时单次唤醒最多放行 `MAX_BURST_SEGMENTS=16` 段，余下 1 ms 后继续（约 150 Mbps 峰值上限），大帧不再整窗突发。
+
+**实测（真 Direct，`path=Direct`，4K 原生，120 档）**
+
+| 场景 | 改前（Direct，用户视频会话日志） | 改后（新 exe + 新 APK） |
+|---|---|---|
+| 4K120 anim120 60 s | 每数秒一次 2.5–3.5 s 停顿 + 0 fps，恢复首帧 IDR | 实收 **81 fps（min 59 / max 110）**、e2e 均 48.5 / max 195 ms、丢帧 0、**idle/c2r ≥ 1 s 事件 0 次**、WARN 0 |
+| 4K120 extreme 60 s（每帧 48–86% 像素变化，quality 3） | — | 编码 25.7 ms 重负载超载（QoS 降档），但无可靠层停顿（唯一低帧段为解码等关键帧，包仍 60/s 到达） |
+
+**验证**：`rust-tunnel-remote --lib` **654 passed / 2 ignored**（reliable 41 passed，新增 4 条回归：RTO 批量重传跳过 SACK、ACK 前进 RTO 复原、低 RTT 突发限流、同 base 二次 TLP）；`clippy --lib -D warnings`、`rustfmt --check` 通过。
+
+**部署状态**：平板 APK 已重装（20:27 构建，含新可靠层）；`D://rust-tunnel//rust-tunnel-client-gui.exe` 仍是 17:48 旧构建，**需以管理员替换为新 `F://Projects//rust-tunnel//target//x86_64-pc-windows-gnu//release//rust-tunnel-client-gui.exe` 并重启 service/GUI** 才能在实际使用中生效。平板配置测试后已还原（server = www.gaojun.top:8080）。
+
+### 9.12 B 站高速滚动仍「卡到 0 帧」：NVENC 异步流水输出超时 → 默认改回同步（2026-12-20 深夜）
+
+**现象**：用户反馈改完可靠层后，在平板上高速滚动 B 站页面仍「滚一会卡一会、直接卡到 0 帧」（每 5–6 秒一次，停 2.5–3.4 秒后以 IDR 恢复）。
+
+**定位过程（先复现，再分责）**
+
+- 第一轮 `loopback_bench` 式 Mouse-Wheel 滚动（`bili_scroll.py`，32 s）**没有**触发停顿（平板 24–90 包/s 连续），所以初看「测试不卡」；但把滚动改成 **adb 真实触摸滑动**（每 0.6 s 一次 `input swipe` + 开启音频转发）后稳定复现：32 s 内 2 次 0 包秒（3.4–3.5 s），恢复首帧均为 IDR、`capture_to_recv_ms≈3300`。
+- 双端对照（主机逐帧 `latency` 日志 + 平板 logcat）把停顿钉在**主机编码器**而非网络/可靠层：
+  - 主机在停顿窗口内不再产出任何已编码帧（`latency: controlled seq` 断流 3.4 s，`enc_q_us≈3 260 000`）；
+  - 日志原文：`NVENC 异步纹理直通不可用，本帧回退回读上传：NVENC: 异步编码等待输出超时（上限 500ms，仍在飞 3 帧）` → 约 2.0 s 后 `NVENC Drop 时在飞帧未在限时内完成…（上限 2s，仍在飞 3 帧）` → `画面编码失败，重建编码器` → 新会话首帧强制 IDR；
+  - 同步落回 CPU 上传也失败（同一个卡死的异步会话），直到重建编码器才恢复。
+- 直接诱因：QoS 闭环的高频在线重配置（滤波/估计器驱动，150–300 ms 就可能一次 `set_bitrate`/`set_fps`；实测码率在 3.1–6.6 Mbps 间来回跳）叠加 4K H.265 高熵大帧（120–250 KB/帧），异步会话偶发**输出完成事件永不触发**，3 个在飞槽位全部卡死。同步模式下同一负载 32 s 无一次该告警。
+
+**实验（同机同负载）**
+
+| 模式 | 编码耗时（4K H.265） | 回环 4K120 出码 | 高速滚动 32–45 s |
+|---|---|---|---|
+| 异步（默认） | 12–18 ms/帧，偶发 130–200 ms | 117 fps，enc 3.9–4.7 ms | **2 次 3.5 s 冻结**（NVENC 超时 + 重建） |
+| 同步（`RUST_TUNNEL_NVENC_ASYNC=0`） | 4.8–6.2 ms/帧（p99 8.9 ms） | 112–115 fps，enc 4.8 ms | 无 NVENC 告警/冻结 |
+
+**改动（`crates/win-video/src/nvenc/encoder.rs`）**
+
+- `parse_async_switch` 语义反转：**默认关闭**，仅显式 `RUST_TUNNEL_NVENC_ASYNC=1`/`on`/`true` 才启用异步（模块文档与 3 条真机异步测试的跳过提示同步更新）；同步路径与异步路径的其余代码不动。
+
+**验证（新构建、默认同步、45 s 触摸滚动 B 站页面）**
+
+- 平板：`packets` 连续 45 s 无 0 包秒（13:24:16–13:25:01 最低 1 包/s、常态 10–39 包/s），丢帧 0，无 WARN，无重建 IDR；
+- 主机：全窗口无 `NVENC … 超时` / `画面编码失败` / `重建编码器`，不再出现 3 s 级 `enc_q`；
+- 该轮 B 站页面持续播放高复杂度画面时 `enc≈25–43 ms/帧`（采集/编码受页面 GPU 负载影响，fps 被 QoS 自动压低到 8–38 但连续不断流），不属于冻结类卡顿。
+- 另：同步模式 32 s 触摸测试中出现过一次**不同类型的 3 s 传输停顿**（主机持续产出 3–15 Mbps，平板只收到 6–7 包/s，随后 `queue_full` 刷掉 40 帧并以 IDR 接回，`rtt_ms≈2796`）；属于 Direct/UDP 链路层问题，待后续单独观察。
+- `rust-tunnel-win-video --lib` 205 passed / 3 ignored；`clippy --lib -D warnings`、`rustfmt --check` 通过。
+
+**部署**：`F://Projects//rust-tunnel//target//x86_64-pc-windows-gnu//release//rust-tunnel-client-gui.exe` 已为默认同步的新构建；`D://rust-tunnel//rust-tunnel-client-gui.exe` 需管理员权限替换（普通用户复制被拒），替换后重启 GUI/service 才在实际会话生效。改动尚未提交（仅 `crates/win-video/src/nvenc/encoder.rs` 一处代码）。
+
+### 9.13 NVENC 异步「输出永不完成」根因找到并修复（2026-12-20 晚）
+
+**结论**：不是驱动偶发缺陷，是**收集方式违反 NVENC 异步契约**——旧实现在完成事件置位**之前**就每 ≤2 ms 调用一次 `nvEncLockBitstream(doNotWait = 1)` 探测输出；真机驱动（RTX 5070 Ti / 621.24）在这种提前非阻塞 lock 下会把该输出槽**永久留在 `LOCK_BUSY`**（之后新提交的帧也一并卡住），并且所有在飞帧**共用一个**完成事件也不符合编程指南「事件句柄数 = 输出缓冲数，一一对应」。
+
+**复现**（临时探针，逻辑同生产 deferred 流水：到点先在线重配置 → 提交新帧 → 带 100 ms 超时收最老一帧；4K H.265、120 档、高熵噪声帧 160–345 KB/帧、CPU 上传）
+
+| 场景 | 改前 |
+|---|---|
+| 关重配置（`reconfig=none`） | 约 19 s 卡死：1 帧在飞永久 `LOCK_BUSY` → 3 帧全卡 → 提交/重配置超时 |
+| 每 200 ms 码率 3.1↔6.6 Mbps | 3.7 s 卡死 |
+| 每 200 ms 帧率 120↔60 | 2.1 s 卡死 |
+| 每 200 ms 码率+帧率 | 4.9 s 卡死 |
+| 每 100 ms 码率+帧率 | 卡死 |
+
+→ QoS 高频重配置**不是必要条件**，只是放大了命中率（不改的重配置也 19 s 命中）。
+
+**归因对照**：改成「每输出槽独立事件」但仍每 2 ms 轮询 `lock(doNotWait=1)` → **0.2–0.6 s 必现**（更频繁）⇒ 问题不在共享事件，而在「事件置位前提前 lock」。
+
+**修复（`crates/win-video/src/nvenc/encoder.rs`）**
+
+- `AsyncResources`：单事件 → `events` 池（每个输出 bitstream / 输入槽一个已注册的手动重置事件，数量 = `ASYNC_MAX_IN_FLIGHT`）；`submit_hardware` 提交前 `ResetEvent` 该槽事件；`shutdown` 逐个注销并关闭。
+- `submit_hardware`：`completionEvent` 传该槽自己的事件（不再共用）。
+- `wait_lock_in_flight_at`：先 `WaitForSingleObject(槽事件, 剩余超时)`，**置位后**才 `nvEncLockBitstream(doNotWait=1)`；极端可见性滞后短步重试到 deadline。
+- `try_lock_in_flight_at`：事件未置位直接返回 `Ok(None)`，**不调用** lock（`try_collect` / 非阻塞补收同样遵守）。
+
+**验证（修复后同探针）**
+
+| 场景 | 结果 |
+|---|---|
+| 每 200 ms 码率+帧率，CPU，60 s | 4218 帧，p50 13.9 / p95 19.2 / p99 20.7 / max 29.1 ms，0 超时 |
+| 关重配置，CPU，60 s | 4215 帧，p50 13.9 / p99 20.8 / max 27.6 ms，0 超时 |
+| 每 100 ms 码率+帧率，CPU，45 s | 4124 帧，p50 9.3 / p99 18.9 / max 21.4 ms，0 超时 |
+| 每 200 ms 码率+帧率，GPU 纹理直通，60 s | 0 次超时/0 错（53–56 s 出现数次 136–236 ms 慢帧，非卡死、不累积） |
+
+- 新增真机回归（`#[ignore]`）`nvenc_async_4k_h265_reconfig_stress_on_real_hardware`：4K H.265 噪声大帧 600 帧 + 每 7 帧一次 3.1↔6.6 Mbps / 120↔60 重配置，9.2 s 通过。
+- `RUST_TUNNEL_NVENC_ASYNC=1 cargo test -p rust-tunnel-win-video --lib`：205 passed / 4 ignored；`clippy --lib -D warnings`、`rustfmt --check` 通过。
+
+**默认开关**：仍保持**默认同步**（`RUST_TUNNEL_NVENC_ASYNC=1` 才启用异步）。修复后异步可用了，但同步实测吞吐相当且更简单；要切回默认异步只需改 `parse_async_switch` 的默认值，建议真机长跑后再定。

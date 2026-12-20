@@ -110,7 +110,26 @@ const RTO_MIN: Duration = Duration::from_millis(200);
 const RTO_FLOOR_MIN: Duration = Duration::from_millis(30);
 
 /// RTO 上限。
-const RTO_MAX: Duration = Duration::from_secs(2);
+///
+/// 旧值 2 s：实时流上连续丢包时退避链 200→400→800→1600→2000 ms 累计可到 3–5 秒，
+/// 对应实测"隔一会儿卡死 3 秒、0 fps"（Direct 打洞路径，UDP 可靠层）。800 ms 仍能覆盖
+/// 高 RTT 链路（SRTT 250 ms + 4×RTTVAR 也就 ~800 ms），同时把最坏恢复时间压到一次
+/// 队列排空量级；连续超时仍由 `MAX_RETRANSMITS` 兜底判死。
+const RTO_MAX: Duration = Duration::from_millis(800);
+
+/// 单个 `send_base` 上允许的重复快速重传次数（首次 SACK 空洞立即一次 + 每 3 个重复 ACK
+/// 再一次）。旧实现每 base 至多一次：重传副本再丢就只能等 RTO 退避（最长 2 秒），丢包簇
+/// 时逐段等 RTO、每段 2 秒，是秒级停顿的另一半来源。上限防止对端持续 dup-ack 时刷重传。
+const MAX_FAST_RETX_PER_BASE: u32 = 4;
+
+/// 单个 `send_base` 上允许的尾部丢包探测（TLP）次数。旧值 1 次；放宽到 2 次让"探测副本
+/// 也丢了"时多一次 1.5×SRTT 的机会，仍远早于 RTO 且不计入链路死亡判定。
+const MAX_TLP_PER_BASE: u32 = 2;
+
+/// 单次 RTO 超时最多重传的未确认段数。丢包簇（Wi-Fi 突发丢多段）时只重传 `send_base`
+/// 一段会让后续每个被丢段各等一轮 RTO；一次补发前若干段（跳过 SACK 已确认的），恢复从
+/// "每段一个 RTO" 变成"一个 RTO"。
+const MAX_RTO_RETX_SEGMENTS: usize = 12;
 
 /// 延迟确认时长：实时流上「每 2 个按序段或 5 ms 先到即 ACK」。
 const DELAYED_ACK: Duration = Duration::from_millis(5);
@@ -135,6 +154,15 @@ const MAX_RETRANSMITS: u32 = 8;
 
 /// 应用侧待分段缓冲上限（字节）：超过就停止从应用读，把背压传回去。
 const SEND_BUFFER_LIMIT: usize = MAX_PAYLOAD * 16;
+
+/// 无 pacing（`gap < MIN_PACING_GAP`，典型是 LAN / 低 RTT 链路）时单次唤醒最多放行的
+/// 段数。旧实现 gap<1 ms 就完全不 pacing：一帧 4K IDR（100+ KB = 85+ 段）会在一次
+/// `pump` 里整窗突发灌进 Wi-Fi，是丢包簇的常见触发源（丢一段 → RTO 退避 → 秒级停顿）。
+/// 16 段/1 ms ≈ 150 Mbps 的峰值上限，对吞吐无影响，只削掉"整窗一口吐完"的尖峰。
+const MAX_BURST_SEGMENTS: usize = 16;
+
+/// 突发限流的最小放行步进（tokio 定时器粒度约 1 ms）。
+const BURST_STEP: Duration = Duration::from_millis(1);
 
 /// 返回给应用的 `DuplexStream` 缓冲区大小。
 pub(crate) const DUPLEX_CAPACITY: usize = 64 * 1024;
@@ -502,12 +530,15 @@ struct Conn {
     ssthresh: usize,
     /// 连续重复 ACK 计数。
     dup_acks: u32,
-    /// 已为哪个 `send_base` 触发过快速重传（SACK 空洞或 3-dup-ack）。
+    /// 最近一次快速重传针对的 `send_base`（SACK 空洞或 3-dup-ack）。
     ///
-    /// SACK 空洞重传可能在第 1 个重复 ACK / 部分确认时就触发，早于第 3 个重复 ACK；两者
-    /// 共用这一个「每个 base 至多一次」的闸门，避免同一段被重传两遍、拥塞窗口被收两次。
+    /// 同一 base 上允许 [`MAX_FAST_RETX_PER_BASE`] 次重传：首次 SACK 空洞立即触发，
+    /// 之后每收满 3 个重复 ACK 再触发一次。只有首次触发才做拥塞降窗（`ssthresh` 减半），
+    /// 后续重传不重复砍 `cwnd`——同一次丢包只应被惩罚一次。
     /// `send_base` 前进（或未确认队列清空）时解除。
     fast_retx_base: Option<u32>,
+    /// 当前 `fast_retx_base` 上已快速重传的次数。
+    fast_retx_count: u32,
     // ── RTT/RTO ──
     /// 平滑 RTT（无样本时为 `None`）。
     srtt: Option<Duration>,
@@ -529,6 +560,10 @@ struct Conn {
     // ── 对端 ──
     /// 对端最近通告的空闲窗口（段）。
     peer_window: u16,
+    /// 最近一次 ACK 的 SACK 视图（`sack_base` + `sack_bits` 位图），供 RTO 批量重传跳过
+    /// 对端已收到的段。
+    sack_base: u32,
+    sack_bits: u16,
     // ── 收尾 ──
     /// 本端已发 FIN。
     fin_sent: bool,
@@ -547,9 +582,14 @@ struct Conn {
     tlp_deadline: Option<Instant>,
     /// 已经为哪个 `send_base` 做过尾部探测。
     ///
-    /// `None` = 尚未探测；`Some(base)` = 这个 base 的尾部已经探过（或已被 RTO/快速重传
-    /// 接管）。**这就是「本次尾部探测已发」标志**：每个 base 只探一次，之后交给 RTO。
+    /// `None` = 尚未探测；`Some(base)` = 这个 base 的尾部已经探过（次数见
+    /// `tlp_probe_count`，上限 [`MAX_TLP_PER_BASE`]；RTO/快速重传接管时直接记满）。
     tlp_probed_base: Option<u32>,
+    /// 当前 `tlp_probed_base` 上已发出的尾部探测次数。
+    tlp_probe_count: u32,
+    /// 上一次尾部探测发出的时刻（同一 base 的第二次探测从它起算，不用 `last_progress`——
+    /// 否则重传副本一发出就立刻"到期"，连发第二次）。
+    last_tlp_at: Option<Instant>,
     /// 最近一次**前进**的时刻：发出新数据、或确认使 `send_base` 前移。
     ///
     /// TLP 的计时起点。**重传不刷新它**——否则一直重传就等于一直「有进展」，尾部永远不会
@@ -594,6 +634,7 @@ impl Conn {
             ssthresh: usize::MAX / 2,
             dup_acks: 0,
             fast_retx_base: None,
+            fast_retx_count: 0,
             srtt: None,
             rttvar: RTO_MIN / 2,
             rto: RTO_MIN,
@@ -603,6 +644,8 @@ impl Conn {
             in_order_since_ack: 0,
             ack_pending: false,
             peer_window: recv_window_max(),
+            sack_base: 0,
+            sack_bits: 0,
             fin_sent: false,
             fin_seq: None,
             peer_fin: false,
@@ -611,6 +654,8 @@ impl Conn {
             rto_deadline: None,
             tlp_deadline: None,
             tlp_probed_base: None,
+            tlp_probe_count: 0,
+            last_tlp_at: None,
             last_progress: Instant::now(),
             ack_deadline: None,
             persist_deadline: None,
@@ -743,7 +788,7 @@ impl Conn {
     /// 的 pacing 时刻会让 `sleep_until` 立刻就绪，`select!` 空转。`pump` 结束时会把已过期
     /// 的时刻清成 `None`，所以这里返回的 `Some` 一定在未来，不会自旋。
     fn pacing_deadline(&self) -> Option<Instant> {
-        if self.fatal || self.fin_sent || self.send_buf.is_empty() || self.srtt.is_none() {
+        if self.fatal || self.fin_sent || self.send_buf.is_empty() {
             return None;
         }
         self.next_send_at
@@ -838,6 +883,9 @@ impl Conn {
     /// 处理对端确认（含 SACK 位图 `ack_bits`）。
     fn process_ack(&mut self, ack: u32, ack_bits: u16, window: u16, now: Instant, pure_ack: bool) {
         self.peer_window = window;
+        // 最近一次 SACK 视图（供 RTO 批量重传跳过对端已收到的段；不改变确认语义）。
+        self.sack_base = ack;
+        self.sack_bits = ack_bits;
         if seq_after(ack, self.send_base) {
             // 新确认：弹出所有 seq < ack 的未确认段。
             let mut sample: Option<Duration> = None;
@@ -857,16 +905,24 @@ impl Conn {
             self.send_base = ack;
             self.dup_acks = 0;
             self.consecutive_timeouts = 0;
-            // 新的 send_base = 新的空洞候选：解除快速重传闸门。
+            // 新的 send_base = 新的空洞候选：解除快速重传闸门（次数一并清零）。
             self.fast_retx_base = None;
+            self.fast_retx_count = 0;
             if let Some(s) = sample {
                 self.update_rtt(s);
             }
+            // **退避复原**：任何新确认都说明链路还在前进，RTO 退回基础值。旧实现只在
+            // 收到新的（非重传）RTT 样本时才重算 `rto`；丢包簇里全是重传段被确认时
+            // `rto` 会一直停在退避上限（旧 2 s），后续每一段丢失都要等 2 秒——多段丢失
+            // 逐段 2 s 叠加成秒级卡顿。显式复原后每次丢包都从几十~百毫秒级重新计时。
+            self.rto = self.base_rto();
             // 确认前进 = 链路真的在动：新的 send_base 是新的尾部，旧探测作废并重新计时。
             // 这里**必须**同时清 `tlp_probed_base`，否则被 RTO 标记过「已探测」的 base 会让
             // 后续所有尾部探测永久失效。
             self.tlp_deadline = None;
             self.tlp_probed_base = None;
+            self.tlp_probe_count = 0;
+            self.last_tlp_at = None;
             self.last_progress = now;
             self.arm_rto();
             // 部分确认 + SACK：累计确认前进后，位图仍显示更高的段已收到 → 新的 `send_base`
@@ -877,16 +933,21 @@ impl Conn {
         } else if ack == self.send_base && !self.unacked.is_empty() {
             // 重复 ACK：对端收到了 send_base 之后的段（空洞探测）。只统计纯 ACK，避免双向
             // 流量里搭车确认（数据段重复携带同一个 ack）被误计成 dup-ack。
-            if self.sack_shows_hole(ack, ack_bits) {
-                // SACK 已经给出空洞证据：不必等满 DUP_ACK_THRESHOLD。`fast_retransmit`
-                // 内部按 `fast_retx_base` 去重，同一个 base 只会真的重传/降窗一次。
-                self.fast_retransmit(now);
-            }
             if pure_ack {
                 self.dup_acks += 1;
-                if self.dup_acks == DUP_ACK_THRESHOLD {
-                    self.fast_retransmit(now);
-                }
+            }
+            // 触发条件：
+            // - 首次 SACK 空洞证据（当前 base 还没重传过）→ 立即重传，不等 3 个 dup-ack；
+            // - 之后每收满 `DUP_ACK_THRESHOLD` 个 dup-ack → 再重传一次（上限
+            //   [`MAX_FAST_RETX_PER_BASE`]）。旧实现每 base 只重传一次，副本再丢就只能
+            //   等 RTO 退避，是丢包簇时秒级停顿的来源。
+            let sack_hole = self.sack_shows_hole(ack, ack_bits);
+            let first_sack = sack_hole && self.fast_retx_base != Some(self.send_base);
+            let every_three = pure_ack
+                && self.dup_acks >= DUP_ACK_THRESHOLD
+                && self.dup_acks.is_multiple_of(DUP_ACK_THRESHOLD);
+            if first_sack || every_three {
+                self.fast_retransmit(now);
             }
         }
     }
@@ -999,9 +1060,21 @@ impl Conn {
                 self.srtt = Some(srtt.mul_f32(0.875) + sample.mul_f32(0.125));
             }
         }
-        let srtt = self.srtt.unwrap_or(RTO_MIN);
-        let floor = self.rto_floor();
-        self.rto = (srtt + self.rttvar.mul_f32(4.0)).clamp(floor, RTO_MAX);
+        self.rto = self.base_rto();
+    }
+
+    /// 不连续超时状态下的 RTO（`clamp(SRTT + 4×RTTVAR, 自适应地板, RTO_MAX)`）。
+    ///
+    /// 与 `self.rto` 的区别：后者在连续 RTO 超时时按指数退避；确认一前进就必须回到这个
+    /// 基础值（见 `process_ack` 的退避复原），不能等下一个非重传 RTT 样本才回来。
+    fn base_rto(&self) -> Duration {
+        // 还没有 RTT 样本时与 `Conn::new` 的初值保持一致（200ms）：不能用初始
+        // `rttvar = RTO_MIN/2` 算出 `200 + 4×100 = 600ms`，否则刚建连时一次 ACK 就把
+        // RTO 从 200ms 莫名抬到 600ms。
+        let Some(srtt) = self.srtt else {
+            return RTO_MIN;
+        };
+        (srtt + self.rttvar.mul_f32(4.0)).clamp(self.rto_floor(), RTO_MAX)
     }
 
     /// 自适应 RTO 地板：`clamp(2 × SRTT, RTO_FLOOR_MIN, RTO_MIN)`。
@@ -1040,19 +1113,28 @@ impl Conn {
             self.tlp_deadline = None;
             if self.unacked.is_empty() {
                 self.tlp_probed_base = None;
+                self.tlp_probe_count = 0;
+                self.last_tlp_at = None;
             }
             return;
         }
-        if self.tlp_probed_base == Some(self.send_base) {
-            // 当前 base 的尾部已经探过（或已被 RTO/快速重传接管）：交给 RTO。
-            // 不重新 arm 是关键——探测副本自己丢了也不能每 1.5 RTT 再探一次，
-            // 否则链路死亡时永远不会走到 `MAX_RETRANSMITS` 的有界退出。
+        if self.tlp_probed_base == Some(self.send_base) && self.tlp_probe_count >= MAX_TLP_PER_BASE
+        {
+            // 当前 base 的尾部已探满（或已被 RTO/快速重传接管）：交给 RTO。
+            // 不重新 arm 是关键——链路死亡时不能每 1.5 RTT 无限探测、拖慢
+            // `MAX_RETRANSMITS` 的有界退出。
             self.tlp_deadline = None;
             return;
         }
-        // 起点是 `last_progress` 而不是 `now`：这样「同一个 base 上反复收到重复 ACK /
-        // 重复段」不会把探测无限往后推（那等于永不探测）。
-        self.tlp_deadline = Some(self.last_progress + self.tlp_interval());
+        // 起点：首次探测看 `last_progress`（「同一个 base 上反复收到重复 ACK / 重复段」不会
+        // 把探测无限往后推）；同一 base 的后续探测看上一次探测时刻，不能立刻再到期。
+        let origin = if self.tlp_probed_base == Some(self.send_base) {
+            self.last_tlp_at
+                .map_or(self.last_progress, |at| at.max(self.last_progress))
+        } else {
+            self.last_progress
+        };
+        self.tlp_deadline = Some(origin + self.tlp_interval());
     }
 
     /// 取消 TLP，并把当前 `send_base` 记为「已探测」。
@@ -1062,6 +1144,7 @@ impl Conn {
     fn suppress_tlp(&mut self) {
         self.tlp_deadline = None;
         self.tlp_probed_base = Some(self.send_base);
+        self.tlp_probe_count = MAX_TLP_PER_BASE;
     }
 
     /// TLP 到期：重传**最后一个**未确认段。
@@ -1075,7 +1158,12 @@ impl Conn {
     /// - **不翻倍 `rto`**：退避是 RTO 的语义。
     fn tail_probe(&mut self, now: Instant) {
         self.tlp_deadline = None;
+        if self.tlp_probed_base != Some(self.send_base) {
+            self.tlp_probe_count = 0;
+        }
         self.tlp_probed_base = Some(self.send_base);
+        self.tlp_probe_count = self.tlp_probe_count.saturating_add(1);
+        self.last_tlp_at = Some(now);
         let ack_bits = self.ack_bits();
         let window = self.window();
         // 搭车确认：数据/重传段自带的 ack 字段必须是本端**已按序收到**的对端序号
@@ -1113,12 +1201,22 @@ impl Conn {
     /// 一次拥塞窗口。`send_base` 前进后闸门自动解除。拥塞语义与普通快速重传一致（减半
     /// `ssthresh`、窗口膨胀），不会按 RTO 那样把 `cwnd` 打回 2 段。
     fn fast_retransmit(&mut self, now: Instant) {
-        if self.unacked.is_empty() || self.fast_retx_base == Some(self.send_base) {
+        if self.unacked.is_empty() {
             return;
         }
-        self.fast_retx_base = Some(self.send_base);
-        self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
-        self.cwnd = self.ssthresh + usize::try_from(DUP_ACK_THRESHOLD).unwrap_or(3) * MAX_PAYLOAD;
+        if self.fast_retx_base == Some(self.send_base) {
+            // 同一 base 的后续重传：只重发段，不再砍 cwnd（同一次丢包惩罚一次）。
+            if self.fast_retx_count >= MAX_FAST_RETX_PER_BASE {
+                return;
+            }
+        } else {
+            self.fast_retx_base = Some(self.send_base);
+            self.fast_retx_count = 0;
+            self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
+            self.cwnd =
+                self.ssthresh + usize::try_from(DUP_ACK_THRESHOLD).unwrap_or(3) * MAX_PAYLOAD;
+        }
+        self.fast_retx_count = self.fast_retx_count.saturating_add(1);
         let ack_bits = self.ack_bits();
         let window = self.window();
         let ack = self.recv_next;
@@ -1145,26 +1243,49 @@ impl Conn {
         self.arm_rto();
     }
 
-    /// RTO 超时：重传最老未确认段、退避 RTO、退回拥塞窗口。
+    /// RTO 超时：重传最老未确认段（以及丢包簇里的后续未确认段）、退避 RTO、退回拥塞窗口。
+    ///
+    /// **批量重传**：只重传 `send_base` 一段时，一次突发丢包丢掉后续 N 段就要等 N 轮 RTO
+    /// （退避后每轮最长 800 ms）。这里一次把前 [`MAX_RTO_RETX_SEGMENTS`] 个**未被 SACK
+    /// 确认**的未确认段一起重传（`send_base` 必发）；丢包簇在一轮超时内补齐，恢复时间
+    /// 从"每段一个 RTO"压到"一个 RTO"。SACK 位图只覆盖最近一次 ACK 的 16 段，超出部分
+    /// 保守按丢失处理（重传浪费几 KB，远好于多等 800 ms）。`retransmitted` 标记与
+    /// `last_sent` 一并更新，Karn 算法（不用重传段算 RTT）不受影响。
     fn retransmit_oldest(&mut self, now: Instant) {
         let ack_bits = self.ack_bits();
         let window = self.window();
         let ack = self.recv_next;
         let conn_id = self.conn_id;
-        if let Some(front) = self.unacked.front_mut() {
-            front.retransmitted = true;
-            front.last_sent = now;
-            let seq = front.seq;
-            let data = front.data.clone();
-            let flags = front.flags;
-            let seg = encode_segment(conn_id, seq, ack, ack_bits, flags, window, &data);
+        let (sack_base, sack_bits) = (self.sack_base, self.sack_bits);
+        let sack_has = |seq: u32| -> bool {
+            let off = seq.wrapping_sub(sack_base);
+            (1..=16).contains(&off) && (sack_bits & (1 << (off - 1))) != 0
+        };
+        let mut sent = 0usize;
+        for (index, u) in self.unacked.iter_mut().enumerate() {
+            if index > 0 {
+                if sent >= MAX_RTO_RETX_SEGMENTS {
+                    break;
+                }
+                // 对端 SACK 已证明收到的段不重传（纯 ACK 丢失也会触发 RTO，别白重发已收段）。
+                if sack_has(u.seq) {
+                    continue;
+                }
+            }
+            u.retransmitted = true;
+            u.last_sent = now;
+            let seq = u.seq;
+            let seg = encode_segment(conn_id, seq, ack, ack_bits, u.flags, window, &u.data);
             self.outgoing.push(seg);
+            sent += 1;
+        }
+        if sent > 0 {
             self.stats.rto_timeouts += 1;
         }
         // 拥塞：RTO 把窗口退回 2 段（保守地板，不与应用层 QoS 抢方向盘）。
         self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
         self.cwnd = MIN_CWND_BYTES;
-        // 指数退避。
+        // 指数退避（封顶 RTO_MAX）。
         self.rto = (self.rto * 2).min(RTO_MAX);
         self.consecutive_timeouts += 1;
         if self.consecutive_timeouts > MAX_RETRANSMITS {
@@ -1208,8 +1329,14 @@ impl Conn {
         let conn_id = self.conn_id;
         let pacing_gap = self.pacing_gap();
         let mut sent_any = false;
+        let mut burst = 0usize;
         loop {
             if self.send_buf.is_empty() {
+                break;
+            }
+            // 统一的上次放行时刻检查：pacing 的下一段时刻、或突发限流的 1 ms 步进未到，
+            // 本轮都不再放行（提前调用 `pump` 不得绕过）。
+            if self.next_send_at.is_some_and(|next| now < next) {
                 break;
             }
             let limit = self.cwnd.min(self.peer_window_bytes());
@@ -1222,14 +1349,20 @@ impl Conn {
                 break;
             }
             if let Some(gap) = pacing_gap {
-                if self.next_send_at.is_some_and(|next| now < next) {
-                    break;
-                }
                 // `max(now)` 而不是 `next + gap`：调度迟到时不「补发」攒下的配额，避免
                 // 一次醒来又形成突发。
                 let base = self.next_send_at.map_or(now, |next| next.max(now));
                 self.next_send_at = Some(base + gap);
+            } else {
+                // 低 RTT 链路 gap 不足 1 ms 时不全速放行：单次唤醒最多 `MAX_BURST_SEGMENTS`
+                // 段，余下的 1 ms 后继续（约 150 Mbps 峰值上限），避免一帧大 IDR 整窗
+                // 突发灌进 Wi-Fi 造成丢包簇。
+                if burst >= MAX_BURST_SEGMENTS {
+                    self.next_send_at = Some(now + BURST_STEP);
+                    break;
+                }
             }
+            burst += 1;
             let data = self.send_buf.split_to(n).freeze();
             let seq = self.send_next_seq;
             self.send_next_seq = self.send_next_seq.wrapping_add(1);
@@ -1260,8 +1393,18 @@ impl Conn {
         // 或 pacing 未生效时必须清掉，否则 `pacing_deadline` 会返回过去时刻让 `select!`
         // 空转。正常因 pacing 停下时 `next_send_at = base + gap > now`，会被保留供
         // `next_deadline` 定时唤醒。
-        if pacing_gap.is_none() || self.next_send_at.is_some_and(|next| next <= now) {
+        // 保留"确实在未来的"放行时刻：pacing 生效时的下一段时刻，或突发限流的 1 ms 步进。
+        if self.next_send_at.is_some_and(|next| next <= now) {
             self.next_send_at = None;
+        }
+        // 没有后续数据要发（或已因窗口/对端窗口挡住）时清掉，避免空转唤醒：
+        // 只有「还堵着、且填满的是突发上限而非窗口」才允许保留未来时刻。
+        if self.next_send_at.is_some() {
+            let limit = self.cwnd.min(self.peer_window_bytes());
+            let blocked_by_window = limit.saturating_sub(self.inflight_bytes()) == 0;
+            if self.send_buf.is_empty() || blocked_by_window {
+                self.next_send_at = None;
+            }
         }
         if sent_any {
             // 数据段自带 ack 字段，等于顺带把确认发出去了。
@@ -2032,11 +2175,11 @@ mod tests {
                 times.push(u64::try_from(d.saturating_duration_since(base).as_millis()).unwrap());
             }
         }
-        // 间隔：200、400、800、1600、2000（上限 2s）→ 累计 200、600、1400、3000、5000。
+        // 间隔：200、400、800、800、800（上限 800ms）→ 累计 200、600、1400、2200、3000。
         assert_eq!(
             times,
-            vec![200, 600, 1400, 3000, 5000],
-            "RTO 应指数退避并封顶 2s"
+            vec![200, 600, 1400, 2200, 3000],
+            "RTO 应指数退避并封顶 800ms（旧 2s 上限在实时流上会造成秒级停顿）"
         );
     }
 
@@ -2168,7 +2311,17 @@ mod tests {
         conn.peer_window = 256;
         conn.cwnd = 256 * MAX_PAYLOAD;
         conn.push_app_data(&vec![0x5Au8; 200 * MAX_PAYLOAD]);
-        conn.pump(Instant::now());
+        let t0 = Instant::now();
+        conn.pump(t0);
+        assert_eq!(
+            conn.unacked.len(),
+            MAX_BURST_SEGMENTS,
+            "无 SRTT 时单次 pump 受突发上限约束（16 段），不得一次把整窗灌进链路"
+        );
+        // 每 1 ms 放行一批（BURST_STEP），窗口允许时在途可以远超 64 段。
+        for step in 1..=32u32 {
+            conn.pump(t0 + Duration::from_millis(u64::from(step)));
+        }
         assert!(
             conn.unacked.len() > 64,
             "对端窗口允许时应能发出超过 64 段在途，实为 {}",
@@ -2897,29 +3050,37 @@ mod tests {
         assert_eq!(usize::from(retx.len), MAX_PAYLOAD, "载荷应原样重发");
         conn.outgoing.clear();
 
-        // 再来同样的重复 ACK：仍在同一 send_base → 至多一次，不得再发。
+        // 第 2 个重复 ACK（同一 base 已重传过、未满 3 个 dup-ack）：不得再发。
         conn.on_segment(ack, &[], t_ack + Duration::from_millis(1));
         assert!(
             conn.outgoing.is_empty(),
-            "同一 send_base 不得因 SACK 重复重传"
+            "同一 send_base 已重传过、未满 3 个 dup-ack 时不得重复重传"
         );
         assert_eq!(conn.stats.fast_retransmits, 1);
         assert_eq!(conn.dup_acks, 1);
-
-        // 凑满 DUP_ACK_THRESHOLD 个重复 ACK：3-dup-ack 被同一闸门挡住（不重发、不重复减窗）。
         conn.on_segment(ack, &[], t_ack + Duration::from_millis(2));
         assert_eq!(conn.dup_acks, 2);
+        assert!(conn.outgoing.is_empty(), "未满 3 个 dup-ack 不得重发");
+
+        // 第 3 个重复 ACK：每 DUP_ACK_THRESHOLD 个 dup-ack 允许同一 base 再快重传一次
+        // （上限 MAX_FAST_RETX_PER_BASE）。旧实现每 base 永久一次，副本再丢只能等 RTO。
         conn.on_segment(ack, &[], t_ack + Duration::from_millis(3));
         assert_eq!(conn.dup_acks, DUP_ACK_THRESHOLD);
-        assert_eq!(conn.stats.fast_retransmits, 1, "同一 base 只能快速重传一次");
-        assert!(conn.outgoing.is_empty(), "3-dup-ack 不得对同一段再发一遍");
+        assert_eq!(
+            conn.stats.fast_retransmits, 2,
+            "每 3 个 dup-ack 应允许同一 base 再次快速重传"
+        );
+        assert_eq!(conn.outgoing.len(), 1, "3-dup-ack 应重发最低空洞段");
+        let retx2 = SegmentHeader::parse(&conn.outgoing[0]).expect("必须是合法段");
+        assert_eq!(retx2.seq, 2, "再次重传的仍应是最低空洞段 seq 2");
+        conn.outgoing.clear();
 
-        // SACK 重传已把 RTO 基准前移到 t_ack（t_ack+120ms），之前不会再发。
+        // RTO 基准随最后一次快速重传前移（t_ack+3ms）到 t_ack+3ms+120ms，之前不会再发。
         let rto_at = conn.rto_deadline.expect("应有 RTO 定时器");
         assert_eq!(
             rto_at,
-            t_ack + conn.rto,
-            "RTO 基准应随 SACK 重传前移到 t_ack（rto 用最新 RTT 样本重算）"
+            t_ack + Duration::from_millis(3) + conn.rto,
+            "RTO 基准应随最后一次重传前移到 t_ack+3ms（rto 用最新 RTT 样本重算）"
         );
         assert!(
             conn.rto < RTO_MIN,
@@ -3063,6 +3224,145 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(got, expect, "pacing 不得丢数据或篡改数据");
         assert_within_mtu(&net);
+    }
+
+    /// RTO 批量重传：一次超时补发丢包簇里多个未确认段，**跳过 SACK 已证明收到的段**。
+    #[tokio::test(start_paused = true)]
+    async fn rto_retransmits_lost_cluster_and_skips_sacked_segments() {
+        let net = Net::new(0x5EED_0011);
+        let conn_id = 0x5ACC_0101;
+        let mut conn = bare_conn(&net, conn_id);
+        let t0 = Instant::now();
+        conn.push_app_data(&vec![0x77u8; 8 * MAX_PAYLOAD]);
+        conn.pump(t0);
+        assert_eq!(conn.unacked.len(), 8, "8 段应全部在途");
+        conn.outgoing.clear();
+
+        // 对端收到 seq 2、4，其余（1、3、5、6、7、8）丢失：ack=1（未前进），
+        // 位图 bit0=seq2、bit2=seq4 → 0b0000_0101。
+        let mut dup = peer_seg(conn_id, 0, 1, 0);
+        dup.ack_bits = 0b101;
+        conn.on_segment(dup, &[], t0 + Duration::from_millis(1));
+        conn.outgoing.clear();
+
+        let rto_at = conn.rto_deadline.expect("应有 RTO 定时器");
+        conn.on_timeout(rto_at);
+        assert_eq!(conn.stats.rto_timeouts, 1, "应记一次 RTO");
+        let mut seqs: Vec<u32> = conn
+            .outgoing
+            .iter()
+            .map(|bytes| SegmentHeader::parse(bytes).expect("合法段").seq)
+            .collect();
+        seqs.sort_unstable();
+        assert_eq!(
+            seqs,
+            vec![1, 3, 5, 6, 7, 8],
+            "一次 RTO 应补发全部丢失段并跳过 SACK 已收到的 seq 2 / 4"
+        );
+    }
+
+    /// ACK 前进后 RTO 必须从退避值复原：否则丢包簇里每次确认一小步，后续每段仍按退避
+    /// 上限计时，逐段叠加成秒级停顿（实测 2.5–3.4 秒）。
+    #[tokio::test(start_paused = true)]
+    async fn rto_backoff_resets_after_ack_progress() {
+        let net = Net::new(0x5EED_0012);
+        let conn_id = 0x5ACC_0102;
+        let mut conn = bare_conn(&net, conn_id);
+        let t0 = Instant::now();
+        conn.push_app_data(&[9u8; 100]);
+        conn.pump(t0);
+
+        let d1 = conn.rto_deadline.expect("应有 RTO 定时器");
+        conn.on_timeout(d1);
+        assert!(conn.rto > RTO_MIN, "一次 RTO 后应退避");
+        assert_eq!(conn.rto, RTO_MIN * 2);
+        assert_eq!(conn.consecutive_timeouts, 1);
+
+        // 确认前进（ack=2）：退避立刻复原到基础 RTO，不再等下一个非重传 RTT 样本。
+        conn.on_segment(
+            peer_seg(conn_id, 0, 2, 0),
+            &[],
+            d1 + Duration::from_millis(5),
+        );
+        assert_eq!(conn.consecutive_timeouts, 0);
+        assert_eq!(
+            conn.rto, RTO_MIN,
+            "确认前进后 RTO 必须复原到基础值（无 SRTT 时为 200ms）"
+        );
+    }
+
+    /// 低 RTT 链路（pacing gap < 1ms）时也不得整窗突发：单次 pump 最多 16 段，
+    /// 其余 1ms 后继续；`next_deadline` 必须包含这个时刻（否则 run_conn 不会醒来续发）。
+    #[tokio::test(start_paused = true)]
+    async fn burst_is_capped_when_pacing_gap_is_sub_millisecond() {
+        let net = Net::new(0x5EED_0013);
+        let mut conn = bare_conn(&net, 0x5ACC_0103);
+        conn.update_rtt(Duration::from_millis(1)); // gap = 1ms / cwnd 段数 ≪ 1ms
+        conn.peer_window = 256;
+        conn.cwnd = 64 * MAX_PAYLOAD;
+        conn.push_app_data(&vec![0xABu8; 40 * MAX_PAYLOAD]);
+        let t0 = Instant::now();
+        conn.pump(t0);
+        assert_eq!(
+            conn.unacked.len(),
+            MAX_BURST_SEGMENTS,
+            "一次 pump 最多放行 MAX_BURST_SEGMENTS 段"
+        );
+        assert_eq!(
+            conn.next_send_at,
+            Some(t0 + BURST_STEP),
+            "余下数据应在 BURST_STEP 后继续放行"
+        );
+        assert_eq!(conn.next_deadline(), Some(t0 + BURST_STEP));
+
+        // 未到步进不提前发；到点再放一批。
+        conn.pump(t0 + BURST_STEP - Duration::from_micros(10));
+        assert_eq!(conn.unacked.len(), MAX_BURST_SEGMENTS);
+        conn.pump(t0 + BURST_STEP);
+        assert_eq!(conn.unacked.len(), 2 * MAX_BURST_SEGMENTS);
+    }
+
+    /// 单个 `send_base` 上允许第二次尾部探测（上限 `MAX_TLP_PER_BASE = 2`），之后交给 RTO。
+    #[tokio::test(start_paused = true)]
+    async fn tail_probe_may_retry_once_more_on_same_base() {
+        let net = Net::new(0x5EED_0014);
+        let conn_id = 0x5ACC_0104;
+        let mut conn = bare_conn(&net, conn_id);
+        conn.update_rtt(Duration::from_millis(40)); // TLP 间隔 60ms、RTO 120ms
+        let t0 = Instant::now();
+        conn.push_app_data(&vec![5u8; MAX_PAYLOAD]);
+        conn.step(t0);
+        conn.outgoing.clear();
+
+        let tlp1 = conn.tlp_deadline.expect("应 arm 尾部探测");
+        assert_eq!(
+            tlp1.saturating_duration_since(t0),
+            Duration::from_millis(60)
+        );
+        conn.on_timeout(tlp1);
+        assert_eq!(conn.stats.tlp_probes, 1);
+        assert_eq!(conn.stats.rto_timeouts, 0);
+        conn.outgoing.clear();
+
+        // step 之后重新 arm 第二次探测：从上一次探测时刻起算一个 TLP 间隔。
+        conn.step(tlp1);
+        let tlp2 = conn.tlp_deadline.expect("允许同一 base 的第二次尾部探测");
+        assert_eq!(
+            tlp2.saturating_duration_since(tlp1),
+            Duration::from_millis(60),
+            "第二次探测应从上一次探测时刻起算，不得立刻到期"
+        );
+        conn.on_timeout(tlp2);
+        assert_eq!(conn.stats.tlp_probes, 2);
+        assert_eq!(conn.stats.rto_timeouts, 0, "第二次探测仍早于 RTO");
+        conn.outgoing.clear();
+
+        // 已探满 MAX_TLP_PER_BASE：不再 arm，不再发任何段，交给 RTO。
+        conn.step(tlp2);
+        assert_eq!(conn.tlp_deadline, None);
+        conn.on_timeout(tlp2 + Duration::from_millis(1));
+        assert_eq!(conn.stats.tlp_probes, 2);
+        assert!(conn.outgoing.is_empty());
     }
 
     /// 组合回归：延迟 + 丢包 + 乱序 + 重复同时存在（同时压到自适应 RTO、SACK 空洞快速

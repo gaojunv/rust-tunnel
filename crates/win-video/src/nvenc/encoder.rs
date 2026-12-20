@@ -65,23 +65,40 @@
 //! # 异步编码流水（W2-4）
 //!
 //! 会话按 `enableEncodeAsync = 1` 初始化；只有驱动声明
-//! `NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT > 0` 且 `nvEncRegisterAsyncEvent` 注册 Win32
-//! 手动重置事件成功才启用异步（环境变量 `RUST_TUNNEL_NVENC_ASYNC=0`/`off`/`false`
-//! 强制同步；缺省启用）。流水图：
+//! `NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT > 0` 且 `nvEncRegisterAsyncEvent` 注册 win32
+//! 手动重置事件池成功才启用异步。
+//!
+//! **默认关闭，需显式 `RUST_TUNNEL_NVENC_ASYNC=1`/`on`/`true` 才启用**（同步路径吞吐与
+//! 异步相当：4K120 回环 112 fps vs 117 fps、单帧编码 4.8 vs 3.9 ms，见 §9.12）。
+//!
+//! **完成事件卡死根因与修复（2026-12-20 晚）**：旧实现让所有在飞帧**共用一个**手动重置
+//! 事件，并在收集循环里每 ≤2 ms **提前**调用 `nvEncLockBitstream(doNotWait=1)` 探测输出。
+//! 真机压测（RTX 5070 Ti / 驱动 621.24，4K H.265 高熵大帧 160–345 KB）表明：**在完成
+//! 事件置位前调用非阻塞 lock 会让驱动把该输出槽永久留在 `LOCK_BUSY`**——与在线重配置
+//! 无关，重配置只是放大命中概率（关重配置约 19 s 命中；200 ms 一次码率/帧率重配置
+//! 2–5 s 命中），3 个在飞帧相继卡死后只能重建编码器（500 ms 超时 + 2 s Drop 排空 +
+//! 重建 IDR ≈ 3.5 s 冻结）。修复：
+//! 1. 每个输出 bitstream 各配一个已注册的手动重置事件（编程指南要求「事件数 = 输出
+//!    缓冲数，一一对应」），提交前复位该槽事件；
+//! 2. 收集严格按指南顺序：先等**该槽自己的**完成事件置位，置位后才
+//!    `nvEncLockBitstream(doNotWait=1)`；事件未置位直接返回未就绪，**绝不提前 lock**。
+//!
+//! 修复后同一压测（4K H.265 噪声大帧、120 档、CPU 上传/纹理直通、100–200 ms 一次
+//! 重配置、45–60 s）0 次超时、0 次卡死（改前 2–5 s 必现）。流水图：
 //!
 //! ```text
 //! submit_*_async(pixels / texture)                         ── 调用方此时可准备下一帧 ──
 //!   ├─ CPU 像素：UpdateSubresource → 空闲输入槽 i（i ∈ 0..ASYNC_MAX_IN_FLIGHT）
 //!   ├─ GPU 纹理：direct 缓存借出注册 → nvEncMapInputResource（在飞期间不解映射）
-//!   └─ nvEncEncodePicture{ inputBuffer=槽映射, outputBitstream=池 j,
-//!                          completionEvent=已注册事件 } → 立即返回 EncodeTicket{seq}
+//!   └─ ResetEvent(事件 j) → nvEncEncodePicture{ inputBuffer=槽映射, outputBitstream=池 j,
+//!                          completionEvent=事件 j } → 立即返回 EncodeTicket{seq}
 //!             │
 //!             ▼
 //! collect_one(timeout) / try_collect()
-//!   └─ ResetEvent → WaitForSingleObject(事件, ≤2 ms 切片) → nvEncLockBitstream(doNotWait=1)
+//!   └─ WaitForSingleObject(事件 j, 超时) ──置位后才──> nvEncLockBitstream(doNotWait=1)
 //!        ├─ NV_ENC_SUCCESS：拷出码流 → nvEncUnlockBitstream → 释放输入（CPU 槽归还 /
 //!        │                  纹理解映射并归还 direct 缓存）→ 喂 AdaptiveQp → 返回包
-//!        ├─ LOCK_BUSY / ENCODER_BUSY：未完成，等到 deadline（超时返回错误，不永久阻塞）
+//!        ├─ LOCK_BUSY / ENCODER_BUSY：事件已置位但输出暂不可见，短步重试到 deadline
 //!        └─ 其他错误：返回错误，帧留在队列（调用方重试或 Drop 收尾）
 //! ```
 //!
@@ -121,7 +138,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{Interface as _, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -562,16 +579,21 @@ const ASYNC_ENV: &str = "RUST_TUNNEL_NVENC_ASYNC";
 
 /// 解析异步编码开关（缺省/空/其他值启用；`0`/`off`/`false` 关闭，容忍空白与大小写）。
 fn parse_async_switch(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim),
         Some(value)
-            if value == "0"
-                || value.eq_ignore_ascii_case("off")
-                || value.eq_ignore_ascii_case("false")
+            if value == "1"
+                || value.eq_ignore_ascii_case("on")
+                || value.eq_ignore_ascii_case("true")
     )
 }
 
 /// 本次进程是否希望启用 NVENC 异步编码（仍以驱动能力与事件注册成功为准）。
+///
+/// **默认关闭**（见模块文档「异步编码流水」）：异步会话此前因「完成事件置位前提前
+/// 非阻塞 lock」导致 4K H.265 在飞帧永久卡死（已修复：每输出槽独立事件 + 先等事件
+/// 置位再 lock）；同步路径实测耗时与吞吐相当，故默认仍走同步，显式
+/// `RUST_TUNNEL_NVENC_ASYNC=1` 才启用异步。
 fn async_preference() -> bool {
     parse_async_switch(std::env::var(ASYNC_ENV).ok().as_deref())
 }
@@ -591,10 +613,7 @@ const ASYNC_MAX_PENDING: usize = 16;
 /// `collect_one` 的推荐等待上限；调用方也可传自己的 `Duration`（测试用 ≤5 s）。
 pub const DEFAULT_ASYNC_COLLECT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// 等待异步输出时，每次阻塞在完成事件上的时间切片上限。
-///
-/// 手动重置事件在「锁码流失败 → ResetEvent」与「驱动置位」之间存在丢唤醒窗口，
-/// 所以只用它做短切片等待（省 CPU），正确性由切片后的 `doNotWait=1` 重试保证。
+/// 完成事件已置位、但驱动输出尚未可见时的重试步长（短睡眠让出 CPU）。
 const ASYNC_WAIT_SLICE: Duration = Duration::from_millis(2);
 
 /// 在飞已满时 `submit_*` 内部自动收集最老一帧的等待上限。
@@ -1441,7 +1460,7 @@ struct AsyncInputSlot {
     mapped_format: sys::NV_ENC_BUFFER_FORMAT,
 }
 
-/// 异步流水资源：完成事件、CPU 输入槽池、输出 bitstream 池。
+/// 异步流水资源：完成事件池（每个输出 bitstream 一个）、CPU 输入槽池、输出 bitstream 池。
 ///
 /// 由 [`NvencEncoder`] 独占持有；`Drop`（或初始化失败回滚）时按「注销完成事件 →
 /// 关事件句柄 → 销毁 bitstream 池 → 解映射/注销输入槽」清理。**必须先于会话销毁**
@@ -1449,8 +1468,15 @@ struct AsyncInputSlot {
 struct AsyncResources<'a> {
     api: &'a NvencApi,
     session_handle: *mut c_void,
-    event: HANDLE,
-    event_registered: bool,
+    /// 完成事件池：与输出 bitstream / 输入槽一一对应。NVENC 编程指南要求「事件句柄数 =
+    /// 输出缓冲数，每个输出缓冲各配一个事件」；所有在飞帧共用一个事件时，驱动会丢完成
+    /// 通知（真机实测 4K H.265 大帧下帧永久停在 LOCK_BUSY）。
+    ///
+    /// 手动重置事件：提交前由 [`NvencEncoder::submit_hardware`] 复位，驱动完成该帧后置位；
+    /// 收集侧只用非消费的 `WaitForSingleObject(0)` 查询 / 等置位，不主动 ResetEvent。
+    events: Vec<HANDLE>,
+    /// 已成功向驱动注册的事件数（逐个 `nvEncRegisterAsyncEvent`）。
+    events_registered: usize,
     slots: Vec<AsyncInputSlot>,
     bitstreams: Vec<sys::NV_ENC_OUTPUT_PTR>,
 }
@@ -1468,30 +1494,33 @@ impl<'a> AsyncResources<'a> {
         let mut res = Self {
             api,
             session_handle: session.handle(),
-            event: HANDLE(ptr::null_mut()),
-            event_registered: false,
+            events: Vec::with_capacity(ASYNC_MAX_IN_FLIGHT),
+            events_registered: 0,
             slots: Vec::with_capacity(ASYNC_MAX_IN_FLIGHT),
             bitstreams: Vec::with_capacity(ASYNC_MAX_IN_FLIGHT),
         };
 
-        // 1. Win32 手动重置事件：驱动在帧编码完成时置位，本模块 ResetEvent 后按短切片等待。
-        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|err| WinVideoError::Nvenc(format!("CreateEventW 失败: {err}")))?;
-        res.event = event;
-
-        // 2. 向 NVENC 注册异步完成事件（`NV_ENC_EVENT_PARAMS.completionEvent` = Win32 HANDLE）。
+        // 1. Win32 手动重置事件池 + 逐个注册到 NVENC（`NV_ENC_EVENT_PARAMS.completionEvent`
+        //    = Win32 HANDLE）。驱动在对应输出完成时置位；失败时 `res` 的 `Drop` 回滚已注册项。
         let register = api
             .fns
             .nvEncRegisterAsyncEvent
             .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncRegisterAsyncEvent".to_owned()))?;
-        // SAFETY: POD；`completionEvent` 是刚创建且存活的 Win32 事件句柄。
-        let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
-        params.version = sys::NV_ENC_EVENT_PARAMS_VER;
-        params.completionEvent = event.0;
-        // SAFETY: 会话句柄有效；params 指向本栈帧。
-        let status = unsafe { register(session.handle(), &raw mut params) };
-        check(status, "nvEncRegisterAsyncEvent")?;
-        res.event_registered = true;
+        for _ in 0..ASYNC_MAX_IN_FLIGHT {
+            let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|err| WinVideoError::Nvenc(format!("CreateEventW 失败: {err}")))?;
+            res.events.push(event);
+            // SAFETY: POD；`completionEvent` 是刚创建且存活的 Win32 事件句柄。
+            let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+            params.version = sys::NV_ENC_EVENT_PARAMS_VER;
+            params.completionEvent = event.0;
+            // SAFETY: 会话句柄有效；params 指向本栈帧。
+            let status = unsafe { register(session.handle(), &raw mut params) };
+            if !status_ok(status) {
+                return Err(status_err("nvEncRegisterAsyncEvent", status));
+            }
+            res.events_registered += 1;
+        }
 
         // 3. CPU 输入槽：每槽独立纹理 + 注册 + 映射（映射句柄在整个会话期保持有效）。
         for _ in 0..ASYNC_MAX_IN_FLIGHT {
@@ -1533,20 +1562,23 @@ impl<'a> AsyncResources<'a> {
 
     /// 注销事件、关闭句柄、销毁 bitstream 池、解映射/注销输入槽（幂等）。
     fn shutdown(&mut self) {
-        if self.event_registered {
+        if self.events_registered > 0 {
             if let Some(unregister) = self.api.fns.nvEncUnregisterAsyncEvent {
-                let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
-                params.version = sys::NV_ENC_EVENT_PARAMS_VER;
-                params.completionEvent = self.event.0;
-                // SAFETY: 事件仍有效且已注册；会话在本对象之后才销毁。
-                unsafe { unregister(self.session_handle, &raw mut params) };
+                for event in self.events.iter().take(self.events_registered) {
+                    let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+                    params.version = sys::NV_ENC_EVENT_PARAMS_VER;
+                    params.completionEvent = event.0;
+                    // SAFETY: 事件仍有效且已注册；会话在本对象之后才销毁。
+                    unsafe { unregister(self.session_handle, &raw mut params) };
+                }
             }
-            self.event_registered = false;
+            self.events_registered = 0;
         }
-        if !self.event.0.is_null() {
-            // SAFETY: 事件句柄由本对象独占创建，且只在这里关闭一次。
-            let _ = unsafe { CloseHandle(self.event) };
-            self.event = HANDLE(ptr::null_mut());
+        for event in self.events.drain(..) {
+            if !event.0.is_null() {
+                // SAFETY: 事件句柄由本对象独占创建，且只在这里关闭一次。
+                let _ = unsafe { CloseHandle(event) };
+            }
         }
         for bitstream in self.bitstreams.drain(..) {
             destroy_bitstream_raw(self.api, self.session_handle, bitstream);
@@ -1916,7 +1948,7 @@ impl<'a> NvencEncoder<'a> {
     /// NVIDIA 设备。
     ///
     /// 缺省尝试启用 NVENC 异步编码（`enableEncodeAsync = 1` + 完成事件 + 3 输入槽/
-    /// 3 bitstream 池，见模块文档）；环境变量 `RUST_TUNNEL_NVENC_ASYNC=0` 或异步初始化
+    /// 3 bitstream 池，见模块文档）；默认同步，环境变量 `RUST_TUNNEL_NVENC_ASYNC=1` 开启异步，异步初始化
     /// 任一步失败时**粘性回退同步路径**（只 warn 一次，不返回错误）。同步 API
     /// （[`Self::encode`] / [`Self::encode_into`] / [`Self::encode_texture`] 等）行为不变。
     ///
@@ -1931,8 +1963,8 @@ impl<'a> NvencEncoder<'a> {
         Self::new_with_async_preference(api, d3d, config, async_preference())
     }
 
-    /// 按显式异步偏好创建（`want_async = false` 等价于 `RUST_TUNNEL_NVENC_ASYNC=0`；
-    /// 单测用它覆盖同步回退路径而不改进程环境变量）。
+    /// 按显式异步偏好创建（`want_async = false` 等价于默认的同步路径；
+    /// 单测用它覆盖异步/同步两条路径而不改进程环境变量）。
     fn new_with_async_preference(
         api: &'a NvencApi,
         d3d: Arc<D3d11>,
@@ -2489,11 +2521,20 @@ impl<'a> NvencEncoder<'a> {
         Ok((texture.clone(), registered))
     }
 
-    /// 异步会话使用的完成事件原始句柄；未启用异步（`async_res == None`）时为空指针。
-    fn completion_event_raw(&self) -> *mut c_void {
+    /// 异步会话第 `bitstream_idx` 个输出槽的完成事件句柄；未启用异步（或下标越界）时为空指针。
+    fn completion_event_raw(&self, bitstream_idx: usize) -> *mut c_void {
         self.async_res
             .as_ref()
-            .map_or(ptr::null_mut(), |res| res.event.0)
+            .and_then(|res| res.events.get(bitstream_idx))
+            .map_or(ptr::null_mut(), |event| event.0)
+    }
+
+    /// 第 `bitstream_idx` 个输出槽的完成事件句柄（未启用异步时 `None`）。
+    fn completion_event(&self, bitstream_idx: usize) -> Option<HANDLE> {
+        self.async_res
+            .as_ref()
+            .and_then(|res| res.events.get(bitstream_idx))
+            .copied()
     }
 
     /// 用**已映射**的输入资源编码一帧并把码流写入 `dst`；CPU 上传与纹理直通共用。
@@ -2518,7 +2559,8 @@ impl<'a> NvencEncoder<'a> {
             .nvEncEncodePicture
             .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncEncodePicture".to_owned()))?;
         let bitstream = self.bitstream;
-        let completion_event = self.completion_event_raw();
+        // 同步路径固定用第 0 个事件（异步会话上前提是已排空全部在飞帧，槽 0 空闲）。
+        let completion_event = self.completion_event_raw(0);
         if force_idr {
             // 慢链路关键帧预算：需要时先把 intra QP 放宽（同步路径调用前已排空在飞帧）。
             self.ensure_relaxed_intra_for_keyframe();
@@ -3154,9 +3196,10 @@ impl<'a> NvencEncoder<'a> {
     /// - 队首在飞帧超时：`Err(WinVideoError::Nvenc)`，**帧仍留在队列里**（可再次
     ///   `collect_one` 重试），不会永久阻塞。
     ///
-    /// 等待方式是「完成事件短切片阻塞（`WaitForSingleObject`）+ `nvEncLockBitstream`
-    /// (`doNotWait = 1`) 重试」，切片上限 [`ASYNC_WAIT_SLICE`]（2 ms），总上限由
-    /// `timeout` 决定（推荐 [`DEFAULT_ASYNC_COLLECT_TIMEOUT`]）。
+    /// 等待方式是「先阻塞等该输出槽自己的完成事件置位（`WaitForSingleObject`，总上限由
+    /// `timeout` 决定，推荐 [`DEFAULT_ASYNC_COLLECT_TIMEOUT`]），置位后再
+    /// `nvEncLockBitstream(doNotWait = 1)` 取码流」；事件置位前绝不调用 lock（见
+    /// [`Self::wait_lock_in_flight_at`]）。
     ///
     /// # Errors
     /// 超时或锁码流/拷出失败时返回 [`WinVideoError`]。
@@ -3327,7 +3370,13 @@ impl<'a> NvencEncoder<'a> {
                 "异步输出 bitstream #{bitstream_idx} 不存在"
             )));
         };
-        let event_raw = self.completion_event_raw();
+        // 每个输出槽配自己的完成事件（事件与 bitstream 一一对应）。
+        let event_raw = self.completion_event_raw(bitstream_idx);
+        if !event_raw.is_null() {
+            // 该槽由本帧独占（收集前不复用）：提交前复位，清掉上一帧的置位。
+            // SAFETY: 事件句柄归本编码器所有且存活。
+            let _ = unsafe { ResetEvent(HANDLE(event_raw)) };
+        }
         let frame_idx = self.frame_idx;
         let pic = &mut self.pic_params;
         pic.encodePicFlags = if force_idr {
@@ -3435,53 +3484,56 @@ impl<'a> NvencEncoder<'a> {
 
     /// 等待并锁出 `pending[idx]` 的在飞帧（`idx` 必须指向 `InFlight`）；超时返回错误。
     ///
-    /// 循环：`nvEncLockBitstream(doNotWait = 1)` 试锁 → 未就绪则 `ResetEvent` +
-    /// `WaitForSingleObject(事件, ≤ ASYNC_WAIT_SLICE)` → 重试，直到 `timeout` 用尽。
+    /// **严格按 NVENC 编程指南的异步顺序**：先阻塞等**该输出槽自己的**完成事件置位
+    /// （`WaitForSingleObject(事件, 剩余时间)`，手动重置事件查询不消费置位），事件置位后
+    /// 才调用 `nvEncLockBitstream(doNotWait = 1)`。**绝不**在事件置位前反复轮询非阻塞
+    /// lock：真机实测（RTX 5070 Ti / 驱动 621.24，4K H.265 大帧）在飞期间提前
+    /// `nvEncLockBitstream(doNotWait=1)` 会让驱动把该输出缓冲永久留在 `LOCK_BUSY`，
+    /// 之后同一会话新提交的帧也一并卡死，只能重建编码器（约 3.5 s 冻结）。
     fn wait_lock_in_flight_at(
         &mut self,
         idx: usize,
         timeout: Duration,
         dst: &mut Vec<u8>,
     ) -> Result<CollectedFrame, WinVideoError> {
+        let Some(PendingFrame::InFlight { bitstream_idx, .. }) = self.pending.get(idx) else {
+            return Err(WinVideoError::Nvenc(format!(
+                "异步队列下标 {idx} 不是在飞帧"
+            )));
+        };
+        let bitstream_idx = *bitstream_idx;
         let started = Instant::now();
+        if let Some(event) = self.completion_event(bitstream_idx) {
+            let wait_ms = wait_slice_ms(timeout);
+            // SAFETY: 事件句柄归本编码器所有且存活；等待不修改驱动状态。
+            if unsafe { WaitForSingleObject(event, wait_ms) } != WAIT_OBJECT_0 {
+                return Err(self.async_collect_timeout(timeout));
+            }
+        }
+        // 事件已置位：按文档此时输出可取。极端情况下驱动可见性略有滞后，短步重试至 deadline。
         loop {
             if let Some(collected) = self.try_lock_in_flight_at(idx, dst)? {
                 return Ok(collected);
             }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return Err(WinVideoError::Nvenc(format!(
-                    "异步编码等待输出超时（上限 {:?}，仍在飞 {} 帧）",
-                    timeout,
-                    self.hardware_in_flight()
-                )));
+            if started.elapsed() >= timeout {
+                return Err(self.async_collect_timeout(timeout));
             }
-            let slice = timeout.saturating_sub(elapsed).min(ASYNC_WAIT_SLICE);
-            self.wait_event_slice(slice);
+            std::thread::sleep(ASYNC_WAIT_SLICE);
         }
     }
 
-    /// 在完成事件上阻塞最多 `slice`（先 `ResetEvent` 清掉旧置位；切片很短，丢唤醒
-    /// 最多多等一个切片，下一轮非阻塞锁仍会拿到已完成的输出）。
-    fn wait_event_slice(&self, slice: Duration) {
-        let slice_ms = wait_slice_ms(slice);
-        if let Some(event) = self.async_res.as_ref().map(|res| res.event) {
-            if !event.0.is_null() {
-                // SAFETY: 事件句柄存活且属于本编码器；Reset/Wait 失败只影响等待时长，
-                // 不影响正确性（循环会重试非阻塞 lock）。
-                unsafe {
-                    let _ = ResetEvent(event);
-                    WaitForSingleObject(event, slice_ms);
-                }
-                return;
-            }
-        }
-        std::thread::sleep(slice);
+    /// 异步收集超时错误（帧仍留在队列里，可再次 `collect_*` 重试）。
+    fn async_collect_timeout(&self, timeout: Duration) -> WinVideoError {
+        WinVideoError::Nvenc(format!(
+            "异步编码等待输出超时（上限 {:?}，仍在飞 {} 帧）",
+            timeout,
+            self.hardware_in_flight()
+        ))
     }
 
     /// 非阻塞尝试锁出 `pending[idx]` 的在飞帧（`doNotWait = 1`）：
-    /// - `Ok(None)`：驱动尚未产出（`LOCK_BUSY`/`ENCODER_BUSY` 或成功但空码流），
-    ///   队列与资源不变；
+    /// - `Ok(None)`：完成事件尚未置位（此时**不调用** lock），或已置位但驱动尚未可见
+    ///   （`LOCK_BUSY`/`ENCODER_BUSY` 或成功但空码流），队列与资源不变；
     /// - `Ok(Some(..))`：锁出成功，已弹出该条并释放输入占用；
     /// - `Err`：其他驱动错误（队列不变，帧仍在队列里可重试）。
     fn try_lock_in_flight_at(
@@ -3509,6 +3561,14 @@ impl<'a> NvencEncoder<'a> {
                 "异步输出 bitstream #{bitstream_idx} 不存在"
             )));
         };
+        // 官方顺序：完成事件未置位就是「未就绪」，直接返回，不提前调用
+        // nvEncLockBitstream（见 `wait_lock_in_flight_at` 文档：提前非阻塞 lock 会卡死输出槽）。
+        if let Some(event) = self.completion_event(bitstream_idx) {
+            // SAFETY: 事件句柄归本编码器所有且存活；0 ms 超时只查询不阻塞、不消费置位。
+            if unsafe { WaitForSingleObject(event, 0) } != WAIT_OBJECT_0 {
+                return Ok(None);
+            }
+        }
         let api = self.session.api();
         let lock = api
             .fns
@@ -4518,14 +4578,16 @@ mod tests {
         );
     }
 
-    /// 异步开关解析：缺省/空/非法值一律启用；0/off/false 关闭（容忍空白与大小写）。
+    /// 异步开关解析：**缺省/空/非法值一律关闭**（默认同步）；只有显式 1/on/true 才启用
+    /// （容忍空白与大小写）。
     #[test]
     fn async_switch_parsing() {
-        assert!(parse_async_switch(None));
-        assert!(parse_async_switch(Some("")));
+        assert!(!parse_async_switch(None));
+        assert!(!parse_async_switch(Some("")));
         assert!(parse_async_switch(Some("1")));
-        assert!(parse_async_switch(Some("on")));
-        assert!(parse_async_switch(Some("maybe")));
+        assert!(parse_async_switch(Some(" on ")));
+        assert!(parse_async_switch(Some("TRUE")));
+        assert!(!parse_async_switch(Some("maybe")));
         assert!(!parse_async_switch(Some("0")));
         assert!(!parse_async_switch(Some(" 0 ")));
         assert!(!parse_async_switch(Some("off")));
@@ -4795,7 +4857,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_async_pipeline_encodes_six_frames_on_real_hardware() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -4958,7 +5020,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_async_texture_passthrough_defers_unmap_until_collected() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -5033,7 +5095,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_sync_api_still_works_on_async_session() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -5094,7 +5156,7 @@ mod async_runtime_tests {
         );
     }
 
-    /// `want_async = false`（等价 `RUST_TUNNEL_NVENC_ASYNC=0`）走同步回退路径：
+    /// `want_async = false`（等价默认路径）走同步回退路径：
     /// 状态标志正确、旧同步 API 正常、两段式 API 退化为同步编码进 Ready 队列。
     #[test]
     fn nvenc_sync_fallback_path_works_on_real_hardware() {
@@ -5253,6 +5315,104 @@ mod async_runtime_tests {
             "慢链路关键帧预算真机测试通过：idr1={}KB idr3={}KB intra_restored={intra3} (inter={inter3})",
             pkt1.payload_len() / 1024,
             pkt3.payload_len() / 1024
+        );
+    }
+
+    /// 真机压力回归（`#[ignore]`，需真 NVIDIA 卡 + `RUST_TUNNEL_NVENC_ASYNC=1`）：
+    /// 4K H.265 高熵大帧 + 每 ~7 帧一次在线码率/帧率重配置的异步流水。
+    ///
+    /// 旧实现（所有在飞帧共用一个完成事件 + 收集循环每 ≤2 ms **提前**调用
+    /// `nvEncLockBitstream(doNotWait=1)` 探测输出）在 RTX 5070 Ti / 驱动 621.24 上
+    /// **2–5 秒内必现**「输出永久 LOCK_BUSY」：3 个在飞帧相继卡死 → 500 ms 超时 →
+    /// `Drop` 再等 2 s 排空 → 重建编码器 ≈ **3.5 s 冻结**；关掉重配置也约 19 s 命中。
+    /// 修复后（每输出槽独立事件 + 先等事件置位再 lock）同一负载全程零超时。
+    ///
+    /// ```text
+    /// RUST_TUNNEL_NVENC_ASYNC=1 cargo test -p rust-tunnel-win-video --lib \
+    ///     nvenc_async_4k_h265_reconfig_stress -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "真机压力回归：4K H.265 异步 + 高频在线重配置，需 RUST_TUNNEL_NVENC_ASYNC=1 --ignored 手动跑"]
+    fn nvenc_async_4k_h265_reconfig_stress_on_real_hardware() {
+        const W: u32 = 3840;
+        const H: u32 = 2160;
+        const FRAMES: usize = 600;
+        let Ok(api) = NvencApi::load() else {
+            eprintln!("跳过：NVENC 驱动不可用");
+            return;
+        };
+        let api: &'static NvencApi = Box::leak(Box::new(api));
+        let Ok(d3d) = d3d11::create_nvidia() else {
+            eprintln!("跳过：无可用 NVIDIA 适配器");
+            return;
+        };
+        let config = EncoderConfig::new(W, H, 120, 6600)
+            .expect("4K H.265 编码参数合法")
+            .with_input_format(InputFormat::Bgra)
+            .with_codec(CodecKind::H265);
+        let Ok(mut encoder) =
+            NvencEncoder::new_with_async_preference(api, Arc::new(d3d), config, true)
+        else {
+            eprintln!("跳过：无法创建 NVENC H.265 会话");
+            return;
+        };
+        assert!(encoder.is_async_enabled(), "真机应启用异步流水");
+        // 3 帧高熵噪声轮换（4K H.265 下每帧 160–350 KB 的大帧）。
+        let mut frames = vec![vec![0u8; (W * H * 4) as usize]; 3];
+        for (i, buf) in frames.iter_mut().enumerate() {
+            let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for px in buf.chunks_exact_mut(4) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let v = x as u32;
+                px[0] = (v & 0xff) as u8;
+                px[1] = ((v >> 8) & 0xff) as u8;
+                px[2] = ((v >> 16) & 0xff) as u8;
+                px[3] = 0xff;
+            }
+        }
+        let mut pending: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
+        let mut total_bytes = 0usize;
+        for i in 0..FRAMES {
+            if i % 7 == 0 {
+                // 模拟 QoS 闭环：~100–200 ms 一次在线重配置，码率 3.1↔6.6 Mbps、帧率 120↔60 来回跳。
+                let low = (i / 7) % 2 == 0;
+                let kbps = if low { 3100 } else { 6600 };
+                let fps = if low { 60 } else { 120 };
+                encoder.set_bitrate(kbps).unwrap_or_else(|err| {
+                    panic!("第 {i} 帧 set_bitrate({kbps}) 失败（排空在飞帧超时）: {err}")
+                });
+                encoder.set_fps(fps).unwrap_or_else(|err| {
+                    panic!("第 {i} 帧 set_fps({fps}) 失败（排空在飞帧超时）: {err}")
+                });
+            }
+            encoder
+                .submit_bgra_async(&frames[i % frames.len()], i == 0)
+                .unwrap_or_else(|err| panic!("第 {i} 帧异步提交失败: {err}"));
+            pending.push_back(Instant::now());
+            let packet = encoder
+                .collect_one(Duration::from_secs(2))
+                .unwrap_or_else(|err| panic!("第 {i} 帧收集超时（异步输出卡死）: {err}"))
+                .unwrap_or_else(|| panic!("第 {i} 帧应有输出"));
+            pending.pop_front();
+            total_bytes += packet.payload_len();
+        }
+        while !pending.is_empty() {
+            let packet = encoder
+                .collect_one(Duration::from_secs(2))
+                .unwrap_or_else(|err| panic!("尾帧收集超时（异步输出卡死）: {err}"))
+                .unwrap_or_else(|| panic!("尾帧应有输出"));
+            pending.pop_front();
+            total_bytes += packet.payload_len();
+        }
+        assert_eq!(encoder.in_flight(), 0, "全部收集后队列应清空");
+        assert_eq!(encoder.async_stats().in_flight, 0, "不应残留在飞帧");
+        assert!(!encoder.async_stats().fell_back, "真机异步不应回退同步");
+        eprintln!(
+            "4K H.265 异步 + 高频重配置压力回归通过：{FRAMES} 帧，平均 {} KB/帧，{} 次重配置",
+            total_bytes / FRAMES / 1024,
+            FRAMES / 7
         );
     }
 }
