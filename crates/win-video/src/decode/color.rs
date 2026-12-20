@@ -582,6 +582,132 @@ fn validate_plane(
     Ok(())
 }
 
+/// AYUV（8-bit 4:4:4，内存字节序 `V, U, Y, A`）→ 自顶向下 RGBA8（整帧）。
+///
+/// `pitch` 是**字节** stride（可能大于 `width × 4`）。内存字节序由本机 MFT
+/// 实测确定：`MFVideoFormat_AYUV` 在小端 DWORD 里是 `A<<24 | Y<<16 | U<<8 | V`，
+/// 即逐像素字节为 `[V, U, Y, A]`（alpha 被忽略，输出恒为 255）。色度不子采样，
+/// 每像素直接套用与 NV12 相同的 BT.709 limited range 矩阵。
+///
+/// # Errors
+/// 尺寸为 0、stride 小于行宽、数据长度不足或裁剪越界时返回 [`WinVideoError::Decode`]。
+pub(crate) fn ayuv_to_rgba(
+    data: &[u8],
+    pitch: usize,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), WinVideoError> {
+    ayuv_to_rgba_impl(
+        data,
+        pitch,
+        width,
+        height,
+        CropRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        out,
+    )
+}
+
+/// AYUV → RGBA，并把可见区域裁剪融进转换（只写可见行/列）。
+///
+/// # Errors
+/// 同 [`ayuv_to_rgba`]。
+pub(crate) fn ayuv_to_rgba_cropped(
+    data: &[u8],
+    pitch: usize,
+    width: u32,
+    height: u32,
+    crop: CropRect,
+    out: &mut Vec<u8>,
+) -> Result<(), WinVideoError> {
+    ayuv_to_rgba_impl(data, pitch, width, height, crop, out)
+}
+
+fn ayuv_to_rgba_impl(
+    data: &[u8],
+    pitch: usize,
+    width: u32,
+    height: u32,
+    crop: CropRect,
+    out: &mut Vec<u8>,
+) -> Result<(), WinVideoError> {
+    if width == 0 || height == 0 {
+        return Err(WinVideoError::Decode(format!(
+            "AYUV 尺寸不能为 0：{width}x{height}"
+        )));
+    }
+    let w = usize::try_from(width)
+        .map_err(|_| WinVideoError::Decode("解码宽度无法转为 usize".to_owned()))?;
+    let h = usize::try_from(height)
+        .map_err(|_| WinVideoError::Decode("解码高度无法转为 usize".to_owned()))?;
+    let crop = crop.to_internal()?;
+    if crop.width == 0
+        || crop.height == 0
+        || crop.x.saturating_add(crop.width) > w
+        || crop.y.saturating_add(crop.height) > h
+    {
+        return Err(WinVideoError::Decode("AYUV 裁剪区域非法或越界".to_owned()));
+    }
+    let row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| WinVideoError::Decode("AYUV 行宽溢出".to_owned()))?;
+    validate_plane(data, pitch, h, row_bytes, "AYUV")?;
+    out.resize(output_len(crop)?, 255);
+    let workers = worker_count(crop.width.saturating_mul(crop.height), crop.height);
+    let rows_per_chunk = crop.height.div_ceil(workers.max(1));
+    if workers <= 1 || rows_per_chunk == 0 {
+        ayuv_rows(data, pitch, crop, 0, out.as_mut_slice());
+        return Ok(());
+    }
+    let chunk_bytes = rows_per_chunk.saturating_mul(crop.width).saturating_mul(4);
+    std::thread::scope(|scope| {
+        for (index, chunk) in out.chunks_mut(chunk_bytes).enumerate() {
+            let start_row = index.saturating_mul(rows_per_chunk);
+            let _ = scope.spawn(move || {
+                ayuv_rows(data, pitch, crop, start_row, chunk);
+            });
+        }
+    });
+    Ok(())
+}
+
+/// 转换从 `start_row` 开始的一段 AYUV 输出行（`out` 长度决定行数）。
+fn ayuv_rows(data: &[u8], pitch: usize, crop: Crop, start_row: usize, out: &mut [u8]) {
+    let row_bytes = crop.width.saturating_mul(4);
+    if row_bytes == 0 {
+        return;
+    }
+    let rows = out.len() / row_bytes;
+    for local in 0..rows {
+        let row = crop.y.saturating_add(start_row).saturating_add(local);
+        let src_start = row
+            .saturating_mul(pitch)
+            .saturating_add(crop.x.saturating_mul(4));
+        let src = &data[src_start..src_start.saturating_add(row_bytes)];
+        let dst_start = local.saturating_mul(row_bytes);
+        let dst = &mut out[dst_start..dst_start.saturating_add(row_bytes)];
+        for (pixel, target) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            // 内存字节序：[V, U, Y, A]（小端 DWORD A<<24|Y<<16|U<<8|V）。
+            let terms = chroma_terms(pixel[1], pixel[0]);
+            let base = luma_term(pixel[2]);
+            target[0] = clip((base + terms.0) >> SHIFT);
+            target[1] = clip((base + terms.1) >> SHIFT);
+            target[2] = clip((base + terms.2) >> SHIFT);
+            target[3] = 255;
+        }
+    }
+}
+
 /// 把两个相邻像素写进一个 8 字节块（`[RGBA, RGBA]`）。
 ///
 /// 目标与源都是定长数组，编译器可以消掉逐像素边界检查；这是 1080p 转换
@@ -902,5 +1028,76 @@ mod tests {
             }
             println!("nv12_to_rgba 1920x1088 workers={workers}: {best:?}");
         }
+    }
+
+    #[test]
+    fn ayuv_memory_order_endpoints_and_pitch() {
+        // 内存字节序 [V, U, Y, A]：Y=16/C=128 为黑，Y=235/C=128 为白。
+        let mut rgba = Vec::new();
+        ayuv_to_rgba(&[128, 128, 16, 255], 4, 1, 1, &mut rgba).unwrap_or_default();
+        assert_eq!(rgba, vec![0, 0, 0, 255]);
+        ayuv_to_rgba(&[128, 128, 235, 255], 4, 1, 1, &mut rgba).unwrap_or_default();
+        assert_eq!(rgba, vec![255, 255, 255, 255]);
+
+        // 色度不子采样：每像素独立 U/V；[V=240,U=90,Y=81] 偏红，交换 U/V 则偏蓝。
+        ayuv_to_rgba(&[240, 90, 81, 255], 4, 1, 1, &mut rgba).unwrap_or_default();
+        assert!(rgba[0] > 180 && rgba[2] < 80, "偏红像素预期，实际 {rgba:?}");
+        ayuv_to_rgba(&[90, 240, 81, 255], 4, 1, 1, &mut rgba).unwrap_or_default();
+        assert!(rgba[2] > 180 && rgba[0] < 80, "偏蓝像素预期，实际 {rgba:?}");
+
+        // pitch 大于 width*4 时行尾填充不参与转换：2x2，stride=12。
+        let data = [
+            128, 128, 16, 255, 128, 128, 235, 255, 9, 9, 9, 9, // 行0：黑、白、填充
+            128, 128, 235, 255, 128, 128, 16, 255, 9, 9, 9, 9, // 行1：白、黑、填充
+        ];
+        ayuv_to_rgba(&data, 12, 2, 2, &mut rgba).unwrap_or_default();
+        assert_eq!(
+            rgba,
+            vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn ayuv_crop_accepts_odd_offsets_and_rejects_out_of_bounds() {
+        let mut data = vec![0u8; 4 * 3 * 4];
+        // 4x3：第 1、2 列白其余黑。
+        for y in 0..3usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                let white = x == 1 || x == 2;
+                let (v, u, luma) = if white {
+                    (128u8, 128u8, 235u8)
+                } else {
+                    (128, 128, 16)
+                };
+                data[i] = v;
+                data[i + 1] = u;
+                data[i + 2] = luma;
+                data[i + 3] = 255;
+            }
+        }
+        // 4:4:4 没有 4:2:0 的偶数对齐要求：奇数 x 起点也可以融合裁剪。
+        let crop = CropRect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 3,
+        };
+        let mut rgba = Vec::new();
+        ayuv_to_rgba_cropped(&data, 16, 4, 3, crop, &mut rgba).unwrap_or_default();
+        assert_eq!(rgba.len(), 2 * 3 * 4);
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel == &[255, 255, 255, 255]));
+        // 越界裁剪必须报错。
+        let bad = CropRect {
+            x: 3,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        assert!(ayuv_to_rgba_cropped(&data, 16, 4, 3, bad, &mut rgba).is_err());
     }
 }

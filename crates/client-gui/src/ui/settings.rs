@@ -421,14 +421,16 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
             widgets::divider(ui);
             ui.add_space(2.0);
 
-            // 文字优先（4:4:4）：优先级高于 H.265，用 VP9 profile 1 压过 H.264/H.265。
+            // 文字优先（4:4:4）：双方都具备 HEVC 4:4:4 硬件能力时优先 NVENC 4:4:4，
+            // 否则回退 VP9 profile 1；优先级高于普通 H.265/H.264。
             let mut prefer_444 = prefs.remote_prefer_444;
             if widgets::switch_row(
                 ui,
-                "文字优先（4:4:4 · VP9）",
+                "文字优先（4:4:4）",
                 Some(
-                    "色度不子采样，ClearType 文字彩边最少；VP9 为软件编码、CPU 占用更高，\
-                     4K 不建议。优先级高于 H.265，控制器不支持 VP9 时回落 H.264/H.265。",
+                    "色度不子采样，ClearType 文字彩边最少。双方都具备 HEVC 4:4:4 硬件编解码时\
+                     走 NVENC 硬件 4:4:4（不占 CPU）；否则回退 VP9 软件 4:4:4（CPU 占用更高，\
+                     4K 不建议）。优先级高于 H.265，控制器不支持时回落 H.264/H.265。",
                 ),
                 &mut prefer_444,
             ) {

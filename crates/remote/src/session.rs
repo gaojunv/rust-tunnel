@@ -161,9 +161,17 @@ use tokio_util::codec::{Decoder, Encoder};
 /// `HelloAck{accepted:false}`），不会退化成硬断链。`Hello` / `HelloAck` / `DisplayInfo` 的字节
 /// 形状**一个字都没动**（两条机械锁守着），其它变体的字段与判别式也一字未改。
 ///
-/// 发布顺序同前：**先把携带 v14 的客户端铺开，再部署依赖它的服务端门控**
+/// # 版本 15
+///
+/// 在 [`SessionMessage::CodecOffer`] 末尾追加 `h265_444`（控制器的 HEVC 4:4:4 解码能力），
+/// 用于「文字优先（4:4:4）」场景下协商 HEVC 4:4:4 硬件编码（仍用 `CodecId::H265` 承载，
+/// 解码端按码流 SPS 自动切换 AYUV 输出）。bincode 按声明顺序逐字段定长编码，旧端（v14）
+/// 按旧字段集解码会失败，故版本号抬升；旧端在 `Hello.proto_version` 的硬相等校验处被
+/// 干净拒绝（`HelloAck{accepted:false}`），不会退化成硬断链。
+///
+/// 发布顺序同前：**先把携带 v15 的客户端铺开，再部署依赖它的服务端门控**
 /// （`MIN_REMOTE_CLIENT_VERSION`，见 `crates/agent/src/runner/version_gate.rs`）。
-pub const SESSION_PROTO_VERSION: u16 = 14;
+pub const SESSION_PROTO_VERSION: u16 = 15;
 
 /// 单帧载荷上限（16 MiB）。
 pub const MAX_SESSION_FRAME: usize = 16 * 1024 * 1024;
@@ -262,7 +270,8 @@ impl Lane {
 /// `SessionMessage` 的新变体，所以给它追加变体不影响 `SessionMessage` 的判别式布局。
 /// 但这**不等于**可以不动版本号：老对端收到不认识的 `CodecId` 判别式一样会在 bincode 解码时失败，
 /// 故阶段 5（硬件编码）抬了 `SESSION_PROTO_VERSION`，并在握手后交换 `CodecOffer` / `CodecSelect`
-/// 只发对端声明支持、且双方都实际具备的 codec。
+/// 只发对端声明支持、且双方都实际具备的 codec。`CodecOffer` 末尾的 `h265_444` 进一步声明
+/// 控制器能否解 HEVC 4:4:4（见版本 15）。
 ///
 /// **判别式顺序是线上契约**：`Vp9 = 0`、`H264 = 1`、`H265 = 2`，新值一律追加在末尾（由
 /// `codec_id_discriminants_are_stable` 机械锁住）。
@@ -274,10 +283,14 @@ pub enum CodecId {
     ///
     /// 色度格式**不做协商**：本项目的 H.264 路径固定 4:2:0；需要 4:4:4 的调用方继续用 VP9。
     H264,
-    /// H.265/HEVC Main profile（固定 8-bit 4:2:0），硬件编码（Windows NVENC / Intel-AMD MFT）。
+    /// H.265/HEVC（8-bit），硬件编码（Windows NVENC / Intel-AMD MFT）。
     ///
-    /// 与 H.264 共用同一条 NV12 → 着色器渲染链路，像素/补丁/QoS 逻辑不变；同等画质下通常比
-    /// H.264 少 25–50% 码率。**同样不做色度/位深协商**：固定 4:2:0、8-bit。
+    /// 默认是 Main profile 4:2:0，与 H.264 共用同一条 NV12 → 着色器渲染链路，像素/补丁/QoS
+    /// 逻辑不变；同等画质下通常比 H.264 少 25–50% 码率。
+    ///
+    /// **可选的 4:4:4 色度**由 [`SessionMessage::CodecOffer`] 的 `h265_444` 字段单独协商（双方都开启
+    /// 「文字优先」且具备能力时，被控端改用 HEVC Format Range Extensions 4:4:4 profile 编码，
+    /// 线上仍标 `H265`；控制器按 SPS 自动切 AYUV 解码输出）。未协商时为 4:2:0、8-bit。
     H265,
 }
 
@@ -573,6 +586,11 @@ pub enum SessionMessage {
         vp9: bool,
         /// 本端是否具备 H.265/HEVC 解码能力（通常依赖系统 HEVC 解码 MFT）。
         h265: bool,
+        /// 本端的 H.265/HEVC 解码器是否支持 **4:4:4** 码流（文字优先场景）。
+        ///
+        /// 只有 `true` 时被控端才可能用 HEVC 4:4:4 profile 编码；仍以 `CodecId::H265`
+        /// 传输，解码端按码流自动切换 4:4:4 输出（AYUV → RGBA）。
+        h265_444: bool,
     },
     /// 被控端通告最终选定的 codec（被控端 → 控制器，**开始出帧之前**发）。
     ///
@@ -1348,16 +1366,19 @@ mod tests {
                 h264: true,
                 vp9: true,
                 h265: true,
+                h265_444: false,
             },
             SessionMessage::CodecOffer {
                 h264: true,
                 vp9: true,
                 h265: false,
+                h265_444: false,
             },
             SessionMessage::CodecOffer {
                 h264: false,
                 vp9: true,
                 h265: false,
+                h265_444: true,
             },
         ] {
             let got = codec_roundtrip(message.clone(), Lane::Control);
@@ -1665,6 +1686,7 @@ mod tests {
                     h264: true,
                     vp9: true,
                     h265: true,
+                    h265_444: false,
                 },
                 Lane::Control,
             ),
@@ -1673,6 +1695,7 @@ mod tests {
                     h264: true,
                     vp9: true,
                     h265: false,
+                    h265_444: false,
                 },
                 Lane::Control,
             ),
@@ -1681,6 +1704,7 @@ mod tests {
                     h264: false,
                     vp9: true,
                     h265: false,
+                    h265_444: false,
                 },
                 Lane::Control,
             ),
@@ -2053,6 +2077,7 @@ mod tests {
                     h264: true,
                     vp9: true,
                     h265: true,
+                    h265_444: false,
                 },
                 23,
             ),

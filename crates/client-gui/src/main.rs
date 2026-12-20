@@ -930,7 +930,7 @@ fn build_remote_manager(
         h265_decoder_factory,
         // 偏好与工厂就位后即按 H.265 优先协商；任一侧缺能力或环境变量禁用则回退 H.264/VP9。
         prefer_h265: opts.prefer_h265,
-        // 文字优先：开启后用 VP9（4:4:4）压过 H.264/H.265（都是 4:2:0）。
+        // 文字优先：开启后 HEVC 4:4:4 硬件优先，否则 VP9（4:4:4）；压过 4:2:0 的 H.264/普通 H.265。
         prefer_444: opts.prefer_444,
         // 音频：Windows 上同时注入采集源与播放器；其它平台为空（引擎会向对端上报不可用）。
         // 是否真的开始转发由控制端 `SetAudioEnabled` 驱动，构造这里不打开设备。
@@ -1980,7 +1980,7 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             prefs.remote_native_resolution,
             // H.265 偏好与环境变量禁用合成生效值：环境变量优先（现场排障开关）。
             remote::effective_prefer_h265(prefs.remote_prefer_h265, remote::h265_disabled_by_env()),
-            // 文字优先（4:4:4）：开启后协商优先选 VP9（4:4:4），压过 H.264/H.265。
+            // 文字优先（4:4:4）：开启后协商优先选 HEVC 4:4:4（硬件）或 VP9（4:4:4）。
             prefs.remote_prefer_444,
             prefs.remote_p2p_upgrade,
             prefs.remote_audio_enabled,

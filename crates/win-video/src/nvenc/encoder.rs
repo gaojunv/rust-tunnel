@@ -215,6 +215,12 @@ pub struct EncoderConfig {
     pub source_height: u32,
     /// 编码标准（默认 H.264）。
     pub codec: CodecKind,
+    /// 是否使用 4:4:4 色度（8-bit）：`true` 时 H.264 用 High 4:4:4 Predictive
+    /// profile、H.265 用 Format Range Extensions（Main 4:4:4）profile，色度不子采样。
+    ///
+    /// 输入像素仍是 BGRA/RGBA/RGBA 纹理，驱动内部转成 YUV 4:4:4（实测 RTX 5070 Ti
+    /// + 驱动 13.1 的 H.264/HEVC 4:4:4 编码均接受 `ARGB`/`ABGR` 输入）。
+    pub four_four_four: bool,
 }
 
 impl EncoderConfig {
@@ -237,6 +243,7 @@ impl EncoderConfig {
             source_width: width,
             source_height: height,
             codec: CodecKind::H264,
+            four_four_four: false,
         };
         config.validate()?;
         Ok(config)
@@ -247,6 +254,19 @@ impl EncoderConfig {
     pub fn with_codec(mut self, codec: CodecKind) -> Self {
         self.codec = codec;
         self
+    }
+
+    /// 指定是否使用 8-bit 4:4:4 色度（High 4:4:4 Predictive / HEVC Format Range Extensions）。
+    #[must_use]
+    pub fn with_four_four_four(mut self, four_four_four: bool) -> Self {
+        self.four_four_four = four_four_four;
+        self
+    }
+
+    /// 本配置是否启用 4:4:4 色度。
+    #[must_use]
+    pub fn four_four_four(&self) -> bool {
+        self.four_four_four
     }
 
     /// 当前配置的编码标准。
@@ -1636,6 +1656,7 @@ struct CollectedFrame {
 fn build_encode_config(
     session: &NvencSession<'_>,
     kind: CodecKind,
+    four_four_four: bool,
     bitrate_bps: u32,
     fps: u32,
     width: u32,
@@ -1683,9 +1704,11 @@ fn build_encode_config(
 
     let mut config = preset.presetCfg;
     config.version = sys::NV_ENC_CONFIG_VER;
-    config.profileGUID = match kind {
-        CodecKind::H264 => sys::NV_ENC_H264_PROFILE_HIGH_GUID,
-        CodecKind::H265 => sys::NV_ENC_HEVC_PROFILE_MAIN_GUID,
+    config.profileGUID = match (kind, four_four_four) {
+        (CodecKind::H264, false) => sys::NV_ENC_H264_PROFILE_HIGH_GUID,
+        (CodecKind::H264, true) => sys::NV_ENC_H264_PROFILE_HIGH_444_GUID,
+        (CodecKind::H265, false) => sys::NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        (CodecKind::H265, true) => sys::NV_ENC_HEVC_PROFILE_FREXT_GUID,
     };
     // 无限 GOP：只有显式 FORCEIDR 才产生关键帧。
     config.gopLength = sys::NVENC_INFINITE_GOPLENGTH;
@@ -1763,8 +1786,12 @@ fn build_encode_config(
     // SAFETY: `encodeCodecConfig` 是 union；preset 配置按选中标准的 GUID 初始化，
     // 这里只访问与 `kind` 一致的那个分支。
     match kind {
-        CodecKind::H264 => configure_h264_config(&mut config, fps, intra_refresh_supported),
-        CodecKind::H265 => configure_hevc_config(&mut config, fps, intra_refresh_supported),
+        CodecKind::H264 => {
+            configure_h264_config(&mut config, fps, intra_refresh_supported, four_four_four)
+        }
+        CodecKind::H265 => {
+            configure_hevc_config(&mut config, fps, intra_refresh_supported, four_four_four)
+        }
     }
 
     // 真机排障要能确认这两个「画质旋钮」真的生效（每次编码器创建只打一行）。
@@ -1797,7 +1824,12 @@ fn configure_bt709_limited_vui(vui: &mut sys::_NV_ENC_CONFIG_H264_VUI_PARAMETERS
 }
 
 /// 覆盖 H.264 分支的固定参数（preset 默认值之上）。
-fn configure_h264_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refresh_supported: bool) {
+fn configure_h264_config(
+    config: &mut sys::NV_ENC_CONFIG,
+    fps: u32,
+    intra_refresh_supported: bool,
+    four_four_four: bool,
+) {
     let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
     if intra_refresh_supported {
         h264.set_enableIntraRefresh(1);
@@ -1809,8 +1841,8 @@ fn configure_h264_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refres
     // 0 == NV_ENC_LEVEL_AUTOSELECT（该字段在绑定里是裸 u32）。
     h264.level = 0;
     h264.idrPeriod = sys::NVENC_INFINITE_GOPLENGTH;
-    // 1 = 4:2:0。
-    h264.chromaFormatIDC = 1;
+    // 1 = 4:2:0，3 = 4:4:4。
+    h264.chromaFormatIDC = if four_four_four { 3 } else { 1 };
     h264.entropyCodingMode =
         sys::_NV_ENC_H264_ENTROPY_CODING_MODE::NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
     h264.sliceMode = 0;
@@ -1818,8 +1850,13 @@ fn configure_h264_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refres
     configure_bt709_limited_vui(&mut h264.h264VUIParameters);
 }
 
-/// 覆盖 HEVC 分支的固定参数（Main profile：8-bit 4:2:0，无限 GOP）。
-fn configure_hevc_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refresh_supported: bool) {
+/// 覆盖 HEVC 分支的固定参数（Main / Format Range Extensions 4:4:4，8-bit，无限 GOP）。
+fn configure_hevc_config(
+    config: &mut sys::NV_ENC_CONFIG,
+    fps: u32,
+    intra_refresh_supported: bool,
+    four_four_four: bool,
+) {
     let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
     if intra_refresh_supported {
         hevc.set_enableIntraRefresh(1);
@@ -1832,8 +1869,8 @@ fn configure_hevc_config(config: &mut sys::NV_ENC_CONFIG, fps: u32, intra_refres
     hevc.level = 0;
     hevc.tier = 0;
     hevc.idrPeriod = sys::NVENC_INFINITE_GOPLENGTH;
-    // `pixelBitDepthMinus8 = 0` + `chromaFormatIDC = 1` = Main 8-bit 4:2:0。
-    hevc.set_chromaFormatIDC(1);
+    // `pixelBitDepthMinus8 = 0`；`chromaFormatIDC = 1`（4:2:0 Main）或 `3`（RExT 4:4:4）。
+    hevc.set_chromaFormatIDC(if four_four_four { 3 } else { 1 });
     hevc.set_pixelBitDepthMinus8(0);
     // 每个 IDR 都重发 VPS/SPS/PPS：控制器按 Annex B 内联参数集解码，不能依赖
     // 带外参数集。
@@ -1888,6 +1925,8 @@ pub struct NvencEncoder<'a> {
     lock_params: sys::NV_ENC_LOCK_BITSTREAM,
     /// 本会话的编码标准（决定 `encodeGUID` 与码流语法）。
     codec: CodecKind,
+    /// 是否使用 8-bit 4:4:4 色度（HEVC Format Range Extensions / H.264 High 4:4:4）。
+    four_four_four: bool,
     /// 异步流水资源（完成事件 + 输入槽池 + 输出 bitstream 池）；同步模式下为 `None`。
     async_res: Option<AsyncResources<'a>>,
     /// 硬件异步当前是否生效（运行期粘性回退后置 `false`，资源保留到 `Drop` 注销）。
@@ -2005,6 +2044,7 @@ impl<'a> NvencEncoder<'a> {
         let (encode_config, intra_refresh) = build_encode_config(
             &session,
             config.codec,
+            config.four_four_four,
             bitrate_bps,
             config.fps,
             config.width,
@@ -2204,6 +2244,7 @@ impl<'a> NvencEncoder<'a> {
             pic_params,
             lock_params,
             codec: config.codec,
+            four_four_four: config.four_four_four,
             async_res,
             async_enabled,
             pending: VecDeque::new(),
@@ -2224,6 +2265,12 @@ impl<'a> NvencEncoder<'a> {
     #[must_use]
     pub fn codec(&self) -> CodecKind {
         self.codec
+    }
+
+    /// 本会话是否使用 8-bit 4:4:4 色度。
+    #[must_use]
+    pub fn four_four_four(&self) -> bool {
+        self.four_four_four
     }
 
     /// 编码尺寸 `(width, height)`。
@@ -5414,5 +5461,353 @@ mod async_runtime_tests {
             total_bytes / FRAMES / 1024,
             FRAMES / 7
         );
+    }
+}
+
+/// 真机 4:4:4 硬件编解码测试：NVENC 4:4:4 编码（H.264 High 4:4:4 / HEVC RExT）与
+/// Media Foundation HEVC 4:4:4 解码（AYUV → RGBA）。
+///
+/// 机器没有 NVENC 驱动/NVIDIA 适配器/HEVC 解码器时打印原因后跳过；有硬件时走完整流程。
+#[cfg(all(test, windows))]
+mod four_four_four_tests {
+    use super::super::{EncoderConfig, InputFormat, NvencEncoder};
+    use crate::codec::CodecKind;
+    use crate::d3d11;
+    use crate::decode::{H264HardwarePreference, H264OutputFormat, H264OutputMode, MfVideoDecoder};
+    use crate::nvenc::NvencApi;
+    use std::sync::Arc;
+
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 240;
+    const FRAMES: u32 = 4;
+
+    /// 串行化本模块的两个真机 NVENC 用例：并行测试线程过多时，驱动偶发在
+    /// `nvEncOpenEncodeSessionEx` 返回 `NV_ENC_ERR_INVALID_VERSION`（同批已有多个
+    /// GPU/MFT 用例同时在跑）；这里只让本模块的两个用例互斥，不改动其它测试。
+    static NVENC_444_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 取本模块的串行化锁（毒化后仍继续，避免一个失败连带掩盖另一个）。
+    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+        NVENC_444_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 打开 NVENC 会话；并行跑整包测试时驱动偶发 `NV_ENC_ERR_INVALID_VERSION`，短暂重试。
+    fn open_session_retry(
+        api: &'static NvencApi,
+        d3d: &Arc<d3d11::D3d11>,
+    ) -> Option<crate::nvenc::NvencSession<'static>> {
+        for attempt in 0..10 {
+            match api.open_session(d3d) {
+                Ok(session) => return Some(session),
+                Err(err) => {
+                    eprintln!("[444 测试] open_session 第 {} 次失败：{err}", attempt + 1);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        None
+    }
+
+    /// 创建 4:4:4 编码器；对同一驱动的并发竞态做短暂重试（仅测试夹具）。
+    fn create_444_encoder(
+        api: &'static NvencApi,
+        d3d: &Arc<d3d11::D3d11>,
+        kind: CodecKind,
+    ) -> Option<NvencEncoder<'static>> {
+        let config = EncoderConfig::new(WIDTH, HEIGHT, 30, 1500)
+            .expect("配置合法")
+            .with_codec(kind)
+            .with_input_format(InputFormat::Bgra)
+            .with_four_four_four(true);
+        for attempt in 0..10 {
+            match NvencEncoder::new(api, Arc::clone(d3d), config) {
+                Ok(encoder) => return Some(encoder),
+                Err(err) => {
+                    eprintln!(
+                        "[444 测试] {kind:?} 4:4:4 编码器第 {} 次创建失败：{err}",
+                        attempt + 1
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        None
+    }
+
+    /// 载入 NVENC 并建 NVIDIA 设备；不可用时返回 `None`。
+    fn load_api() -> Option<(&'static NvencApi, Arc<d3d11::D3d11>)> {
+        let api: &'static NvencApi = match NvencApi::load() {
+            Ok(api) => Box::leak(Box::new(api)),
+            Err(err) => {
+                eprintln!("跳过 4:4:4 真机测试：NVENC 驱动不可用（{err}）");
+                return None;
+            }
+        };
+        match d3d11::create_nvidia() {
+            Ok(d3d) => Some((api, Arc::new(d3d))),
+            Err(err) => {
+                eprintln!("跳过 4:4:4 真机测试：无可用 NVIDIA 适配器（{err}）");
+                None
+            }
+        }
+    }
+
+    /// 四色测试图（BGRA）：上 1/4 白、下 1/4 黑、中左蓝、中右红。
+    fn color_bars() -> Vec<u8> {
+        let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let i = ((y * WIDTH + x) * 4) as usize;
+                let (b, g, r) = if y < HEIGHT / 4 {
+                    (255, 255, 255)
+                } else if y >= HEIGHT * 3 / 4 {
+                    (0, 0, 0)
+                } else if x < WIDTH / 2 {
+                    // 中左：纯蓝（BGRA: B=255）。
+                    (255, 0, 0)
+                } else {
+                    // 中右：纯红（BGRA: R=255）。
+                    (0, 0, 255)
+                };
+                pixels[i] = b;
+                pixels[i + 1] = g;
+                pixels[i + 2] = r;
+                pixels[i + 3] = 255;
+            }
+        }
+        pixels
+    }
+
+    /// 取第一个 H.264 SPS（NAL 类型 7）的 RBSP（去掉起始码、NAL 头与防竞争字节）。
+    fn h264_sps_rbsp(annex_b: &[u8]) -> Option<Vec<u8>> {
+        let start_code = |at: usize| -> Option<usize> {
+            let b = annex_b.get(at..at + 4)?;
+            if b == [0, 0, 0, 1] {
+                Some(4)
+            } else if annex_b.get(at..at + 3)? == [0, 0, 1] {
+                Some(3)
+            } else {
+                None
+            }
+        };
+        let mut i = 0usize;
+        while i + 4 < annex_b.len() {
+            let Some(code_len) = start_code(i) else {
+                i += 1;
+                continue;
+            };
+            let header_at = i + code_len;
+            let header = *annex_b.get(header_at)?;
+            if header & 0x1F != 7 {
+                i = header_at;
+                continue;
+            }
+            let payload_start = header_at + 1;
+            let mut payload_end = annex_b.len();
+            let mut j = payload_start;
+            while j + 3 <= annex_b.len() {
+                if start_code(j).is_some() {
+                    payload_end = j;
+                    break;
+                }
+                j += 1;
+            }
+            // 去防竞争字节：00 00 03 -> 00 00。
+            let mut rbsp = Vec::with_capacity(payload_end - payload_start);
+            let mut k = payload_start;
+            while k < payload_end {
+                if k + 2 < payload_end
+                    && annex_b[k] == 0
+                    && annex_b[k + 1] == 0
+                    && annex_b[k + 2] == 3
+                {
+                    rbsp.push(0);
+                    rbsp.push(0);
+                    k += 3;
+                } else {
+                    rbsp.push(annex_b[k]);
+                    k += 1;
+                }
+            }
+            return Some(rbsp);
+        }
+        None
+    }
+
+    /// 最小 Exp-Golomb 位读取器（只服务 SPS 头几个字段）。
+    struct Bits<'a> {
+        data: &'a [u8],
+        bit: usize,
+    }
+
+    impl<'a> Bits<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, bit: 0 }
+        }
+
+        fn u(&mut self, count: u32) -> Option<u32> {
+            let mut value = 0u32;
+            for _ in 0..count {
+                let byte = *self.data.get(self.bit / 8)?;
+                let bit = (byte >> (7 - (self.bit % 8))) & 1;
+                value = (value << 1) | u32::from(bit);
+                self.bit += 1;
+            }
+            Some(value)
+        }
+
+        fn ue(&mut self) -> Option<u32> {
+            let mut zeros = 0u32;
+            while self.u(1)? == 0 {
+                zeros = zeros.checked_add(1)?;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            let suffix = if zeros == 0 { 0 } else { self.u(zeros)? };
+            Some(((1u32 << zeros) - 1).checked_add(suffix)?)
+        }
+    }
+
+    #[test]
+    fn nvenc_h264_444_sps_declares_high_444_and_chroma_3_on_real_hardware() {
+        let _guard = lock_tests();
+        let Some((api, d3d)) = load_api() else {
+            return;
+        };
+        let Some(session) = open_session_retry(api, &d3d) else {
+            eprintln!("跳过 H.264 4:4:4 真机测试：NVENC 会话创建失败");
+            return;
+        };
+        let supported = api.supports_444(&session, CodecKind::H264);
+        drop(session);
+        if !supported {
+            eprintln!("跳过 H.264 4:4:4 真机测试：驱动不支持");
+            return;
+        }
+        let Some(mut encoder) = create_444_encoder(api, &d3d, CodecKind::H264) else {
+            eprintln!("跳过 H.264 4:4:4 真机测试：编码器创建失败");
+            return;
+        };
+        assert!(encoder.four_four_four());
+        encoder.upload_bgra(&color_bars()).expect("上传测试图");
+        let packet = encoder.encode(true).expect("编码 IDR");
+        assert!(packet.keyframe, "首帧应为关键帧");
+        let rbsp = h264_sps_rbsp(&packet.data).expect("码流应含 SPS");
+        let mut bits = Bits::new(&rbsp);
+        assert_eq!(
+            bits.u(8),
+            Some(244),
+            "profile_idc 应为 High 4:4:4 Predictive(244)"
+        );
+        let _constraints = bits.u(8);
+        let _level = bits.u(8);
+        let _sps_id = bits.ue();
+        assert_eq!(bits.ue(), Some(3), "SPS chroma_format_idc 应为 3（4:4:4）");
+    }
+
+    #[test]
+    fn nvenc_hevc_444_bitstream_decodes_to_rgba_on_real_hardware() {
+        let _guard = lock_tests();
+        let Some((api, d3d)) = load_api() else {
+            return;
+        };
+        let Some(session) = open_session_retry(api, &d3d) else {
+            eprintln!("跳过 HEVC 4:4:4 真机测试：NVENC 会话创建失败");
+            return;
+        };
+        let supported = api.supports_444(&session, CodecKind::H265);
+        drop(session);
+        if !supported {
+            eprintln!("跳过 HEVC 4:4:4 真机测试：驱动不支持");
+            return;
+        }
+        let Some(mut encoder) = create_444_encoder(api, &d3d, CodecKind::H265) else {
+            eprintln!("跳过 HEVC 4:4:4 真机测试：编码器创建失败");
+            return;
+        };
+        let bars = color_bars();
+        let mut packets = Vec::new();
+        for frame in 0..FRAMES {
+            encoder.upload_bgra(&bars).expect("上传测试图");
+            let packet = encoder.encode(frame == 0).expect("编码 4:4:4 帧");
+            assert_eq!(packet.keyframe, frame == 0, "只有首帧是关键帧");
+            assert!(packet.payload_len() > 0, "4:4:4 帧不应为空");
+            packets.push(packet.data);
+        }
+        // 本机内置 4:4:4 探测码流应能解出画面（与客户端控制器能力声明一致）。
+        assert!(
+            crate::decode::probe_hevc_444_decode(),
+            "HEVC 4:4:4 能解码时 probe_hevc_444_decode 应返回 true"
+        );
+
+        for preference in [
+            H264HardwarePreference::Software,
+            H264HardwarePreference::Auto,
+        ] {
+            for mode in [
+                H264OutputMode::Rgba,
+                H264OutputMode::Nv12,
+                H264OutputMode::GpuShared,
+            ] {
+                let Ok(mut decoder) = MfVideoDecoder::new_with_codec_preference_and_output(
+                    WIDTH,
+                    HEIGHT,
+                    CodecKind::H265,
+                    preference,
+                    mode,
+                ) else {
+                    eprintln!("跳过 HEVC 4:4:4 解码测试：本机没有可用的 HEVC 解码器");
+                    return;
+                };
+                let mut last = None;
+                for packet in &packets {
+                    if let Some(frame) = decoder.decode(packet).expect("HEVC 4:4:4 解码") {
+                        last = Some(frame);
+                    }
+                }
+                let frame = last.expect("4 帧 HEVC 4:4:4 应解出至少一帧");
+                assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
+                assert_eq!(frame.rgba.len(), (WIDTH * HEIGHT * 4) as usize);
+                assert!(frame.nv12.is_none(), "4:4:4 不能压成 NV12");
+                assert!(frame.gpu.is_none(), "4:4:4 走 CPU RGBA 输出");
+                assert_eq!(
+                    decoder.negotiated().2,
+                    H264OutputFormat::Ayuv,
+                    "4:4:4 码流应协商到 AYUV 输出并在内部转 RGBA"
+                );
+                let pixel = |x: u32, y: u32| -> [u8; 4] {
+                    let i = ((y * WIDTH + x) * 4) as usize;
+                    [
+                        frame.rgba[i],
+                        frame.rgba[i + 1],
+                        frame.rgba[i + 2],
+                        frame.rgba[i + 3],
+                    ]
+                };
+                let blue = pixel(WIDTH / 4, HEIGHT / 2);
+                let red = pixel(WIDTH * 3 / 4, HEIGHT / 2);
+                let white = pixel(8, 8);
+                let black = pixel(8, HEIGHT - 8);
+                assert!(
+                    blue[2] > 235 && blue[0] < 20 && blue[1] < 20,
+                    "蓝色色块解码偏差过大：{blue:?}（pref={preference:?} mode={mode:?}）"
+                );
+                assert!(
+                    red[0] > 235 && red[2] < 20 && red[1] < 20,
+                    "红色色块解码偏差过大：{red:?}（pref={preference:?} mode={mode:?}）"
+                );
+                assert!(
+                    white[0] > 240 && white[1] > 240 && white[2] > 240,
+                    "白色色块解码偏差过大：{white:?}"
+                );
+                assert!(
+                    black[0] < 16 && black[1] < 16 && black[2] < 16,
+                    "黑色色块解码偏差过大：{black:?}"
+                );
+            }
+        }
     }
 }

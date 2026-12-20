@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_QUERY_DESC,
     D3D11_QUERY_EVENT, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MFT_MESSAGE_SET_D3D_MANAGER,
@@ -273,8 +273,8 @@ pub(super) struct HardwareContext {
     _manager: IMFDXGIDeviceManager,
     /// 从 DXGI 纹理回读用的 staging 纹理（按编码尺寸复用）。
     staging: Option<ID3D11Texture2D>,
-    /// `staging` 对应的编码尺寸。
-    staging_size: Option<(u32, u32)>,
+    /// `staging` 对应的编码尺寸与像素格式（NV12 或 AYUV）。
+    staging_size: Option<(u32, u32, DXGI_FORMAT)>,
     /// 回读诊断选项（默认 = 生产行为）。
     options: ReadbackOptions,
     /// 上一次**成功回读**（`Map` + `Unmap`）结束的时刻。
@@ -445,10 +445,15 @@ impl HardwareContext {
     ///
     /// `force_block` 为真时**不允许**走有界等待（含 IDR 的访问单元必须回读到），
     /// 判定见 [`readback_policy`]。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "尺寸/格式 + DXGI 缓冲 + 诊断输出 + 回读策略 + 转换闭包，逐项对应回读流程"
+    )]
     pub(super) fn with_mapped<T>(
         &mut self,
         coded_width: u32,
         coded_height: u32,
+        format: DXGI_FORMAT,
         buffer: &IMFDXGIBuffer,
         breakdown: &mut ReadbackBreakdown,
         force_block: bool,
@@ -467,9 +472,9 @@ impl HardwareContext {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `texture` 有效；`desc` 指向本栈帧。
         unsafe { texture.GetDesc(&raw mut desc) };
-        if desc.Format != DXGI_FORMAT_NV12 {
+        if desc.Format != format {
             return Err(WinVideoError::Decode(format!(
-                "DXGI 解码输出不是 NV12（{:?}）",
+                "DXGI 解码输出格式 {:?} 与协商的输出格式 {format:?} 不一致",
                 desc.Format
             )));
         }
@@ -480,7 +485,7 @@ impl HardwareContext {
             )));
         }
 
-        let staging = self.ensure_staging(coded_width, coded_height)?;
+        let staging = self.ensure_staging(coded_width, coded_height, format)?;
         if self.options.warm_up == WarmUp::OnDemandCopy {
             // 16x16 的预热拷贝：只提交、不等结果，随后 Flush 推给驱动。
             let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
@@ -739,14 +744,15 @@ impl HardwareContext {
         &mut self,
         width: u32,
         height: u32,
+        format: DXGI_FORMAT,
     ) -> Result<ID3D11Texture2D, WinVideoError> {
-        if self.staging_size != Some((width, height)) || self.staging.is_none() {
+        if self.staging_size != Some((width, height, format)) || self.staging.is_none() {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -767,7 +773,7 @@ impl HardwareContext {
             let texture = texture
                 .ok_or_else(|| WinVideoError::Decode("创建 staging 纹理返回空对象".to_owned()))?;
             self.staging = Some(texture);
-            self.staging_size = Some((width, height));
+            self.staging_size = Some((width, height, format));
         }
         self.staging
             .clone()

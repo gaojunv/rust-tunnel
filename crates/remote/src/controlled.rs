@@ -2566,13 +2566,13 @@ pub struct ControlledConfig {
     ///
     /// 这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
     pub prefer_h265: bool,
-    /// 是否**优先 4:4:4（VP9 profile 1）**（默认 `false`）。
+    /// 是否**优先 4:4:4**（默认 `false`，文字优先）。
     ///
-    /// 开启后即使控制器也声明 H.264/H.265、本端也有对应编码器，仍优先协商 VP9：VP9 的
-    /// I444 色度不子采样，ClearType 文字的彩边最少（H.264/H.265 都是 4:2:0）。代价是软件
-    /// 编码、CPU 占用更高，4K 不建议开启。优先级**高于** [`Self::prefer_h265`]——文字清晰度
-    /// 的诉求比码率更硬。控制器不提供 VP9 时按原规则回落 H.264/H.265，不会把会话逼死。
-    /// 这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
+    /// 开启后优先文字清晰度：双方都具备 HEVC 4:4:4 硬件能力（`CodecOffer.h265_444` 且本端
+    /// H.265 工厂支持 4:4:4）时选 HEVC 4:4:4 硬件编码；否则回退 VP9 profile 1 软件 4:4:4
+    /// （I444 色度不子采样，ClearType 文字的彩边最少）。优先级**高于**普通 H.265/H.264——
+    /// 文字清晰度的诉求比码率更硬。控制器不提供 VP9/4:4:4 时按原规则回落 H.264/H.265，不会
+    /// 把会话逼死。这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
     pub prefer_444: bool,
     /// 会话结束后是否**自动锁定本机屏幕**。
     ///
@@ -2626,6 +2626,8 @@ enum CodecOfferOutcome {
         vp9: bool,
         /// 控制器是否支持 H.265/HEVC 解码。
         h265: bool,
+        /// 控制器的 H.265 解码器是否支持 4:4:4 码流。
+        h265_444: bool,
     },
     /// 等待超时，调用方回退 VP9。
     Timeout,
@@ -2633,35 +2635,106 @@ enum CodecOfferOutcome {
     Closed,
 }
 
-/// 纯函数：根据 offer 与本端编码能力选 codec。
+/// 协商结果：线上 `CodecId` + 是否使用 HEVC 4:4:4 profile。
 ///
-/// 规则（`offer` 是 `(h264, vp9, h265)` 三元组，顺序重要）：
-/// - `prefer_444 && offer.vp9` → VP9。文字优先：VP9 profile 1 是 4:4:4（色度不子采样），
-///   H.264/H.265 都是 4:2:0。**它压过 H.265**——文字彩边比码率更硬；
-/// - 否则 `prefer_h265 && offer.h265 && 本端有 H.265 编码器` → H.265；
+/// HEVC 4:4:4 仍以 `CodecId::H265` 上线（控制器按码流 SPS 自动切 AYUV 解码输出），
+/// `h265_444` 只决定被控端创建「4:4:4 profile」还是默认 Main 4:2:0 编码器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodecChoice {
+    /// 线上 codec。
+    codec: CodecId,
+    /// 是否用 HEVC 4:4:4 profile 编码（仅 `codec == H265` 时可能为 `true`）。
+    h265_444: bool,
+}
+
+impl CodecChoice {
+    /// 普通（4:2:0）选择。
+    const fn plain(codec: CodecId) -> Self {
+        Self {
+            codec,
+            h265_444: false,
+        }
+    }
+}
+
+/// 把支持 H.265 4:4:4 的工厂包装成「每次 `create` 都产出 4:4:4 编码器」的工厂。
+///
+/// 协商到 HEVC 4:4:4 时用它替换普通 H.265 工厂交给 `encode_loop`：`encode_loop` 与回退链
+/// （H265 → H264 → Vp9）完全无感知；创建 4:4:4 编码器失败会走既有回退链，回到 H.264/VP9
+/// 的普通工厂（`EncodeFallback` 持有的是原工厂）。
+#[derive(Debug)]
+struct H265444EncoderFactory {
+    inner: Arc<dyn VideoEncoderFactory>,
+}
+
+impl VideoEncoderFactory for H265444EncoderFactory {
+    fn codec(&self) -> CodecId {
+        CodecId::H265
+    }
+
+    fn create(
+        &self,
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+    ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+        self.inner
+            .create_h265_444(width, height, target_bitrate_kbps, max_fps)
+    }
+
+    fn supports_h265_444(&self) -> bool {
+        true
+    }
+}
+
+/// 纯函数：根据 offer 与本端编码能力选 codec（以及是否 HEVC 4:4:4）。
+///
+/// 规则（`offer` 是 `(h264, vp9, h265, h265_444)` 四元组，顺序重要）：
+/// - `prefer_444` 且 `prefer_h265` 且 `offer.h265_444` 且本端有 HEVC 4:4:4 编码器
+///   → H.265 4:4:4（硬件 HEVC 4:4:4，文字不子采样且不占 CPU）；**它压过软件 VP9**；
+/// - 否则 `prefer_444 && offer.vp9` → VP9（4:4:4 软件兜底；控制器不提供 4:4:4 硬件能力时
+///   保持原行为）；
+/// - 否则 `prefer_h265 && offer.h265 && 本端有 H.265 编码器` → H.265（4:2:0）；
 /// - 否则 `offer.h264 && 本端有 H.264 编码器` → H.264；
 /// - 否则 VP9。超时/关闭（`None`）同样回退 VP9。
 ///
-/// 除 `prefer_444` 那一支外，`offer.vp9` 不参与判断：VP9 解码是内置实现，它是双方唯一都必定
-/// 具备的兜底 codec。`prefer_444` 也不强求——控制器不声明 VP9 时照常回落 H.264/H.265。
+/// `prefer_h265 == false` 时不会选 H.265 4:4:4（尊重「不用 HEVC」的偏好）。除 `prefer_444`
+/// 分支外，`offer.vp9` 不参与判断：VP9 解码是内置实现，它是双方唯一都必定具备的兜底 codec。
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "三个能力位 + 两个偏好位就是协商矩阵的全部输入，拆成结构体只会掩盖优先级顺序"
+    reason = "四个能力位 + 三个本端能力位 + 两个偏好位就是协商矩阵的全部输入，拆结构体只会掩盖优先级顺序"
 )]
 #[must_use]
 fn choose_codec(
-    offer: Option<(bool, bool, bool)>,
+    offer: Option<(bool, bool, bool, bool)>,
     has_h264_encoder: bool,
     has_h265_encoder: bool,
+    has_h265_444_encoder: bool,
     prefer_h265: bool,
     prefer_444: bool,
-) -> CodecId {
-    match offer {
-        Some((_, true, _)) if prefer_444 => CodecId::Vp9,
-        Some((_, _, true)) if prefer_h265 && has_h265_encoder => CodecId::H265,
-        Some((true, _, _)) if has_h264_encoder => CodecId::H264,
-        _ => CodecId::Vp9,
+) -> CodecChoice {
+    let Some((h264, vp9, h265, h265_444)) = offer else {
+        return CodecChoice::plain(CodecId::Vp9);
+    };
+    if prefer_444 {
+        if prefer_h265 && h265_444 && has_h265_444_encoder {
+            return CodecChoice {
+                codec: CodecId::H265,
+                h265_444: true,
+            };
+        }
+        if vp9 {
+            return CodecChoice::plain(CodecId::Vp9);
+        }
     }
+    if prefer_h265 && h265 && has_h265_encoder {
+        return CodecChoice::plain(CodecId::H265);
+    }
+    if h264 && has_h264_encoder {
+        return CodecChoice::plain(CodecId::H264);
+    }
+    CodecChoice::plain(CodecId::Vp9)
 }
 
 /// 读出控制器的 `CodecOffer`（见 [`CodecOfferOutcome`]）。
@@ -2684,8 +2757,18 @@ async fn read_codec_offer(
             () = &mut deadline => return Ok(CodecOfferOutcome::Timeout),
             incoming = reader.next() => match incoming {
                 Some(Ok(frame)) => match frame.message {
-                    SessionMessage::CodecOffer { h264, vp9, h265 } => {
-                        return Ok(CodecOfferOutcome::Offer { h264, vp9, h265 });
+                    SessionMessage::CodecOffer {
+                        h264,
+                        vp9,
+                        h265,
+                        h265_444,
+                    } => {
+                        return Ok(CodecOfferOutcome::Offer {
+                            h264,
+                            vp9,
+                            h265,
+                            h265_444,
+                        });
                     }
                     SessionMessage::Heartbeat { .. } => {
                         // t2 = 收到时刻、t3 = 发出时刻（都是本端单调时钟）。两者之间只隔一条
@@ -3088,7 +3171,12 @@ pub(crate) async fn run_controlled_inner(
         Err(err) => return Err(err),
     };
     let offer = match outcome {
-        CodecOfferOutcome::Offer { h264, vp9, h265 } => Some((h264, vp9, h265)),
+        CodecOfferOutcome::Offer {
+            h264,
+            vp9,
+            h265,
+            h265_444,
+        } => Some((h264, vp9, h265, h265_444)),
         CodecOfferOutcome::Timeout => {
             warn!(
                 timeout = ?CODEC_OFFER_TIMEOUT,
@@ -3103,23 +3191,35 @@ pub(crate) async fn run_controlled_inner(
             });
         }
     };
-    let mut codec = choose_codec(
+    let choice = choose_codec(
         offer,
         config.h264_encoder_factory.is_some(),
         config.h265_encoder_factory.is_some(),
+        config
+            .h265_encoder_factory
+            .as_ref()
+            .is_some_and(|factory| factory.supports_h265_444()),
         config.prefer_h265,
         config.prefer_444,
     );
+    let mut codec = choice.codec;
     // 按协商结果取编码器工厂。`choose_codec` 只在对应工厂存在时才返回该硬件 codec；这里仍是
     // 防御性检查（不 panic），缺失时给出明确的平台错误而不是静默换 codec。
-    let encoder_factory: Arc<dyn VideoEncoderFactory> = match codec {
-        CodecId::H265 => config.h265_encoder_factory.clone().ok_or_else(|| {
-            RemoteError::Platform("协商选择了 H.265，但本端没有编码器工厂".to_owned())
-        })?,
-        CodecId::H264 => config.h264_encoder_factory.clone().ok_or_else(|| {
-            RemoteError::Platform("协商选择了 H.264，但本端没有编码器工厂".to_owned())
-        })?,
-        CodecId::Vp9 => vp9_encoder_factory(),
+    let encoder_factory: Arc<dyn VideoEncoderFactory> = if choice.h265_444 {
+        let inner = config.h265_encoder_factory.clone().ok_or_else(|| {
+            RemoteError::Platform("协商选择了 H.265 4:4:4，但本端没有 H.265 编码器工厂".to_owned())
+        })?;
+        Arc::new(H265444EncoderFactory { inner })
+    } else {
+        match codec {
+            CodecId::H265 => config.h265_encoder_factory.clone().ok_or_else(|| {
+                RemoteError::Platform("协商选择了 H.265，但本端没有编码器工厂".to_owned())
+            })?,
+            CodecId::H264 => config.h264_encoder_factory.clone().ok_or_else(|| {
+                RemoteError::Platform("协商选择了 H.264，但本端没有编码器工厂".to_owned())
+            })?,
+            CodecId::Vp9 => vp9_encoder_factory(),
+        }
     };
     queues
         .enqueue_ctrl(
@@ -3127,7 +3227,10 @@ pub(crate) async fn run_controlled_inner(
             SessionFrame::control(SessionMessage::CodecSelect { codec }),
         )
         .await?;
-    info!("编解码协商完成（被控端） codec={codec:?}");
+    info!(
+        "编解码协商完成（被控端） codec={codec:?} h265_444={}",
+        choice.h265_444
+    );
 
     // 2.6) 音频：协商完成后先上报一次能力（控制端的扬声器按钮据此可用/置灰），并按需启动
     // 监督任务。放在 `CodecSelect` **之后**是刻意的：现有单测与会话契约都以「协商后第一帧是
@@ -3225,7 +3328,7 @@ pub(crate) async fn run_controlled_inner(
     // codec 写进 `codec_state`，主循环下一拍据此切换采集/补丁/宽度（见 [`EncodeFallback`]）。
     let codec_state = Arc::new(AtomicU8::new(codec_to_u8(codec)));
     // H.264 只有「协商选中 H.265、控制器声明 h264、且本端确实注入了工厂」时才作为中间一级。
-    let h264_fallback = if codec == CodecId::H265 && offer.is_some_and(|(h264, _, _)| h264) {
+    let h264_fallback = if codec == CodecId::H265 && offer.is_some_and(|(h264, _, _, _)| h264) {
         config.h264_encoder_factory.clone()
     } else {
         None
@@ -6348,7 +6451,8 @@ const fn codec_from_u8(value: u8) -> CodecId {
 
 /// 运行时 codec 回退链 `H265 → H264 → Vp9`（纯逻辑，便于单测）。
 ///
-/// **只**在 `encoder_factory.create(...)` 失败时使用——普通编码/在线重配置错误仍走既有的
+/// 协商到 HEVC 4:4:4 时 `H265` 这一级用 [`H265444EncoderFactory`] 创建 4:4:4 编码器；创建失败
+/// 同样沿本链回退（回到普通 H.264/VP9）。**只**在 `encoder_factory.create(...)` 失败时使用——普通编码/在线重配置错误仍走既有的
 /// 「丢弃编码器、下一帧重建」路径，避免一次瞬时 GPU 故障就永久降级。每一级最多消费一次：
 /// 回退后的编码器再次创建失败时继续往下一级走，但不会回到已经失败过的级别，也不会无限循环。
 struct EncodeFallback {
@@ -8531,98 +8635,249 @@ mod tests {
         pending
     }
 
-    /// 协商矩阵：H.265 优先（受 `prefer_h265` 与本端能力约束），其次 H.264，最后 VP9。
+    /// 普通（4:2:0）协商矩阵：H.265 优先（受 `prefer_h265` 与本端能力约束），其次 H.264，最后 VP9。
     ///
-    /// `offer` 是 `(h264, vp9, h265)`；除 4:4:4 那一支外，VP9 能力不参与判断（它始终是兜底）。
-    /// 这里 `prefer_444` 一律传 `false`（4:4:4 的矩阵单独测）。
+    /// `offer` 是 `(h264, vp9, h265, h265_444)`；这里没有 4:4:4 能力/偏好（`prefer_444=false`）。
     #[test]
     fn choose_codec_prefers_h265_then_h264_then_vp9() {
         // 全支持 + 偏好 H.265 + 本端有 H.265 编码器 → H.265。
         assert_eq!(
-            choose_codec(Some((true, true, true)), true, true, true, false),
-            CodecId::H265
+            choose_codec(
+                Some((true, true, true, false)),
+                true,
+                true,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::H265)
         );
         // 本端没有 H.265 编码器 → 退回 H.264（H.264 编码器与对端声明都在）。
         assert_eq!(
-            choose_codec(Some((true, true, true)), true, false, true, false),
-            CodecId::H264
+            choose_codec(
+                Some((true, true, true, false)),
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::H264)
         );
         // 对端没声明 H.265 → H.264。
         assert_eq!(
-            choose_codec(Some((true, true, false)), true, true, true, false),
-            CodecId::H264
+            choose_codec(
+                Some((true, true, false, false)),
+                true,
+                true,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::H264)
         );
         // 偏好关闭（即便双方都有 H.265）→ H.264。
         assert_eq!(
-            choose_codec(Some((true, true, true)), true, true, false, false),
-            CodecId::H264
+            choose_codec(
+                Some((true, true, true, false)),
+                true,
+                true,
+                false,
+                false,
+                false
+            ),
+            CodecChoice::plain(CodecId::H264)
         );
         // 只有 H.265 能力、偏好关闭、本端无 H.264 编码器 → VP9。
         assert_eq!(
-            choose_codec(Some((false, true, true)), false, true, false, false),
-            CodecId::Vp9
+            choose_codec(
+                Some((false, true, true, false)),
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 只有 H.265 编码器、对端只声明 H.265，但偏好关闭 → VP9（不降级选 H.264）。
         assert_eq!(
-            choose_codec(Some((true, true, true)), false, true, false, false),
-            CodecId::Vp9
+            choose_codec(
+                Some((true, true, true, false)),
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 本端没有 H.264 编码器：即便对端支持也不能选 H.264。
         assert_eq!(
-            choose_codec(Some((true, true, false)), false, false, true, false),
-            CodecId::Vp9
+            choose_codec(
+                Some((true, true, false, false)),
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 对端不支持 H.264：本端有编码器也不选。
         assert_eq!(
-            choose_codec(Some((false, true, false)), true, false, true, false),
-            CodecId::Vp9
+            choose_codec(
+                Some((false, true, false, false)),
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 超时/关闭（None）一律回退 VP9。
-        assert_eq!(choose_codec(None, true, true, true, false), CodecId::Vp9);
-        assert_eq!(choose_codec(None, false, false, false, false), CodecId::Vp9);
+        assert_eq!(
+            choose_codec(None, true, true, true, true, false),
+            CodecChoice::plain(CodecId::Vp9)
+        );
+        assert_eq!(
+            choose_codec(None, false, false, false, false, false),
+            CodecChoice::plain(CodecId::Vp9)
+        );
     }
 
-    /// 4:4:4 优先：`prefer_444` 压过 H.265/H.264，但控制器不提供 VP9 时照常回落。
+    /// 4:4:4 优先：有 HEVC 4:4:4 硬件能力时优先它，否则维持原规则（VP9 软件 4:4:4）。
     #[test]
-    fn choose_codec_prefer_444_wins_over_h265_and_h264() {
-        // 控制器声明 H.264/H.265/VP9 全支持、本端两种硬件编码器都在 + 也偏好 H.265：
-        // 4:4:4 仍压过 H.265（文字彩边比码率更硬）。
+    fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
+        let h265_444 = CodecChoice {
+            codec: CodecId::H265,
+            h265_444: true,
+        };
+        // 双方都有 HEVC 4:4:4（控制器声明 + 本端有 4:4:4 编码器）且偏好 H.265：
+        // 选 H.265 4:4:4，压过软件 VP9 与 4:2:0 H.264/H.265。
         assert_eq!(
-            choose_codec(Some((true, true, true)), true, true, true, true),
-            CodecId::Vp9
+            choose_codec(Some((true, true, true, true)), true, true, true, true, true),
+            h265_444
+        );
+        // 控制器不提供 VP9：仍选 H.265 4:4:4。
+        assert_eq!(
+            choose_codec(
+                Some((true, false, true, true)),
+                true,
+                true,
+                true,
+                true,
+                true
+            ),
+            h265_444
+        );
+        // 控制器声明 4:4:4，但本端没有 4:4:4 编码器 → 保持原行为选 VP9（软件 4:4:4 兜底）。
+        assert_eq!(
+            choose_codec(
+                Some((true, true, true, true)),
+                true,
+                true,
+                false,
+                true,
+                true
+            ),
+            CodecChoice::plain(CodecId::Vp9)
+        );
+        // 本端偏好关闭 H.265（`prefer_h265=false`）：不选 HEVC 4:4:4，回 VP9。
+        assert_eq!(
+            choose_codec(
+                Some((true, true, true, true)),
+                true,
+                true,
+                true,
+                false,
+                true
+            ),
+            CodecChoice::plain(CodecId::Vp9)
+        );
+        // 控制器没声明 4:4:4 能力：`prefer_444` 仍按原规则选 VP9（文字优先）。
+        assert_eq!(
+            choose_codec(
+                Some((true, true, true, false)),
+                true,
+                true,
+                true,
+                true,
+                true
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 只有 H.264 可用时同样选 VP9。
         assert_eq!(
-            choose_codec(Some((true, true, false)), true, false, true, true),
-            CodecId::Vp9
+            choose_codec(
+                Some((true, true, false, false)),
+                true,
+                false,
+                false,
+                true,
+                true
+            ),
+            CodecChoice::plain(CodecId::Vp9)
         );
         // 控制器不提供 VP9 且没声明 H.265：`prefer_444` 按原规则回落 H.264——
         // 4:4:4 是偏好不是硬要求，不能把会话逼死。
         assert_eq!(
-            choose_codec(Some((true, false, false)), true, true, true, true),
-            CodecId::H264
+            choose_codec(
+                Some((true, false, false, false)),
+                true,
+                true,
+                false,
+                true,
+                true
+            ),
+            CodecChoice::plain(CodecId::H264)
         );
-        // 控制器不提供 VP9 且本端只有 H.265 编码器、偏好 H.265 → H.265。
+        // 控制器不提供 VP9 且本端只有 H.265 编码器、偏好 H.265 → H.265（4:2:0）。
         assert_eq!(
-            choose_codec(Some((false, false, true)), false, true, true, true),
-            CodecId::H265
+            choose_codec(
+                Some((false, false, true, false)),
+                false,
+                true,
+                false,
+                true,
+                true
+            ),
+            CodecChoice::plain(CodecId::H265)
         );
-        // 关闭 4:4:4（`prefer_444 = false`）同一 offer 回到 H.265，行为与原来完全一致。
+        // 关闭 4:4:4（`prefer_444 = false`）同一 offer 回到普通 H.265（4:2:0），行为与原来完全一致。
         assert_eq!(
-            choose_codec(Some((true, true, true)), true, true, true, false),
-            CodecId::H265
+            choose_codec(
+                Some((true, true, true, true)),
+                true,
+                true,
+                true,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::H265)
         );
         // 超时/关闭同样回退 VP9（默认 codec）。
-        assert_eq!(choose_codec(None, true, true, false, true), CodecId::Vp9);
+        assert_eq!(
+            choose_codec(None, true, true, true, true, true),
+            CodecChoice::plain(CodecId::Vp9)
+        );
     }
 
     /// 旧用例（保留其语义）：H.264 需要「本端有编码器」且「控制器声明支持」。
     #[test]
     fn choose_codec_requires_both_sides_to_support_h264() {
-        // 对端不支持 H.265（三元组末位 false）+ 本端只有 H.264 → H.264。
+        // 对端不支持 H.265 + 本端只有 H.264 → H.264。
         assert_eq!(
-            choose_codec(Some((true, true, false)), true, false, true, false),
-            CodecId::H264
+            choose_codec(
+                Some((true, true, false, false)),
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            CodecChoice::plain(CodecId::H264)
         );
     }
 
@@ -8738,6 +8993,7 @@ mod tests {
                 h264: true,
                 vp9: true,
                 h265: false,
+                h265_444: false,
             }))
             .await
             .expect("发 offer");
@@ -8746,8 +9002,16 @@ mod tests {
             .await
             .expect("读 offer 应成功");
         match outcome {
-            CodecOfferOutcome::Offer { h264, vp9, h265 } => {
-                assert!(h264 && vp9 && !h265, "应原样带回控制器的能力声明");
+            CodecOfferOutcome::Offer {
+                h264,
+                vp9,
+                h265,
+                h265_444,
+            } => {
+                assert!(
+                    h264 && vp9 && !h265 && !h265_444,
+                    "应原样带回控制器的能力声明"
+                );
             }
             _ => panic!("应收到 CodecOffer"),
         }
@@ -9029,6 +9293,7 @@ mod tests {
                     h264,
                     vp9,
                     h265: false,
+                    h265_444: false,
                 }))
                 .await
                 .expect("发送 CodecOffer 应成功");

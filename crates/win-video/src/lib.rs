@@ -5,18 +5,24 @@
 //! 1. **采集**：`Windows.Graphics.Capture`（WGC）优先，失败回退 DXGI Desktop
 //!    Duplication；两者都不可用时由调用方回退到既有的 GDI `BitBlt`（安全桌面/
 //!    Windows 登录界面只有 BitBlt 能用）。
-//! 2. **编码**：NVENC **H.264 / H.265 4:2:0**（NV12），运行期加载 `nvEncodeAPI64.dll`；
-//!    无 NVIDIA 时可用 Media Foundation 硬件 H.264/H.265 编码 MFT。
+//! 2. **编码**：NVENC **H.264 / H.265**（默认 4:2:0 NV12；可选 8-bit 4:4:4 —— H.264 High
+//!    4:4:4 Predictive / HEVC Format Range Extensions，见 [`nvenc::EncoderConfig::four_four_four`]），
+//!    运行期加载 `nvEncodeAPI64.dll`；无 NVIDIA 时可用 Media Foundation 硬件 H.264/H.265 编码 MFT。
 //!
 //! 它**不依赖** `rust-tunnel-remote`，也不定义会话协议；`client-gui` 把这里的
 //! [`NvencEncoder`](nvenc::NvencEncoder) 与采集源适配成 remote 的编码/采集 trait。
 //!
-//! # 为什么固定 4:2:0
+//! # 色度格式（4:2:0 默认 / 可选 4:4:4）
 //!
-//! 消费级 GPU 的 H.264/H.265 硬件编码器都以 4:2:0 为主；4:4:4 硬件编码只有 HEVC
-//! 在较新 GPU 上提供，但 4:4:4 **解码**侧没有可用的消费级/系统解码器，混合部署会断。
-//! 因此本 crate 不实现色度协商，H.264 与 H.265 都固定 NV12 输入，颜色按 BT.709
-//! limited range 打 VUI 标签（`CodecKind` 只区分码流语法）。
+//! 默认 H.264 High 与 H.265 Main 都是 8-bit 4:2:0（输入 BGRA/RGBA，驱动内部转 NV12，
+//! 颜色按 BT.709 limited range 打 VUI 标签；`CodecKind` 只区分码流语法）。
+//!
+//! `EncoderConfig::four_four_four = true` 时改用 8-bit 4:4:4 profile（HEVC Format Range
+//! Extensions / H.264 High 4:4:4 Predictive）：输入仍可是 BGRA/RGBA，驱动内部转 YUV 4:4:4
+//! （实测 NVENC 13.1 接受 `ARGB`/`ABGR` 输入）。**解码侧**：HEVC 4:4:4 由 Windows
+//! `HEVCVideoExtension` MFT 解出 AYUV（`STREAM_CHANGE` 后唯一可用输出），本 crate 的
+//! [`decode::MfVideoDecoder`] 自动转成 RGBA；H.264 High 4:4:4 暂无系统 MFT 可解，控制器
+//! 不应声明支持。
 //!
 //! # 编译面
 //!

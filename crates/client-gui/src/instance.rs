@@ -251,10 +251,10 @@ struct HostExtras {
     /// 把当前选择原样带进来。
     #[serde(default)]
     prefer_h265: Option<bool>,
-    /// 是否优先 **4:4:4（VP9 profile 1）**；缺省 **`false`**。
+    /// 是否优先 **4:4:4**；缺省 **`false`**。
     ///
-    /// 与 GUI 的 `remote_prefer_444` 同义：开启后即使双方都支持 H.264/H.265 也优先协商
-    /// VP9（色度不子采样，文字彩边最少）；代价是软件编码、CPU 占用更高。优先级高于
+    /// 与 GUI 的 `remote_prefer_444` 同义：双方都具备 HEVC 4:4:4 硬件编解码时优先 NVENC
+    /// 4:4:4（色度不子采样、不占 CPU），否则回退 VP9 profile 1 软件 4:4:4。优先级高于
     /// [`Self::prefer_h265`]。由 GUI「安装并启用」把当前选择原样带进来。
     #[serde(default)]
     prefer_444: Option<bool>,
@@ -527,7 +527,7 @@ pub(crate) fn spawn_instance_runtime(
                     // 优先 H.265（`host.toml` 缺省 true）。环境变量禁用由 `factories()`
                     // 处理（`RUST_TUNNEL_DISABLE_H265` 会让 h265 编码器工厂保持 None）。
                     prefer_h265,
-                    // 文字优先（`host.toml` 缺省 false）：开启后 VP9（4:4:4）压过 H.264/H.265。
+                    // 文字优先（`host.toml` 缺省 false）：HEVC 4:4:4 硬件优先，否则 VP9 4:4:4。
                     prefer_444,
                     // 实例不发起会话，只在控制端请求迁移时配合；恒开启（提交点之前失败无害）。
                     punch_migration: true,

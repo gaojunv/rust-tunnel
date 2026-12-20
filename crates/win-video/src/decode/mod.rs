@@ -52,12 +52,13 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{IUnknown, Interface as _, GUID};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
     IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFMediaType_Video, MFVideoArea,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_IYUV,
-    MFVideoFormat_NV12, MFVideoFormat_YV12, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFVideoFormat_AYUV, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
+    MFVideoFormat_IYUV, MFVideoFormat_NV12, MFVideoFormat_YV12, MFVideoInterlace_Progressive,
+    MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING,
     MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
@@ -85,11 +86,16 @@ const GPU_FALLBACK_SOFTWARE_REASON: &str =
 /// DXVA 已配置但 MFT 输出系统内存样本（未真正硬件解码）时的降级原因。
 const GPU_FALLBACK_SYSTEM_MEMORY_REASON: &str =
     "MFT 输出系统内存样本（DXVA 硬件解码未生效），无法走 GPU 共享输出，已回退 CPU NV12 输出";
+/// HEVC 4:4:4（AYUV 打包输出）无法走 BGRA8 共享纹理时的降级原因。
+const GPU_FALLBACK_AYUV_REASON: &str =
+    "HEVC 4:4:4 解码输出为 AYUV 打包格式，无法走 BGRA8 GPU 共享输出，已回退 CPU RGBA 输出";
 
 /// 解码器实际协商到的输出色度布局。
 ///
-/// NV12 是主路径；YV12 / IYUV 只在 MFT 拒绝 NV12 时出现。三者的像素内容相同
-/// （BT.709 limited range 4:2:0），区别只在内存布局。
+/// NV12 是主路径；YV12 / IYUV 只在 MFT 拒绝 NV12 时出现，三者的像素内容相同
+/// （BT.709 limited range 4:2:0），区别只在内存布局。`Ayuv` 是 HEVC 4:4:4 码流
+/// 在 MFT 协商（`STREAM_CHANGE`）后唯一可用的输出：打包 4:4:4 + alpha
+/// （`MFVideoFormat_AYUV`，内存字节序 `V,U,Y,A`），始终由 CPU 转成 RGBA。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H264OutputFormat {
     /// 半平面：Y 平面 + 交织 UV 平面（主路径）。
@@ -98,6 +104,8 @@ pub enum H264OutputFormat {
     Yv12,
     /// 全平面：Y 平面 + U 平面 + V 平面。
     Iyuv,
+    /// 打包 4:4:4 + alpha（AYUV，HEVC 4:4:4 码流）。
+    Ayuv,
 }
 
 impl H264OutputFormat {
@@ -108,6 +116,7 @@ impl H264OutputFormat {
             Self::Nv12 => "NV12",
             Self::Yv12 => "YV12",
             Self::Iyuv => "IYUV",
+            Self::Ayuv => "AYUV",
         }
     }
 }
@@ -995,6 +1004,15 @@ impl MfVideoDecoder {
         {
             return None;
         }
+        // HEVC 4:4:4 码流的输出是 AYUV 打包格式（VideoProcessor 的共享 BGRA 输出按
+        // NV12 输入视图设计）；本帧及以后直接走 CPU AYUV→RGBA，不再尝试 GPU 共享。
+        if self.output.layout == H264OutputFormat::Ayuv {
+            if self.gpu_fallback_reason.is_none() {
+                tracing::warn!("{GPU_FALLBACK_AYUV_REASON}");
+                self.gpu_fallback_reason = Some(GPU_FALLBACK_AYUV_REASON.to_owned());
+            }
+            return None;
+        }
         let output = self.output;
         let gpu_started = Instant::now();
         let attempt = self
@@ -1065,9 +1083,15 @@ impl MfVideoDecoder {
                 let readback_started = Instant::now();
                 let mut breakdown = dxva::ReadbackBreakdown::default();
                 let force_block = self.current_access_unit_has_idr;
+                let dxgi_format = if output.layout == H264OutputFormat::Ayuv {
+                    DXGI_FORMAT_AYUV
+                } else {
+                    DXGI_FORMAT_NV12
+                };
                 let converted = hardware.with_mapped(
                     output.coded_width,
                     output.coded_height,
+                    dxgi_format,
                     &dxgi_buffer,
                     &mut breakdown,
                     force_block,
@@ -1252,6 +1276,11 @@ fn plane_views<'a>(
     // 字节可读，各平面按 MFT 的 4:2:0 布局依次排布。
     let y = unsafe { std::slice::from_raw_parts(scanline, luma_len) };
     let chroma = match output.layout {
+        H264OutputFormat::Ayuv => {
+            return Err(WinVideoError::Decode(
+                "AYUV 是打包 4:4:4，不能按平面 4:2:0 解释".to_owned(),
+            ));
+        }
         H264OutputFormat::Nv12 => {
             // SAFETY: UV 平面紧跟 Y 平面，长度 `pitch * (coded_height / 2)`。
             let uv = unsafe { std::slice::from_raw_parts(scanline.add(luma_len), chroma_len) };
@@ -1321,6 +1350,11 @@ fn convert_frame(
     scanline: *const u8,
     pitch: usize,
 ) -> Result<DecodedH264Frame, WinVideoError> {
+    // AYUV 是打包 4:4:4，永远转成 RGBA（调用方只有 RGBA 兜底路径），与请求的
+    // `Rgba`/`Nv12`/`GpuShared` 模式无关。
+    if output.layout == H264OutputFormat::Ayuv {
+        return convert_packed_ayuv(output, scanline, pitch);
+    }
     match mode {
         H264OutputMode::Rgba => convert_planes(output, scanline, pitch),
         // GpuShared 走到 CPU 路径（软件解码/降级）时等同 NV12。
@@ -1341,6 +1375,61 @@ fn convert_frame(
             })
         }
     }
+}
+
+/// 把锁定的 AYUV 缓冲区（4:4:4 打包）转成 RGBA，并把可见区域裁剪融进转换。
+fn convert_packed_ayuv(
+    output: &OutputFormat,
+    scanline: *const u8,
+    pitch: usize,
+) -> Result<DecodedH264Frame, WinVideoError> {
+    if scanline.is_null() {
+        return Err(WinVideoError::Decode("解码输出缓冲区为空指针".to_owned()));
+    }
+    let height = usize::try_from(output.coded_height)
+        .map_err(|_| WinVideoError::Decode("解码高度无法转为 usize".to_owned()))?;
+    let len = pitch
+        .checked_mul(height)
+        .ok_or_else(|| WinVideoError::Decode("AYUV 缓冲区大小溢出".to_owned()))?;
+    // SAFETY: 调用方保证 `scanline` 起至少可按 `pitch × coded_height` 读取（与
+    // `plane_views` 同一契约）；切片只读，在 Unlock 前完成转换。
+    let data = unsafe { std::slice::from_raw_parts(scanline, len) };
+    let display = output.display;
+    let full_frame = display.x == 0
+        && display.y == 0
+        && display.width == output.coded_width
+        && display.height == output.coded_height;
+    let mut rgba = Vec::new();
+    if full_frame {
+        color::ayuv_to_rgba(
+            data,
+            pitch,
+            output.coded_width,
+            output.coded_height,
+            &mut rgba,
+        )?;
+    } else {
+        color::ayuv_to_rgba_cropped(
+            data,
+            pitch,
+            output.coded_width,
+            output.coded_height,
+            color::CropRect {
+                x: display.x,
+                y: display.y,
+                width: display.width,
+                height: display.height,
+            },
+            &mut rgba,
+        )?;
+    }
+    Ok(DecodedH264Frame {
+        width: display.width,
+        height: display.height,
+        rgba,
+        nv12: None,
+        gpu: None,
+    })
 }
 
 /// 把三个平面里的可见区域**紧包**成 NV12（纯函数，便于单测）。
@@ -2034,6 +2123,9 @@ fn output_layout(media_type: &IMFMediaType) -> Result<Option<H264OutputFormat>, 
         Some(H264OutputFormat::Yv12)
     } else if subtype == MFVideoFormat_IYUV {
         Some(H264OutputFormat::Iyuv)
+    } else if subtype == MFVideoFormat_AYUV {
+        // HEVC 4:4:4 码流在 STREAM_CHANGE 后只提供 AYUV（4:4:4 打包）。
+        Some(H264OutputFormat::Ayuv)
     } else {
         None
     };
@@ -2087,7 +2179,15 @@ fn read_output_format(
         .unwrap_or((fallback_width, fallback_height));
     // SAFETY: 同上；stride 是可选属性，缺失时退回宽度。
     let hint = unsafe { media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(0);
-    let stride = if hint == 0 { coded_width } else { hint };
+    // MFT 对 AYUV 报的 `MF_MT_DEFAULT_STRIDE` 是像素宽（实测 1280），不是字节 stride；
+    // 打包 4:4:4 每像素 4 字节，统一按 `coded_width × 4` 记账（Lock2D 的 pitch 仍为准）。
+    let stride = if layout == H264OutputFormat::Ayuv {
+        coded_width.saturating_mul(4)
+    } else if hint == 0 {
+        coded_width
+    } else {
+        hint
+    };
     OutputFormat {
         coded_width,
         coded_height,
@@ -2242,11 +2342,14 @@ fn minimum_output_size(output: &OutputFormat) -> Result<u32, WinVideoError> {
         .coded_width
         .checked_mul(output.coded_height)
         .ok_or_else(|| WinVideoError::Decode("输出尺寸溢出".to_owned()))?;
-    pixels
-        .checked_mul(3)
-        .and_then(|value| value.checked_div(2))
-        .and_then(|value| value.checked_add(OUTPUT_BUFFER_SLACK))
-        .ok_or_else(|| WinVideoError::Decode("输出缓冲区大小溢出".to_owned()))
+    let bytes = if output.layout == H264OutputFormat::Ayuv {
+        pixels.checked_mul(4)
+    } else {
+        pixels.checked_mul(3).and_then(|value| value.checked_div(2))
+    }
+    .and_then(|value| value.checked_add(OUTPUT_BUFFER_SLACK))
+    .ok_or_else(|| WinVideoError::Decode("输出缓冲区大小溢出".to_owned()))?;
+    Ok(bytes)
 }
 
 /// `MF_MT_FRAME_SIZE` 的打包方式：高 32 位宽、低 32 位高。
@@ -2520,6 +2623,83 @@ fn ensure_com_initialized() -> Result<(), WinVideoError> {
             )))
         }
     })
+}
+
+/// 256×256 HEVC Format Range Extensions（4:4:4，8-bit）探测码流：4 个带 4 字节大端长度前缀的
+/// 访问单元（IDR + 3 个 P 帧，共 304 字节），由 RTX 5070 Ti / NVENC 13.1 生成。
+///
+/// 仅用于 [`probe_hevc_444_decode`]：验证本机 HEVC 解码器（`HEVCVideoExtension`）真的能解
+/// 4:4:4 并在 `STREAM_CHANGE` 后协商到 AYUV 输出。
+const HEVC_444_PROBE_STREAM: &[u8] = &[
+    0x00, 0x00, 0x00, 0xC7, 0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08,
+    0x00, 0x00, 0x03, 0x00, 0x9E, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x3C, 0x97, 0x02, 0x40, 0x00,
+    0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9E, 0x08, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x3C, 0x90, 0x01, 0x01, 0x00, 0x80, 0xB2, 0xCB, 0xA5, 0x21, 0x08, 0xC8, 0xBF,
+    0xF1, 0x80, 0xB5, 0x01, 0x01, 0x01, 0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+    0x78, 0x20, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x93, 0x71, 0x83, 0x00, 0xCC, 0x90, 0x00,
+    0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x04, 0x38, 0x29, 0x21, 0x8B, 0xA7, 0x9B, 0xF4, 0xDF, 0xFF,
+    0xFC, 0xE7, 0xF6, 0x5E, 0x73, 0x5B, 0x79, 0x22, 0x4E, 0xD5, 0xA6, 0x6E, 0x26, 0xF2, 0xFA, 0x12,
+    0xE2, 0xE0, 0x08, 0x4A, 0x80, 0x00, 0x09, 0x8F, 0xF5, 0x6F, 0x9E, 0xC1, 0xD2, 0xFD, 0xAC, 0x73,
+    0xFF, 0xE9, 0x51, 0xD8, 0xD8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x4E, 0xF6, 0x68, 0x00, 0x00, 0x03, 0x00, 0x08, 0x79, 0xB8, 0x00, 0x00, 0x03, 0x00, 0x63, 0x18,
+    0x00, 0x00, 0x03, 0x00, 0x0A, 0x0C, 0x38, 0x00, 0x00, 0x03, 0x01, 0x42, 0xC7, 0x00, 0x00, 0x03,
+    0x00, 0x2D, 0x1F, 0x40, 0x00, 0x00, 0x06, 0x77, 0x20, 0x02, 0x3E, 0x00, 0x00, 0x00, 0x1D, 0x00,
+    0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x08, 0xBF, 0xA0, 0x87, 0x4B, 0x7E, 0x00, 0x00, 0x03, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00, 0x1E,
+    0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x10, 0xFF, 0xD2, 0x08, 0x70, 0x4B, 0x7E, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00,
+    0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x18, 0x4F, 0xFD, 0xA0, 0x87, 0x4B, 0x7E,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x40, 0x40,
+];
+
+/// 探测本机 HEVC 解码器能否解 **4:4:4** 码流（输出 AYUV 再转 RGBA）。
+///
+/// 用内置的 256×256 4:4:4 小码流真实创建 [`MfVideoDecoder`] 并解码：只有真的产出
+/// `256×256` RGBA 帧才返回 `true`。任一环节失败（系统缺少 HEVC 解码器、解码器不支持
+/// 4:4:4、输出协商/回读失败）都返回 `false`，调用方据此不声明 `CodecOffer.h265_444`。
+///
+/// **刻意用 `Software`（系统内存 MFT）做能力判定**：HEVC 4:4:4 只有 `STREAM_CHANGE` 后
+/// 才把输出协商到 AYUV，部分驱动的 DXVA 路径不提供 AYUV；软件 MFT 能解就声明能力，运行期
+/// 解码器仍按 `Auto`（DXVA 优先、失败回退软件）。
+#[must_use]
+pub fn probe_hevc_444_decode() -> bool {
+    let Ok(mut decoder) = MfVideoDecoder::new_with_codec_preference_and_output(
+        256,
+        256,
+        CodecKind::H265,
+        H264HardwarePreference::Software,
+        H264OutputMode::Rgba,
+    ) else {
+        return false;
+    };
+    let mut offset = 0usize;
+    let mut produced = false;
+    while let Some(header) = HEVC_444_PROBE_STREAM.get(offset..offset.saturating_add(4)) {
+        let length = usize::try_from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]))
+        .unwrap_or(0);
+        let Some(end) = offset
+            .checked_add(4)
+            .and_then(|start| start.checked_add(length))
+        else {
+            return false;
+        };
+        let Some(packet) = HEVC_444_PROBE_STREAM.get(offset..end) else {
+            return false;
+        };
+        match decoder.decode(packet) {
+            Ok(Some(frame)) => {
+                if frame.width == 256 && frame.height == 256 && frame.rgba.len() == 256 * 256 * 4 {
+                    produced = true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        offset = end;
+    }
+    produced
 }
 
 #[cfg(test)]

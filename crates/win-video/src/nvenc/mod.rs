@@ -279,6 +279,33 @@ impl NvencApi {
             .is_ok_and(|caps| caps.max_width > 0 && caps.max_height > 0)
     }
 
+    /// 这块 GPU 上某个编码标准是否支持 8-bit 4:4:4 编码。
+    ///
+    /// 判据：能力查询 `yuv444_encode > 0` **且** profile 列表包含对应的 4:4:4 profile
+    /// （H.264 `High 4:4:4 Predictive`、H.265 `Format Range Extensions`）。两个条件都由
+    /// 驱动声明的真实能力决定，不按 GPU 型号猜测。
+    #[must_use]
+    pub fn supports_444(&self, session: &NvencSession<'_>, kind: CodecKind) -> bool {
+        let caps_ok = self
+            .caps(session, kind)
+            .is_ok_and(|caps| caps.yuv444_encode > 0);
+        if !caps_ok {
+            return false;
+        }
+        let wanted = match kind {
+            CodecKind::H264 => sys::NV_ENC_H264_PROFILE_HIGH_444_GUID,
+            CodecKind::H265 => sys::NV_ENC_HEVC_PROFILE_FREXT_GUID,
+        };
+        self.profiles(session, kind).is_ok_and(|profiles| {
+            profiles.iter().any(|profile| {
+                profile.Data1 == wanted.Data1
+                    && profile.Data2 == wanted.Data2
+                    && profile.Data3 == wanted.Data3
+                    && profile.Data4 == wanted.Data4
+            })
+        })
+    }
+
     /// 查询某个编码标准支持的 profile GUID。
     ///
     /// # Errors

@@ -1233,6 +1233,47 @@ fn nvenc_hevc_supported() -> Option<SharedNvencApi> {
     supported.then_some(api)
 }
 
+/// 进程级 NVENC HEVC 4:4:4 编码能力（一次，失败不重试）。
+static NVENC_HEVC_444_PROBED: OnceLock<bool> = OnceLock::new();
+
+/// 探测 NVENC 是否支持 HEVC 4:4:4 编码（`supports_444`：能力位 + RExT profile）。
+///
+/// 与 [`nvenc_hevc_supported`] 同样只开会话查能力、不创建编码器实例；探测在专用线程上跑。
+fn nvenc_hevc_444_supported(api: Option<SharedNvencApi>) -> bool {
+    let Some(api) = api else {
+        return false;
+    };
+    *NVENC_HEVC_444_PROBED.get_or_init(|| {
+        let shared = api;
+        let probe = std::thread::Builder::new()
+            .name("nvenc-hevc444-probe".to_owned())
+            .spawn(move || -> bool {
+                let api: SharedNvencApi = shared;
+                let Ok(device) = d3d11::create_nvidia() else {
+                    return false;
+                };
+                match api.0.open_session(&device) {
+                    Ok(session) => api.0.supports_444(&session, CodecKind::H265),
+                    Err(err) => {
+                        info!("NVENC HEVC 4:4:4 能力查询失败，不声明 HEVC 4:4:4：{err}");
+                        false
+                    }
+                }
+            })
+            .ok();
+        let ok = match probe.map(std::thread::JoinHandle::join) {
+            Some(Ok(ok)) => ok,
+            Some(Err(_)) => {
+                info!("NVENC HEVC 4:4:4 探测线程 panic，不声明 HEVC 4:4:4");
+                false
+            }
+            None => false,
+        };
+        info!("NVENC HEVC 4:4:4 编码能力探测结果：{ok}");
+        ok
+    })
+}
+
 /// 统一的硬件编码器工厂：在 NVENC 与 MFT 之间按采集设备选路。
 ///
 /// 取代原先「只要 NVENC 可用就无条件选 NVENC、否则才探测 MFT」的二选一，
@@ -1279,46 +1320,7 @@ impl HardwareEncoderFactory {
     ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
         match backend {
             Backend::Nvenc => {
-                let api = self
-                    .api
-                    .ok_or_else(|| RemoteError::Encode("NVENC 不可用".to_owned()))?;
-                // 采集设备是 NVIDIA 时**直接复用它**：回读变成设备内 CopyResource，
-                // 也避免了第二块设备的显存/上下文开销。其它情况（Intel/AMD 采集、
-                // 纯 CPU 路径）才新建一块 NVIDIA 设备，由回读器做跨适配器复制。
-                let device = match capture {
-                    Some(device) if device.adapter.is_nvidia() => Arc::clone(device),
-                    _ => Arc::new(d3d11::create_nvidia().map_err(|err| {
-                        RemoteError::Encode(format!("创建 NVIDIA D3D11 设备失败: {err}"))
-                    })?),
-                };
-                let config =
-                    EncoderConfig::new(width, height, u32::from(max_fps), target_bitrate_kbps)
-                        .map_err(|err| {
-                            RemoteError::Encode(format!(
-                                "{} 编码参数非法: {err}",
-                                self.codec.label()
-                            ))
-                        })?
-                        // 回读出来的是 BGRA，而 `NV_ENC_BUFFER_FORMAT_ARGB` 在内存里
-                        // 就是 BGRA 字节序：直接上传，省掉一次整帧通道交换。
-                        .with_input_format(InputFormat::Bgra)
-                        .with_codec(self.codec);
-                let encoder = NvencEncoder::new(api.0, device, config).map_err(|err| {
-                    RemoteError::Encode(format!(
-                        "NVENC {} 编码器创建失败: {err}",
-                        self.codec.label()
-                    ))
-                })?;
-                Ok(Box::new(NvencAdapter {
-                    encoder,
-                    readback: BgraReadback::new(),
-                    scaler: None,
-                    scaler_unavailable: false,
-                    zero_copy_disabled: false,
-                    zero_copy_logged: false,
-                    deferred_queue: VecDeque::new(),
-                    collect_failures: 0,
-                }))
+                self.create_nvenc(capture, width, height, target_bitrate_kbps, max_fps, false)
             }
             // MFT 走进程级复用池（Intel 每实例约 15 MB 驱动侧泄漏，见 `encoder_reuse`）。
             Backend::Mft => MftEncoderFactory {
@@ -1327,6 +1329,60 @@ impl HardwareEncoderFactory {
             }
             .create(width, height, target_bitrate_kbps, max_fps),
         }
+    }
+
+    /// 创建 NVENC 编码器适配器；`four_four_four` 时用 4:4:4 profile（仅 HEVC 协商）。
+    fn create_nvenc(
+        &self,
+        capture: Option<&Arc<d3d11::D3d11>>,
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+        four_four_four: bool,
+    ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+        let api = self
+            .api
+            .ok_or_else(|| RemoteError::Encode("NVENC 不可用".to_owned()))?;
+        if four_four_four && !nvenc_hevc_444_supported(Some(api)) {
+            return Err(RemoteError::Encode(
+                "NVENC 不支持 HEVC 4:4:4 编码".to_owned(),
+            ));
+        }
+        // 采集设备是 NVIDIA 时**直接复用它**：回读变成设备内 CopyResource，
+        // 也避免了第二块设备的显存/上下文开销。其它情况（Intel/AMD 采集、
+        // 纯 CPU 路径）才新建一块 NVIDIA 设备，由回读器做跨适配器复制。
+        let device = match capture {
+            Some(device) if device.adapter.is_nvidia() => Arc::clone(device),
+            _ => Arc::new(d3d11::create_nvidia().map_err(|err| {
+                RemoteError::Encode(format!("创建 NVIDIA D3D11 设备失败: {err}"))
+            })?),
+        };
+        let config = EncoderConfig::new(width, height, u32::from(max_fps), target_bitrate_kbps)
+            .map_err(|err| {
+                RemoteError::Encode(format!("{} 编码参数非法: {err}", self.codec.label()))
+            })?
+            // 回读出来的是 BGRA，而 `NV_ENC_BUFFER_FORMAT_ARGB` 在内存里
+            // 就是 BGRA 字节序：直接上传，省掉一次整帧通道交换。
+            .with_input_format(InputFormat::Bgra)
+            .with_codec(self.codec)
+            .with_four_four_four(four_four_four);
+        let encoder = NvencEncoder::new(api.0, device, config).map_err(|err| {
+            RemoteError::Encode(format!(
+                "NVENC {} 编码器创建失败: {err}",
+                self.codec.label()
+            ))
+        })?;
+        Ok(Box::new(NvencAdapter {
+            encoder,
+            readback: BgraReadback::new(),
+            scaler: None,
+            scaler_unavailable: false,
+            zero_copy_disabled: false,
+            zero_copy_logged: false,
+            deferred_queue: VecDeque::new(),
+            collect_failures: 0,
+        }))
     }
 }
 
@@ -1406,6 +1462,55 @@ impl VideoEncoderFactory for HardwareEncoderFactory {
             RemoteError::Encode(format!("没有可用的 {codec_label} 硬件编码后端"))
         }))
     }
+
+    fn supports_h265_444(&self) -> bool {
+        self.codec == CodecKind::H265 && nvenc_hevc_444_supported(self.api)
+    }
+
+    fn create_h265_444(
+        &self,
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+    ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+        if self.codec != CodecKind::H265 {
+            return Err(RemoteError::Encode(
+                "只有 H.265 编码器工厂才能创建 HEVC 4:4:4 编码器".to_owned(),
+            ));
+        }
+        let capture = if gpu_context().is_disabled() {
+            None
+        } else {
+            gpu_context().device()
+        };
+        self.create_nvenc(
+            capture.as_ref(),
+            width,
+            height,
+            target_bitrate_kbps,
+            max_fps,
+            true,
+        )
+    }
+}
+
+/// 探测本机 HEVC 解码器能否解码 4:4:4（内置 4:4:4 小码流实测）。
+fn probe_hevc_444() -> bool {
+    let probe = std::thread::Builder::new()
+        .name("mft-444-probe".to_owned())
+        .spawn(rust_tunnel_win_video::decode::probe_hevc_444_decode)
+        .ok();
+    let ok = match probe.map(std::thread::JoinHandle::join) {
+        Some(Ok(ok)) => ok,
+        Some(Err(_)) => {
+            info!("HEVC 4:4:4 解码探测线程 panic，控制器不声明 HEVC 4:4:4");
+            false
+        }
+        None => false,
+    };
+    info!("HEVC 4:4:4 解码能力探测结果：{ok}");
+    ok
 }
 
 /// 是否可以用**同尺寸**零拷贝直通（把采集纹理直接交给 NVENC，`nvEncRegisterResource`）。
@@ -1744,9 +1849,14 @@ impl VideoEncoderApi for NvencAdapter {
     /// 跨设备 / 需要缩放时的降级，仍属 GPU 编码。
     fn info(&self) -> EncoderInfo {
         let codec = self.encoder.codec();
+        let chroma = if self.encoder.four_four_four() {
+            " 4:4:4"
+        } else {
+            ""
+        };
         EncoderInfo {
             backend: "NVENC".to_owned(),
-            name: format!("NVIDIA NVENC {}", codec.label()),
+            name: format!("NVIDIA NVENC {}{chroma}", codec.label()),
             adapter: self.encoder.device().adapter.name.clone(),
             gpu_input: true,
         }
@@ -2871,6 +2981,8 @@ impl VideoDecoderFactory for H264DecoderFactory {
 pub struct H265DecoderFactory {
     /// 与解码器实例共享的进程级健康表。
     health: Arc<DecoderHealth>,
+    /// 本机 HEVC 解码器是否支持 4:4:4 码流（决定 `CodecOffer.h265_444`）。
+    supports_444: bool,
 }
 
 impl H265DecoderFactory {
@@ -2884,6 +2996,7 @@ impl H265DecoderFactory {
         if probe_decoder(CodecKind::H265, || MfVideoDecoder::new_hevc(1280, 720)) {
             Some(Self {
                 health: DecoderHealth::global(),
+                supports_444: probe_hevc_444(),
             })
         } else {
             None
@@ -2905,6 +3018,10 @@ impl VideoDecoderFactory for H265DecoderFactory {
             CodecKind::H265,
             Arc::clone(&self.health),
         )))
+    }
+
+    fn supports_h265_444(&self) -> bool {
+        self.supports_444
     }
 }
 

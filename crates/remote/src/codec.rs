@@ -24,8 +24,10 @@
 //!
 //! # 色度格式
 //!
-//! 本层**不协商色度格式**：VP9 固定 profile 1（4:4:4），H.264 与 H.265/HEVC 固定
-//! Main 8-bit 4:2:0。需要 4:4:4 的调用方应继续选 VP9。
+//! VP9 固定 profile 1（4:4:4 软件）；H.264 固定 4:2:0；H.265 默认 Main 4:2:0，另外可通过
+//! [`VideoEncoderFactory::create_h265_444`] / [`VideoDecoderFactory::supports_h265_444`]
+//! 在双方都开启「文字优先（4:4:4）」时使用 HEVC 4:4:4 硬件编解码（线上仍为 `CodecId::H265`，
+//! 由 `CodecOffer.h265_444` 协商）。
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::session::CodecId;
@@ -290,6 +292,33 @@ pub trait VideoEncoderFactory: Send + Sync + std::fmt::Debug {
         target_bitrate_kbps: u32,
         max_fps: u8,
     ) -> RemoteResult<Box<dyn VideoEncoderApi>>;
+
+    /// 本工厂是否支持创建 H.265 4:4:4 编码器（`CodecOffer.h265_444` 的协商依据）。
+    ///
+    /// 默认 `false`：只有硬件 NVENC 等真正支持 HEVC 4:4:4 的后端才覆盖。
+    fn supports_h265_444(&self) -> bool {
+        false
+    }
+
+    /// 创建一个 H.265 4:4:4（8-bit，Format Range Extensions profile）编码器实例。
+    ///
+    /// 会话协商到 HEVC 4:4:4 时被控端用本方法创建编码器；失败按既有回退链
+    /// （H.265 → H.264 → VP9）运行时降级。
+    ///
+    /// # Errors
+    /// 本工厂不支持 4:4:4、尺寸非法或底层编码器初始化失败时返回错误。
+    fn create_h265_444(
+        &self,
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+    ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+        let _ = (width, height, target_bitrate_kbps, max_fps);
+        Err(RemoteError::Platform(
+            "本工厂不支持 H.265 4:4:4 编码".to_owned(),
+        ))
+    }
 }
 
 /// 解码器工厂：控制器按协商结果创建解码器实例。
@@ -303,6 +332,13 @@ pub trait VideoDecoderFactory: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// 底层解码器初始化失败时返回错误。
     fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>>;
+
+    /// 本工厂的 H.265 解码器是否支持 4:4:4 码流（`CodecOffer.h265_444` 的依据）。
+    ///
+    /// 默认 `false`。为 `true` 时该解码器必须同时能解 4:2:0 与 4:4:4 的 `H265` 码流。
+    fn supports_h265_444(&self) -> bool {
+        false
+    }
 }
 
 impl VideoEncoderApi for VideoEncoder {

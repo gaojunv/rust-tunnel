@@ -1,12 +1,13 @@
 //! 数据面支持的视频编码标准。
 //!
-//! Windows 硬件数据面固定 **4:2:0 8-bit（NV12）、BT.709 limited range**，编码标准
-//! 只有两种：
+//! Windows 硬件数据面默认 **4:2:0 8-bit（NV12）、BT.709 limited range**；NVENC 另可选
+//! 8-bit 4:4:4 profile（[`crate::nvenc::EncoderConfig::four_four_four`]，HEVC Format Range
+//! Extensions 由 [`crate::decode::MfVideoDecoder`] 自动按 AYUV 解出）。编码标准只有两种：
 //!
 //! - [`CodecKind::H264`]：NVENC H.264 / Intel-AMD 硬件 H.264 编码 MFT，
-//!   `MSH264DecoderMFT` 解码；
+//!   `MSH264DecoderMFT` 解码（4:4:4 暂无系统解码器）；
 //! - [`CodecKind::H265`]：NVENC HEVC / 硬件 HEVC 编码 MFT，`MSH265DecoderMFT`
-//!   解码（依赖 Microsoft Store 的 HEVC Video Extensions）。
+//!   解码（依赖 Microsoft Store 的 HEVC Video Extensions；可解 4:4:4）。
 //!
 //! 两种标准的像素格式、颜色矩阵与渲染链路完全一致，差异只在码流层（NAL 语法、
 //! 参数集类型、关键帧判定）。本类型只做「标准」这个维度上的分发，不携带任何

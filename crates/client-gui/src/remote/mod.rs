@@ -229,7 +229,9 @@ pub(crate) fn request_screen_capture() -> bool {
 ///
 /// 任一字段为 `None` 表示该 (方向, 标准) 不参与协商：
 /// - H.264 两侧都不可用 → 数据面回退 VP9；
-/// - H.265 任一侧不可用 → 协商阶段自动回退 H.264。
+/// - H.265 任一侧不可用 → 协商阶段自动回退 H.264；
+/// - H.265 编码器/解码器工厂额外可实现 `supports_h265_444` / `create_h265_444` 以在「文字
+///   优先（4:4:4）」下协商 HEVC 4:4:4（仍复用 `h265_encoder` / `h265_decoder` 两个字段）。
 ///
 /// 没有硬件编解码能力的平台恒为 [`Default`]（四个 `None`），行为与从前完全一致。
 /// Windows 注入 NVENC/MFT，macOS 注入 VideoToolbox。

@@ -1265,6 +1265,8 @@ pub(crate) async fn run_controller_inner(
         h264: config.h264_decoder_factory.is_some(),
         vp9: true,
         h265: config.prefer_h265 && config.h265_decoder_factory.is_some(),
+        // HEVC 4:4:4 解码能力：受同一个 H.265 偏好开关约束；解码器工厂自己做真实探测。
+        h265_444: offer_h265_444(config.prefer_h265, config.h265_decoder_factory.as_ref()),
     };
     match send_cancellable(&mut writer, &cancel, SessionFrame::control(offer)).await {
         Ok(()) => {}
@@ -3961,6 +3963,13 @@ fn decode_region_rect(
     })
 }
 
+/// 控制器 `CodecOffer.h265_444` 的判定：受 H.265 偏好开关与解码器工厂能力共同约束。
+///
+/// 偏好关闭（或环境变量强制关闭 H.265）时一律不声明，避免被控端选到用户已禁用的 HEVC。
+fn offer_h265_444(prefer_h265: bool, factory: Option<&Arc<dyn VideoDecoderFactory>>) -> bool {
+    prefer_h265 && factory.is_some_and(|factory| factory.supports_h265_444())
+}
+
 /// 两次解码完成之间的空闲间隔（毫秒），**纯函数**便于单测。
 ///
 /// `last_done_us == 0` 是「本会话还没解码过」的哨兵，返回 0（不能拿进程启动至今去减，
@@ -4575,6 +4584,41 @@ mod tests {
                 "第 {round} 轮：on_closed 的原因也应与之一致"
             );
         }
+    }
+
+    /// 声明支持 HEVC 4:4:4 的假解码器工厂（只用于验证 offer 判定）。
+    #[derive(Debug)]
+    struct Claim444DecoderFactory;
+
+    impl VideoDecoderFactory for Claim444DecoderFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H265
+        }
+
+        fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
+            Err(RemoteError::Platform("仅用于能力判定测试".to_owned()))
+        }
+
+        fn supports_h265_444(&self) -> bool {
+            true
+        }
+    }
+
+    /// `CodecOffer.h265_444` 必须同时满足「H.265 偏好打开」与「解码器工厂声明支持 4:4:4」。
+    #[test]
+    fn h265_444_offer_requires_preference_and_factory_capability() {
+        let capable: Arc<dyn VideoDecoderFactory> = Arc::new(Claim444DecoderFactory);
+        let plain: Arc<dyn VideoDecoderFactory> = vp9_decoder_factory();
+        assert!(offer_h265_444(true, Some(&capable)));
+        assert!(
+            !offer_h265_444(false, Some(&capable)),
+            "偏好关闭时不得声明 HEVC 4:4:4"
+        );
+        assert!(
+            !offer_h265_444(true, Some(&plain)),
+            "默认工厂不支持 4:4:4（trait 默认值必须为 false）"
+        );
+        assert!(!offer_h265_444(true, None), "没有解码器工厂时不得声明");
     }
 
     /// 假解码器记录到的生命周期调用（按发生顺序）。
