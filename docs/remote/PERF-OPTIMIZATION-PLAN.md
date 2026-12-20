@@ -751,3 +751,10 @@
 - `RUST_TUNNEL_NVENC_ASYNC=1 cargo test -p rust-tunnel-win-video --lib`：205 passed / 4 ignored；`clippy --lib -D warnings`、`rustfmt --check` 通过。
 
 **默认开关**：仍保持**默认同步**（`RUST_TUNNEL_NVENC_ASYNC=1` 才启用异步）。修复后异步可用了，但同步实测吞吐相当且更简单；要切回默认异步只需改 `parse_async_switch` 的默认值，建议真机长跑后再定。
+
+**补记：纹理直通 136–236 ms 慢帧（13:54–13:56 那次）定位（2026-12-20 深夜）**
+
+- 现象：GPU 纹理直通探针（4K H.265 噪声大帧 + 200 ms 一次重配置）偶发 1–3 s 慢帧簇，单帧 42–238 ms；后续 8 轮长跑（90/300/120/60 s×多轮，合计 15 min+）只有 1 轮再次命中，非必现。
+- 分阶段计时（临时在 `submit_texture_async` 埋点，已还原）抓到两次：`[SUBMIT STALL] total=82.4ms register=0.0ms(hit=true) map=0.0ms encode_picture=82.3ms`、`total=151.0ms register=0.0ms map=0.0ms encode_picture=151.0ms`；同帧探针侧 `collect_wait=4–10ms`、`lat≈submit_us`。
+- 结论：慢帧全部耗在驱动调用 `nvEncEncodePicture`（异步提交）**内部阻塞**，与纹理注册/映射/事件等待无关；提交返回后 4–10 ms 即出码流，无超时、无丢帧、不累积。对照：同机并发第二个 4K120 NVENC 会话 120 s、`nvidia-smi` 高频查询 120 s 均 0 慢帧；但采样显示探针运行期间 GPU 在 P0（显存 14001 MHz）↔ P3（7001 MHz）间频繁切换（桌面合成、Edge、ToDesk、WorkBuddy UI 与探针共用同一块 GPU），推测为驱动在 GPU 时钟/电源仲裁或 WDDM 调度下的瞬时提交阻塞（宿主/驱动侧现象，非编码器代码问题）。
+- 影响：单帧延迟尖峰 ≤ ~0.23 s，被流水与 QoS 吸收；编码器侧无需也无可改。
