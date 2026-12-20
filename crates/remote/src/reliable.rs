@@ -359,6 +359,10 @@ struct ConnStats {
     rto_timeouts: u64,
     /// 快速重传次数。
     fast_retransmits: u64,
+    /// 实际重传的数据段总数（TLP / 快速重传 / RTO 批量重传逐段计数）。
+    ///
+    /// 透出到 [`ReliableSnapshot`] 供控制器估算链路丢包率（`BandwidthEstimator::on_loss`）。
+    retransmitted_segments: u64,
     /// 尾部丢包探测（TLP）次数。
     ///
     /// **刻意不透出到 [`ReliableSnapshot`]**：那会改动 `SessionStats::Transport` 的
@@ -393,6 +397,8 @@ pub struct ReliableMetrics {
     pub(crate) rto_timeouts: AtomicU64,
     /// 快速重传次数（累计）。
     pub(crate) fast_retransmits: AtomicU64,
+    /// 实际重传的数据段总数（累计；丢包率估算用）。
+    pub(crate) retransmitted_segments: AtomicU64,
     /// 收到的乱序段数（累计）。
     pub(crate) out_of_order_segments: AtomicU64,
     /// 收到的重复段数（累计）。
@@ -428,6 +434,8 @@ pub struct ReliableSnapshot {
     pub rto_timeouts: u64,
     /// 快速重传次数。
     pub fast_retransmits: u64,
+    /// 实际重传的数据段总数（TLP / 快速重传 / RTO 批量重传逐段计数）。
+    pub retransmitted_segments: u64,
     /// 收到的乱序段数。
     pub out_of_order_segments: u64,
     /// 收到的重复段数。
@@ -460,6 +468,7 @@ impl ReliableMetrics {
             acked_segments: read(&self.acked_segments),
             rto_timeouts: read(&self.rto_timeouts),
             fast_retransmits: read(&self.fast_retransmits),
+            retransmitted_segments: read(&self.retransmitted_segments),
             out_of_order_segments: read(&self.out_of_order_segments),
             duplicate_segments: read(&self.duplicate_segments),
             out_of_window_drops: read(&self.out_of_window_drops),
@@ -480,6 +489,7 @@ impl ReliableMetrics {
         store(&self.acked_segments, stats.acked_segments);
         store(&self.rto_timeouts, stats.rto_timeouts);
         store(&self.fast_retransmits, stats.fast_retransmits);
+        store(&self.retransmitted_segments, stats.retransmitted_segments);
         store(&self.out_of_order_segments, stats.out_of_order_segments);
         store(&self.duplicate_segments, stats.duplicate_segments);
         store(&self.out_of_window_drops, stats.out_of_window_drops);
@@ -1181,6 +1191,7 @@ impl Conn {
             let seg = encode_segment(conn_id, seq, ack, ack_bits, flags, window, &data);
             self.outgoing.push(seg);
             self.stats.tlp_probes += 1;
+            self.stats.retransmitted_segments += 1;
             debug!(
                 conn_id,
                 seq,
@@ -1237,6 +1248,7 @@ impl Conn {
             );
             self.outgoing.push(seg);
             self.stats.fast_retransmits += 1;
+            self.stats.retransmitted_segments += 1;
         }
         // 3-dup-ack 优先于 TLP：这一段刚被重传，别让尾部探测在同一个 base 上再发一次。
         self.suppress_tlp();
@@ -1281,6 +1293,7 @@ impl Conn {
         }
         if sent > 0 {
             self.stats.rto_timeouts += 1;
+            self.stats.retransmitted_segments += sent as u64;
         }
         // 拥塞：RTO 把窗口退回 2 段（保守地板，不与应用层 QoS 抢方向盘）。
         self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
