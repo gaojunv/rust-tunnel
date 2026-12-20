@@ -22,7 +22,8 @@ use std::ptr;
 use windows::core::Interface as _;
 
 pub use encoder::{
-    EncodedPacket, EncoderConfig, InputFormat, NvencEncoder, MAX_ENCODE_HEIGHT, MAX_ENCODE_WIDTH,
+    AsyncEncodeStats, EncodeTicket, EncodedPacket, EncoderConfig, InputFormat, NvencEncoder,
+    ASYNC_MAX_IN_FLIGHT, DEFAULT_ASYNC_COLLECT_TIMEOUT, MAX_ENCODE_HEIGHT, MAX_ENCODE_WIDTH,
     MAX_SOURCE_DIMENSION,
 };
 pub use sys::{

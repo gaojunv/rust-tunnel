@@ -282,6 +282,11 @@ pub(super) struct HardwareContext {
     /// 只用于判断「这一次 `Map` 值不值得先走有界等待」：真机停顿只在设备空闲
     /// 一段时间后出现，而连续逐帧解码（间隔几十毫秒）从来不停顿。
     last_readback_end: Option<std::time::Instant>,
+    /// GPU 共享输出（`H264OutputMode::GpuShared` 专用；首次出帧时惰性创建）。
+    ///
+    /// 创建失败/运行期失败后由 [`super::MfVideoDecoder`] 记录降级原因并永久回退
+    /// CPU 回读路径，这里只保存「已成功初始化且仍然健康」的对象。
+    gpu: Option<super::gpu_shared::GpuSharedOutput>,
 }
 
 impl std::fmt::Debug for HardwareContext {
@@ -363,6 +368,7 @@ impl HardwareContext {
             staging_size: None,
             options: ReadbackOptions::default(),
             last_readback_end: None,
+            gpu: None,
         })
     }
 
@@ -375,6 +381,58 @@ impl HardwareContext {
     #[must_use]
     pub(super) fn adapter_name(&self) -> &str {
         &self.device.adapter.name
+    }
+
+    /// 解码设备所在适配器的 LUID（跨 API 校验同一块显卡用）。
+    #[must_use]
+    pub(super) fn adapter_luid(&self) -> u64 {
+        self.device.adapter.luid
+    }
+
+    /// 把一帧 DXVA 解码输出（NV12 纹理）零拷贝转成共享 BGRA8 纹理并返回描述符。
+    ///
+    /// 首次调用惰性创建 [`super::gpu_shared::GpuSharedOutput`]（VideoProcessor、3 张
+    /// 共享纹理、2 条共享栅栏）；之后每帧轮转 slot 并递增栅栏值。
+    ///
+    /// # Errors
+    /// 布局不是 NV12、初始化/转换失败时返回带上下文的原因字符串；调用方据此记录
+    /// `gpu_fallback_reason` 并永久回退 CPU NV12 回读。
+    pub(super) fn gpu_convert(
+        &mut self,
+        output: &super::OutputFormat,
+        buffer: &IMFDXGIBuffer,
+    ) -> Result<super::GpuSharedFrame, String> {
+        if output.layout != super::H264OutputFormat::Nv12 {
+            return Err(format!(
+                "解码输出布局为 {}（GPU 共享路径只支持 NV12）",
+                output.layout.as_str()
+            ));
+        }
+        if self.gpu.is_none() {
+            let created = super::gpu_shared::GpuSharedOutput::create(
+                &self.device,
+                output.coded_width,
+                output.coded_height,
+                (
+                    output.display.x,
+                    output.display.y,
+                    output.display.width,
+                    output.display.height,
+                ),
+            )?;
+            tracing::debug!(
+                adapter = %self.device.adapter.name,
+                coded = %format!("{}x{}", output.coded_width, output.coded_height),
+                visible = %format!("{}x{}", output.display.width, output.display.height),
+                "GPU 共享输出已初始化（{} 个 slot + 共享栅栏）",
+                super::gpu_shared::SLOT_COUNT,
+            );
+            self.gpu = Some(created);
+        }
+        self.gpu
+            .as_mut()
+            .ok_or_else(|| "GPU 共享输出对象缺失".to_owned())?
+            .convert(buffer)
     }
 
     /// 把 DXGI 输出纹理拷到 staging、映射后执行 `convert`，最后保证解映射。

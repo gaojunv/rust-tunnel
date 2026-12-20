@@ -21,6 +21,7 @@
 
 use crate::annexb;
 use crate::codec::CodecKind;
+use crate::color;
 use crate::error::{MacVideoError, MacVideoResult};
 use crate::vt_encoder::{cf_dictionary, read_session_bool, EncodeConfig, VtEncoder};
 use objc2_core_foundation::{
@@ -678,19 +679,28 @@ fn copy_nv12_locked(pixel: &CVPixelBuffer) -> MacVideoResult<DecodedNv12Frame> {
     if y_base.is_null() || uv_base.is_null() || y_pitch < width || uv_pitch < width {
         return Err(MacVideoError::Decode("解码输出平面不可读".to_owned()));
     }
-    let mut y = vec![0u8; width * height];
-    for row in 0..height {
-        let source = unsafe { y_base.add(row * y_pitch) };
-        let destination = &mut y[row * width..(row + 1) * width];
-        unsafe { ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), width) };
-    }
     let uv_rows = height / 2;
-    let mut uv = vec![0u8; width * uv_rows];
-    for row in 0..uv_rows {
-        let source = unsafe { uv_base.add(row * uv_pitch) };
-        let destination = &mut uv[row * width..(row + 1) * width];
-        unsafe { ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), width) };
-    }
+    let y_required = y_pitch
+        .checked_mul(height.saturating_sub(1))
+        .and_then(|head| head.checked_add(width))
+        .ok_or_else(|| MacVideoError::Decode("解码输出 Y 平面尺寸溢出".to_owned()))?;
+    let uv_required = uv_pitch
+        .checked_mul(uv_rows.saturating_sub(1))
+        .and_then(|head| head.checked_add(width))
+        .ok_or_else(|| MacVideoError::Decode("解码输出 UV 平面尺寸溢出".to_owned()))?;
+    // SAFETY: 已锁定像素缓冲；Y/UV 平面各至少 `pitch * rows` 字节（CVPixelBuffer 平面语义，
+    // 这里只要求到最后一行的有效字节 `pitch * (rows - 1) + width`，不超过平面大小）。
+    let (y, uv) = {
+        let y_plane = unsafe { std::slice::from_raw_parts(y_base, y_required) };
+        let uv_plane = unsafe { std::slice::from_raw_parts(uv_base, uv_required) };
+        // 紧包（`pitch == width`）时是一次整块拷贝且不预先清零；带行填充时逐行抽紧。
+        // 4K 一帧省掉 Y+UV 共 12.4 MB 的零初始化写入（`vec![0; n]` + 覆盖）。
+        let y = color::pack_rows(y_plane, width, height, y_pitch)
+            .ok_or_else(|| MacVideoError::Decode("解码输出 Y 平面长度不足".to_owned()))?;
+        let uv = color::pack_rows(uv_plane, width, uv_rows, uv_pitch)
+            .ok_or_else(|| MacVideoError::Decode("解码输出 UV 平面长度不足".to_owned()))?;
+        (y, uv)
+    };
     Ok(DecodedNv12Frame {
         width: u32::try_from(width).unwrap_or(0),
         height: u32::try_from(height).unwrap_or(0),

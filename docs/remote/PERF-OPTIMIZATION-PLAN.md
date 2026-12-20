@@ -1,0 +1,509 @@
+# 远程控制全链路性能优化方案（流畅度 / 延迟 / 资源占用 / 弱网稳定性）
+
+> 日期：2026-12-19
+> 范围：`crates/remote`（会话、传输、QoS、可靠层）、`crates/win-video` / `crates/mac-video` / `crates/mac-capture` / `crates/win-audio`、`crates/client-gui/src/remote`、`crates/android-video` / `crates/android-jni` / `crates/controller-core`、`crates/remote-access`（中继）。
+> 依据：仓库代码与既有实测记录（`docs/windows/WINDOWS-REMOTE-PERF.md`、`docs/remote/REMOTE-LATENCY-REVIEW.md`、`docs/android/ANDROID-REMOTE.md`、`docs/remote/PUNCH-STRATEGY.md`），以及对 ToDesk、网易 UU 远程、Parsec、Moonlight/Sunshine、RustDesk、WebRTC/QUIC 公开资料的对标。本文是**方案**，不是实测报告；文中「当前」均指代码事实或仓库已有记录。
+
+---
+
+## 0. 结论摘要
+
+前两轮优化（2026-11-16 队列/非阻塞/IDR 治理、2026-12-16 两轮 4K60 流畅性修复）已经消掉了「吞吐型深队列」「QoS 连砍」「DXVA 核显抢占」「NV12 打包」这几类大头问题：局域网 1080p/4K60 直连的瓶颈已经不在管线缓冲。剩余的体验差距集中在 **6 个结构性问题**，它们分别对应后面的工作流（W1–W7）：
+
+| 编号 | 结构性问题 | 现状证据 | 影响 | 归属 |
+|---|---|---|---|---|
+| S1 | **单字节流多路复用，帧粒度调度**：一个 100–300 KB 的视频帧在写任务里写完之前，音频/输入/控制帧无法插队；只能靠「裁剪陈旧音频」兜底 | `controlled.rs` `writer_loop` 五档队列；`ANDROID-REMOTE.md` §9.3 明示「单字节流上音频/控制帧无法插进大画面帧内部」 | 大帧突发时输入回显与声音被拖 20–100 ms；中继/TCP 路径上尤其明显 | W1-1 |
+| S2 | **缺段级抗丢包与发送节奏**：无 FEC、无段级 pacing、无帧级 NACK；`DELAYED_ACK = 50 ms`、`RTO_MIN = 200 ms`、只有 1 RTT 一次 TLP；丢包恢复主要靠请求 IDR（150–400 KB 尖峰） | `reliable.rs` 常量；`REMOTE-LATENCY-REVIEW.md` P1-2 | 3–10% 丢包下画面频繁冻结/尖峰；弱网可用性远低于 ToDesk 宣称的「5% 无感、30% 可用」 | W1-2 ~ W1-5 |
+| S3 | **没有软件 H.264 回退**：硬件 H.264/H.265 都不可用时直接落到 VP9 4:4:4 软件编码（现场 HD 630 1080p 约 113 ms/帧、9 fps） | `codec.rs` `choose_codec`；`REMOTE-LATENCY-REVIEW.md` P0-3（明确「未纳入本轮」）；仓库无 x264/OpenH264/MFT 软件编码依赖 | 虚拟机、老核显、嵌套远控、驱动异常时体验断崖；这是最大的单点体验悬崖 | W2-1 |
+| S4 | **资源占用没有预算、没有治理**：采集/编码/解码每帧 `spawn_blocking`（COM 反复初始化、对象跨池线程迁移）、帧打包多份拷贝、整帧 clone、每帧大块 Vec 分配释放；静止桌面仍以 15 fps 整帧保活（约 1–2 Mbps） | `controlled.rs` L12/L672–685、`controller.rs` L2786、`ANDROID-REMOTE.md` §8.3；前次审查 P2 列表 | CPU/GPU/内存/功耗无上界；笔记本续航、低配机、多会话并发吃亏；「静止也占 1–2 Mbps」与 ToDesk「静止 < 50 kbps」差距明显 | W6、W3-4 |
+| S5 | **上屏路径未完全零拷贝、帧节奏策略不统一**：Windows 走 wgpu 着色器（NV12 仍经 staging 上传），macOS 依赖 VideoToolbox 回读；迟到帧策略在「隐藏（冻结）」与「全部呈现（慢放）」之间摆动 | `nv12_renderer.rs`、`controller.rs` L2864、`WINDOWS-REMOTE-PERF.md` §5.1 根因 3 | 4K 下多 3–10 ms 与额外拷贝；追平期间要么冻结要么跳变；120/144 Hz 屏没有利用 | W4 |
+| S6 | **弱网降级是「码率/帧率/分辨率」二维阶梯，没有分层编码、没有内容分级、没有会话级自愈**：恢复依赖 1 s 节拍与请求 IDR；断线重连要重新握手；中继无多节点择优/切换；无漫游（Wi-Fi↔热点）保持 | `qos.rs`（AIMD + 容量探测）、`controller.rs` `KeyframeGate`、`signaling.rs` 单中继 | 极端网络下「降得下去、回得慢」「一次丢包 1 s 冻结」「换网即断」；长时间运行稳定性无自动化验证 | W1-5、W2-5、W7 |
+
+**一句话路线**：先用 Phase 0 把度量与压测矩阵固化（否则无法验收），然后 **Phase 1 改传输**（分片/抢占调度 + FEC/NACK/pacing + 延迟梯度带宽估计，协议 v13），**Phase 2 改编码与上屏**（软件 H.264 回退、专用线程与零拷贝、intra-refresh、静止零码率、A/V 同步），**Phase 3 做高阶能力与稳定性工程**（分层编码、虚拟屏、HDR/4:4:4、AV1、24h soak、漫游与会话续传）。
+
+---
+
+## 1. 基线与不变量
+
+### 1.1 当前管线（Windows 被控端 → 控制器）
+
+```text
+[采集线程/pacer]  WGC/DXGI GPU 零拷贝 ──(变化检测 320x180 / 脏矩形补丁)──┐
+                                                                          │ 有界 2 (SCREEN_QUEUE)
+[编码任务]  NVENC / QSV-MFT / (无硬件 → VP9 4:4:4 软件) ◀── 在线重配码率/帧率/QP ── QoS
+                                                                          │
+[发送任务 writer_loop]  五档优先队列 close > ctrl > audio > screen > file
+      └─ 大帧分块 pacing(≥192 KiB, 32 KiB/块) ─ 单字节流 (TCP / 中继 / UDP 可靠层)
+                                                  │
+[控制器]  读循环 → 解码队列 40 深(时间戳老化) → spawn_blocking 解码(DXVA / VT / MediaCodec / VP9)
+      → FrameSink: 全帧/补丁 → CompositeFrame → wgpu NV12 着色器(+CAS/FSR) / Android Surface → swap
+      └─ 1 s QosFeedback {rtt, recv_kbps, decode_ms, backlog} + 积压≥4 时 150 ms 即时反馈
+[音频]  WASAPI loopback → Opus 96 kbps / 20 ms → 同一字节流(Lane::Audio) → 抖动缓冲 60–120 ms → WASAPI
+```
+
+关键参数（当前值）：`SCREEN_QUEUE = 2`、`DECODE_QUEUE = 40`（60 fps 约 660 ms 突发吸收）、`PACING_MIN_FRAME_BYTES = 192 KiB`、`PERIODIC_KEYFRAME_INTERVAL = 10 s`、`KEYFRAME_DEDUP_WINDOW = 200 ms`、`DEFAULT_FRAME_RATE = 30`（2026-11-16 用户决定保持默认 30，不改成 60）、码率档位 2 / 6 / 10 / 60 Mbps（Smooth / Balanced / Hd / Native）、编码宽度默认封顶 1920（Native 档 3840）、QP 地板 20 / 自适应上限 46、可靠层 `MAX_RECV_WINDOW = 256` 段（约 307 KB 在途）、`DELAYED_ACK = 50 ms`、`RTO_MIN = 200 ms`。
+
+### 1.2 既有实测基线（摘自 `WINDOWS-REMOTE-PERF.md` 第二轮，4K60 H.265 / NVENC / WGC-GPU / DXVA / 本机回环）
+
+| 场景 | 编码/解码 fps | e2e p50 / p95 / max (ms) | 备注 |
+|---|---|---|---|
+| 4K60 动画稳态 | 59.1 / 54.7 | 26 / 46 / 138 | 0 丢包 |
+| 4K60 高熵视频稳态 | 58.0 / 53.6 | 27 / 36 / 145 | 0 丢包 |
+| 4K60 快速 toggle | 45.0 / 42.5 | 25 / 37 / 145 | 编码前跳过 0 |
+| 20 Mbps 限速 + 4K60 视频 | 57.7 / 51.7 | 41 / 174–180 / 263 | 0 丢包 |
+| 10 Mbps 限速 + 4K60 视频 | 57.3 / 51.4 | 44–46 / 318–351 / 445 | 0 丢包 |
+| 5 Mbps 限速 + 4K60 视频（极端） | 52.2 / 51.7 | 38 / 1184 / 1253 | 丢包 55（10.6%），首秒探针有一次 ~1.2 s 排空尾 |
+| 安卓控制端 4K60 toggle（中继） | 56.3 / — | 中位 24 / 最大 34（稳态） | 0 丢帧；present_ms 1–2 ms |
+
+编码 `enc` p50 6.2–6.5 ms / p95 8–9 ms，采集 p50 2.3–2.8 ms，解码 `dec` p50 10–12 ms / p95 12–14 ms。既有短板：5 Mbps 档恢复尾、测试全是**回环**（真实链路丢包/抖动/漫游/长稳几乎未覆盖）。
+
+### 1.3 不可破坏的不变量（任何优化都必须保持）
+
+1. **编码后的帧绝不丢弃**：时域参考链一断，后续 P 帧永远解不出；背压出口只能在编码之前。
+2. **在线重配置不重建编码器、不插 IDR**：普通码率/帧率步进不触发关键帧；只有几何变化（分辨率）才重建 + IDR。
+3. **解码侧参考链状态机**：序号断层 → 丢弃后续 P → 等 IDR → 400 ms 起指数退避限频，这条不能绕开，只能让「等 IDR」更快、更少。
+4. **协议版本硬相等**：新消息/新帧格式一律抬版本号（当前 v12），先铺客户端再抬服务端门禁；已冻结结构（`Hello`/`HelloAck`/`DisplayInfo`、段头 27 字节、心跳等）不动。
+5. **静止画面也发心跳**：中继 30 s 空闲超时依赖心跳与保活消息。
+6. **默认帧率 30 不擅自改**：动态帧率/刷新率跟进只能作为用户可选项或按显示器刷新率的「上限」，不能改默认值。
+
+---
+
+## 2. 对标：成熟方案的关键做法
+
+| 维度 | ToDesk | 网易 UU 远程 | Parsec / Moonlight | WebRTC / QUIC 生态 | 我们现状与差距 | 采用策略 |
+|---|---|---|---|---|---|---|
+| 传输引擎 | 自研 ZeroSync（源自直播 RTC）：拥塞预测、发包节奏控制、接收侧重排与抖动缓冲、多层抗弱网；对外宣称 30% 丢包可用、5% 丢包无感 | 依托网易游戏加速网络（200+ 布点）、P2P 优先、绕不开走专网节点 | Parsec：UDP 上 NACK + 小 FEC、极低延迟；Moonlight：帧切片（slice）+ 帧级 FEC（可调百分比）+ 帧节奏整形 | GCC（延迟梯度拥塞控制）、NACK/PLI/FIR、FlexFEC/ULPFEC、SVC（VP9 L3T5）、QUIC 多流 + 连接 ID 漫游 | 自研 TCP 式 ARQ over UDP + 应用层 AIMD（1 s 反馈 + 150 ms 即时反馈）；无 FEC、无段级 pacing、无帧级 NACK、单字节流 | 保留 AIMD 作应用层 ABR，传输层补：**分片抢占调度 + FEC + 帧级 NACK + 延迟梯度带宽样本 + 连接 ID 漫游**（W1） |
+| 编码 | 自研编解码 + GPU 直通（采集 <5 ms、编码 <8 ms）；「灵活参考帧」抗丢包；**桌面内容编码**（静态 <50 kbps、办公 <200 kbps）；4K60 / 2K144 | 4K / 144 帧、4:4:4 真彩、HDR 三项独立可选；「超级屏」虚拟显示突破物理屏限制 | Parsec 强制 4:4:4 H.264、NVENC 低延迟预设；Moonlight 以 H.264/H.265/AV1 + 硬件编码为主 | H.264/H.265/VP9/AV1，分层（temporal/SVC）、intra-refresh、ROI | H.265 > H.264 > VP9 4:4:4；硬件 NVENC/MFT/VT/MediaCodec + 软件 VP9；**无软件 H.264**；无 AV1；无 4:4:4 硬件；HDR 仅做 HDR→SDR 色调映射；自适应 QP、在线重配已有；静止桌面保活 15 fps 整帧 1–2 Mbps | **软件 H.264 回退（P0）**、intra-refresh 替代周期 IDR、内容分级编码、静止零码率、AV1/4:4:4/HDR 作为 P2（W2） |
+| 采集 | GPU 显存直采、无需 CPU 介入 | 虚拟屏 + 可变分辨率/刷新率 | Parsec 支持虚拟显示器；Moonlight 依赖主机 GPU 捕获 | — | WGC GPU 零拷贝（Win，主路径）、DXGI（安全桌面回退）、SCK（macOS）；无虚拟屏；静止时仍按节拍抓取 | 事件驱动采集 + 静止停帧；虚拟显示（P2）；macOS SCK 验收与 NV12 直出（W3） |
+| 解码/呈现 | 并行编解码架构；硬件加速 | — | Parsec 低延迟呈现；Moonlight 主机/客户端帧节奏整形 | — | DXVA 独显优先、NV12 wgpu 着色器 + CAS/FSR、Android Surface 直出；Windows 仍 staging 上传 | D3D11 共享纹理直出到交换链、Metal/IOSurface 直出、统一帧节奏策略（W4） |
+| 音频 | 实时音频通路 | — | — | Opus + in-band FEC + DTX + 自适应 jitter buffer | Opus 20 ms / 96 kbps、固定档位 jitter buffer 60–120 ms、无 A/V 同步、与视频同一字节流 | 独立高优 lane + Opus FEC/DTX + 抖动感知缓冲 + A/V 同步（W5） |
+| 弱网策略 | 自适应码率 + 抗丢包 + 专网调度 | 弱网先降码率保流畅、恢复后快速切回 4K；切后台会话不中断 | 阶梯式降分辨率/码率/帧率 | SVC 按层丢弃、GCC 快速探测回升 | AIMD 1 s 冷却、容量探测起步 12 Mbps、`delivered_peak` 比例回升；无分层、无丢包分级 | 降级阶梯矩阵 + 分层/帧优先级 + 快速回升 + 冻结自愈 + 漫游（W7） |
+
+**借鉴但不照搬**：
+
+- 不引入完整 WebRTC/ICE Full/DTLS/SRTP 栈（与现有一次性 token + AEAD 会话层冲突，升级成本大）；只借「ICE-lite 候选（已做）+ 段级调度 + FEC/NACK + 延迟梯度估计」这几件组件。
+- 不引入自研专网/节点调度（ToDesk/UU 的基础设施壁垒学不来）；能做的是**中继多候选择优与故障切换 + P2P 优先**（打洞已在 `PUNCH-STRATEGY.md` 中升级到 P0–P6）。
+- 不照搬 Parsec 的「强制 4:4:4」：4:4:4 只对文字/设计场景有价值，且硬件编码普遍不支持 4:4:4；保持 `prefer_444` 选项（VP9），新增硬件 4:4:4 作为可选高档位（P2）。
+
+---
+
+## 3. 优化工作流
+
+### W1 传输层：从「可靠字节流」走向「低延迟数据报通道」（P0，最高杠杆）
+
+#### W1-1 消除 lane 队头阻塞：帧分片 + 优先级抢占调度（协议 v13）
+
+- **问题**：`SessionFrame` 以整帧为单位进 writer 的五档队列，一条大视频帧的字节在单条流上写完之前，后面的 `Lane::Audio` / 控制帧出不去。目前只靠 `AUDIO_STALE_BACKLOG = 4` 裁剪陈旧音频兜底（见 `ANDROID-REMOTE.md` §9.3）。
+- **方案**：在「帧」与「段（≤1200 B）」之间加一层**分片层**（新 `Lane::Chunk` 或帧内 chunk 头，建议直接进 v13 帧格式）：
+  - 发出的一帧被切成 `ceil(len/1200)` 个 chunk，每个 chunk 带 `frame_id / chunk_idx / chunk_count / frame_lane / frame_bytes`；
+  - 调度器**段粒度**优先：控制/输入（最小段、最高优）> 音频 > 视频关键 chunk（IDR 的前若干 chunk 用于尽早启动解码）> 视频 P 帧 > 文件；
+  - 同一帧内 chunk 顺序发送；不同 lane 之间可抢占；接收侧按 `frame_id` 重组完整帧后再交给既有 `SessionCodec`（帧级 AEAD 不变，chunk 不单独加密，或 chunk 级 AEAD 加 nonce 派生——前者改动最小，推荐先做前者）；
+  - 这层同时把「UDP 可靠层是字节流、没有消息边界」变成「天然知道帧边界」，后续 NACK/FEC/pacing 都直接受益。
+- **落点**：`crates/remote/src/session.rs`（帧格式/版本 13）、`controlled.rs::writer_loop` 与 `OutboundQueues`、`controller.rs` 读循环、`reliable.rs` 的 `push_app_data` 边界；`remote-access/relay.rs` 中继透明转发不变（中继只看字节）。
+- **收益**：大帧突发期间输入回显与音频延迟从「一帧写出时间（可达 30–100 ms）」降到「一个段（<1 ms）+ 调度延迟」；为 W1-2/3/4 铺路。
+- **风险**：协议版本升级（双端同版本，已有发布流程）；分片/重组的状态机与内存上界（每帧 chunk 表复用，单帧 ≤16 MiB 上限沿用）。
+- **验收**：注入 200 KB 帧在写的同时下发音频/输入，控制器侧音频到达抖动 p95 < 10 ms、输入回显不被该帧推迟；新增回归：`large_frame_does_not_block_audio_or_control`。
+
+> 备选（低成本过渡，不抬版本）：TCP/中继路径上为 audio/control 开第二条独立连接；UDP 路径上按 lane 逻辑复用同一 socket + conn_id。缺点是 NAT 映射/中继会话要双开，复杂度并不低，因此**推荐直接做分片层**，一次解决 UDP/TCP/中继三条路径。
+
+#### W1-2 抗丢包：帧级 NACK + 自适应 FEC
+
+- **问题**：一次丢包 → 接收侧参考链断 → 发 `RequestKeyframe` → 等 150–400 KB IDR（6 Mbps 上 200–530 ms）→ 期间冻结。3–10% 丢包时进入「IDR 风暴 ↔ 冻结」振荡。
+- **方案**：
+  1. **帧级 NACK**：接收侧在 chunk 层（W1-1 后）检测到缺 chunk 立即回报 `Nack{frame_id, chunk_bitmap}`，发送侧按 IDR/小帧优先重传**丢失 chunk**而不是整帧/整 IDR；NACK 限频（每 RTT 窗口每帧最多 2 次）防 NACK 风暴；RTO 自适应 `min = max(1.5×SRTT, 20 ms)`，静止/无丢包时关闭。
+  2. **自适应 FEC**：按链路测得丢包率 `p` 在视频帧内加 Reed-Solomon / 小尾巴 FEC：`p < 0.5%` 关闭；`0.5–2%` 仅对 IDR 与「最近 500 ms 内丢过包的帧」加 10%；`2–10%` 全视频帧 15–25%；`>10%` 交给 NACK + 降码率，不堆冗余。用**帧内横向 FEC**（同帧 chunk + m 个校验 chunk），不跨帧，延迟代价为零（组齐即可发），解码侧缺 ≤m 个 chunk 时本地恢复，不走请求 IDR。
+  3. **丢弃「等 IDR」**：参考链断后，**先尝试 NACK 补帧**；只有 NACK 重试超时（≥ 1.5 RTT 或 2 次）才发 `RequestKeyframe`。把「丢 1 个包 = 一张 IDR」变成「丢 1 个包 = 1 个 chunk 重传」。
+- **落点**：`reliable.rs`（chunk 级选择性确认/NACK 编码；当前只有 SACK 位图 `ack_bits`，可扩展）、`controller.rs` 解码队列前的重组/恢复路径、`controlled.rs` 的编码后分片与 FEC 生成。
+- **收益**：5% 随机丢包下冻结次数从「每次丢包一次 300 ms–1 s」降到「偶发 1 个 RTT 的 chunk 补传（< 50 ms）」；对标 ToDesk「5% 无感」。
+- **验收**：回环压测注入丢包 1% / 5% / 10%（现有 `loopback_bench` + 可靠层 impairment 模拟器扩展），要求 5% 丢包下 e2e p95 < 150 ms、IDR 请求速率 < 1 次/5 s、无 >200 ms 冻结；10% 下仍能维持 ≥ 30 fps 且不冻结 >500 ms。
+
+#### W1-3 发送节奏：段级 pacing + 即时 ACK
+
+- **问题**：当前大帧 pacing 在帧粒度（`PACING_MIN_FRAME_BYTES = 192 KiB`，块间 sleep），4K 下每帧 60–190 KB 的 P 帧全速灌入瓶颈；TCP 风格 delayed ACK 50 ms 与 RTO 200 ms 对实时流偏保守；拥塞反馈只有 1 s 节拍 + 150 ms 即时反馈，存在「看到拥塞时队列已堆 100–300 ms」。
+- **方案**：
+  - 段级 pacer：发送侧令牌桶按「当前生效码率 × 1.05」放行 chunk（或每 `τ = chunk_bytes × 8 / rate` 节拍），替代帧级 sleep；与 W1-1 调度器合为一体（先优先级、再 pacer）。
+  - 即时 ACK：视频段到达即 ACK（每 2 段或 10 ms，取先到），去掉视频流的 50 ms delayed ack；ACK 本身带接收窗口与最新 RTT 样本。
+  - 保活段（TLP）保留并扩展到 chunk 级。
+- **落点**：`controlled.rs`（`pacing_plan` 升级为段级 pacer）、`reliable.rs`（`DELAYED_ACK` 改为自适应/即时）。
+- **收益**：瓶颈队列从「一帧的串行化时间」降到「一两个段」；10 Mbps 限速链路 e2e p95 预期从 330 ms 降到 < 150 ms；5 Mbps 的 1.2 s 排空尾消失。
+- **验收**：20/10/5 Mbps 限速矩阵 p95 目标 ≤ 80 / 150 / 250 ms（5 Mbps 允许降分辨率后达标），无 > 500 ms 冻结。
+
+#### W1-4 拥塞控制：延迟梯度带宽估计（应用层 ABR 保留）
+
+- **问题**：现为「应用层 AIMD（1 s 决策 + 150 ms 即时反馈）+ 可靠层 cwnd 保守地板」；对「队列开始堆积」的感知依赖 RTT 阈值（80/100 ms）和 1 s 窗口，慢链路首秒探针仍会造成一次 1.2 s 排空；没有「排空速度」的连续估计。
+- **方案**：不替换现有 `qos.rs` 的决策器，而是在其**输入**上加一个轻量带宽估计器（GCC Trendline 简化版）：
+  - 发送侧给每个 chunk 打 `send_ts`；接收侧每 100 ms 用「到达间隔 vs 发送间隔」的梯度 `d(arrival)/d(send)` 判断过载（>1.1 过载，<1.0 排空），生成 `BandwidthEstimate{kbps, trend}`；
+  - 把 `QosFeedback` 从 1 s 一条扩展为 `QosReport`（100–200 ms 周期，含带宽估计、排队延迟 `queue_delay_ms`、丢包率、接收速率）；`qos.rs` 的 `on_feedback_at` 保持 1 s 决策冷却（防止 2026-12-16 的连砍回归），但**可用 200 ms 样本提前触发「降一档」**并直接取 `BandwidthEstimate × 0.95` 作为目标码率，而不是靠多次对半砍；
+  - 回升沿用 `delivered_peak` 比例爬坡，但把冷却对 Increase 的抖动容差从 ±5 ms 明确为窗口对齐（已有 0.995 s 抖动 bug 修复，补回归）。
+- **落点**：`reliable.rs`/`controlled.rs`（chunk 时间戳与到达统计）、`controller.rs`（反馈打包）、`qos.rs`（新入口，保留现有单测与不变量）。
+- **收益**：收敛时间从 3–5 s 降到 < 1 s；慢上行（5–10 Mbps）首秒不再堆 1 s 队列；恢复期不再卡在低点。
+- **验收**：带宽阶跃 40→10→20 Mbps 收敛 < 1.5 s；e2e p95 在稳态限速下不超 2 个帧间隔 + 1 个 RTT。
+
+#### W1-5 连接韧性：连接 ID 漫游 + 会话续传 + 中继择优
+
+- **方案**：
+  - **连接 ID（QUIC 风格）**：会话建立后协商 2 个 conn_id（当前/预备），对端地址变化（NAT rebinding、Wi-Fi↔5G）时按 conn_id 认会话并 `PathMigrate` 到新地址（`migrate.rs` 已有会话内迁移状态机，扩展为「地址变化触发」而非仅「中继→P2P 升级」）。
+  - **会话续传（Resume）**：断线 60 s 内重连带 `session_resume_token + last_frame_seq`，跳过重新握手/密钥协商（或仅重协商密钥），被控端保留最近一个 GOP 的解码状态不可行（编码器状态无法恢复），但可**从最近 IDR 或立即新 IDR 继续**，避免全量重建会话与权限确认；目标断线恢复 < 1.5 s。
+  - **中继候选与故障切换**：`RequestRelay` 返回 2–3 个候选节点（由会合服务按地域/负载给出），控制器并行探测 RTT 选最优，主节点 3 s 无响应自动切备；`relay.rs` 增加会话保持与健康心跳。
+- **落点**：`signaling.rs`、`migrate.rs`、`punch.rs`、`crates/remote-access/src/relay.rs`、`docs/remote/PUNCH-STRATEGY.md` 后续阶段。
+- **验收**：切换 Wi-Fi/热点后会话 2 s 内恢复画面且不重连 UI；中继节点 kill 后 3 s 内切备；漫游期间丢帧 < 1 s 且无需用户操作。
+
+---
+
+### W2 编码层：消除体验悬崖，减少关键帧尖峰（P0）
+
+#### W2-1 软件 H.264 回退（最高优先单项）
+
+- **问题**：`choose_codec` 在无硬件 H.264/H.265 时落到 VP9 4:4:4 软件编码（HD 630 1080p ≈ 113 ms/帧 ≈ 9 fps）；虚拟机、老核显、远程桌面里的远程桌面、驱动异常都会掉进去。
+- **方案**：新增软件 H.264 编码后端，按优先级 **硬件 NVENC → 硬件 MFT(QSV/AMF) → 软件 H.264 → VP9 4:4:4**：
+  - 候选实现：① Windows 自带 **Media Foundation H.264 Encoder MFT**（`MFT_ENUM_FLAG_SYNCMFT | SOFTWARE`，`CODECAPI_AVEncCommonRealTime`/low-latency，无新依赖，Cross-platform 不适用）；② **OpenH264**（BSD-2，与仓库 MIT/Apache 兼容，`rc` 模式、slice 模式、无 B 帧、`DISABLE_DEBLOCKING` 可调、SIMD 好）；③ libx264 `ultrafast/zerolatency`（GPL，许可风险，不推荐直接链接）。
+  - 推荐：**Windows 先用 MFT 软件 H.264（零依赖），macOS/Linux 及 MFT 不可用时用 OpenH264**；统一走 `VideoEncoderApi`，`EncoderInfo.backend = "software-h264"`。
+  - 参数基线：Baseline/Main、无 B 帧、slice-based 多线程（按 CPU 核数 2–4 slices）、码控 CBR/VBR、GOP 可配 + intra-refresh；目标 **1080p30 ≤ 6 ms/帧 单核**，4K30 ≤ 20 ms/帧（4 核内），1080p30 总 CPU ≤ 1.5 核。
+  - 探测失败回退链也要做「运行时降级」：硬件编码器创建成功但首帧/持续超时（> 2× 帧间隔）→ 自动降级到软件 H.264 并重建（一次性代价 IDR）。
+- **落点**：新 `crates/win-video/src/soft_encoder/`（或复用 `mft_encoder` 的 software 枚举路径）、`codec.rs`/`controlled.rs::choose_codec`、`client-gui/src/remote/win_video.rs` 的编码器工厂、macOS `vt_encoder.rs` 旁路。
+- **收益**：无硬件场景从 9 fps 回到 30 fps，且 4:2:0 与硬件路径解码兼容（Android/Windows 都能硬解）；这是「全流畅」覆盖率最大的一项。
+- **验收**：禁用 NVENC/MFT 硬件（环境变量/无驱动虚拟机）后 1080p30 稳定 ≥ 28 fps、编码排队为 0、e2e p95 < 120 ms LAN。
+
+#### W2-2 关键帧治理：intra-refresh 替代周期 IDR + 恢复加速
+
+- **方案**：
+  - 用 **intra-refresh**（NVENC `NV_ENC_PIC_PARAMS::enableIntraRefresh`，MFT `CODECAPI_AVEncVideoIntraRefresh`，VT 可配；软件编码用 slice 级刷新）把 10 s 周期 IDR 摊平成每帧 1/N 的刷新条带，**消除 150–400 KB 尖峰**；周期 IDR 只在「解码端参考链断裂且 NACK 补不回来」时使用。
+  - 首帧/切分辨率仍用 IDR；丢包恢复的 `RequestKeyframe` 退化为「请求一次 intra-refresh 起始 + 关键条带优先」或「请求小 IDR（限制 QP/目标尺寸）」。
+  - IDR 大小护栏：编码器侧约束关键帧 QP 不得低于日常 QP - 6、或开启 `NV_ENC_RC_PARAMS::maxFrameSize`（如驱动支持）；超过阈值的 IDR 用 W1-3 段级 pacing 摊开。
+- **收益**：周期尖峰消失；带宽平滑，弱网下少一类冻结源。
+- **验收**：稳态 30 s 内无 > 2× 平均帧大小的单帧尖峰；切换窗口/丢包恢复 p95 不劣于当前。
+
+#### W2-3 内容自适应编码（桌面文本 vs 运动画面）
+
+- **方案**：基于采集侧已有的变化面积 `changed_permille` / 补丁密度 / 画面熵，分三类信号喂给编码器在线参数：
+  - **文本/UI 静止**：降低 QP 上限（保清晰）、关闭/降低自适应 QP 的激进升档、`prefer_444` 选项下用 VP9 4:4:4 或 H.265 高 QP 质量档；
+  - **滚动/拖动**：保持帧率、允许 QP 稍高（运动中人眼不敏感）、开启 ROI 把码率给活动窗口/光标附近（NVENC `NV_ENC_PIC_PARAMS::roiParams`，MFT 无 ROI 则跳过）；
+  - **视频/游戏**：沿用当前自适应 QP（250 ms 窗口，高熵 +3 封顶 46）与容量探测。
+- **落点**：`controlled.rs`（活动分类与 `set_qp_floor`/ROI 参数下发）、`nvenc/encoder.rs`、`win-video` 软件编码器。
+- **验收**：打字/滚动 1080p 码率下降 ≥ 30% 且文字主观清晰度不降（PSNR/SSIM 抽检 + 人工）；4K60 视频帧率不降。
+
+#### W2-4 编码线程模型与异步流水
+
+- **方案**：把「采集 → 缩放/转换 → 编码 → 取 bitstream」改为**两条常驻专用线程**（capture thread + encode thread）各持有独立的 D3D11 设备/上下文（或 shared texture + 各自 device），消除每帧 `spawn_blocking` 与 COM 初始化；NVENC 用异步模式（`nvEncEncodePicture` 后轮询/事件 `nvEncLockBitstream`），把编码耗时的尾延迟与采集/发送解耦；帧缓冲用固定环形池（`N` 张 GPU 纹理 + NV12 合成缓冲），禁止每帧分配。
+- **落点**：`controlled.rs::run_capture` 改为常驻线程 + 有界 ring；`win-video/src/nvenc`、`mft_encoder` 异步接口；`client-gui/src/remote/encoder_reuse.rs` 已有复用机制，延用其思路。
+- **收益**：编码 p95 从 8–9 ms 降到 5–6 ms（NVENC 异步）；CPU 调度抖动消失；每帧堆分配趋零（配合 W6）。
+- **验收**：`spawn_blocking` 调用次数/会话 = 0（除初始化）；编码 `encode_ms` p95 ≤ 1.5× 帧间隔 @60fps。
+
+#### W2-5 高阶（P2）：AV1、硬件 4:4:4、HDR 直通
+
+- AV1：NVENC AV1 / VAAPI AV1 编码 + dav1d 软解/硬解（Android MediaCodec、Windows AV1 硬解按显卡），低码率 WAN 场景比 H.265 再省 20–30%；`CodecId::Av1` 需抬协议版本（v14+）。
+- 硬件 4:4:4：NVENC H.264 High 4:4:4 / H.265 Main 4:4:4（仅部分显卡支持），让文字场景不必落到 VP9 软编。
+- HDR 直通：当前 `capture/hdr.rs` 只做 HDR→SDR 色调映射；P2 支持 Main10/P010 10-bit + BT.2020 PQ/HLG 透传，客户端 HDR 屏直显（Windows HDR swapchain / Android HDR Surface），SDR 屏本地 tonemap。
+
+---
+
+### W3 采集层：事件驱动、静止零成本、虚拟屏
+
+#### W3-1 静止桌面零码率（P0 速赢）
+
+- **问题**：当前静止桌面仍以约 15 fps 整帧保活（约 1–2 Mbps）——见 `ANDROID-REMOTE.md` §8.3。典型切到静止后（最小化窗口、打字间隙、空桌面）持续消耗上传带宽与 GPU。
+- **方案**：
+  - 变化检测为「零变化」连续 ≥ 2 拍后：**暂停编码**，只发心跳（`Heartbeat` 1 s，约几十字节）；补丁模式已有的 `PATCH_EXIT`/冷却逻辑收敛为「静止态」状态机；
+  - 任一像素变化（含光标移动/输入事件）→ 立即触发一拍采集 + 编码；光标单独作为 `CursorShape`/光标位置消息（已有），保证光标移动不触发整帧；
+  - 静止态下拒绝发送 P 帧保活（解码端不需要）；这样「静止 < 50 kbps」对标 ToDesk。
+- **验收**：静止 60 s 会话平均码率 < 50 kbps、被控端 GPU/CPU 增量 < 1%、恢复（移动鼠标）首帧上屏 < 1 帧时间。
+
+#### W3-2 事件驱动采集与帧节奏
+
+- WGC 支持 `FreeThreaded` + 帧到达事件驱动（当前 pacer 固定节拍 30/60 Hz + 输入相位对齐）；改为「事件驱动 + 最大帧率限制 + 输入相位提前（已有）」：源端 160 Hz 显示器不要求按 160 抓，按用户帧率上限 + 输入截止（input-to-photon）触发；键盘输入到达时若距下一帧 > 半周期则提前抓一拍。
+- 验收：采集「采样相位」平均等待从 16.7 ms（30 fps）降到 ≤ 1 帧间隔内按输入到达对齐；p50 按键回显延迟再降 5–10 ms。
+
+#### W3-3 macOS / 安全桌面 / 虚拟屏
+
+- macOS：SCK 采集利用 `SCStreamFrameInfoDirtyRects`（若 SDK 暴露）直接做补丁，避免全帧；像素格式优先直出 NV12/IOSurface 零拷贝进 VideoToolbox；完成 `MACOS-REMOTE.md` 的真机验收清单（阶段 B/C 仍待真机验证）。
+- 安全桌面/UAC：DXGI duplication 失败 → GDI BitBlt ~200 ms/帧是硬伤但低频；增加 dirty rect 局部 BitBlt 与提示 UI（已有「当前为安全桌面采集」建议）；不做过度投入。
+- 虚拟显示（P2，对标 UU「超级屏」/Parsec）：Windows IddCx 虚拟显示器驱动 + macOS CGVirtualDisplay，支持无头机/分辨率超物理屏/远程改分辨率；需要签名驱动，单独立项。
+
+---
+
+### W4 解码与呈现：零拷贝直出 + 统一帧节奏（P1）
+
+#### W4-1 呈现路径零拷贝
+
+- Windows：DXVA 解码输出 NV12 → 走 **D3D11 共享纹理（shared handle / NT handle）→ 交换链直接采样**，绕过当前「staging 回读 → `CompositeFrame` 拷贝 → wgpu `write_texture`」；wgpu 侧用 `external` D3D11 纹理注册（egui-wgpu 同 device 可直接采样）；补丁路径保留 `CompositeFrame` + 脏矩形上传（已有）作为非零拷贝回退。
+- macOS：VideoToolbox `CVPixelBuffer`（IOSurface）→ Metal 纹理零拷贝；当前 `vt_decoder.rs` 若回读 CPU 则改直出。
+- 收益：4K 每帧省 staged copy（`readback_us` 4–5 ms 的 p95，改后 < 1 ms）与 12–33 MB 内存带宽；控制器 CPU 降 5–10%。
+- 验收：4K60 解码 `dec` p50 ≤ 8 ms（当前 10–12 ms）；GPU 路径下控制器 CPU 单核占用 < 15%。
+
+#### W4-2 帧节奏与迟到帧策略（统一语义）
+
+- 现状：`DECODE_QUEUE = 40`（约 660 ms 突发吸收）用于抗传输突发，但**突然的网络停顿恢复后** 40 帧只能慢放「追平」；此前在「隐藏」和「全部呈现」间改过一次（2026-12-16 第二轮取消隐藏，因为慢放比冻结好）。
+- 方案：**解码全部、呈现最新**：
+  - 参考链要求每帧必须解（H.264/H.265 线性依赖），但 **呈现**可跳过：渲染线程只取「最新可用帧」，队列里旧帧解码完直接丢弃呈现（不更新合成缓冲）；这样队列积压时画面时间轴跳跃到最新，而不是慢放或冻结；补丁模式下按序应用后呈现最新。
+  - 呈现节奏按显示器刷新率对齐（`present_mode`：Windows 用 `AutoVsync`/FIFO 1，Android `swapInterval=1` 已有），双缓冲/三缓冲按驱动选择，避免 egui 默认 FIFO 额外 1–2 帧；全屏远程窗口隐藏本地光标/工具栏自动收起。
+  - 加「呈现延迟上限」：从采集到上屏超过 2 个帧间隔的帧不再走补丁累积，强制下一关键帧/全帧。
+- 验收：注入 300–500 ms 传输停顿后恢复，画面在 ≤ 2 帧内回到最新（不慢放、不冻结），e2e p95 ≤ 2×帧间隔 + RTT。
+
+#### W4-3 解码器选择/回退/独占线程
+
+- 已有 DXVA 适配器按独显优先选择 + 诊断环境变量；增加**运行时健康检查**：连续 N 帧 `decode_ms` > 帧间隔或出现 > 100 ms 停顿（如 Intel 520 ms readback）→ 标记该适配器降级并切下一个候选（无需用户干预）；解码线程独立常驻（去掉每帧 `spawn_blocking`），解码失败（驱动重置/TDR）自动重建会话解码器并请求 IDR。
+
+---
+
+### W5 音频与 A/V 同步（P1）
+
+- **独立高优通道**：依赖 W1-1/W1-3，音频不再与视频共用写队列，不再靠裁剪旧包；`AUDIO_QUEUE = 8` 保留为抖动吸收。
+- **Opus 增强**：开启 in-band FEC（LBRR，丢包时用下一帧恢复上一帧）、DTX（静音段不发包，静止桌面功耗大降）、按链路质量切 mono（32 kbps）/ stereo（96 kbps）；采样/播放 48 kHz 不变。
+- **抖动缓冲自适应**：当前 60–120 ms 固定档位；改为按 RTT 抖动（`jitter_ms` 反馈）和目标缓冲 = `max(40 ms, 2×jitter)`、上限 200 ms；弱网加大缓冲优先保连续，交互优先时上限 120 ms。
+- **A/V 同步**：当前音频与视频无时间戳对齐（各自通路）。方案：音频帧带 `capture_ts_us`（已有字段），控制器以音频播放时钟为主时钟，视频帧按 `capture_ts_us` 找对应音频时刻：偏差 > 60 ms 时丢/重复呈现一帧或音频侧微调播放速率（±5%），目标 |Δ| < 40 ms；不增加额外延迟。
+- 验收：音频端到端（采集→扬声器）p50 < 80 ms LAN，丢包 5% 下 PLC 连续可懂；视频/音频相对偏移 < 40 ms（稳态与切换窗口后）。
+
+---
+
+### W6 资源占用治理：CPU / GPU / 内存 / 功耗（P1）
+
+#### W6-1 预算与度量（先有尺子）
+
+在没有预算前，「性能优化」无法验收。建议 SLO 以「被控端 + 控制端」各自计量，均按**单进程增量**：
+
+| 场景 | 被控端 CPU（占总核数） | 被控端 GPU 编码/VRAM | 被控端网络 | 控制端 CPU | 控制端 GPU 解码/VRAM | 控制端 RSS 增量 |
+|---|---|---|---|---|---|---|
+| 静止桌面（无变化，补丁心跳） | < 1% 单核 | < 1% / < 50 MB | < 50 kbps | < 1% 单核 | < 1% | < 50 MB |
+| 办公 1080p30 打字/滚动 | ≤ 10%（1 核内） | ≤ 10% / < 200 MB | 0.2–2 Mbps | ≤ 10% | ≤ 10% | ≤ 150 MB |
+| 1080p60 视频/网页滚动 | ≤ 12% | ≤ 25% / < 300 MB | 4–8 Mbps | ≤ 15% | ≤ 20% | ≤ 200 MB |
+| 4K60 高熵视频（H.265，Native 档） | ≤ 15%（NVENC 路径） | ≤ 50% NVENC / < 600 MB | 25–40 Mbps | ≤ 20% | ≤ 30% | ≤ 400 MB |
+| 无硬件回退（软件 H.264 1080p30） | ≤ 150%（1.5 核） | — | 2–4 Mbps | ≤ 15% | ≤ 15% | ≤ 200 MB |
+| 4K144（目标，P3） | ≤ 20% | ≤ 70% | 40–80 Mbps | ≤ 30% | ≤ 45% | ≤ 500 MB |
+
+（RSS 含解码环形缓冲、Composite 帧 12.4 MB×N、纹理；VRAM 为显存增量估计。首次基线用现有 `mem_probe` / `loopback_bench` / Android CSV 采集后校准。）
+
+#### W6-2 每帧零多余拷贝
+
+- 现状：帧打包三份拷贝（`bincode::serialize` → `cipher.seal` → `put_slice`）；全帧 GPU 路径 `CompositeFrame::take_upload` 有整块 clone（4K 约 12 MB）。
+- 方案：
+  - 发送：编码 bitstream 直接放入目标 `BytesMut` 预留头部的加密区，AEAD in-place `encrypt_in_place`（`aes-gcm`/`chacha20poly1305` 均支持 `in_place`），帧头/长度手工写，取消中间 `Vec`；chunk 化（W1-1）后直接按 chunk 切片引用，不再拼整帧字节流。
+  - 接收：解码队列持有 `Bytes`（零拷贝切片引用同一接收缓冲页），解码器读引用；会话帧长度前缀 + AEAD 解密在接收线程原地完成。
+  - 呈现：W4-1 零拷贝；补丁合成缓冲复用（已有），staging 用固定 ring，禁止每帧 `Vec` 分配。
+- 收益：每帧内存拷贝从 ~3× 帧大小降到 ~0；4K60 下省 100–200 MB/s 内存带宽与 1–2 ms CPU。
+
+#### W6-3 线程与调度
+
+- 目标线程模型（每会话）：被控端 = capture 线程 + encode 线程 + tokio 主循环 + writer + audio ×2；控制端 = 读循环 + decode 线程 + 渲染/UI 线程 + audio 播放 + jitter。全部常驻、命名、可观测（线程数、每线程 CPU 时长）。
+- 禁用路径：运行时路径无 `spawn_blocking`（仅初始化/一次性操作）；COM 只初始化一次；GPU 设备每线程/每用途独立（采集 device、编码 device、解码 device、呈现 device 按零拷贝边界合并）。
+- 空闲退避：静止桌面停编码/停渲染；控制器窗口最小化时暂停上屏（保留解码状态或只收关键帧）；降低音频轮询。
+
+#### W6-4 内存上界与泄漏
+
+- 队列硬上界已有多处（`SCREEN_QUEUE=2`、`DECODE_QUEUE=40`、`MAX_RECV_WINDOW=256`、`SEND_BUFFER_LIMIT`、`FILE_QUEUE=2`、`PATCH_STAGING_MAX_BYTES`）；补充：分片重组表按 `MAX_SESSION_FRAME` 上界 + 超时回收；关键帧去重/请求表按条数上界；文件传输背压（已有限速/背压）。
+- 验收：被控端与控制端 24 h 连续会话（动/静交替 + 反复切换分辨率/分辨率重建 50 次）RSS 斜率 < 1 MB/h、句柄数/线程数平稳、无累积。
+
+---
+
+### W7 弱网、极端网络与稳定性（P0/P1 混合）
+
+#### W7-1 降级阶梯矩阵（明确每一档的触发与退出）
+
+| 档位 | 触发（估计带宽 / 排队延迟 / 丢包） | 分辨率 | 帧率 | 码率上限 | 编码策略 | 退出条件 |
+|---|---|---|---|---|---|---|
+| L0 原生 | 容量 ≥ Native 档 且 RTT 稳定 | 原生（4K） | 用户档（60/120） | 档位上限（≤60 Mbps） | 硬件 H.265/AV1、ROI | 持续 3 s 满足下一档 |
+| L1 高清 | 估算容量 < 60% 档位上限，或 e2e p95 > 120 ms | 原生 | 60 | 10–25 Mbps | 自适应 QP 升档 | 连续 5 s 无过载 |
+| L2 均衡 | < 8 Mbps 或丢包 > 3% | ≤1080p（若原生 4K） | 30–60 | 3–6 Mbps | 降 QP 上限、降帧优先 | 连续 5 s |
+| L3 流畅 | < 2 Mbps 或 RTT > 250 ms 或丢包 > 8% | 720p | 20–30 | 1–2 Mbps | 硬件/软件 H.264、低帧率、intra-refresh | 连续 8 s |
+| L4 求生 | < 600 kbps 或 RTT > 500 ms 或丢包 > 20% | 480p | 10–15 | 300–600 kbps | 强降分辨率、粗量化、优先操作跟手（保输入/光标/音频） | 连续 10 s |
+| 恢复 | 带宽回升（`delivered_peak` 比例爬坡 + 200 ms 样本） | 逐档回 | 逐档回 | 每 2 s 最多升一档 | 不重建、不插 IDR（分辨率变化除外） | — |
+
+规则：**降档优先降码率/帧率，最后降分辨率**（分辨率变化要重建编码器 + IDR，代价最高）；任何档都不让输入/音频停顿；分辨率降级期间保留「原生画面」标记，恢复时若几何变化再插一次 IDR。
+
+#### W7-2 冻结检测与自愈
+
+- 控制器：1 s 无新帧且会话活跃 → 主动 `RequestKeyframe`（走 W1-2 的 NACK 优先）；2 s 仍无 → 升级为「重建解码器 + 请求 IDR」；3 s 无 → 报「画面冻结」并触发会话重连流程（保留会话续传）。
+- 被控端：采集看门狗从 10 s × 3（最长 30 s）改为分级：1 拍超时告警、3 拍（~100 ms）重建采集源、10 拍结束会话；编码器连续 5 帧超时 → 降级/重建；GPU TDR / 设备丢失 → 重建 device 并请求 IDR；显示拓扑变化（分辨率/缩放/拔插屏）→ 重建采集与编码器（已有几何重建路径）。
+- 音频：连续欠载 > 2 s 停播并等待恢复（已有 IDLE_STOP），恢复后重置抖动缓冲。
+
+#### W7-3 极端网络场景清单（必须进回归）
+
+| 场景 | 参数 | 目标 |
+|---|---|---|
+| 随机丢包 | 1% / 5% / 10% / 20% | 5% 下无 >200 ms 冻结、IDR < 1/5 s；20% 下仍可操作（≥10 fps，输入不丢） |
+| 突发丢包 | 连续 100 ms 全丢 | 恢复 ≤ 1 个 RTT + 1 帧 |
+| 高 RTT | 200 / 400 ms（跨洲/中继双跳） | p50 接近网络 RTT + 管线 < 2 帧间隔；无持续积压 |
+| 抖动 | RTT 50 ± 40 ms 正弦 | 视频不冻结；音频无爆音（PLC/抖动缓冲） |
+| 带宽受限 | 20 / 10 / 5 / 2 / 1 / 0.5 Mbps | 收敛 < 1.5 s；p95 ≤ 目标（W1-3 表）；画面不出现持续糊/卡死 |
+| 带宽阶跃 | 40→5→40、5→40→5 | 降档快（≤1 s）、回升不卡低点（≤5 s） |
+| 漫游/换网 | Wi-Fi↔5G、NAT rebinding | 会话不断，≤ 2 s 恢复，不重新登录 |
+| 中间盒 | TCP 中继 / UDP 限制 / 对称 NAT | 首选 P2P，失败回退中继时延迟不劣化（中继续 W1-5 择优） |
+| 慢速上行 | 被控端上行 2–10 Mbps（典型家庭宽带） | 首秒不堆队列（W1-4 解决 1.2 s 排空尾） |
+| 长时间 | 24 h / 72 h 动静态交替 | 无泄漏、无累积延迟（e2e p50 不漂移）、断线重连 100 次正常 |
+
+#### W7-4 稳定性工程
+
+- **重连与状态机**：断线自动重连已有；补会话续传（W1-5）；重连期间 UI 保留最后一帧并提示；重连后首帧 IDR 时间 < 1.5 s。
+- **版本与升级**：协议 v13/v14 的抬版发布顺序不变（先客户端后服务端门禁）；分片层/连接 ID 必须双端同版本。
+- **抗异常输入**：分片头/重组/FEC/NACK 解码器做 fuzz 与边界单测（截断、重复、超大 chunk_count、乱序、伪造 NACK），保证不 panic、内存有界；沿用现有 `bincode` 上限与冻结段头的机械锁测试模式。
+- **看门狗与资源回收**：会话结束释放采集源（已有修复）；新增长稳测试里的 fd/句柄/线程计数断言。
+
+---
+
+## 4. 目标 SLO（总表）
+
+| 指标 | 局域网直连 1080p30 | 局域网 4K60（Native） | 跨网 P2P（RTT 30–50 ms） | 跨网中继（RTT 60–100 ms） | 弱网（5 Mbps / 5% 丢包） |
+|---|---|---|---|---|---|
+| 按键→画面回显 p50 | < 40 ms | < 50 ms | < 100 ms | < 130 ms | < 200 ms |
+| e2e 采集→上屏 p95 | < 60 ms | < 80 ms | < 180 ms | < 250 ms | < 350 ms |
+| 画面无冻结（>500 ms） | 0 | 0 | 0 / 30 s | 0 / 30 s | 0 / 60 s |
+| 稳态帧率 | 30/30 | ≥ 55 | ≥ 30（按档） | ≥ 30（按档） | ≥ 25（降档后） |
+| 丢包恢复（单次） | — | — | < 1 RTT + 50 ms | < 2 RTT | < 300 ms，不请求 IDR |
+| 断网恢复 | — | — | ≤ 1.5 s | ≤ 2 s | — |
+| 音频端到端 p50 | < 80 ms | < 80 ms | < 120 ms | < 150 ms | < 200 ms |
+| A/V 偏差 | < 40 ms | < 40 ms | < 40 ms | < 40 ms | < 40 ms |
+
+资源预算见 W6-1。所有 SLO 均以「同一套压测脚本 + 真机矩阵」复测，避免只写在文档里。
+
+---
+
+## 5. 路线图
+
+| 阶段 | 内容 | 主要项 | 预期 KPI | 复杂度 | 风险/依赖 |
+|---|---|---|---|---|---|
+| **Phase 0 度量与速赢**（2 周） | 固化压测矩阵；静止零码率；基线埋点补齐；低风险修复 | 网络模拟器（丢包/延迟/限速/抖动注入，扩展 `loopback_bench` 与可靠层 impairment）；`perf` 指标：`queue_wait_us` / `encode_wait_us` / `present_wait_us` / `audio_hold_us` / 每帧 chunk 重传/FEC 恢复计数；W3-1 静止零码率；W2-2 周期 IDR 改 intra-refresh 预研；`DELAYED_ACK` 收敛（W1-3 小步）；W7-2 冻结检测分级（纯控制面，低风险）；`mem_probe` 基线出表 | 静止 < 50 kbps；冻结恢复从 1.4 s 降到 < 1 s；压测矩阵可一键跑 | 低 | 无协议变更；只改控制面与客户端 |
+| **Phase 1 传输改造（v13）**（4–6 周） | 分片抢占调度 + FEC/NACK + 段级 pacing + 延迟梯度带宽估计 + 连接 ID 漫游 | W1-1 → W1-2 → W1-3 → W1-4 → W1-5；协议 v13（chunk 层）；`qos.rs` 新反馈入口；`reliable.rs` 选择性重传 | 5% 丢包 p95 < 150 ms；10 Mbps p95 < 150 ms；5 Mbps 无 1.2 s 尾；漫游 2 s 恢复 | 高 | 协议抬版需双端同步；分片/重组状态机内存上界；与现有 writer/队列单测的兼容改造 |
+| **Phase 2 编码/渲染资源**（4–6 周） | 软件 H.264 回退；专用线程与异步编码；零拷贝呈现与「解码全部、呈现最新」；A/V 同步；音频 Opus FEC/DTX | W2-1、W2-4、W4-1、W4-2、W4-3、W5、W6-2、W6-3 | 无硬件 1080p30 ≥ 28 fps；4K60 解码 p50 ≤ 8 ms；4K60 控制器 CPU ≤ 15%；内存拷贝 −95%；A/V < 40 ms | 中高 | 平台代码多（Win/macOS/Android）；零拷贝呈现要处理 wgpu/egui 与共享纹理的生命周期；软件编码 CPU 核数预算 |
+| **Phase 3 高阶与稳定性**（持续） | 分层/内容自适应编码；虚拟屏；HDR/4:4:4/AV1；中继多候选；会话续传；24 h/72 h soak 与 CI 性能门禁 | W2-3、W2-5、W3-3、W1-5 中继部分、W7-3/7-4 自动化 | 4K144 达 55+ fps；24 h 无泄漏；CI 每次 PR 跑 LAN 回环 + 10 Mbps + 5% 丢包三套门禁 | 中高 | 虚拟屏需签名驱动；AV1 需新协议版本与解码端覆盖；长稳测试机资源 |
+
+**依赖关系**：W1-1 是 W1-2/3、W5（独立音频高优）、W7-2 的前置；W2-1 与 W1 独立可并行（不同文件边界）；W4-1 依赖零拷贝纹理共享接口；W7-3 的自动化依赖 Phase 0 的网络模拟器。
+
+---
+
+## 6. 测试与验收矩阵
+
+1. **回环压测（每次 PR / 每周）**：`loopback_bench` 增加 `--loss-pct --rtt-ms --jitter-ms --bandwidth-kbps --reorder-pct --burst-loss`；三套门禁：
+   - G1 局域网 1080p30/4K60：e2e p95、丢帧 0、冻结 0、CPU/GPU/RSS 预算；
+   - G2 限速 10 Mbps + 30 ms RTT：p95 ≤ 150 ms、无 1 s 冻结、收敛 ≤ 1.5 s；
+   - G3 5 Mbps + 5% 丢包：p95 ≤ 350 ms、无 > 500 ms 冻结、IDR 请求 < 1/5 s。
+2. **真机矩阵**：Windows 10/11（NVENC、QSV、无硬件/虚拟机、HDR 屏、160 Hz 屏）、macOS 14+（Apple Silicon / Intel）、Android 平板（Wi-Fi / 5G）、被控端锁屏/换用户/多屏拔插；每平台至少一档「软件编码回退」验证。
+3. **长稳**：24 h 连续会话（动/静/限速/丢包循环 + 每 10 min 切换分辨率/重建 10 次）；72 h 日夜交替；验收：RSS 斜率、句柄/线程数、e2e p50 漂移、重连 100 次成功率、无僵尸任务。
+4. **边界/鲁棒**：分片层、FEC、NACK、连接 ID、迁移状态机的 fuzz 测试（cargo-fuzz 或确定性变异单测）+ 现有不变量机械锁（帧头布局、段头 27 字节、版本硬相等、默认帧率 30 等）全部保留。
+5. **性能回归门禁**：关键数字进 CI 工件（见 `WINDOWS-REMOTE-PERF.md` §5.4 形式的表格），PR 改动涉及 `controlled.rs`/`controller.rs`/`qos.rs`/`reliable.rs`/`win-video` 时自动跑 G1–G3 并贴对比。
+
+---
+
+## 7. 风险与取舍
+
+- **协议 v13/v14 的升级成本**：分片层与连接 ID 都会抬版本，必须走「先铺客户端、再抬服务端门禁」的既有流程；过渡期旧端被干净拒绝（已有机制）。建议把 W1 的协议改动集中到**一次** v13，避免连续抬版。
+- **性能 vs 画质**：降档阶梯以「操作跟手」优先，但用户显式选「原生/高清」档位时不做静默降分辨率；自适应降档要给出 UI 提示（当前档位/网络状态），用户可锁定画质。
+- **默认帧率 30 不动**：W3-2 只做输入对齐与事件驱动；60/120/144 保持用户可选（`prefer` 不改默认值，`manager.rs` / `prefs.rs` 的对应测试保留）。
+- **FEC 的带宽开销**：按丢包率自适应，低丢包关闭；FEC 只做帧内，不增加帧延迟；与 NACK 并存但互斥触发（FEC 能恢复的不重传）。
+- **软件编码的 CPU 代价**：只在无硬件路径启用，默认限制线程数（≤ 核数/2 且 ≤ 4），并在 UI 标注「软件编码」；有硬件时绝不走软件。
+- **零拷贝的复杂度**：共享纹理/egui 生命周期的坑多，保留现有 `CompositeFrame` + 着色器路径作为回退开关（`RUST_TUNNEL_PRESENT=zero-copy|shader`），出问题可一键切回。
+- **基础设施差距**：ToDesk/UU 的专网与节点数无法复制，只能通过 P2P 成功率（`PUNCH-STRATEGY` 已规划）、中继候选与协议效率弥补；SLO 表中跨网指标按「同 RTT 公网直连/单中继」口径设定，不承诺其专网数字。
+
+---
+
+## 8. 附录：新增指标与埋点建议
+
+| 指标 | 含义 | 用途 |
+|---|---|---|
+| `chunk_retrans` / `fec_recovered` / `nack_sent` | 段级重传、FEC 本地恢复、NACK 次数 | 评估 W1-2/1-3 实际效果 |
+| `queue_delay_ms` / `bw_est_kbps` | 接收侧排队延迟梯度与带宽估计 | W1-4 调参、现场解释「为什么降档」 |
+| `audio_hold_ms` / `av_skew_ms` | 音频被视频阻塞时长、音画偏差 | W1-1/W5 验收 |
+| `present_skip` / `present_latency_ms` | 解码后跳过呈现的帧数、解码完成→swap | W4-2 验收 |
+| `idle_ms` / `idle_kbps` | 静止态时长与码率 | W3-1 验收 |
+| `proc_cpu_pct` / `proc_gpu_pct` / `rss_mb` / `vram_mb` / `threads` | 两端资源占用（被控端已有 `HostStats` 链路可扩展） | W6 预算门禁与长稳 |
+| `recover_reason` / `recover_ms` | 冻结/断线恢复原因与耗时 | W7-2 验收 |
+
+（现有字段继续沿用：`HostStats.skipped`、`out_queue_depth/skips`、`capture_us`、`encode_ms`、`keyframes/idr_kbps/idr_bytes`、`e2e_ms`、`rtt_ms/backlog/local_backlog`、`rto/fast_retransmit/out_of_order`、`patch_mode/changed_permille`、`present_ms`。）
+
+---
+
+## 9. 实施进度（2026-12-19，6 个并行子代理落地）
+
+本轮已完成「可独立交付、不依赖协议抬版」的并行工作流，全部通过单测 / clippy `-D warnings` / rustfmt：
+
+| 工作项 | 状态 | 落点 | 验证 |
+|---|---|---|---|
+| W1-3 即时 ACK | 已落地 | `reliable.rs`：`DELAYED_ACK` 50→5 ms（每 2 个按序段立即 ACK，乱序/重复/探测保持立即） | reliable 37 项通过 |
+| W1-3 自适应 RTO 下限 | 已落地 | `reliable.rs`：`rto_floor = clamp(2×SRTT, 30 ms, 200 ms)`，RTO 公式 `SRTT+4×RTTVAR` 钳到 `[floor, 2 s]`；`TLP_MIN_INTERVAL` 30→15 ms 保证 TLP 先于 RTO | 同上 |
+| W1-2 SACK 空洞快速重传 | 已落地 | `reliable.rs`：部分确认/重复 ACK 带 SACK 位即立即重传最低空洞（`fast_retx_base` 每 base 至多一次，与 3-dup-ack 共用、不重复计拥塞） | 同上 |
+| W1-3 段级 pacing（TCP 风格） | 已落地 | `reliable.rs`：`gap = SRTT / max(cwnd 段数, 1)`，仅约束新数据段，`pacing_deadline` 并入 `run_conn` 定时器；不降吞吐、不改线上格式 | 同上（含 4% 丢包+12% 乱序+8% 重复回归） |
+| W1-1/W1-2 分片层与 FEC 基础模块 | 模块完成，**未接线**（待协议 v13） | 新增 `fec.rs`（系统码 RS over GF(256)，Cauchy 校验矩阵，k+m≤255、parity≤8，`encode`/`recover`）；新增 `chunk.rs`（16 B 冻结 chunk 头、`split_frame`、`Reassembler` 乱序/重复/超时/帧数与字节硬上界/FEC 本地恢复、`ChunkScheduler` 5 级 lane 抢占调度（抢占粒度=1 chunk）、`TokenBucket` 段级 pacer、`NackTracker`+`RetransmitSet` 限频 | fec 17 项 + chunk 51 项通过 |
+| W1-4 延迟梯度带宽估计 | 估计器 + QoS 入口完成，**未接线**（需协议把样本送到被控端） | 新增 `bw.rs`（`TrendlineEstimator` 20 样本最小二乘 + 滞回、`BandwidthEstimator` 500 ms 实测吞吐窗口 + 100 ms 调拍、过载 ×0.85 / 正常 ×1.08、丢包钳制、乱序/回绕防护）；`qos.rs` 新增 `RateController::on_transport_estimate`，与 `on_feedback_at` 共享 1 s 冷却、过载一次降到 `est.kbps×0.9`、不置 `force_keyframe`/不改分辨率 | bw 12 项 + qos 60 项（52 既有 + 8 新增）通过 |
+| W2-1 软件 H.264 回退 | 已落地（真机系统自带 MFT 实测可编码） | `win-video/src/mft_encoder/mod.rs`：`MfVideoEncoder::new_software`（不绑 D3D11、CPU 输入、同步 MFT、`AVEncCommonMeanBitRate` 在线改码率不插 IDR、`AVEncVideoForceKeyFrame`、`encode_texture` 明确报错）、`SOFTWARE_H264_ENCODER_CLSID`、`enumerate_software_h264_encoders`、候选排序；`client-gui/src/remote/win_video.rs`：`SoftwareH264EncoderFactory` + 组合工厂 `H264EncoderFactory`，回退链 **NVENC/硬件 MFT → 软件 H.264 → VP9 4:4:4**，`EncoderInfo.backend="software-h264"`。限制：软件 MFT 不支持在线改帧率（`set_fps` 返回 Err，沿用 Intel MFT 口径不重建） | win-video 166 项通过；`cargo check/clippy -p rust-tunnel-client-gui` 通过 |
+| W5 音频（Opus FEC/DTX + FEC 解码 + 抖动感知缓冲） | 已落地 | `win-audio/src/opus.rs`：`EncodeOptions{inband_fec,packet_loss_perc,dtx}`（默认 FEC 开 / 丢包率 10 / DTX 关）、`Decoder::decode_fec`；`jitter.rs`：`push_at`、到达间隔抖动 EWMA、`target = clamp(2×jitter+20, min, max)` 并与欠载迟滞取较大者、`pull_fec` 向后兼容（仅当 `next_seq+1` 在队首才给 FEC；连续丢两包语义为第一包 PLC、第二包用下一包 FEC）；`playback.rs` 用 FEC 失败回退 PLC | win-audio 26 项（原 16 + 新 10）通过 |
+| W7-2 控制器冻结分级自愈 | 已落地 | `controller.rs`：`FreezeWatchdog` 状态机——3 s 无帧请求关键帧（语义不变）→ 6 s 第 2 级重置解码链路（`DecodeQueue::clear_pending` + `DecodeJob::Reset` 复用解码失败恢复路径 + `ChainGate` 丢 P + `KeyframeGate::on_reset` 立即重发）→ 9 s 再请求 → 10 s 第 3 级以 `SessionEnd{deliberate:false}` 结束交给上层重连；收帧即清零恢复计数 | controller 37 项通过 |
+
+**本轮验证汇总**：`rust-tunnel-remote --lib` 583 passed / 0 failed / 1 ignored；`rust-tunnel-win-video --lib` 166 passed / 0 failed / 3 ignored；`rust-tunnel-win-audio --lib` 26 passed / 0 failed；四个受影响 crate（remote / win-video / win-audio / client-gui）`clippy -D warnings` 干净；改动文件 `rustfmt --check` 通过；`cargo check -p rust-tunnel-client-gui` 通过。
+
+**尚未实施（后续轮次）**：协议 v13 接线（把 `chunk.rs`/`fec.rs`/`bw.rs` 接入 `session.rs`/`controlled.rs`/`controller.rs`，含 FEC 方案协商、NACK 消息、`QosFeedback` 带样本与 `on_transport_estimate` 调用、连接 ID 漫游与会话续传）；W2-2 intra-refresh / 周期 IDR 改条带刷新、W2-3 内容自适应编码、W2-4 专用采集/编码线程与 NVENC 异步；W3（静止零码率、事件驱动采集、macOS SCK 验收、虚拟屏）；W4（零拷贝直出呈现、解码全部呈现最新、解码器健康回退）；W6（线程模型、零拷贝打包、资源预算与长稳）；W7 自动化网络模拟压测矩阵（丢包/抖动/限速/漫游）与 24 h soak。这些项要么依赖 v13 协议一次性合并，要么会改动 `controlled.rs`/`controller.rs`/渲染层等热点文件，建议单独分支按第 5 节 Phase 1–3 推进。
+
+### 9.1 第二轮并行开发（2026-12-19 下午）
+
+| 工作项 | 状态 | 落点 | 验证 |
+|---|---|---|---|
+| W6-2 会话/加密层零拷贝 | 已落地 | `crypto.rs`：`AEAD_TAG_LEN`、`seal_in_place`、`open_in_place`、`open_in_place_slice`（nonce 语义与 `seal`/`open` 一致）；`session.rs`：`SessionCodec` 增加复用 `scratch`，`encode` 每帧 0 次暂存分配 + 1 次拷贝（旧 2 次大分配 + 3 份拷贝），`encode_frame_bytes/owned` 复用 scratch，`decode` 对 `BytesMut` 原地解密（省 2 份拷贝）。线上字节与原实现逐字节一致（新旧路径对比测试） | crypto 13 项、session 27 项通过；全量 remote 602 项通过 |
+| W3-1 静止桌面保活退避 | 已落地 | `controlled.rs`：`IDLE_BACKOFF_AFTER = 1500 ms`、`IDLE_BACKOFF_STEP = 250 ms`、`IDLE_UNCHANGED_RESEND_MAX = 1000 ms`；连续无变化/无输入 1.5 s 后保活间隔 66→132→264→528→1000 ms（静止编码帧数降约 15×，码率预期 1–2 Mbps → ~0.1 Mbps 量级，真机待复测）；退避后仍为普通 P 帧、绝不带 IDR；变化或输入（`input_activity` 代次）立即恢复 66 ms；1 s 上限相对控制器 3 s `NO_FRAME_TIMEOUT` 留 3× 余量 | controlled 80 项通过（原 78 + 新 2） |
+| Phase 0 受损网络压测矩阵（可靠层） | 已落地 | 新增 `impairment_tests.rs`：纯 tokio 模拟器（单向延迟+抖动、随机丢包、Gilbert–Elliott / 周期突发、乱序、重复、按方向带宽上限队列+尾丢、MTU 断言，splitmix64 固定种子）；双向 6 场景（clean LAN 1 ms、WAN 30 ms+0.2%、5% 丢包、10% 丢包+5% 乱序+2% 重复、2 Mbps 队列、2 Mbps+每 5 s 断网 100 ms）+ 3 个模拟器自检；逐字节校验 + 吞吐/重传/耗时阈值断言，全矩阵 0.16 s（虚拟时钟） | impairment 10 项通过；实测：clean LAN 466 Mbps / 0 重传；WAN 3.45 Mbps；5% 丢包 2.29 Mbps；10% 丢包+乱序+重复 0.91 Mbps；2 Mbps 场景聚合 1.67 Mbps（上限 4 Mbps，cwnd 被尾丢/快重传压得偏保守）；100 ms 周期断网 1.19 Mbps |
+| 可靠层双向缺陷修复（压测矩阵暴露的存量 bug） | 已修复 | ① 数据/重传/TLP/FIN/persist 段的 `ack` 字段误填 `self.send_base` → 改为 `self.recv_next`（6 处）。此前双向会话会假确认、0 丢包 clean LAN 也出现 38–49 次虚假快重传、0.2% 丢包即截断丢数据；② 低 RTT 下 pacing 间隔被 tokio 1 ms 定时器粒度量化成 1 段/ms（~9.4 Mbps 上限）→ 新增 `MIN_PACING_GAP = 1 ms`（gap < 1 ms 不 pacing），高 RTT 链路照常逐段；③ 数据段/FIN 搭车确认与上一条纯 ACK 同值时被计入 3-dup-ack → `process_ack` 只对纯 ACK（无载荷、flags==ACK）计 `dup_acks`，SACK 空洞证据不受限；④ `run_conn` 在本端写完 + 自己的 FIN 被确认时就退出（drop task_side）→ 改为半关闭语义：需 `peer_fin && recv_deliver.is_empty()` 才关闭。同步更新 `tail_loss_probe_retransmits_last_segment_before_rto` 的旧 `ack==3` 断言为 `recv_next` | reliable 37 项通过；impairment 10 项由全红转全绿 |
+
+**第二轮验证汇总**：`rust-tunnel-remote --lib` 602 passed / 0 failed / 1 ignored（含 reliable 37、chunk 51、fec 17、bw 12、qos 60、session 27、crypto 13、controller 37、controlled 80、impairment 10）；`rust-tunnel-win-video --lib` 166 passed；`rust-tunnel-win-audio --lib` 26 passed；`clippy -D warnings`（remote / win-video / win-audio / client-gui bins）干净；全部改动文件 `rustfmt --check` 通过。
+
+**据此更新「尚未实施」**：v13 接线（chunk/fec/bw 进 `session.rs`/`controlled.rs`/`controller.rs` 及 FEC 协商、NACK 消息、QoS 样本上报、连接 ID 漫游/会话续传）；W2-2 剩余项（NVENC 已有 1 s GDR intra-refresh、MFT 已无限 GOP，余下为 MFT intra-refresh 与周期 IDR 兜底治理）；W2-3 内容自适应编码、W2-4 专用采集/编码线程与 NVENC 异步；W3-2/3-3（事件驱动采集、macOS SCK、虚拟屏）；W4（零拷贝直出呈现、解码全部呈现最新、解码器健康回退）；W6 其余（线程模型、资源预算采集与门禁、长稳）；W7 会话级（E2E/QoS/迁移/断连）受损网络矩阵与 24 h soak。
+
+### 9.2 第三轮并行开发（2026-12-19 傍晚）
+
+| 工作项 | 状态 | 落点 | 验证 |
+|---|---|---|---|
+| W1-4 延迟梯度带宽估计**端到端接线**（协议 v13→v14） | 已落地 | `session.rs`：`SESSION_PROTO_VERSION = 14`，`QosFeedback` 既有字段后追加 `bw_kbps / trend_permille / trend_state / loss_permille`（常量 `QOS_TREND_NORMAL/OVERUSE/UNDERUSE`，线上 29 字节；`Hello/HelloAck/DisplayInfo` 冻结形状不动，版本历史已补「版本 14」）；`controller.rs`：`BandwidthEstimator` 在 `VideoPacket`/`RegionUpdate` 入队同一处喂样本（`capture_ts_us` 作 send_ts、本端 `clock::now_us()` 作 recv_ts，相对间隔漂移 > 600 s 的异常样本跳过且仍推进基准；1 s 与 150 ms 即时反馈都填新字段，状态变化才 debug 日志）；`controlled.rs`：`apply_qos_feedback` 先 `on_feedback_at` 再 `on_transport_estimate`（同一 `now`、共享 1 s 冷却），普通步进在线重配置、不重建、不插 IDR。新增 6 项回归（Overuse 一步降到 `bw_kbps×0.9`、冷却内连发不重复砍、`bw_kbps=0` 与旧路径逐字段等价等） | remote 613 项通过 |
+| W2-2 剩余：MFT intra-refresh | 已落地（尽力而为） | 新增 `win-video/src/mft_encoder/intra_refresh.rs`（`INTRA_REFRESH_SECONDS = 1`、`plan_intra_refresh`/`refresh_policy`/`gop_size_with_intra_refresh`、5 项单测）；`mod.rs` 在媒体类型协商前对硬件 MFT 尝试 `CODECAPI_AVEncVideoGradualIntraRefresh`（VT_BOOL→VT_UI4 顺序、仅 SetValue 成功才回读确认；仅硬件路径、不碰 GOPSize），暴露 `supports_intra_refresh()/intra_refresh_enabled()/intra_refresh_period_frames()`。本机实测：NVIDIA MFT 写入生效（真编码 45 帧无周期 IDR）；Intel QSV 驱动 `IsSupported=true` 但写入不生效（回读 0）→ 保持 10 s 周期 IDR 兜底；软件 MFT 按策略不启用 | win-video 173 项通过 |
+| W7 / Phase 0 **会话级**受损网络矩阵 | 已落地 | 新增 `session_matrix_tests.rs`：字节流整形器（4 KiB 分块、延迟/固定种子抖动/带宽串行化/周期停顿窗口、EOF 与背压语义保留），真实会话 `run_controlled ↔ run_controller` 4 场景：基线 LAN（帧 72、E2E p50 15.6 / p95 23.1 ms、max_gap 47.6 ms）、抖动 10±15 ms（p95 35.9 ms）、每 2 s 停 300 ms（停后恢复 7 ms、恢复后 p95 24.1 ms）、上行 800 kbps 噪声（持续出帧、max_gap 581 ms、E2E ≈950 ms 来自整形器约 96 KiB 有界缓冲的排队）；`integration_tests.rs` 仅 6 行可见性提升 | session_matrix 5 项通过（单次 ~4 s）；全量 613 项 |
+| 可靠层收尾竞态修复 | 已修复 | `run_conn` 原在循环顶部判「双向收尾」就 break，会跳过 `try_consume_fin` 置位的 FIN-ACK flush（干净 LAN 双向偶发 `rto_timeouts=2`）→ 改为先 `step + send_out + sync_metrics` 再判收尾 | impairment 10 项连跑 8 次全过；全量 remote 连跑多次 613 通过 |
+
+**第三轮验证汇总**：`rust-tunnel-remote --lib` **613 passed / 0 failed / 1 ignored**（含 impairment 10、session_matrix 5、reliable 37、chunk 51、fec 17、bw 12、qos 60、session 28、crypto 13、controller 37、controlled 80+）；`rust-tunnel-win-video --lib` **173 passed**；`rust-tunnel-win-audio --lib` 26 passed；`clippy -D warnings`（remote / win-video / win-audio / client-gui bins）干净；`cargo check -p rust-tunnel-client-gui` 通过；改动文件 `rustfmt --check` 通过。
+
+**仍未实施（需专门分支/真机资源，非本轮可闭环）**：
+- **W1-1/W1-2 分片层 + FEC/NACK 线上接线**：`chunk.rs`/`fec.rs` 已就绪并有单测，但接入需要在 `controlled.rs`/`controller.rs` 会话字节流外加分片流适配层（并与 v12 的会话内 `PathMigrate` 路径迁移协同）且需与可靠层「逐段 ARQ」语义二选一，属架构级改造，需单独立项（建议 v15，同时确定 FEC 方案协商字段）。
+- **W2-3 内容自适应编码 / W2-4 专用采集编码线程与 NVENC 异步**：需真机 GPU 会话回归与 `controlled.rs` 采集/编码流水线改造。
+- **W3-2 事件驱动采集 / W3-3 macOS SCK 验收与虚拟屏**（IddCx 需签名驱动、macOS 需真机）。
+- **W4 零拷贝直出呈现（D3D11 共享纹理 / IOSurface）、解码全部呈现最新、解码器健康回退**：需真机 GPU 显示链路验证。
+- **W6 其余**（`session.rs` 以外线程模型、资源预算采集与 CI 门禁、24 h soak）。
+- **W7 其余场景**：高 RTT 200/400 ms、带宽阶跃、漫游/重连、会话级丢包（当前会话矩阵整形器不注入丢包）；另 `controller.rs` 尚未喂 `on_loss`（`loss_permille` 恒 0，丢包钳制未激活）；`crates/agent/src/runner/version_gate.rs` 的 `MIN_REMOTE_CLIENT_VERSION` 需随 v14 客户端发布同步抬升。
+
+### 9.3 第四、五轮并行开发（2026-12-19 晚）
+
+| 工作项 | 状态 | 落点 | 验证 |
+|---|---|---|---|
+| W1-1/W1-3 分片帧流上线接线 | 已落地 | 新增 `chunk_stream.rs`：会话字节流按会话帧切分（`ChunkHeader` 16B + ≤1184B 载荷，单 chunk ≤1200B；首帧握手保持原始帧），5 级 lane 独立限额（Control 16 帧/1 MiB、Audio 6/32 KiB、Video 1 帧/256 KiB、File 8/128 KiB，空 lane 无条件放行整帧防饿死），超限 `poll_write` 返回 Pending 回压；发送任务按 Control>Audio>Video>File 逐 chunk 抢占写出；读侧 `poll_read` 驱动重组 + 按 `frame_id` 严格重排交付；`poll_flush`=入队即返回；包装在 `MigratableDuplex` 外层并被迁移屏障 `wait_drained` 协同（迁移透明）；`RUST_TUNNEL_CHUNK_PACING_KBPS` 可选 pacing（默认关）。抢占自测：150 KB 视频帧中途插入的 Control/Audio chunk 排到视频剩余分片之前，重排后逐字节还原。`fec`/`nack` 未在可靠字节流启用（其下无丢包，留给未来数据报丢包模式） | `chunk_stream` 6 项；remote 全量 638 项通过 |
+| W2-3/W2-4 NVENC 编码器侧 | 已落地（异步评估后不做半吊子） | `nvenc/encoder.rs`：`NV_ENC_PIC_PARAMS`/`NV_ENC_LOCK_BITSTREAM` 结构体复用（每帧不再清零 ~3 KB）、新增 `encode_into`/`encode_texture_into`/`encode_pixels_into` 复用输出缓冲（`write_packet` 一次必要拷贝）、内容自适应 `classify_content`（Static/TextUi/HighEntropy，用锁定位流已有宏块/MV 统计；Static→地板、TextUi +1/窗封顶 base+12、HighEntropy 保持 +3/-4；`RUST_TUNNEL_NVENC_CONTENT_ADAPT=0` 回退旧逻辑）；异步编码评估结论写入文档（需两段式 API/输入生命周期/真机驱动验证，不引入 CPU 轮询） | win-video 183 项通过（+10） |
+| W2-4 采集/编码常驻线程模型 | 已落地 | `controlled.rs`：每会话两条常驻 OS 线程 `rt-capture`/`rt-encode`，采集/编码/COM/编码器实例常驻同一线程；tokio 侧只做定拍/判据/看门狗（虚拟时钟语义不变），std mpsc + oneshot 回传；`catch_unwind` 吞线程内 panic（看门狗兜底）；看门狗超时 `restart()` 换线程、旧结果按 generation 丢弃；`encode_loop`/`run_capture` 签名不变、现有测试零改动。热路径每拍/每帧 `spawn_blocking` 2→0；W3-2 核对确认输入相位提前/在途挂起/到期即派发已覆盖，仅补注释 | controlled 全量通过；remote 638 项 |
+| W3-3 macOS 采集/编解码热路径减负 | 已落地（交叉编译通过，真机待验） | `mac-capture/sck.rs`：静止零脏矩形快路径省 57.6 KB/帧、320×180 目标缓冲直读比较（紧包零拷贝，省 ~225 KB 拷贝/帧）、`store` 释放 CVPixelBuffer 移出锁、补丁提取临时缓冲复用；`mac-capture/geometry.rs`：区域缩放预计算列区间+输出复用；`mac-video/change.rs`：亮度/网格缓冲复用、`observe_report`/`observe_in_place`/`platform_unchanged` 稳态零分配；`mac-video/color.rs`：`bgra_to_nv12` 单趟 Y/UV、`pack_rows_into`；`vt_decoder.rs` 用 `pack_rows` 去掉 4K 每帧 12.4 MB 零初始化；`vt_encoder.rs`+`annexb.rs` 帧缓冲直接拼 Annex B（`avcc_to_annex_b_into`）；`docs/macos/MACOS-REMOTE.md` 增阶段 B 热路径减负表与 §2.6 性能验收项 P1–P11 | mac-video 48 项 + mac-capture 7 项（Windows host）；aarch64-apple-darwin check/clippy `-D warnings` 通过 |
+| W4-2 解码全部、呈现最新 + W4-3 慢解码兜底 | 已落地 | `controller.rs`：每帧照常解码（参考链不断），解码完成时若待解队列 ≥2 或帧龄 >120 ms 判陈旧 → 跳过 `on_frame`，每跳 3 帧强制呈现第 4 帧（追平期间间隔 ≤4 帧），非陈旧/IDR/排空后最新帧立即呈现；补丁 `on_patch` 永不节流且基底整帧必呈现；安卓 Surface 占位帧走 `on_frame_stale` 归还渲染信用；`SlowDecodeWatch`：纯解码耗时（剔除 credit_wait）连续 6 帧 > max(2×帧间隔,20 ms) 或单帧 >500 ms → 丢弃实例走既有重连/请求 IDR 路径（10 s 冷却、2 帧预热），正常 60fps 10–14 ms 不误触发 | controller 新增 10 项；remote 638 项通过 |
+| W4 客户端呈现埋点与解码器健康回退 | 已落地（真机待验） | `client-gui/src/remote/present_stats.rs`：原子 `PresentStats`（到达/合并/`present_us`、≥1 s 日志、会话重置清零）；`GuiFrameSink::on_frame/on_patch` 记到达、`Nv12Callback::paint` 记上屏，`ui/session_window.rs` 显示「上屏耗时」；`decoder_health.rs`：进程级 `DecoderHealth`（10 s 内 create≥3 次 / configure 失败 / 静默退化软件 / 10 s 内 2 次解码错 → 降级软件后端 60 s 后自动恢复；`rank_decode_candidates` 复用），`win_video.rs` 解码工厂接入；零拷贝直出结论：`DecodedNv12` 为 CPU 紧包，需 win-video 跳过 staging 回读并暴露 D3D11 共享句柄 + remote 携带句柄 + wgpu 外部纹理导入，接口清单已写入 `nv12_renderer.rs` 文档 | present_stats 6 项 + decoder_health 9 项 + nv12_renderer 14 项 + client-gui check/clippy 通过 |
+| W7 会话级矩阵扩展与长稳 | 已落地 | `session_matrix_tests.rs` 扩至 12 项 + 1 ignored：高 RTT 200 ms（p95 214–220 ms）/ 400 ms（p95 472–475 ms）、带宽阶跃 4M→300k→4M（升速后 429–466 ms 回到 E2E<500 ms）、链路黑洞 1.5 s 自动恢复（16–23 ms 恢复首帧、会话不关）、同 manager 重连恢复（169–176 ms）、8 s 混合受损 soak（无漂移/无重复/不关会话）与 `#[ignore]` 24 h soak 入口（`SOAK_SECONDS`）；`LinkControl` 原子热更新带宽/暂停；800 kbps 既有用例收紧 ChunkStream 队列后恢复（p95 ≈1205 ms < 2000） | session_matrix 12 passed / 1 ignored；remote 638 项两次全过 |
+
+**第四/五轮验证汇总**：`rust-tunnel-remote --lib` **638 passed / 0 failed / 2 ignored**（连跑两次一致，约 8.6 s）；`rust-tunnel-win-video --lib` **183 passed**；`rust-tunnel-win-audio --lib` 26 passed；`rust-tunnel-mac-video` 48 passed、`rust-tunnel-mac-capture` 7 passed（Windows host 纯逻辑单测）；`client-gui` check/clippy 通过（present_stats 6 + decoder_health 9 单测通过）；remote / win-video / win-audio / client-gui `clippy -D warnings` 干净；`cargo check -p rust-tunnel-mac-capture -p rust-tunnel-mac-video --target aarch64-apple-darwin` + clippy 通过；全部改动文件 `rustfmt --check` 通过。
+
+**仍受环境/硬件约束的项（非本轮代码可闭环）**：
+1. **W4-1 真零拷贝直出呈现**：`DecodedNv12` 目前是 CPU 紧包，需要 win-video 解码跳过 staging 回读并暴露 D3D11 共享纹理句柄 + remote 协议/结构携带句柄 + wgpu 外部纹理导入；属真机 GPU 才能验证的跨 crate 改造（接口清单已在 `nv12_renderer.rs` 文档）。
+2. **W3-3 虚拟显示器**（Windows IddCx / macOS CGVirtualDisplay）：需要内核驱动/WDK 签名与真机权限；macOS 其余优化已交叉编译通过，**真机验收项 P1–P11 需真机复测**。
+3. **W2-4 NVENC 异步流水**：FFI 已齐但现有 API 同步返回包，需两段式提交/轮询接口 + 输入映射生命周期双缓冲 + 真机驱动验证，评估结论已写入 `encoder.rs`（未引入不可验证的异步）。
+4. **W1-5 连接 ID 漫游 / 会话续传 token / 中继多候选故障切换**：当前矩阵已验证「链路黑洞 1.5 s 不关会话」「断线重连 169–176 ms」；协议级漫游（NAT rebinding 保持连接）、resume token（v15）、中继多候选需会合/中继协议扩展与双端发布门禁，尚未实现。
+5. **W1-2 FEC/NACK 在线上启用**：可靠字节流（`reliable.rs`）保证交付，无丢包场景可恢复；模块与单测已就绪，待未来把可靠层改为「丢包数据报 + 帧级 ARQ/FEC」模式时启用（`ChunkStream` 已预留 `split_frame` FEC 参数入口）。
+
+### 9.4 第六轮：零拷贝直出上屏（W4-1）与 NVENC 异步流水（W2-4）真机落地（2026-12-19 深夜）
+
+本机为真实 Windows 11 + NVIDIA RTX 5070 Ti + Intel Graphics，以下均含**真实 GPU 测试**，不是纸面设计。
+
+| 工作项 | 状态 | 落点 | 真机/测试验证 |
+|---|---|---|---|
+| W4-1 零拷贝直出上屏 · 解码端 | 已落地 | `win-video/src/decode/gpu_shared.rs`（新，~1650 行）：`H264OutputMode::GpuShared`、`GpuSharedFrame { width, height, texture_handle, produce_fence_handle, produce_value, release_fence_handle, release_value, slot }`；DXVA 解码输出 NV12 纹理后**不 staging 回读**，同 D3D11 设备 `VideoProcessorBlt`（BT.709 limited→full、按显示光圈裁源矩形）转 3-slot 环形 BGRA8 共享纹理（`SHARED_NTHANDLE|SHARED`），`ID3D11Fence` 两条共享栅栏（produce/release）做跨 API 同步（首用跳过 wait、复用先 GPU 侧 Wait release）；`MfVideoDecoder::gpu_adapter_luid()/gpu_fallback_reason()/last_gpu_us()`；软件路径/任意失败自动回退 CPU NV12。真机测试：RTX 5070 Ti 8 帧 D3D12 同卡 `OpenSharedHandle` 读回验证（slot 复用 5 次、颜色均值误差 0.738/255），单帧 CPU 侧平均 **233 µs**（壁钟 ~518 µs）vs 原 NV12 回读+转换 588 µs（壁钟 ~926 µs） | win-video `gpu_shared_decode_d3d12_interop_real_gpu` 通过；全量 197 passed |
+| W4-1 零拷贝直出上屏 · 客户端呈现 | 已落地（默认启用，`RUST_TUNNEL_ZERO_COPY_PRESENT=0` 可关） | `client-gui/src/remote/zero_copy.rs`（收件箱+占位帧，解码适配器压入 `GpuSharedFrame`、返回 `is_surface_frame` 占位帧，remote 零改动；`on_frame_stale`/session 重置补发 release 防 slot 卡死）、`zero_copy_dx12.rs`（wgpu DX12 HAL：`as_hal::<wgpu::core::api::Dx12>` → `OpenSharedHandle` 纹理/双栅栏缓存 → raw queue `Wait(produce)` → `texture_from_raw` + `create_texture_from_hal(Bgra8Unorm)`；release 在下一 egui 帧经自建 D3D12 命令列表 [读→COMMON 屏障→Signal] 发出，3-slot 环允许 1 帧延迟）、`zero_copy_renderer.rs`（单纹理 WGSL sRGB/linear 双入口 + 4-tap 缩小，FSR/CAS 未接入）、`remote/mod.rs`/`win_video.rs`/`main.rs`（eframe `WgpuConfiguration` Windows 优先 DX12、登记上屏适配器 LUID；LUID/导入/后端不匹配自动回退 NV12 + 一次 warn）。真机测试（`zero_copy_wgpu_dx12_import_and_render_real_gpu`）：软件 MFT 编码→GpuShared 硬解 8 帧→wgpu DX12 同 LUID 导入→真实 `ZeroCopyCallback` 着色器绘制到离屏 Rgba8→读回比对（均值误差 0.93/255、alpha 全 255、slot 复用 5 次）通过，1.3 s | client-gui `zero_copy` 13 passed；win-video 197；全量单测 313（311 pass/2 ignored） |
+| W2-4 NVENC 异步编码流水 · 引擎 | 已落地（真机） | `win-video/src/nvenc/encoder.rs`：会话 `enableEncodeAsync=1` + Win32 完成事件注册（`nvEncRegisterAsyncEvent`），3 槽 CPU 输入映射/bitstream 池、`ASYNC_MAX_IN_FLIGHT=3`；两段式 `submit_*_async`（返回 `EncodeTicket`，在飞满自动先收最老帧保序、同纹理重复提交拒绝、GPU 直通延迟 unmap 到 collect 后）/ `collect_one(timeout)`/`try_collect`/`*_into`/`in_flight()`/`is_async_enabled()`/`async_stats()`；事件 wait + `nvEncLockBitstream(doNotWait=1)` 切片轮询（≤2ms 切片、超时可重试不丢帧）；`RUST_TUNNEL_NVENC_ASYNC=0` 或初始化失败粘性回退同步；`AdaptiveQp`/重配置前排空在飞帧保序；新增 FFI 布局单测（EVENT_PARAMS/PIC_PARAMS/LOCK_BITSTREAM）。真机测试：RTX 5070 Ti 连投 6 帧全部按序取回（首/第 3 帧关键帧）、软件解码校验像素、纹理直通 3 帧+在飞重复拒绝、异步会话上同步 API 混用保序、同步回退路径通过；submit 合计 5.8–12.8 ms（前 3 帧即时返回）、在飞 collect 0.5–1.3 ms | win-video `nvenc_async_*` 实跑通过；nvenc 88 passed |
+| W2-4 NVENC 异步 · 被控端流水接线 | 已落地 | `remote/src/codec.rs`：`VideoEncoderApi` 新增默认方法 `supports_deferred_output/deferred_pending/deferred_submit/deferred_collect(timeout) -> DeferredCollect{Ready, Pending}`（VP9/MFT/旧 mock 行为不变）；`controlled.rs` 编码循环 deferred 模式：`EncodeWork{frame: Option<RawFrame>, collect: CollectPlan}`、`EncodeReply.outputs: Vec<EncodedVideo>`、`pending_metas: VecDeque<FrameMeta>`（capture_ts_us/geometry/idr/forced_encode/IdrInFlight 按 FIFO 与输出配对）、首帧只提交、每帧提交后收上一帧、退出/去重/几何变化/重建/在线重配置前按序排空、背压跳过不消费 pending 元数据、失败重建并回灌关键帧请求；`RUST_TUNNEL_DEFERRED_ENCODE=0` 可关。`client-gui/src/remote/win_video.rs` `NvencAdapter`：GPU 同尺寸直通 `submit_texture_async`（在飞期间持 `Arc<dyn GpuFrame>` 保纹理池租约）、CPU 帧 `submit_bgra_async`、缩放直通仍逐帧同步 `encode_texture` 保零拷贝、`deferred_collect` Ready/Async 双队列 3 次失败才 Err。真机测试 `nvenc_adapter_deferred_pipeline_roundtrips_on_real_hardware`：640×360 连投 3+1 帧按序取回、首帧关键帧、pending 归零 | remote 新增 8 项 deferred 测试；remote 全量 **646 passed / 0 failed / 2 ignored**（连跑两次一致） |
+
+**第六轮验证汇总**：`rust-tunnel-remote --lib` **646 passed / 2 ignored**；`rust-tunnel-win-video --lib` **197 passed / 3 ignored**（含真机 D3D11→D3D12 共享纹理互操作、NVENC 异步流水、软件 MFT 编码等）；`rust-tunnel-win-audio --lib` 26；client-gui `zero_copy` 13 passed（含真机 wgpu DX12 导入+着色器渲染读回）、`remote::win_video::` 12 passed/1 ignored、全量 313 项 311 通过/2 ignored；remote / win-video / win-audio / client-gui `clippy -D warnings` 干净；`cargo check -p rust-tunnel-client-gui`（MSVC 与 GNU）通过；改动文件 `rustfmt --check` 通过。
+
+**W4-1 / W2-4 遗留说明**：① 零拷贝呈现的着色器未接 FSR/CAS（当前为采样+4-tap 缩小）；② 零拷贝路径依赖 eframe 在 Windows 走 DX12 且 wgpu 适配器与 DXVA 解码器同一 LUID，不匹配时自动回退原 NV12 路径并 warn（真机整窗 GUI 会话未起窗口验证，已用离屏 wgpu DX12 真实渲染读回验证同一条导入/着色器/栅栏链路）；③ 4K→1080p 缩放的 GPU 直通在 deferred 下仍逐帧同步（需多缓冲缩放纹理才能跨帧重叠，保持零拷贝）；④ 补丁模式当前 `PATCH_MODE_ENABLED=false`，零拷贝路径按全帧画面工作，若未来重新开启补丁需把补丁合成接入 GPU 纹理或回退 CPU 路径；⑤ 真机 GUI 端到端体感（含同一机器双客户端会话）仍需实机跑一轮确认。
+
+### 9.5 收尾：4K→1080p 缩放直通改多缓冲 ring + 异步提交（2026-12-20）
+
+原先 `TextureScaler` 只有一张持久输出纹理，4K 采集→1920 编码的 GPU 缩放直通无法多帧在飞（deferred 下只能同步 `encode_texture` 逐帧，不能跨帧重叠）。本轮补齐：
+
+- **`win-video/src/scale.rs`**：`TextureScaler` 支持输出纹理环——`new(device)` 保持 ring=1 旧语义/测试零改动；新增 `new_pooled(device, ring)`（ring clamp 1..=255，导出 `OUTPUT_RING = 3`、`EQUAL_SIZE_SLOT = u8::MAX`）；`ScalerState.outputs: Vec<OutputSlot{texture, view}>` round-robin `next_slot`；`scale_next -> (ID3D11Texture2D, slot)`（同尺寸快路径返回源纹理克隆+哨兵且不推进环）、`plan_next_slot`（不 Blt 仅预告 slot 供释放检查）；`ScaleKey` 变化整组重建并释放旧环；输入视图缓存/SRGB-UNORM 回退/绑定策略不变。新增测试辅助 `create_bgra_texture/update_bgra_texture`。
+- **`client-gui/src/remote/win_video.rs` `NvencAdapter`**：`PendingOut::Async { _gpu_hold, scaled_slot: Option<u8> }`；`collect_oldest_into_queue` 把引擎最老输出取出并把队列首个 `Async` 原地换 `Ready`（FIFO 不变量保持）；`ensure_slot_reusable(slot, 500ms)` 复用 slot 前确保旧帧已收集解映射（超时仅本帧回退读回、不覆盖在飞纹理、不丢旧帧、不永久关直通）；缩放分支 `plan_next_slot → ensure_slot_reusable → scale_next → submit_texture_async → 入队 Async{scaled_slot}`；同步 `encode_frame` 改用 `scale_next`。`nvenc/encoder.rs` 未改（`DIRECT_INPUT_CAPACITY=8` 足够环 3+采集池 4，`ASYNC_MAX_IN_FLIGHT` 已 pub；引擎满 3 时内部 `InFlight→Ready` 原地换状态不破坏 1:1 映射）。
+- **真机验证（RTX 5070 Ti）**：win-video 新增 pooled ring 真机测试（4K→1080p 3 张互异 COM 指针、slot 0,1,2,0 轮转、staging 回读四象限颜色正确、改源只影响对应 slot；`new()` ring=1 兼容）；client-gui 新增 `nvenc_adapter_scaled_ring_async_pipeline_on_real_hardware`：3 帧不 collect 时 `in_flight==3`、队列全 Async slots [0,1,2]（证明真走异步而非旧同步 Ready）、软件解码 1920×1080 红/绿/蓝顺序正确；连投 4 帧复用 slot0 按序取回、混合缩放/同尺寸/缩放 slots [Some(1),None,Some(2)] 正确、全程未禁用零拷贝。
+- **验证汇总**：`rust-tunnel-win-video --lib` **199 passed / 3 ignored**；client-gui `remote::win_video::` 13 passed/1 ignored、`zero_copy` 13 passed；`rust-tunnel-remote --lib` 646 passed/2 ignored；win-video / client-gui `clippy -D warnings` 干净；改动文件 `rustfmt --check` 通过。
+- 遗留：slot 复用等待上限 500ms（超时回退读回本帧，不丢帧）；`nvenc/encoder.rs` 多遍/缩放等其余能力不变。

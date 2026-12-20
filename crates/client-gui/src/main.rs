@@ -1848,6 +1848,25 @@ fn relaunch_with_renderer(value: &str) -> bool {
     }
 }
 
+/// eframe/wgpu 的实例配置。
+///
+/// Windows 上默认**只用 DX12**：零拷贝直出上屏要把解码器导出的 D3D11 共享纹理经
+/// `wgpu::Device::as_hal::<Dx12>` 导入成 `wgpu::Texture`（wgpu 24 的默认 feature 集在
+/// Windows 上只带 Vulkan/GL，Vulkan 后端拿不到 `ID3D12Device`；`dx12` feature 由
+/// `Cargo.toml` 的 `wgpu` 依赖打开）。显式设置了 `WGPU_BACKEND` 时尊重用户选择——选了非
+/// DX12 后端时零拷贝直出自然不可用（解码器回退 CPU NV12，NV12 着色器上屏照常）。其它平台
+/// 沿用 egui-wgpu 的默认后端集合。
+fn wgpu_setup() -> egui_wgpu::WgpuSetup {
+    #[allow(unused_mut, reason = "非 Windows 平台不需要改后端的默认配置")]
+    let mut create_new = egui_wgpu::WgpuSetupCreateNew::default();
+    #[cfg(target_os = "windows")]
+    {
+        create_new.instance_descriptor.backends =
+            egui_wgpu::wgpu::Backends::from_env().unwrap_or(egui_wgpu::wgpu::Backends::DX12);
+    }
+    egui_wgpu::WgpuSetup::CreateNew(create_new)
+}
+
 /// 选择 eframe 渲染器。
 ///
 /// - Windows 与 **macOS** 上默认 wgpu：NV12 着色器上屏需要它（Media Foundation 与
@@ -2018,6 +2037,7 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     // DWM 合成，降延迟不需要关 vsync。
     let wgpu_options = egui_wgpu::WgpuConfiguration {
         desired_maximum_frame_latency: Some(1),
+        wgpu_setup: wgpu_setup(),
         ..Default::default()
     };
     let options = eframe::NativeOptions {
@@ -2044,10 +2064,28 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
                 .wgpu_render_state
                 .as_ref()
                 .map(|state| state.target_format);
+            // 零拷贝直出上屏：登记 wgpu 上屏适配器的真实 LUID（只有 DX12 后端拿得到）。解码器
+            // 在会话建立时据此判断「解码适配器 == wgpu 上屏适配器」；不是 DX12 / Glow / 不同卡
+            // 都会让 `zero_copy::present_enabled()` 为假，解码器继续输出紧包 NV12（CPU 回退路径）。
+            let present_luid = cc
+                .wgpu_render_state
+                .as_ref()
+                .and_then(|state| crate::remote::zero_copy::adapter_luid(&state.adapter));
+            crate::remote::zero_copy::set_present_adapter_luid(present_luid);
             if let Some(path) = startup_log.as_deref() {
                 if let Some(format) = wgpu_target_format {
                     append_startup_log(path, &format!("wgpu target format: {format:?}"));
                     append_startup_log(path, "NV12 着色器上屏已启用");
+                    match present_luid {
+                        Some(luid) => append_startup_log(
+                            path,
+                            &format!("零拷贝直出上屏已启用（DX12，适配器 LUID {luid:#x}）"),
+                        ),
+                        None => append_startup_log(
+                            path,
+                            "零拷贝直出不可用（wgpu 非 DX12 后端或未取到适配器 LUID），解码走 CPU NV12",
+                        ),
+                    }
                 } else {
                     append_startup_log(path, "NV12 走 CPU 回退（无 wgpu render state）");
                 }

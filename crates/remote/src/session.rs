@@ -25,7 +25,7 @@
 //! 配错了对，或对端卡了整整几个周期，一律丢弃（见 [`trusted_rtt`]）。
 
 use crate::auth::handshake_mac;
-use crate::crypto::{random_nonce, Cipher, EphemeralKeyPair};
+use crate::crypto::{random_nonce, Cipher, EphemeralKeyPair, AEAD_TAG_LEN};
 use crate::error::{RemoteError, RemoteResult};
 use crate::screen::{CursorShape, DisplayInfo, FileEntry, InputEvent, QualityPreset};
 use bytes::{Buf, BufMut, BytesMut};
@@ -149,7 +149,21 @@ use tokio_util::codec::{Decoder, Encoder};
 ///
 /// **配套的第二道门控在服务端**（`crates/agent/src/runner/version_gate.rs` 的
 /// `MIN_REMOTE_CLIENT_VERSION`）。故此处刻意只动本常量。
-pub const SESSION_PROTO_VERSION: u16 = 13;
+///
+/// # 版本 14
+///
+/// 只在 [`SessionMessage::QosFeedback`] **既有字段之后**追加四个传输层带宽估计字段
+/// （W1-4 延迟梯度接线）：`bw_kbps`（估计带宽 kbps，0 = 无样本）、`trend_permille`
+/// （延迟梯度 × 1000，钳 ±1000）、`trend_state`（[`QOS_TREND_NORMAL`] / [`QOS_TREND_OVERUSE`]
+/// / [`QOS_TREND_UNDERUSE`]）与 `loss_permille`（丢包率千分比）。bincode 按声明顺序逐字段
+/// 定长编码，老端（v13）按旧字段集解码时字段数不符会失败，故版本号必须抬，且**两端必须同为
+/// v14**——旧端在握手阶段被 `Hello.proto_version` 的硬相等校验干净拒绝（回
+/// `HelloAck{accepted:false}`），不会退化成硬断链。`Hello` / `HelloAck` / `DisplayInfo` 的字节
+/// 形状**一个字都没动**（两条机械锁守着），其它变体的字段与判别式也一字未改。
+///
+/// 发布顺序同前：**先把携带 v14 的客户端铺开，再部署依赖它的服务端门控**
+/// （`MIN_REMOTE_CLIENT_VERSION`，见 `crates/agent/src/runner/version_gate.rs`）。
+pub const SESSION_PROTO_VERSION: u16 = 14;
 
 /// 单帧载荷上限（16 MiB）。
 pub const MAX_SESSION_FRAME: usize = 16 * 1024 * 1024;
@@ -315,6 +329,17 @@ pub struct RegionRect {
     /// 压缩（或原始）的紧包 NV12。
     pub data: Vec<u8>,
 }
+
+/// [`SessionMessage::QosFeedback`] 的 `trend_state` 取值：排队时延平稳（无过载/排空信号）。
+///
+/// 三个取值是**线上契约**（v14 起）：被控端只认 `0`/`1`/`2`，其它值一律按 Normal 处理。
+pub const QOS_TREND_NORMAL: u8 = 0;
+
+/// [`SessionMessage::QosFeedback`] 的 `trend_state` 取值：排队时延正在增长（过载）。
+pub const QOS_TREND_OVERUSE: u8 = 1;
+
+/// [`SessionMessage::QosFeedback`] 的 `trend_state` 取值：排队时延正在排空（欠载）。
+pub const QOS_TREND_UNDERUSE: u8 = 2;
 
 /// 会话消息。
 ///
@@ -513,6 +538,11 @@ pub enum SessionMessage {
         height: u32,
     },
     /// 控制器回报 QoS 观测量（阶段 3 的 AIMD 闭环用；阶段 2 只定义不消费）。
+    ///
+    /// v14 起在既有字段**之后**追加四个传输层带宽估计字段（W1-4）：被控端把它们还原成
+    /// [`crate::bw::BandwidthEstimate`] 喂给 `RateController::on_transport_estimate`。
+    /// 四个新字段全为 `0`（即 `bw_kbps == 0`、Normal）表示「估计器尚无样本」，被控端此时
+    /// 只走既有的 `on_feedback_at` 路径，行为与 v13 完全一致。
     QosFeedback {
         /// 心跳往返（毫秒）。
         rtt_ms: u32,
@@ -522,6 +552,15 @@ pub enum SessionMessage {
         decode_ms: u32,
         /// 待解码积压（帧数）。
         backlog: u32,
+        /// 传输层估计的可交付带宽（kbps）；`0` = 尚无足够样本（被控端视为无估计、不动作）。
+        bw_kbps: u32,
+        /// 延迟梯度 `trend × 1000`（钳在 `[-1000, 1000]`；正值 = 排队时延增长）。
+        trend_permille: i16,
+        /// 延迟趋势状态：[`QOS_TREND_NORMAL`]（0）/ [`QOS_TREND_OVERUSE`]（1）/
+        /// [`QOS_TREND_UNDERUSE`]（2）；未知值按 Normal 处理。
+        trend_state: u8,
+        /// 丢包率（千分比，`1000` = 100%）；`0` = 无样本/无丢包。
+        loss_permille: u16,
     },
     // ── 编解码器协商（阶段 5；判别式追加在末尾，握手加密后立刻交换）──
     /// 控制器声明自己**能解码**的 codec（控制器 → 被控端，握手完成后立刻发）。
@@ -879,12 +918,27 @@ impl SessionFrame {
 ///
 /// 未装 [`Cipher`] 时收发明文载荷；[`SessionCodec::set_cipher`] 之后收发 AEAD 密文载荷。
 /// 握手帧必须明文收发，因此加密在 `HelloAck` 之后才装上。
+///
+/// # 热路径零分配
+///
+/// 编码走一个**跨帧复用**的暂存缓冲（`scratch`）：`bincode` 直接序列化进去，
+/// 已加密时再**原地** AEAD 加密（密文 ‖ tag 直接覆写同一块内存），最后一次性写入 `dst`
+/// （长度前缀 + lane + 载荷）。每帧只有「载荷拷进 `dst`」这一次拷贝，暂存容量复用后不再
+/// 分配；`encode_frame_bytes` / `encode_frame_owned` 也只按最终帧长分配一次输出 `Vec`。
+///
+/// 解码在密文路径上同样**原地**解密：`split_to` 出来的帧体就是可写缓冲，末尾 16 字节是
+/// tag，其余密文区就地解密成明文后直接交给 `bincode::deserialize`（明文路径连这份拷贝也
+/// 没有）。线上字节格式**没有任何变化**。
 #[derive(Debug)]
 pub struct SessionCodec {
     /// 单帧长度上限。
     max_frame: usize,
     /// 载荷加密器；`None` 为明文。
     cipher: Option<Cipher>,
+    /// 编码暂存缓冲：跨帧复用（`clear()` 保留容量），承载「bincode 载荷 → 原地加密后的
+    /// 密文 ‖ tag」，从而让每帧编码不产生新的大分配。容量上限受单帧上限约束（发送侧自己
+    /// 的帧），不会无限增长。
+    scratch: Vec<u8>,
 }
 
 impl SessionCodec {
@@ -894,6 +948,7 @@ impl SessionCodec {
         Self {
             max_frame: MAX_SESSION_FRAME,
             cipher: None,
+            scratch: Vec::new(),
         }
     }
 
@@ -924,10 +979,7 @@ impl SessionCodec {
     /// # Errors
     /// bincode 编码失败或载荷超过上限时返回 [`RemoteError::Codec`]。
     pub fn encode_frame_bytes(&mut self, frame: &SessionFrame) -> RemoteResult<Vec<u8>> {
-        let mut buf = BytesMut::new();
-        self.encode(frame.clone(), &mut buf)
-            .map_err(|err| RemoteError::Codec(err.to_string()))?;
-        Ok(buf.to_vec())
+        self.encode_to_vec(frame)
     }
 
     /// 同 [`Self::encode_frame_bytes`]，但**按值**接收帧——被控端对大帧做分段 pacing 时每帧可达
@@ -935,11 +987,73 @@ impl SessionCodec {
     ///
     /// # Errors
     /// bincode 编码失败或载荷超过上限时返回 [`RemoteError::Codec`]。
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "公开 API 保持按值接收：调用方（被控端分段 pacing 的 encoder_mut()）手里就是帧的\
+                  所有权，按值传可免去大帧的一次 clone；内部按引用编码"
+    )]
     pub fn encode_frame_owned(&mut self, frame: SessionFrame) -> RemoteResult<Vec<u8>> {
-        let mut buf = BytesMut::new();
-        self.encode(frame, &mut buf)
+        self.encode_to_vec(&frame)
+    }
+
+    /// 编码核心第一步：把 `message` 序列化进复用的 `scratch`，已加密时就地 AEAD 加密。
+    ///
+    /// `scratch` 清空后容量保持不变，因此稳态下这一步**零新增大分配**（只有 `dst` 那一次
+    /// 载荷拷贝发生在调用方写入时）。
+    fn stage_payload(&mut self, message: &SessionMessage) -> io::Result<()> {
+        self.scratch.clear();
+        bincode::serialize_into(&mut self.scratch, message)
+            .map_err(|err| invalid(format!("bincode 编码失败: {err}")))?;
+        if let Some(cipher) = self.cipher.as_mut() {
+            cipher
+                .seal_in_place(&mut self.scratch)
+                .map_err(|err| invalid(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// 校验暂存载荷长度并给出线上长度字段（`1 (lane) + 载荷长度`）。
+    ///
+    /// 错误文案与校验顺序同旧实现：先 `checked_add`，再对齐 `max_frame`，最后收窄到 `u32`。
+    fn checked_staged_len(&self) -> io::Result<(usize, u32)> {
+        let len = self
+            .scratch
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| invalid("载荷长度溢出"))?;
+        if len > self.max_frame {
+            return Err(invalid(format!(
+                "会话帧长度 {len} 超过上限 {}",
+                self.max_frame
+            )));
+        }
+        let len_u32 = u32::try_from(len).map_err(|_| invalid("会话帧长度超出 u32"))?;
+        Ok((len, len_u32))
+    }
+
+    /// 把一帧编码进 `dst`（长度前缀 + lane + `scratch` 里的载荷）：每帧 0 次暂存分配、1 次拷贝。
+    fn encode_into(&mut self, frame: &SessionFrame, dst: &mut BytesMut) -> io::Result<()> {
+        self.stage_payload(&frame.message)?;
+        let (len, len_u32) = self.checked_staged_len()?;
+        dst.reserve(LENGTH_PREFIX + len);
+        dst.put_u32(len_u32);
+        dst.put_u8(frame.lane.as_u8());
+        dst.put_slice(&self.scratch);
+        Ok(())
+    }
+
+    /// 编码成一整条独立 `Vec<u8>`：复用 `scratch` 暂存，输出按精确帧长分配一次。
+    fn encode_to_vec(&mut self, frame: &SessionFrame) -> RemoteResult<Vec<u8>> {
+        self.stage_payload(&frame.message)
             .map_err(|err| RemoteError::Codec(err.to_string()))?;
-        Ok(buf.to_vec())
+        let (len, len_u32) = self
+            .checked_staged_len()
+            .map_err(|err| RemoteError::Codec(err.to_string()))?;
+        let mut out = Vec::with_capacity(LENGTH_PREFIX + len);
+        out.extend_from_slice(&len_u32.to_be_bytes());
+        out.push(frame.lane.as_u8());
+        out.extend_from_slice(&self.scratch);
+        Ok(out)
     }
 }
 
@@ -987,11 +1101,20 @@ impl Decoder for SessionCodec {
         let lane = Lane::from_u8(body[0]).ok_or_else(|| invalid("未知 lane 值"))?;
         body.advance(1);
 
-        let plaintext = match self.cipher.as_mut() {
-            Some(cipher) => cipher.open(&body).map_err(|err| invalid(err.to_string()))?,
-            None => body.to_vec(),
-        };
-        let message: SessionMessage = bincode::deserialize(&plaintext)
+        // 零拷贝解密：`body` 是 `split_to` 出来的可写缓冲（`BytesMut` 的各段互不重叠，可安全
+        // 就地改写），末尾 16 字节为 AEAD tag、其余为密文区，原地解密成明文后直接交给 bincode。
+        // 不再有「`body.to_vec()` 拷密文 + `open` 返回新 Vec」这两份拷贝；明文路径也省掉了
+        // `to_vec()`，直接借 `&body` 反序列化。
+        if let Some(cipher) = self.cipher.as_mut() {
+            let total = body.len();
+            let split = total.saturating_sub(AEAD_TAG_LEN);
+            let (data, tag) = body.split_at_mut(split);
+            cipher
+                .open_in_place_slice(data, tag)
+                .map_err(|err| invalid(err.to_string()))?;
+            body.truncate(split);
+        }
+        let message: SessionMessage = bincode::deserialize(&body)
             .map_err(|err| invalid(format!("bincode 解码失败: {err}")))?;
         Ok(Some(SessionFrame { lane, message }))
     }
@@ -1001,30 +1124,7 @@ impl Encoder<SessionFrame> for SessionCodec {
     type Error = io::Error;
 
     fn encode(&mut self, item: SessionFrame, dst: &mut BytesMut) -> Result<(), io::Error> {
-        let payload = bincode::serialize(&item.message)
-            .map_err(|err| invalid(format!("bincode 编码失败: {err}")))?;
-        let payload = match self.cipher.as_mut() {
-            Some(cipher) => cipher
-                .seal(&payload)
-                .map_err(|err| invalid(err.to_string()))?,
-            None => payload,
-        };
-        let len = payload
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| invalid("载荷长度溢出"))?;
-        if len > self.max_frame {
-            return Err(invalid(format!(
-                "会话帧长度 {len} 超过上限 {}",
-                self.max_frame
-            )));
-        }
-        let len_u32 = u32::try_from(len).map_err(|_| invalid("会话帧长度超出 u32"))?;
-        dst.reserve(LENGTH_PREFIX + len);
-        dst.put_u32(len_u32);
-        dst.put_u8(item.lane.as_u8());
-        dst.put_slice(&payload);
-        Ok(())
+        self.encode_into(&item, dst)
     }
 }
 
@@ -1380,13 +1480,17 @@ mod tests {
                 },
                 Lane::Screen,
             ),
-            // 边界：全零 QoS 观测。
+            // 边界：全零 QoS 观测（含 v14 的「估计器无样本」语义：bw_kbps=0 / Normal）。
             (
                 SessionMessage::QosFeedback {
                     rtt_ms: 0,
                     recv_kbps: 0,
                     decode_ms: 0,
                     backlog: 0,
+                    bw_kbps: 0,
+                    trend_permille: 0,
+                    trend_state: QOS_TREND_NORMAL,
+                    loss_permille: 0,
                 },
                 Lane::Screen,
             ),
@@ -1396,6 +1500,10 @@ mod tests {
                     recv_kbps: 4000,
                     decode_ms: 17,
                     backlog: 3,
+                    bw_kbps: 8000,
+                    trend_permille: 125,
+                    trend_state: QOS_TREND_OVERUSE,
+                    loss_permille: 12,
                 },
                 Lane::Screen,
             ),
@@ -1932,6 +2040,10 @@ mod tests {
                     recv_kbps: 0,
                     decode_ms: 0,
                     backlog: 0,
+                    bw_kbps: 0,
+                    trend_permille: 0,
+                    trend_state: QOS_TREND_NORMAL,
+                    loss_permille: 0,
                 },
                 22,
             ),
@@ -2033,6 +2145,59 @@ mod tests {
         // 序号必须连续无洞：任何「删一个变体」的改动都会让这张表与实现脱节。
         for (i, (_, _, want)) in cases.iter().enumerate() {
             assert_eq!(usize::try_from(*want).unwrap(), i, "判别式必须从 0 起连续");
+        }
+    }
+
+    /// **v14：`QosFeedback` 追加的四个带宽估计字段 bincode 往返保真**。
+    ///
+    /// 锁三件事：① 新字段位于既有四个字段**之后**（线上字节长度固定为
+    /// `4（判别式）+ 5×4（u32）+ 2（i16）+ 1（u8）+ 2（u16）= 29`，顺序/类型漂移会立刻改长度）；
+    /// ② `trend_permille` 的负值（`i16`）与边界值往返不变号、不截断；③ 全零快照（无样本）与
+    /// 满边界快照都能编解码。
+    #[test]
+    fn qos_feedback_v14_bandwidth_fields_roundtrip() {
+        let cases = [
+            SessionMessage::QosFeedback {
+                rtt_ms: 42,
+                recv_kbps: 9_000,
+                decode_ms: 11,
+                backlog: 2,
+                bw_kbps: 8_000,
+                trend_permille: -450,
+                trend_state: QOS_TREND_UNDERUSE,
+                loss_permille: 37,
+            },
+            SessionMessage::QosFeedback {
+                rtt_ms: 0,
+                recv_kbps: 0,
+                decode_ms: 0,
+                backlog: 0,
+                bw_kbps: 0,
+                trend_permille: 0,
+                trend_state: QOS_TREND_NORMAL,
+                loss_permille: 0,
+            },
+            SessionMessage::QosFeedback {
+                rtt_ms: u32::MAX,
+                recv_kbps: u32::MAX,
+                decode_ms: u32::MAX,
+                backlog: u32::MAX,
+                bw_kbps: u32::MAX,
+                trend_permille: i16::MIN,
+                trend_state: QOS_TREND_OVERUSE,
+                loss_permille: u16::MAX,
+            },
+        ];
+        for msg in cases {
+            let bytes = bincode::serialize(&msg).expect("QosFeedback 应能 bincode 编码");
+            assert_eq!(
+                bytes.len(),
+                29,
+                "v14 QosFeedback 线上长度应为 29 字节（字段顺序/类型漂移）"
+            );
+            let back: SessionMessage =
+                bincode::deserialize(&bytes).expect("QosFeedback 应能 bincode 解码");
+            assert_eq!(back, msg, "QosFeedback 往返后逐字段必须相等");
         }
     }
 
@@ -2329,5 +2494,261 @@ mod tests {
             }
             other => panic!("应为 Hello，实得 {other:?}"),
         }
+    }
+
+    /// **明文线上字节冻结**：编码结果必须仍等于「u32 大端长度 ‖ lane ‖ bincode 载荷」，
+    /// 三条编码入口（`encode` / `encode_frame_bytes` / `encode_frame_owned`）输出逐字节一致。
+    #[test]
+    fn plaintext_wire_layout_is_unchanged() {
+        let msg = SessionMessage::Heartbeat {
+            t1_us: 0x0102_0304_0506_0708,
+        };
+        let payload = bincode::serialize(&msg).unwrap();
+        let mut want = Vec::new();
+        want.extend_from_slice(&u32::try_from(1 + payload.len()).unwrap().to_be_bytes());
+        want.push(Lane::Control.as_u8());
+        want.extend_from_slice(&payload);
+
+        let frame = SessionFrame::control(msg);
+        let mut enc = SessionCodec::new();
+        assert_eq!(enc.encode_frame_bytes(&frame).unwrap(), want);
+        assert_eq!(enc.encode_frame_owned(frame.clone()).unwrap(), want);
+
+        let mut wire = BytesMut::new();
+        enc.encode(frame.clone(), &mut wire).unwrap();
+        assert_eq!(&wire[..], &want[..]);
+
+        // Hello 帧（握手预编码路径）同样必须等于「帧头 + 冻结的 Hello 载荷」。
+        let hello_frame = SessionFrame::control(frozen_hello());
+        let mut hello_want = Vec::new();
+        hello_want.extend_from_slice(
+            &u32::try_from(1 + FROZEN_HELLO_BYTES.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        hello_want.push(Lane::Control.as_u8());
+        hello_want.extend_from_slice(FROZEN_HELLO_BYTES);
+        assert_eq!(
+            SessionCodec::new()
+                .encode_frame_bytes(&hello_frame)
+                .unwrap(),
+            hello_want,
+            "Hello 帧线上字节不能变"
+        );
+
+        let mut dec = SessionCodec::new();
+        let got = dec.decode(&mut wire).unwrap().unwrap();
+        assert_eq!(got, frame);
+        assert!(wire.is_empty(), "解出一帧后缓冲应恰好消费完");
+    }
+
+    /// **密文线上字节等价旧实现**：与「`bincode::serialize` + `Cipher::seal` + 手写帧头」
+    /// 逐字节一致；长度关系恒为 明文 N → 载荷 N+16（密文 ‖ tag）→ 整帧 5+N+16。
+    #[test]
+    fn encrypted_wire_layout_matches_legacy_seal_path() {
+        let key = [0x42u8; 32];
+        let messages = [
+            SessionMessage::Heartbeat { t1_us: 99 },
+            SessionMessage::Clipboard {
+                text: "剪贴板".into(),
+            },
+            SessionMessage::VideoPacket {
+                display: 1,
+                seq: 7,
+                codec: CodecId::H264,
+                flags: VIDEO_FLAG_KEYFRAME,
+                width: 1280,
+                height: 720,
+                data: vec![0xA5; 3000],
+                capture_ts_us: 123,
+            },
+            SessionMessage::Bye {
+                reason: "done".into(),
+            },
+        ];
+        let lane_of = |msg: &SessionMessage| {
+            if matches!(msg, SessionMessage::VideoPacket { .. }) {
+                Lane::Screen
+            } else {
+                Lane::Control
+            }
+        };
+        // 旧实现（参考路径）：bincode::serialize → Cipher::seal → 手写帧头。
+        let legacy_frame = |sealer: &mut Cipher, msg: &SessionMessage, lane: Lane| -> Vec<u8> {
+            let payload = bincode::serialize(msg).unwrap();
+            let ct = sealer.seal(&payload).unwrap();
+            assert_eq!(
+                ct.len(),
+                payload.len() + 16,
+                "密文长度应为明文 + 16 字节 tag"
+            );
+            let mut want = Vec::new();
+            want.extend_from_slice(&u32::try_from(1 + ct.len()).unwrap().to_be_bytes());
+            want.push(lane.as_u8());
+            want.extend_from_slice(&ct);
+            assert_eq!(
+                want.len(),
+                5 + payload.len() + 16,
+                "整帧长度应为 5 + N + 16"
+            );
+            want
+        };
+        let fresh_codec = || {
+            let mut codec = SessionCodec::new();
+            codec.set_cipher(Cipher::new(key).unwrap());
+            codec
+        };
+
+        // 三条编码入口各自从 nonce 0 出发，逐帧与旧实现逐字节比对。
+        for (i, msg) in messages.iter().enumerate() {
+            let lane = lane_of(msg);
+            let frame = SessionFrame {
+                lane,
+                message: msg.clone(),
+            };
+            let mut legacy_a = Cipher::new(key).unwrap();
+            assert_eq!(
+                fresh_codec().encode_frame_bytes(&frame).unwrap(),
+                legacy_frame(&mut legacy_a, msg, lane),
+                "第 {i} 帧 encode_frame_bytes 与旧实现不一致"
+            );
+            let mut legacy_b = Cipher::new(key).unwrap();
+            assert_eq!(
+                fresh_codec().encode_frame_owned(frame.clone()).unwrap(),
+                legacy_frame(&mut legacy_b, msg, lane),
+                "第 {i} 帧 encode_frame_owned 与旧实现不一致"
+            );
+            let mut legacy_c = Cipher::new(key).unwrap();
+            let mut codec = fresh_codec();
+            let mut wire = BytesMut::new();
+            codec.encode(frame, &mut wire).unwrap();
+            assert_eq!(
+                &wire[..],
+                &legacy_frame(&mut legacy_c, msg, lane)[..],
+                "第 {i} 帧 Encoder::encode 与旧实现不一致"
+            );
+            assert_eq!(codec.cipher.as_ref().unwrap().counter(), 1);
+        }
+
+        // 连续多帧：单一编码器的 nonce 推进与旧路径逐帧 `seal` 完全同步。
+        let mut codec = fresh_codec();
+        let mut legacy = Cipher::new(key).unwrap();
+        let mut wire = BytesMut::new();
+        let mut want = Vec::new();
+        for msg in &messages {
+            let lane = lane_of(msg);
+            codec
+                .encode(
+                    SessionFrame {
+                        lane,
+                        message: msg.clone(),
+                    },
+                    &mut wire,
+                )
+                .unwrap();
+            want.extend_from_slice(&legacy_frame(&mut legacy, msg, lane));
+        }
+        assert_eq!(&wire[..], &want[..], "连续多帧密文流应与旧实现一致");
+        assert_eq!(codec.cipher.as_ref().unwrap().counter(), 4);
+        assert_eq!(legacy.counter(), 4);
+    }
+
+    /// 密文多帧连续解码：每帧原地解密不破坏 `src` 中的后续帧；
+    /// 篡改密文/tag、密文短于 tag 都必须是 `InvalidData`（中文文案，不 panic、不静默接受）。
+    #[test]
+    fn encrypted_stream_and_tamper_paths() {
+        let key = [0x24u8; 32];
+        let mut enc = SessionCodec::new();
+        enc.set_cipher(Cipher::new(key).unwrap());
+        let mut dec = SessionCodec::new();
+        dec.set_cipher(Cipher::new(key).unwrap());
+
+        let msgs = [
+            SessionMessage::Heartbeat { t1_us: 1 },
+            SessionMessage::Clipboard {
+                text: "abc".repeat(50),
+            },
+            SessionMessage::HeartbeatAck { t2_us: 2, t3_us: 3 },
+        ];
+        let mut wire = BytesMut::new();
+        for msg in &msgs {
+            enc.encode(SessionFrame::control(msg.clone()), &mut wire)
+                .unwrap();
+        }
+        for msg in &msgs {
+            let got = dec.decode(&mut wire).unwrap().expect("应解出一帧");
+            assert_eq!(got.message, *msg);
+        }
+        assert!(wire.is_empty());
+
+        // 篡改密文区 / tag 末字节：必须 InvalidData。
+        let tamper_cases: [(&str, fn(&mut BytesMut)); 2] = [
+            ("密文首字节", |b: &mut BytesMut| {
+                b[LENGTH_PREFIX + 1] ^= 0xFF;
+            }),
+            ("tag 末字节", |b: &mut BytesMut| {
+                let n = b.len();
+                b[n - 1] ^= 0x01;
+            }),
+        ];
+        for (name, tamper) in tamper_cases {
+            let mut enc = SessionCodec::new();
+            enc.set_cipher(Cipher::new(key).unwrap());
+            let mut bad = BytesMut::new();
+            enc.encode(
+                SessionFrame::control(SessionMessage::Bye {
+                    reason: "tamper".into(),
+                }),
+                &mut bad,
+            )
+            .unwrap();
+            tamper(&mut bad);
+            let mut dec = SessionCodec::new();
+            dec.set_cipher(Cipher::new(key).unwrap());
+            let err = dec.decode(&mut bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "{name} 应报 InvalidData"
+            );
+            assert!(!err.to_string().is_empty());
+        }
+
+        // 密文区短于 tag（载荷仅 5 字节）：同样 InvalidData。
+        let mut short = BytesMut::new();
+        short.put_u32(1 + 5);
+        short.put_u8(Lane::Control.as_u8());
+        short.put_slice(&[0u8; 5]);
+        let mut dec = SessionCodec::new();
+        dec.set_cipher(Cipher::new(key).unwrap());
+        let err = dec.decode(&mut short).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("AEAD"),
+            "解密失败文案应保留 AEAD 说明：{err}"
+        );
+    }
+
+    /// 编码出错（超限）后暂存缓冲必须能被下一帧正确复用，且失败帧不向 `dst` 写任何字节。
+    #[test]
+    fn scratch_reuse_survives_encode_errors() {
+        let mut enc = SessionCodec::new();
+        enc.set_max_frame(16);
+        let mut wire = BytesMut::new();
+        let big = SessionMessage::Clipboard {
+            text: "x".repeat(100),
+        };
+        assert!(enc.encode(SessionFrame::control(big), &mut wire).is_err());
+        assert!(wire.is_empty(), "超限帧不应写入 dst");
+
+        let ok = SessionMessage::Heartbeat { t1_us: 5 };
+        enc.encode(SessionFrame::control(ok.clone()), &mut wire)
+            .unwrap();
+        let mut dec = SessionCodec::new();
+        assert_eq!(
+            dec.decode(&mut wire).unwrap().unwrap().message,
+            ok,
+            "出错后复用的暂存缓冲不应残留上一帧内容"
+        );
     }
 }

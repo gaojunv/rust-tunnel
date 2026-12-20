@@ -1079,8 +1079,14 @@ fn build_output(codec: CodecKind, sample: &CMSampleBuffer) -> MacVideoResult<Enc
             status,
         ));
     }
-    let mut data = annxb_convert(&avcc)?;
-    let keyframe = annexb::has_keyframe(codec, &data);
+    // 直接拼进「4 字节长度前缀占位 + Annex B」的最终帧缓冲：AVCC → Annex B 的结果**追加**
+    // 在占位之后，省去「先转一份临时 Annex B 再整段复制进帧缓冲」的分配与拷贝（每帧一次）。
+    let mut framed = Vec::with_capacity(length.saturating_add(16));
+    framed.extend_from_slice(&[0_u8; 4]);
+    annexb::avcc_to_annex_b_into(&avcc, &mut framed)
+        .map_err(|err| MacVideoError::Encode(err.to_string()))?;
+    let annex_b_span = &framed[4..];
+    let keyframe = annexb::has_keyframe(codec, annex_b_span);
     if keyframe {
         let mut sets = Vec::new();
         if let Some(description) = unsafe { sample.format_description() } {
@@ -1089,28 +1095,26 @@ fn build_output(codec: CodecKind, sample: &CMSampleBuffer) -> MacVideoResult<Enc
         // 兜底：编码器若把参数集内联在关键帧码流里（少见），从码流自身提取，
         // 否则控制器会因为「没有 SPS/PPS」建不出解码格式描述。
         if sets.is_empty() {
-            sets = annexb::parameter_set_blob(codec, &data);
+            sets = annexb::parameter_set_blob(codec, annex_b_span);
         }
         if !sets.is_empty() {
-            data = annexb::prepend_parameter_sets(&sets, &data);
+            // 关键帧（低频）：参数集拼在占位与码流之间，等价于 `prepend_parameter_sets`。
+            let mut with_sets = Vec::with_capacity(sets.len().saturating_add(framed.len()));
+            with_sets.extend_from_slice(&[0_u8; 4]);
+            with_sets.extend_from_slice(&sets);
+            with_sets.extend_from_slice(annex_b_span);
+            framed = with_sets;
         }
     }
     // 与 win-video / 数据面契约一致：每帧 = `u32 BE payload_len` + Annex B。
     // `keyframe` 已在**未加前缀**的 Annex B 上判定，不受影响。
-    let payload_len = u32::try_from(data.len())
+    let payload_len = u32::try_from(framed.len().saturating_sub(4))
         .map_err(|_| MacVideoError::Encode("编码帧超过 4 GiB".to_owned()))?;
-    let mut framed = Vec::with_capacity(4 + data.len());
-    framed.extend_from_slice(&payload_len.to_be_bytes());
-    framed.extend_from_slice(&data);
+    framed[..4].copy_from_slice(&payload_len.to_be_bytes());
     Ok(EncodedOutput {
         data: framed,
         keyframe,
     })
-}
-
-/// AVCC → Annex B（薄包装，保持回调里的错误信息带上下文）。
-fn annxb_convert(avcc: &[u8]) -> MacVideoResult<Vec<u8>> {
-    annexb::avcc_to_annex_b(avcc).map_err(|err| MacVideoError::Encode(err.to_string()))
 }
 
 /// 从格式描述里提取参数集，拼成带 4 字节起始码的 Annex B 串。

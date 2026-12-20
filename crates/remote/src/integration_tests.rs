@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 const WAIT: Duration = Duration::from_secs(5);
 
 /// 造一帧纯色 RGBA。
-fn solid(display: u32, w: u32, h: u32, color: [u8; 4]) -> RawFrame {
+pub(crate) fn solid(display: u32, w: u32, h: u32, color: [u8; 4]) -> RawFrame {
     let mut rgba = Vec::with_capacity((w * h) as usize * 4);
     for _ in 0..(w * h) {
         rgba.extend_from_slice(&color);
@@ -56,7 +56,7 @@ fn solid(display: u32, w: u32, h: u32, color: [u8; 4]) -> RawFrame {
 }
 
 /// 把帧内子矩形填成指定颜色（必须落在帧内）。用于制造「局部变化」。
-fn fill_rect(frame: &mut RawFrame, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
+pub(crate) fn fill_rect(frame: &mut RawFrame, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
     let stride = frame.width as usize * 4;
     for yy in y..y + h {
         for xx in x..x + w {
@@ -109,7 +109,7 @@ impl ScreenSource for FakeScreen {
 
 /// 记录收到的输入事件。
 #[derive(Default)]
-struct RecordingInput {
+pub(crate) struct RecordingInput {
     events: Mutex<Vec<InputEvent>>,
     count: AtomicUsize,
     notify: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
@@ -212,7 +212,7 @@ impl FrameSink for RecordingSink {
 }
 
 /// 一次性建立器：取出预置的流；控制器角色会把 `early`（Hello）写进去。
-struct OneShotEstablisher {
+pub(crate) struct OneShotEstablisher {
     slot: Mutex<Option<BoxDuplex>>,
     /// 是否模拟「建立阶段已流水线写出 Hello」。
     write_early: bool,
@@ -222,7 +222,7 @@ struct OneShotEstablisher {
 }
 
 impl OneShotEstablisher {
-    fn new(duplex: BoxDuplex, write_early: bool) -> Self {
+    pub(crate) fn new(duplex: BoxDuplex, write_early: bool) -> Self {
         Self {
             slot: Mutex::new(Some(duplex)),
             write_early,
@@ -445,7 +445,7 @@ impl Clipboard for FakeClipboard {
 /// 走完整控制面把两个管理器接成一条会话（与 `full_session_between_two_managers` 同序）。
 ///
 /// 两端需已装好平台实现 / 画面上报目标；被控端需 `enabled: true`。
-async fn establish_session(ctrl: &Arc<RemoteManager>, ctld: &Arc<RemoteManager>) {
+pub(crate) async fn establish_session(ctrl: &Arc<RemoteManager>, ctld: &Arc<RemoteManager>) {
     establish_session_with_mode(ctrl, ctld, RemoteMode::Control, RemoteMode::Control).await;
 }
 

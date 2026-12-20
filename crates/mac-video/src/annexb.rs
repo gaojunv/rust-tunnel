@@ -96,10 +96,22 @@ pub fn nal_type(codec: CodecKind, nal: &[u8]) -> Option<u8> {
 /// 长度前缀缺失、长度为零、或声明的长度超出剩余字节时返回
 /// [`MacVideoError::Decode`]（这是码流损坏，不是配置问题）。
 pub fn avcc_to_annex_b(data: &[u8]) -> MacVideoResult<Vec<u8>> {
-    if data.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::with_capacity(data.len().saturating_add(16));
+    avcc_to_annex_b_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// [`avcc_to_annex_b`] 的追加版本：把转换结果**追加**到 `out` 末尾（复用其容量）。
+///
+/// 编码回调直接把 Annex B 码流写进「4 字节长度前缀 + 码流」的输出缓冲，省去「先转
+/// 一份临时 Annex B 再整段复制进帧缓冲」的一次分配与一次拷贝（每帧都发生）。
+///
+/// 出错时 `out` 可能已含部分追加内容，调用方应丢弃它（错误语义与校验规则与
+/// [`avcc_to_annex_b`] 完全一致）。
+///
+/// # Errors
+/// 与 [`avcc_to_annex_b`] 相同。
+pub fn avcc_to_annex_b_into(data: &[u8], out: &mut Vec<u8>) -> MacVideoResult<()> {
     let mut offset = 0usize;
     while offset < data.len() {
         let header = data.get(offset..offset.saturating_add(4)).ok_or_else(|| {
@@ -126,7 +138,7 @@ pub fn avcc_to_annex_b(data: &[u8]) -> MacVideoResult<Vec<u8>> {
         out.extend_from_slice(nal);
         offset = end;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 把 Annex B 转成 AVCC（每个 NAL 前一个 4 字节大端长度）。
@@ -262,6 +274,25 @@ mod tests {
         assert!(has_keyframe(CodecKind::H264, &annex_b));
         let roundtrip = annex_b_to_avcc(&annex_b).unwrap_or_default();
         assert_eq!(roundtrip, avcc);
+    }
+
+    /// 追加版把 Annex B 接在已有内容之后（保留 4 字节长度前缀占位），结果与独立转换一致；
+    /// 空输入不改动 `out`，错误输入返回 `Err`。
+    #[test]
+    fn avcc_to_annex_b_into_appends_after_reserved_prefix() {
+        let avcc = [0, 0, 0, 2, 0x67, 0xAA, 0, 0, 0, 3, 0x65, 0xCC, 0xDD];
+        let expected = avcc_to_annex_b(&avcc).unwrap_or_default();
+        let mut framed = vec![0_u8; 4];
+        avcc_to_annex_b_into(&avcc, &mut framed).expect("追加转换");
+        assert_eq!(&framed[..4], &[0, 0, 0, 0], "长度前缀占位保持不变");
+        assert_eq!(&framed[4..], expected.as_slice());
+        // 空输入：不追加任何字节，也不报错。
+        let before = framed.clone();
+        avcc_to_annex_b_into(&[], &mut framed).expect("空输入无害");
+        assert_eq!(framed, before);
+        // 错误输入：返回错误（与 avcc_to_annex_b 同口径）。
+        assert!(avcc_to_annex_b_into(&[0, 0, 0], &mut Vec::new()).is_err());
+        assert!(avcc_to_annex_b_into(&[0, 0, 0, 0], &mut Vec::new()).is_err());
     }
 
     /// 长度声明越界 / 前缀不完整 / 长度为零都必须报错，不能越界读。

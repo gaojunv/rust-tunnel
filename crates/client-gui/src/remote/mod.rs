@@ -28,6 +28,14 @@ mod instance_gpu;
 // FSR1（EASU + RCAS）放大路径：两 pass、仅控制端本机上屏；供 `nv12_renderer` 与 A/B harness 共用。
 mod nv12_fsr;
 pub mod nv12_renderer;
+// 零拷贝直出上屏（客户端侧）：解码器 GPU 共享帧的进程级收件箱、帧生命周期与 release 协议。
+// 跨平台编译（Windows 上的 D3D12 消费端在子模块 `imp` 里），单测覆盖纯逻辑 + 真机 GPU 导入。
+pub mod zero_copy;
+// 零拷贝直出帧的 wgpu 着色器上屏（`ZeroCopyCallback`）；与 `nv12_renderer` 同套 egui 管线约定。
+pub mod zero_copy_renderer;
+// NV12 上屏埋点（解码完成 → wgpu `paint` 回调的 present_ms、合并/跳过帧计数）：全平台编译，
+// 写入点在 `GuiFrameSink` 与 `Nv12Callback::paint`，读取接口/周期日志见模块文档。
+pub mod present_stats;
 // A/B 截图 harness（CAS 放大锐化的开/关对照）：只在测试里编译，需要真 GPU，手动 `--ignored` 跑。
 #[cfg(test)]
 mod nv12_cas_ab;
@@ -50,6 +58,10 @@ mod win_hybrid;
 // （见 `win_hybrid`），安全桌面与回退场景仍走 `win-platform` 的 BitBlt。
 #[cfg(target_os = "windows")]
 pub mod win_video;
+// 解码器健康表（DXVA 失败后的进程级降级/冷却恢复 + 候选排序纯逻辑）：只被 `win_video` 使用，
+// 故与它同样只在 Windows 编译（macOS/Linux 编进来只会产生 dead_code 警告）。
+#[cfg(target_os = "windows")]
+mod decoder_health;
 // macOS 的 VideoToolbox 硬件编解码适配（H.264/H.265）。
 #[cfg(target_os = "macos")]
 mod mac_video;
@@ -124,6 +136,7 @@ use rust_tunnel_remote::screen::CaptureInfo;
 use rust_tunnel_remote::RawFrame;
 
 use nv12_renderer::CompositeFrame;
+use zero_copy::GpuPresentFrame;
 
 // ── 平台模块分派 ─────────────────────────────────────────────────────
 //
@@ -1684,6 +1697,11 @@ pub struct FrameState {
     /// 因此补丁路径既没有整帧 clone、也没有整帧上传。VP9/RGBA 帧到达时清空（补丁模式是
     /// H.264-only）。
     composite: Option<Arc<CompositeFrame>>,
+    /// 最新一帧**零拷贝 GPU 共享帧**（H.264/H.265 `GpuShared` 解码 → `ZeroCopyCallback` 上屏）。
+    ///
+    /// 与 `composite` / `latest` 三者互斥：任一到达都会清掉另外两者。`upload()` 把它取走包成
+    /// `FramePaint::Gpu`；被新帧替换 / 会话复位时由 sink 或 `upload()` 补发 release 信号。
+    gpu: Option<Arc<GpuPresentFrame>>,
     /// 显示器列表（会话建立时下发一次）。
     pub displays: Vec<DisplayInfo>,
     /// 会话关闭原因（UI 取走即清）。
@@ -1754,6 +1772,46 @@ impl GuiFrameSink {
             self.ctx.request_repaint_of(self.viewport);
         }
     }
+
+    /// 零拷贝占位帧到达：从收件箱取出对应 GPU 帧放进共享槽并唤醒重绘。
+    ///
+    /// - 收件箱为空（会话复位后的残留占位帧 / 解码器没走 `GpuShared`）→ 丢弃并保留上一帧；
+    /// - 零拷贝上屏已失败锁存 → 立刻补发 release（不呈现），解码器下一帧退回紧包 NV12；
+    /// - 共享槽里原有的待呈现 GPU 帧（`upload()` 还没取走、也没画过）被替换时立刻补发 release。
+    fn on_surface_frame(&self, capture_ts: Option<u64>) {
+        let Some(entry) = zero_copy::pop() else {
+            tracing::debug!("收到零拷贝占位帧但收件箱为空（会话已复位或未启用），保留上一帧");
+            return;
+        };
+        let present = Arc::new(GpuPresentFrame::new(entry));
+        if !zero_copy::present_enabled() {
+            zero_copy::release_present(&present);
+            return;
+        }
+        let mut replaced: Option<Arc<GpuPresentFrame>> = None;
+        let accepted = if let Ok(mut guard) = self.shared.lock() {
+            replaced = guard.gpu.replace(Arc::clone(&present));
+            guard.composite = None;
+            guard.latest = None;
+            guard.last_capture_ts_us = capture_ts;
+            guard.frame_count = guard.frame_count.wrapping_add(1);
+            guard.arrived_at = Some(std::time::Instant::now());
+            true
+        } else {
+            false
+        };
+        if !accepted {
+            // 共享槽锁中毒：本帧不呈现，仍要交还 release（不能卡住解码器 slot 环）。
+            zero_copy::release_present(&present);
+            return;
+        }
+        if let Some(old) = replaced {
+            zero_copy::release_present(&old);
+        }
+        // 埋点：与 NV12 路径同一口径（`ZeroCopyCallback::paint` 采样时按到达时刻算 present_ms）。
+        present_stats::note_arrival();
+        self.wake();
+    }
 }
 
 impl FrameSink for GuiFrameSink {
@@ -1768,9 +1826,20 @@ impl FrameSink for GuiFrameSink {
         // 采集时刻与被控端时钟（协议 v8）；`on_frame` 之后 `frame` 的其余字段会 move 进合成缓冲，
         // 故先取出。`0` 表示对端未填，按未知处理。
         let capture_ts = capture_timestamp(frame.capture_ts_us);
+        // ① 零拷贝占位帧（`is_surface_frame`：`rgba` 空、`nv12` 为 `None`）：像素在解码器的 GPU
+        // 共享纹理里，收件箱里有对应帧。取出来交给渲染回调零拷贝上屏；被替换的旧待呈现帧立刻释放。
+        if frame.is_surface_frame() {
+            self.on_surface_frame(capture_ts);
+            return;
+        }
         // 把 NV12 **移出**帧（不 clone），整块交给共享合成缓冲。
         let nv12 = frame.nv12.take();
+        let mut nv12_arrived = false;
+        let mut replaced_gpu = None;
         if let Ok(mut guard) = self.shared.lock() {
+            // 画面类型切换（GPU 帧 → NV12/RGBA）：待呈现的 GPU 帧没被 `upload()` 取走、也没画过，
+            // 立刻补发 release（锁外释放，避免持锁调用 D3D12）。
+            replaced_gpu = guard.gpu.take();
             if let Some(nv12) = nv12 {
                 // 持久合成帧随全帧**换新实例**（数据 move 进去，零拷贝）。VP9/RGBA 帧
                 // （`nv12 == None`）清空它——补丁模式是 H.264-only，RGBA 帧没有 NV12 基底。
@@ -1778,6 +1847,7 @@ impl FrameSink for GuiFrameSink {
                     guard.composite = Some(Arc::new(composite));
                     guard.latest = None;
                     guard.last_capture_ts_us = capture_ts;
+                    nv12_arrived = true;
                 } else {
                     tracing::warn!(
                         width = frame.width,
@@ -1793,6 +1863,14 @@ impl FrameSink for GuiFrameSink {
             guard.frame_count = guard.frame_count.wrapping_add(1);
             guard.arrived_at = Some(std::time::Instant::now());
         }
+        if let Some(old) = replaced_gpu {
+            zero_copy::release_present(&old);
+        }
+        // 埋点：只记 NV12 合成路径（`Nv12Callback::paint` 采样时按同一序号去重；RGBA/VP9 帧
+        // 走 egui 纹理通道，不在 GPU 回调里上屏）。
+        if nv12_arrived {
+            present_stats::note_arrival();
+        }
         self.wake();
     }
 
@@ -1802,7 +1880,17 @@ impl FrameSink for GuiFrameSink {
     /// `crates/remote/src/controller.rs` 的 `DECODE_QUEUE` 说明）；渲染侧按自身节拍取最新帧
     /// 自然合并过期帧。保留此覆写以防未来/其他调用方仍按「迟到」标注——那时直接丢弃即可：
     /// 不更新 `arrived_at` / `frame_count`，不唤醒重绘。
-    fn on_frame_stale(&self, _frame: DecodedFrame) {}
+    ///
+    /// **零拷贝占位帧例外**：控制器因呈现节流跳过它时会走这里（`is_surface_frame` 的约定语义是
+    /// 「解码输出要交还渲染侧消费并归还信用」）。必须把收件箱里对应的 GPU 帧取出来并**立即补发
+    /// release 信号**——否则解码器 3 个 slot 环复用时的 GPU 侧 `Wait` 会卡死。
+    fn on_frame_stale(&self, frame: DecodedFrame) {
+        if frame.is_surface_frame() {
+            if let Some(entry) = zero_copy::pop() {
+                zero_copy::release_gpu(&entry.gpu);
+            }
+        }
+    }
 
     /// 一批脏矩形补丁：**原地**拼进共享合成帧，并登记脏区供渲染侧增量上传。
     ///
@@ -1849,6 +1937,9 @@ impl FrameSink for GuiFrameSink {
         guard.arrived_at = Some(std::time::Instant::now());
         guard.last_capture_ts_us = capture_timestamp(patch.capture_ts_us);
         drop(guard);
+        // 埋点：补丁批已原子拼进合成帧，按「一次新画面到达」计入帧节奏统计（见
+        // `present_stats`：两次 GPU `paint` 之间的多批补丁会被合并成一次上屏采样）。
+        present_stats::note_arrival();
         self.wake();
     }
 
@@ -1871,11 +1962,17 @@ impl FrameSink for GuiFrameSink {
     }
 
     fn on_closed(&self, reason: String) {
+        let mut old_gpu = None;
         if let Ok(mut guard) = self.shared.lock() {
             guard.closed = Some(reason);
             // 画面状态全部作废：重连/新会话必须从新到帧重新开始，不能残留旧帧。
             guard.composite = None;
             guard.latest = None;
+            // 待呈现的零拷贝 GPU 帧同样作废（锁外补发 release）。
+            old_gpu = guard.gpu.take();
+        }
+        if let Some(old) = old_gpu {
+            zero_copy::release_present(&old);
         }
         // 会话窗口要显示「已结束」，根窗口也要更新会话状态（否则它只在 300/600 ms 的定时里刷）。
         self.wake();
@@ -2086,6 +2183,17 @@ pub enum FramePaint {
         /// egui 渲染目标格式（决定 shader 的片元入口）。
         target_format: egui_wgpu::wgpu::TextureFormat,
     },
+    /// 零拷贝 GPU 共享帧：解码器把 BGRA 纹理留在 GPU 上，渲染回调经 DX12 导入后直接采样上屏。
+    Gpu {
+        /// 解码器 GPU 共享纹理的描述与生命周期（`Arc` 与渲染回调共享；释放权只取一次）。
+        frame: Arc<GpuPresentFrame>,
+        /// 可见画面宽度（像素）。
+        width: u32,
+        /// 可见画面高度（像素）。
+        height: u32,
+        /// egui 渲染目标格式（决定 shader 的片元入口）。
+        target_format: egui_wgpu::wgpu::TextureFormat,
+    },
 }
 
 impl FramePaint {
@@ -2093,10 +2201,21 @@ impl FramePaint {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         match self {
-            Self::Texture { width, height, .. } | Self::Nv12 { width, height, .. } => {
-                (*width, *height)
-            }
+            Self::Texture { width, height, .. }
+            | Self::Nv12 { width, height, .. }
+            | Self::Gpu { width, height, .. } => (*width, *height),
         }
+    }
+}
+
+/// 画面源被替换前，把 `paint` 里仍在呈现的零拷贝 GPU 帧补发 release（每帧只生效一次）。
+///
+/// 调用时机必须在旧帧最后一次绘制**已提交**之后（`upload()` 在下一个 egui 帧的 UI 阶段调用，
+/// 此时上一帧的 wgpu `submit` 已完成），这样 raw 队列上的「状态回退屏障 + release 信号」排在
+/// 旧帧的采样命令之后。
+fn release_gpu_paint(paint: Option<&FramePaint>) {
+    if let Some(FramePaint::Gpu { frame, .. }) = paint {
+        zero_copy::release_present(frame);
     }
 }
 
@@ -2471,6 +2590,8 @@ impl RemoteView {
     /// 这里**不**补发抬起：会话已经结束，引擎会丢弃输入事件。会话仍在、只是退出「完全控制」
     /// 捕获的场景由窗口回调结尾的收敛逻辑负责补发抬起。
     pub fn reset_session(&mut self) {
+        // 上一场正在呈现的零拷贝 GPU 帧先补发 release（每帧只生效一次；没画过则只发信号）。
+        release_gpu_paint(self.last_paint.as_ref());
         self.texture = None;
         self.tex_size = (0, 0);
         self.last_paint = None;
@@ -2497,6 +2618,7 @@ impl RemoteView {
         // 采集时刻属于**上一场会话**：不清掉的话，新会话首帧到达前角标会用旧时间戳
         // 配新会话的时钟偏差，算出一个虚假的「采集→上屏」延迟。远端光标形状同理：
         // 新会话在收到第一条 `CursorShape` 之前必须是默认箭头，不能沿用上一场的形状。
+        let mut stale_gpu = None;
         if let Ok(mut guard) = self.shared.lock() {
             // 跨会话残留的画面必须全部丢弃：旧 `latest`（RGBA/VP9）与旧 `composite`
             // （NV12/H.264）都会在 `upload()` 里被当成当前帧画出来。否则重连后新会话首帧
@@ -2504,6 +2626,8 @@ impl RemoteView {
             // 冻在窗口里（鼠标输入仍走独立通道，看起来「能点但画面不动」）。
             guard.latest = None;
             guard.composite = None;
+            // 待呈现的零拷贝 GPU 帧同样作废；锁外补发 release（解码器 slot 环不能被卡住）。
+            stale_gpu = guard.gpu.take();
             guard.displays.clear();
             guard.closed = None;
             guard.clipboard_in = None;
@@ -2515,8 +2639,16 @@ impl RemoteView {
             guard.arrived_at = None;
             self.last_presented_frames = guard.frame_count;
         }
+        if let Some(old) = stale_gpu {
+            zero_copy::release_present(&old);
+        }
+        // 收件箱里上一场遗留的 GPU 帧逐帧补发 release，并清掉消费端按句柄缓存的对象
+        //（新会话的解码器会创建新的共享句柄，旧缓存不能复用）。
+        zero_copy::reset_session();
         self.present_window.clear();
         self.present_window_at = Instant::now();
+        // GPU 回调的上屏埋点同样按会话隔离：新会话的 present_ms 不能混入上一场的样本。
+        present_stats::reset();
         // 输入计数一并归零（与 `fps` 同属「本会话」的读数，见 `begin_session` / `end_session`）。
         self.input_count = 0;
         self.input_base = 0;
@@ -2617,6 +2749,8 @@ impl RemoteView {
             self.selected_display = Some(id);
             self.texture = None;
             self.tex_size = (0, 0);
+            // 正在呈现的零拷贝 GPU 帧随切换作废：先补发 release 再清掉 last_paint。
+            release_gpu_paint(self.last_paint.as_ref());
             self.last_paint = None;
             self.nv12_key = None;
             // 引擎会据此强制下一个关键帧（尺寸变了，差分基准失效）。
@@ -2632,21 +2766,24 @@ impl RemoteView {
 
     /// 把最新画面落到纹理/GPU 回调，返回本帧要画的 [`FramePaint`]；无新画面时返回上一帧。
     ///
-    /// VP9 给 RGBA 整帧；Windows H.264 硬件路径给**共享的** NV12 合成帧（[`CompositeFrame`]）。
-    /// NV12 在 wgpu 渲染器下直接交给着色器（Y/UV 两张纹理 + BT.709 转换，GPU 负责缩放）：
-    /// 这里只做一次指针级 `Arc` 克隆，**不复制像素**，补丁的脏矩形由渲染线程 `prepare` 取走；
-    /// 没有 wgpu（Glow / 无 render state）时保留 CPU 回退，整帧转成 RGBA——只在内容变化时重转。
+    /// VP9 给 RGBA 整帧；Windows H.264 硬件路径给**共享的** NV12 合成帧（[`CompositeFrame`]）
+    /// 或零拷贝 GPU 共享帧（[`GpuPresentFrame`]）。NV12 在 wgpu 渲染器下直接交给着色器（Y/UV
+    /// 两张纹理 + BT.709 转换，GPU 负责缩放）：这里只做一次指针级 `Arc` 克隆，**不复制像素**，
+    /// 补丁的脏矩形由渲染线程 `prepare` 取走；GPU 共享帧同样只传 `Arc`，由 `ZeroCopyCallback`
+    /// 经 DX12 导入采样。没有 wgpu（Glow / 无 render state）时保留 CPU 回退，整帧转成 RGBA——
+    /// 只在内容变化时重转。
     pub fn upload(&mut self, ctx: &egui::Context) -> Option<FramePaint> {
-        // 一次取锁拿齐本帧要用的东西（`latest` / `composite` / 诊断计数）——原来分两次加锁，
-        // 两次之间到达的新帧会让两条路径看到不同代的内容。
-        let (frame, composite, frame_count, arrived_at) = match self.shared.lock() {
+        // 一次取锁拿齐本帧要用的东西（`latest` / `composite` / `gpu` / 诊断计数）——原来分两次
+        // 加锁，两次之间到达的新帧会让两条路径看到不同代的内容。
+        let (frame, composite, gpu, frame_count, arrived_at) = match self.shared.lock() {
             Ok(mut guard) => (
                 guard.latest.take(),
                 guard.composite.clone(),
+                guard.gpu.take(),
                 guard.frame_count,
                 guard.arrived_at,
             ),
-            Err(_) => (None, None, 0, None),
+            Err(_) => (None, None, None, 0, None),
         };
         // 诊断：到达 → 本次重绘的上屏调度延迟（见 `rust_tunnel_remote::latency` 的
         // `Stage::Present`）。只在有新画面时采样；每秒一行汇总。
@@ -2686,15 +2823,40 @@ impl RemoteView {
         if let Some(frame) = frame {
             if let Some((pixel_w, pixel_h)) = valid_frame_dims(&frame) {
                 if let Some(image) = frame_to_image(&frame, pixel_w, pixel_h) {
+                    // 画面从 GPU 共享帧切成 RGBA 帧：旧 GPU 呈现帧不再重绘，先补发 release。
+                    release_gpu_paint(self.last_paint.as_ref());
                     self.upload_texture(ctx, image, frame.width, frame.height);
                 }
             }
+        }
+
+        // 1.5) 零拷贝 GPU 共享帧（H.264/H.265 GpuShared → DX12 导入 + 着色器上屏）。
+        if let Some(gpu) = gpu {
+            let (width, height) = (gpu.width(), gpu.height());
+            self.tex_size = (width, height);
+            if let Some(target_format) = self.wgpu_target_format {
+                // 新 GPU 帧替换旧的 GPU 呈现帧：旧帧在上一 egui 帧的绘制早已提交，这里补发的
+                // 「状态回退屏障 + release 信号」排在它之后（见 `zero_copy::release_present`）。
+                release_gpu_paint(self.last_paint.as_ref());
+                let paint = FramePaint::Gpu {
+                    frame: gpu,
+                    width,
+                    height,
+                    target_format,
+                };
+                self.last_paint = Some(paint.clone());
+                return Some(paint);
+            }
+            // 没有 wgpu（Glow）：无法导入共享纹理，立刻交还 release（解码器下一帧退回 NV12）。
+            zero_copy::release_present(&gpu);
         }
 
         // 2) NV12 共享合成帧（全帧 + 补丁）。
         let Some(frame) = composite else {
             return self.last_paint.clone();
         };
+        // NV12 画面开始呈现：若 `last_paint` 还是零拷贝 GPU 帧，先补发它的 release。
+        release_gpu_paint(self.last_paint.as_ref());
         let (width, height) = frame.dims();
         self.tex_size = (width, height);
         if let Some(target_format) = self.wgpu_target_format {

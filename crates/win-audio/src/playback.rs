@@ -10,7 +10,7 @@
 
 use crate::error::{AudioError, AudioResult};
 use crate::format::{CHANNELS, FRAME_FLOATS, FRAME_MS, SAMPLE_RATE};
-use crate::jitter::{JitterBuffer, JitterConfig, Pull};
+use crate::jitter::{JitterBuffer, JitterConfig, PullFec};
 use crate::opus::Decoder;
 use crate::wasapi::Render;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -208,32 +208,14 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
                 // 没有设备时不消费抖动缓冲（否则会白白丢光），等设备恢复。
                 break;
             };
-            match jitter.pull(Instant::now()) {
-                Pull::Packet(data) => match decoder.decode(&data, &mut pcm) {
-                    Ok(frames) => {
-                        apply_volume(&mut pcm[..frames * usize::from(CHANNELS)], &volume);
-                        if let Err(err) = device.write_block(&pcm) {
-                            tracing::warn!(error = %err, "音频播放设备失效，2 秒后重建");
-                            render = None;
-                            next_open_at = Instant::now() + RENDER_RETRY;
-                            break;
-                        }
-                    }
-                    Err(err) => tracing::warn!(error = %err, "Opus 解码失败"),
-                },
-                Pull::Missing => {
-                    // 丢包隐藏：用解码器内部状态生成一个替代帧，避免爆音/断音。
-                    if let Ok(frames) = decoder.decode_plc(&mut pcm) {
-                        apply_volume(&mut pcm[..frames * usize::from(CHANNELS)], &volume);
-                        if let Err(err) = device.write_block(&pcm) {
-                            tracing::warn!(error = %err, "音频播放设备失效，2 秒后重建");
-                            render = None;
-                            next_open_at = Instant::now() + RENDER_RETRY;
-                            break;
-                        }
-                    }
+            if let Some(frames) = decode_next(&mut jitter, &mut decoder, &mut pcm) {
+                apply_volume(&mut pcm[..frames * usize::from(CHANNELS)], &volume);
+                if let Err(err) = device.write_block(&pcm) {
+                    tracing::warn!(error = %err, "音频播放设备失效，2 秒后重建");
+                    render = None;
+                    next_open_at = Instant::now() + RENDER_RETRY;
+                    break;
                 }
-                Pull::Idle => {}
             }
         }
         if next_tick < Instant::now() {
@@ -242,6 +224,33 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
         }
         stats.underruns.store(jitter.underruns(), Ordering::Relaxed);
         stats.buffer_ms.store(jitter.target_ms(), Ordering::Relaxed);
+    }
+}
+
+/// 取下一拍并解码：正常包走 Opus；缺失帧优先用紧邻下一包的 in-band FEC 恢复，
+/// 没有下一包或 FEC 解码失败时回退解码器内部状态的 PLC。
+///
+/// 返回解码出的每声道帧数；无可用帧或解码失败返回 `None`（本拍不写设备）。
+fn decode_next(jitter: &mut JitterBuffer, decoder: &mut Decoder, pcm: &mut [f32]) -> Option<usize> {
+    match jitter.pull_fec(Instant::now()) {
+        PullFec::Packet(data) => match decoder.decode(&data, pcm) {
+            Ok(frames) => Some(frames),
+            Err(err) => {
+                tracing::warn!(error = %err, "Opus 解码失败");
+                None
+            }
+        },
+        PullFec::Missing { fec } => match fec {
+            Some(next) => match decoder.decode_fec(&next, pcm) {
+                Ok(frames) => Some(frames),
+                Err(err) => {
+                    tracing::debug!(error = %err, "Opus FEC 恢复失败，回退 PLC");
+                    decoder.decode_plc(pcm).ok()
+                }
+            },
+            None => decoder.decode_plc(pcm).ok(),
+        },
+        PullFec::Idle => None,
     }
 }
 

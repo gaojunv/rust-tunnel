@@ -26,10 +26,22 @@
 //! 本层**不协商色度格式**：VP9 固定 profile 1（4:4:4），H.264 与 H.265/HEVC 固定
 //! Main 8-bit 4:2:0。需要 4:4:4 的调用方应继续选 VP9。
 
-use crate::error::RemoteResult;
+use crate::error::{RemoteError, RemoteResult};
 use crate::session::CodecId;
 use crate::video::{DecodedVideoFrame, EncodedVideo, VideoDecoder, VideoEncoder};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// 一次 deferred 收集（[`VideoEncoderApi::deferred_collect`]）的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredCollect {
+    /// 输出就绪：按提交顺序返回最老的一帧。`EncodedVideo::is_empty()` 表示编码器本轮
+    /// 没有产出（该帧不发送，挂起的关键帧/强制编码请求按空包语义保留给后续帧）。
+    Ready(EncodedVideo),
+    /// 暂无输出：队列里没有已就绪的包（或 `timeout` 内还没好）。已提交的帧仍留在编码器里，
+    /// 调用方**不得**据此丢弃挂起元数据，稍后再次 `deferred_collect` 即可取回。
+    Pending,
+}
 
 /// 编码器实例接口。
 ///
@@ -100,6 +112,62 @@ pub trait VideoEncoderApi: Send {
     /// 少几行，编码路径本身不受影响。被控端在**每次创建编码器成功后**读一次。
     fn info(&self) -> crate::screen::EncoderInfo {
         crate::screen::EncoderInfo::default()
+    }
+
+    /// 本编码器实例是否支持**延迟输出**（submit/collect 两段式跨帧流水）。
+    ///
+    /// 默认 `false`：所有现有实现（VP9、MFT、软件 H.264、测试桩）继续走同步
+    /// [`VideoEncoderApi::encode_frame`]，行为完全不变。被控端在**每次创建编码器成功后**
+    /// 读一次；为 `true` 时单帧改走 [`Self::deferred_submit`] + [`Self::deferred_collect`]，
+    /// 让第 N 帧的提交与第 N-1 帧的输出收集重叠。
+    ///
+    /// 契约：一旦为 `true`，该实例在生命周期内必须始终按两段式协议工作。**允许运行期退化**
+    /// （例如实现内部粘性回退到同步执行）：退化后两段式协议仍须保持提交顺序、不丢帧、不返回
+    /// 不一致结果，只是不再有帧间重叠；真正的编码器故障才通过 `Err` 上报。
+    fn supports_deferred_output(&self) -> bool {
+        false
+    }
+
+    /// deferred 模式下已提交、尚未被 [`Self::deferred_collect`] 取走的输出数（含已就绪未取）。
+    ///
+    /// 用于收尾/重建前的排空判定（`0` = 没有挂起输出）。默认 `0`。
+    fn deferred_pending(&self) -> usize {
+        0
+    }
+
+    /// 提交一帧给 deferred 编码器，**不等待输出**；输出按提交顺序由
+    /// [`Self::deferred_collect`] 取回。`force_keyframe` 语义同
+    /// [`VideoEncoderApi::encode_frame`]：本帧的输出必须是可独立解码的关键帧。
+    ///
+    /// 默认实现返回错误（仅当 [`Self::supports_deferred_output`] 为 `true` 时才会被调用）。
+    ///
+    /// # Errors
+    /// 输入非法或编码器内部失败时返回错误（调用方丢弃编码器、下一帧重建）。
+    fn deferred_submit(
+        &mut self,
+        _frame: &crate::screen::RawFrame,
+        _force_keyframe: bool,
+    ) -> RemoteResult<()> {
+        Err(RemoteError::Encode(
+            "该编码器不支持 deferred 输出".to_owned(),
+        ))
+    }
+
+    /// 取回一帧已提交的输出（按提交顺序返回最老的一帧）。
+    ///
+    /// - `timeout == 0`：只做一次**非阻塞**尝试（没好就返回 [`DeferredCollect::Pending`]）；
+    /// - `timeout > 0`：最多等 `timeout` 取最老一帧；超时/暂未就绪返回
+    ///   [`DeferredCollect::Pending`]（**不是**错误：帧仍在编码器里，可稍后重试）；
+    /// - 真正的编码器故障返回 `Err`（调用方据此重建编码器）。
+    ///
+    /// 默认实现返回错误（仅当 [`Self::supports_deferred_output`] 为 `true` 时才会被调用）。
+    ///
+    /// # Errors
+    /// 编码器内部失败时返回错误。
+    fn deferred_collect(&mut self, _timeout: Duration) -> RemoteResult<DeferredCollect> {
+        Err(RemoteError::Encode(
+            "该编码器不支持 deferred 输出".to_owned(),
+        ))
     }
 }
 

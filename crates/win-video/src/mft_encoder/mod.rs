@@ -15,11 +15,19 @@
 //!   NVENC 后端逐字节同构；`keyframe` 由码流里的关键帧 NAL 判定（H.264 IDR / H.265
 //!   IRAP）。MFT 若输出 AVCC，会先转成 Annex B。关键帧会自动确保带参数集。
 //!
-//! # 只选硬件
+//! # 硬件路径只选硬件；软件 H.264 是显式回退
 //!
-//! [`MfVideoEncoder::new`] **只枚举 `MFT_ENUM_FLAG_HARDWARE`**；一个都没有就
-//! 返回错误，让上层回退 VP9。不会静默选择软件 MFT——那会把「硬件编码」变成
-//! 「更慢的软件编码」。
+//! [`MfVideoEncoder::new`] / [`MfVideoEncoder::new_codec`] **只枚举
+//! `MFT_ENUM_FLAG_HARDWARE`**；一个都没有就返回错误，不会静默选择软件 MFT——那会把
+//! 「硬件编码」变成「更慢的软件编码」，回退策略由上层显式决定。
+//!
+//! 没有硬件编码器时，上层可以调用 [`MfVideoEncoder::new_software`] 走 **Windows
+//! 自带的同步软件 H.264 编码器 MFT**（`H264 Encoder MFT`，CLSID
+//! `6CA50344-051A-4DED-9779-A43305165E35`，Win7+ 随系统提供）：纯 CPU 输入 NV12（不需要
+//! D3D11 设备管理器，不绑定 `MFT_MESSAGE_SET_D3D_MANAGER`），输出 Annex B 标准 H.264
+//! 4:2:0——两端都能硬解，比落到 VP9 4:4:4 软件编码（实测仅约 9 fps）快一个数量级。
+//! 它与硬件路径共用同一套 RGBA→NV12 转换、媒体类型协商、码率/关键帧控制与 Annex B
+//! 归一化，只有「枚举/选择 MFT + 不绑设备」这一段不同。
 //!
 //! # 运行期改码率/帧率
 //!
@@ -37,12 +45,44 @@
 //! 兜底，NVENC 侧还有 intra refresh。留着默认 GOP 只会给「网络稳定」的会话平添每 2–5 秒一次
 //! 的 3–4 MB 尖峰（压测实测 IDR 占出码 30–32%）。显式强制关键帧（`AVEncVideoForceKeyFrame`）
 //! 与首个 IDR 不受影响。属性支持度按尽力而为处理：设不进去只记 `debug`，绝不因此让编码器
-//! 创建失败。
+//! 创建失败。intra refresh（见下节）不改变这里的无限 GOP 行为。
+//!
+//! # 渐进式帧内刷新（intra-refresh / GDR）
+//!
+//! 与 NVENC 路径（`nvenc::encoder` 的 `INTRA_REFRESH_SECONDS = 1` / `intra_refresh_frames`）
+//! 对齐：期望一轮刷新覆盖 `fps × 1` 帧（每秒刷完整屏一次），每帧刷新约 `1/fps` 画面
+//! （见 [`intra_refresh`] 的纯函数，用于日志/观测/单测）。
+//!
+//! Windows CodecAPI 里对应的属性**只有** `CODECAPI_AVEncVideoGradualIntraRefresh`
+//! （`codecapi.h` / `windows` 0.62 导出；并没有 `CODECAPI_AVEncVideoIntraRefresh`），且它只是
+//! **布尔开关**，没有周期帧数/每帧比例参数，实际刷新节奏由厂商 MFT 决定。配置点在
+//! [`configure_intra_refresh`]（硬件路径，在媒体类型协商前）：
+//!
+//! - **只对硬件 MFT 尝试**；软件 MFT（`H264 Encoder MFT`）按策略一律不启用——它虽对
+//!   `IsSupported` / `SetValue(VT_UI4(1))` 返回成功，语义无保证，软件编码继续靠引擎的
+//!   10 s 周期 IDR 兜底。
+//! - 依次尝试 `VT_BOOL(VARIANT_TRUE)` 与 `VT_UI4(1)`；**只有 `SetValue` 成功且 `GetValue`
+//!   回读为非零**才计为启用（[`MfVideoEncoder::intra_refresh_enabled`]）。任何失败都只记
+//!   `debug`，绝不导致编码器创建失败。
+//! - **不改无限 GOP**：`CODECAPI_AVEncMPVGOPSize` 恒为 `u32::MAX`（[`configure_gop`] 通过
+//!   [`intra_refresh::gop_size_with_intra_refresh`] 取值），与 intra refresh、引擎侧 10 s
+//!   周期 IDR 兜底三者互不覆盖。
+//! - 本机实测（Intel Graphics 32.0.101.9033 + NVIDIA RTX 5070 Ti 32.0.16.2124）：
+//!   - NVIDIA H.264/HEVC MFT：`IsSupported` 成功；`VT_UI4(1)` 写入 `S_OK` 且回读
+//!     `VT_UI4(1)`（生效）；`VT_BOOL(-1)` 返回 `E_INVALIDARG`。
+//!   - Intel QSV H.264 MFT：`IsSupported` 成功；`VT_BOOL(TRUE)` 返回 `S_OK` 但回读仍为 0；
+//!     媒体类型协商后 `VT_UI4(1)` 也返回 `S_OK` 而回读仍为 0（未生效）；协商前
+//!     `VT_UI4(1)` 返回 `E_INVALIDARG`。故本机 QSV `supports_intra_refresh() == true`、
+//!     `intra_refresh_enabled() == false`，继续靠周期 IDR 兜底。
+//!   - 软件 `H264 Encoder MFT`：`IsSupported` 成功、`VT_UI4(1)` 写入后回读 1，但按策略不启用。
+//!   - `CODECAPI_AVEncVideoMaxKeyframeDistance` 在 NVIDIA / Intel MFT 上 `IsSupported` 均失败，
+//!     未使用；也不臆造其他 GUID。
 
 mod bitstream;
 // 纯 RGBA→NV12 转换：补丁模式（`capture::patches`）复用它，故对 crate 内可见。
 pub(crate) mod convert;
 mod device;
+mod intra_refresh;
 mod mfplat;
 mod video_processor;
 
@@ -51,6 +91,7 @@ use crate::codec::CodecKind;
 use crate::d3d11;
 use crate::nvenc::EncodedPacket;
 use crate::WinVideoError;
+use intra_refresh::IntraRefreshOutcome;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -70,13 +111,14 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncMaxFrameRate, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoOutputFrameRate, ICodecAPI, IMFActivate,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MFMediaType_Video, MFNominalRange_16_235, MFT_FRIENDLY_NAME_Attribute,
+    CODECAPI_AVEncVideoGradualIntraRefresh, CODECAPI_AVEncVideoMaxQP,
+    CODECAPI_AVEncVideoOutputFrameRate, ICodecAPI, IMFActivate, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MFMediaType_Video, MFNominalRange_16_235, MFT_FRIENDLY_NAME_Attribute,
     MFT_TRANSFORM_CLSID_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
     MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
@@ -87,7 +129,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
-use windows::Win32::System::Variant::{VARIANT, VT_UI4, VT_UI8};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VT_UI8};
 
 /// Media Foundation 的时间基（100ns/秒）。
 const HNS_PER_SECOND: i64 = 10_000_000;
@@ -119,11 +161,14 @@ pub struct EncoderMftInfo {
     pub hardware: bool,
 }
 
-/// 一个硬件编码器实例（H.264 或 H.265）。
+/// 一个编码器实例（硬件 H.264/H.265，或软件 H.264）。
 pub struct MfVideoEncoder {
     transform: IMFTransform,
     /// 编码器 MFT 绑定的 D3D11 设备与设备管理器；必须活到 MFT 销毁。
-    encode_device: device::EncodeDevice,
+    ///
+    /// 软件 H.264 编码器（[`MfVideoEncoder::new_software`]）是纯 CPU 变换器，既不绑定
+    /// 设备管理器也不持有 D3D11 设备，此字段为 `None`。
+    encode_device: Option<device::EncodeDevice>,
     /// 编码器暴露的 `ICodecAPI`；运行期改码率/帧率/强制关键帧都靠它。
     codec: Option<ICodecAPI>,
     /// 本编码器实例的编码标准。
@@ -148,6 +193,10 @@ pub struct MfVideoEncoder {
     video: Option<video_processor::Nv12Converter>,
     /// 输出媒体类型里带的 SPS/PPS（Annex B），必要时前置到关键帧。
     sequence_header: Vec<u8>,
+    /// 硬件 MFT 是否声明支持 `CODECAPI_AVEncVideoGradualIntraRefresh`；软件路径恒 false。
+    intra_refresh_supported: bool,
+    /// intra refresh 的最终结论（只有 [`IntraRefreshOutcome::Enabled`] 表示写入并回读确认）。
+    intra_refresh: IntraRefreshOutcome,
     next_pts: i64,
     frame_duration: i64,
     /// 最近一帧 `rgba_to_nv12` 的耗时（毫秒），仅供诊断。
@@ -165,10 +214,12 @@ impl std::fmt::Debug for MfVideoEncoder {
         f.debug_struct("MfVideoEncoder")
             .field("codec", &self.kind)
             .field("name", &self.name)
-            .field("adapter", &self.encode_device.device.adapter.name)
+            .field("adapter", &self.adapter_name())
+            .field("software", &self.is_software())
             .field("size", &(self.width, self.height))
             .field("fps", &self.fps)
             .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("intra_refresh", &self.intra_refresh)
             .finish_non_exhaustive()
     }
 }
@@ -184,10 +235,16 @@ const _: () = {
     assert_send::<MfVideoEncoder>();
 };
 
+/// 系统自带软件 H.264 编码器 MFT 的 CLSID（`CLSID_CMSH264EncoderMFT`，Win7+ 随系统提供）。
+///
+/// 与 [`clsid`] 的输出同格式（大写、带连字符）。
+pub const SOFTWARE_H264_ENCODER_CLSID: &str = "6CA50344-051A-4DED-9779-A43305165E35";
+
 /// 枚举指定标准的硬件/全部编码器 MFT。
 ///
-/// `hardware_only == true` 时只用 `MFT_ENUM_FLAG_HARDWARE`（生产路径）；
-/// `false` 时用 `MFT_ENUM_FLAG_ALL` 作对照，把硬件/软件 MFT 都列出来。
+/// `hardware_only == true` 时只用 `MFT_ENUM_FLAG_HARDWARE`（生产硬件路径）；
+/// `false` 时用 `MFT_ENUM_FLAG_ALL`，把硬件/软件 MFT 都列出来，并按硬件枚举结果
+/// （CLSID 是否命中 `MFT_ENUM_FLAG_HARDWARE`）准确标注 [`EncoderMftInfo::hardware`]。
 ///
 /// H.265 的输出 subtype 先试 `MFVideoFormat_HEVC`、再试 `MFVideoFormat_HEVC_ES`
 /// （不同厂商注册的 subtype 不一致），并按 CLSID 去重。
@@ -200,12 +257,24 @@ pub fn enumerate_encoders(
 ) -> Result<Vec<EncoderMftInfo>, WinVideoError> {
     ensure_com_initialized()?;
     let activates = enumerate_activates(codec, hardware_only)?;
+    let hardware_ids: HashSet<String> = if hardware_only {
+        HashSet::new()
+    } else {
+        enumerate_activates(codec, true)?
+            .iter()
+            .map(clsid)
+            .collect()
+    };
     Ok(activates
         .iter()
-        .map(|activate| EncoderMftInfo {
-            name: friendly_name(activate),
-            clsid: clsid(activate),
-            hardware: hardware_only,
+        .map(|activate| {
+            let id = clsid(activate);
+            let hardware = hardware_only || hardware_ids.contains(&id);
+            EncoderMftInfo {
+                name: friendly_name(activate),
+                clsid: id,
+                hardware,
+            }
         })
         .collect())
 }
@@ -216,6 +285,80 @@ pub fn enumerate_encoders(
 /// 同 [`enumerate_encoders`]。
 pub fn enumerate_h264_encoders(hardware_only: bool) -> Result<Vec<EncoderMftInfo>, WinVideoError> {
     enumerate_encoders(CodecKind::H264, hardware_only)
+}
+
+/// 枚举**软件** H.264 编码器 MFT（排除硬件 MFT，Windows 自带同步软件编码器排在最前）。
+///
+/// 供上层做**廉价探测**：只枚举、不激活。用 `MFT_ENUM_FLAG_SYNCMFT` 过滤出同步 MFT
+/// （[`MfVideoEncoder::new_software`] 的 CPU 同步路径只能驱动同步 MFT），再用硬件枚举
+/// 结果排除硬件 MFT（个别硬件编码器也可能注册成同步）。结果按
+/// [`software_encoder_rank`] 排序。
+///
+/// # Errors
+/// 同 [`enumerate_encoders`]。
+pub fn enumerate_software_h264_encoders() -> Result<Vec<EncoderMftInfo>, WinVideoError> {
+    ensure_com_initialized()?;
+    let activates = enumerate_software_activates(CodecKind::H264)?;
+    Ok(activates
+        .iter()
+        .map(|activate| EncoderMftInfo {
+            name: friendly_name(activate),
+            clsid: clsid(activate),
+            hardware: false,
+        })
+        .collect())
+}
+
+/// 枚举可作为 CPU 同步软件编码器候选的 MFT 激活对象（排除硬件 MFT，已按优先级排序）。
+fn enumerate_software_activates(codec: CodecKind) -> Result<Vec<IMFActivate>, WinVideoError> {
+    ensure_com_initialized()?;
+    mfplat::ensure_started()?;
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    // 只列同步 MFT：异步软件 MFT（如 `Microsoft AVC DX12 Encoder`）需要 D3D12 表面或
+    // 事件模型，CPU 同步路径驱动不了，枚举阶段就排除。
+    let flags = u32::try_from(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0).unwrap_or(0);
+    let hardware_ids: HashSet<String> = enumerate_activates(codec, true)?
+        .iter()
+        .map(clsid)
+        .collect();
+    let mut activates = Vec::new();
+    let mut seen = HashSet::new();
+    for subtype in encoder_output_subtypes(codec) {
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: *subtype,
+        };
+        for activate in mfplat::enumerate_encoders(flags, &input, &output)? {
+            let id = clsid(&activate);
+            if hardware_ids.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            activates.push(activate);
+        }
+    }
+    activates
+        .sort_by_key(|activate| software_encoder_rank(&friendly_name(activate), &clsid(activate)));
+    Ok(activates)
+}
+
+/// 软件编码器候选的优先级（越小越优先）。
+///
+/// `0` = Windows 自带 `H264 Encoder MFT`（实测唯一能稳定 CPU 同步编码的软件 MFT）；
+/// `1` = 其它同步软件 MFT（逐个尝试）；`2` = 已知需要 D3D12 表面的 `Microsoft AVC DX12 Encoder`。
+fn software_encoder_rank(name: &str, clsid_text: &str) -> u8 {
+    let lowered = name.to_lowercase();
+    if clsid_text.eq_ignore_ascii_case(SOFTWARE_H264_ENCODER_CLSID)
+        || lowered.contains("h264 encoder mft")
+    {
+        0
+    } else if lowered.contains("dx12") {
+        2
+    } else {
+        1
+    }
 }
 
 /// 某个标准在编码器 MFT 上的输出 subtype 候选（按尝试顺序）。
@@ -390,7 +533,70 @@ impl MfVideoEncoder {
         Self::new_with_device_codec(device, width, height, fps, bitrate_kbps, CodecKind::H265)
     }
 
-    /// 公共初始化：枚举/激活 MFT、绑定设备管理器、协商媒体类型。
+    /// 创建 **Windows 自带软件 H.264 编码器**（CPU 输入 NV12，不需要 D3D11 设备）。
+    ///
+    /// # 什么时候用
+    ///
+    /// 本机没有 NVENC、也没有可用的硬件编码器 MFT 时，上层（client-gui）用这条路径
+    /// 回退到**软件 H.264 4:2:0**，而不是落到 VP9 4:4:4 软件编码（实测仅约 9 fps）。
+    /// 输出的仍是标准 H.264，两端都能硬解。
+    ///
+    /// # 可用的 MFT
+    ///
+    /// 只枚举**同步软件** MFT（`MFT_ENUM_FLAG_SYNCMFT`）并排除硬件 MFT，按
+    /// [`software_encoder_rank`] 排序后逐个尝试：Windows 自带的 `H264 Encoder MFT`
+    /// （CLSID [`SOFTWARE_H264_ENCODER_CLSID`]）排在最前。异步软件 MFT（例如需要
+    /// D3D12 表面的 `Microsoft AVC DX12 Encoder`）被跳过——本路径是同步 CPU 输入。
+    /// 不绑定 D3D11 设备管理器（发了 `MFT_MESSAGE_SET_D3D_MANAGER` 反而会失败）。
+    ///
+    /// # 与硬件路径的差异
+    ///
+    /// - 只能 H.264（软件 MFT 不提供 HEVC 编码）；
+    /// - 没有 GPU 纹理路径：[`Self::encode_texture`] 返回错误，只能 [`Self::encode_rgba`]；
+    /// - `set_bitrate` 实测在线生效且**不插 IDR**；`set_fps` 由 `ICodecAPI` 尽力而为，
+    ///   不支持时返回明确错误（上层按现有 Intel MFT 口径保留逻辑帧率）。
+    ///
+    /// # Errors
+    /// 参数非法、没有可用的同步软件 H.264 编码器 MFT、激活/媒体类型协商失败时返回
+    /// [`WinVideoError::Encode`]。
+    pub fn new_software(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self, WinVideoError> {
+        validate_config(width, height, fps, bitrate_kbps)?;
+        ensure_com_initialized()?;
+        let activates = enumerate_software_activates(CodecKind::H264)?;
+        if activates.is_empty() {
+            return Err(WinVideoError::Encode(
+                "没有可用的软件 H.264 编码器 MFT（需要 Windows 自带的 H264 Encoder MFT）"
+                    .to_owned(),
+            ));
+        }
+        let mut errors = Vec::new();
+        for activate in activates {
+            let name = friendly_name(&activate);
+            match Self::init(
+                &activate,
+                None,
+                CodecKind::H264,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            ) {
+                Ok(encoder) => return Ok(encoder),
+                Err(err) => errors.push(format!("{name}: {err}")),
+            }
+        }
+        Err(WinVideoError::Encode(format!(
+            "软件 H.264 编码器初始化失败（{}）",
+            errors.join("；")
+        )))
+    }
+
+    /// 硬件路径入口：枚举/选择硬件 MFT、绑定 D3D11 设备管理器、协商媒体类型。
     fn with_device(
         encode_device: device::EncodeDevice,
         codec: CodecKind,
@@ -407,17 +613,47 @@ impl MfVideoEncoder {
                 codec.label()
             )));
         }
-        let selected = select_preferred(&activates);
+        Self::init(
+            select_preferred(&activates),
+            Some(encode_device),
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        )
+    }
 
-        let name = friendly_name(selected);
-        let clsid = clsid(selected);
-        // SAFETY: `selected` 是有效的 IMFActivate，激活出 IMFTransform。
-        let transform: IMFTransform = unsafe { selected.ActivateObject() }
+    /// 公共初始化：激活 MFT、（硬件路径）绑定设备管理器、协商媒体类型并启动流。
+    ///
+    /// 硬件 MFT 走异步事件模型（Intel QSV）；软件 MFT 只允许同步 MFT——异步软件 MFT
+    /// 直接报错，让 [`Self::new_software`] 尝试下一个候选。
+    fn init(
+        activate: &IMFActivate,
+        encode_device: Option<device::EncodeDevice>,
+        codec: CodecKind,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self, WinVideoError> {
+        let name = friendly_name(activate);
+        let clsid = clsid(activate);
+        // SAFETY: `activate` 是有效的 IMFActivate，激活出 IMFTransform。
+        let transform: IMFTransform = unsafe { activate.ActivateObject() }
             .map_err(|err| encode_err("IMFActivate::ActivateObject", &err))?;
         let is_async = is_async_transform(&transform)?;
-
-        // 硬件 MFT 需要 D3D11 设备管理器；必须在媒体类型之前绑定。
-        device::bind(&encode_device, &transform)?;
+        let hardware = encode_device.is_some();
+        if !hardware && is_async {
+            return Err(WinVideoError::Encode(format!(
+                "软件 MFT {name} 是异步 MFT，不支持 CPU 同步编码路径"
+            )));
+        }
+        if let Some(encode_device) = &encode_device {
+            // 硬件 MFT 需要 D3D11 设备管理器；必须在媒体类型之前绑定。
+            // 软件 MFT 是纯 CPU 变换器，不能也不需要绑定。
+            device::bind(encode_device, &transform)?;
+        }
 
         // Intel QSV 是异步 MFT：必须走 METransformNeedInput/HaveOutput 事件模型。
         let events =
@@ -430,13 +666,20 @@ impl MfVideoEncoder {
             };
 
         let codec_api = transform.cast::<ICodecAPI>().ok();
+        let mut intra_refresh_supported = false;
+        let mut intra_refresh = IntraRefreshOutcome::Unsupported;
         if let Some(codec_api) = &codec_api {
+            // intra refresh 先于默认参数配置：只写自己的属性，不改无限 GOP（见 configure_gop）。
+            let refresh = configure_intra_refresh(codec_api, fps, hardware);
+            intra_refresh_supported = refresh.supported;
+            intra_refresh = refresh.outcome;
             configure_codec_defaults(
                 codec_api,
                 bitrate_kbps.saturating_mul(1000),
                 fps,
                 width,
                 height,
+                intra_refresh,
             );
         }
 
@@ -459,10 +702,15 @@ impl MfVideoEncoder {
             codec = codec.label(),
             mft = %name,
             clsid = %clsid,
+            hardware,
             size = %format!("{width}x{height}"),
             fps,
             bitrate_kbps,
-            "Media Foundation 硬件编码器已就绪"
+            intra_refresh_supported,
+            intra_refresh = intra_refresh.is_enabled(),
+            intra_refresh_frames = intra_refresh.period_frames(),
+            "Media Foundation {}编码器已就绪",
+            if hardware { "硬件" } else { "软件" }
         );
 
         Ok(Self {
@@ -483,6 +731,8 @@ impl MfVideoEncoder {
             nv12: Vec::new(),
             video: None,
             sequence_header,
+            intra_refresh_supported,
+            intra_refresh,
             next_pts: 0,
             frame_duration: HNS_PER_SECOND / i64::from(fps),
             last_convert_ms: 0,
@@ -494,6 +744,12 @@ impl MfVideoEncoder {
     #[must_use]
     pub fn codec(&self) -> CodecKind {
         self.kind
+    }
+
+    /// 是否是**软件**编码器（[`Self::new_software`] 创建，CPU 输入、无 D3D11 设备）。
+    #[must_use]
+    pub fn is_software(&self) -> bool {
+        self.encode_device.is_none()
     }
 
     /// 编码尺寸 `(width, height)`。
@@ -526,10 +782,12 @@ impl MfVideoEncoder {
         &self.clsid
     }
 
-    /// 实际绑定的 D3D11 适配器名。
+    /// 实际绑定的 D3D11 适配器名；软件编码器（无 D3D11 设备）返回 `"CPU"`。
     #[must_use]
     pub fn adapter_name(&self) -> &str {
-        &self.encode_device.device.adapter.name
+        self.encode_device.as_ref().map_or("CPU", |encode_device| {
+            encode_device.device.adapter.name.as_str()
+        })
     }
 
     /// 最近一帧 RGBA→NV12 转换的耗时，单位毫秒。
@@ -549,6 +807,32 @@ impl MfVideoEncoder {
     #[must_use]
     pub fn last_mft_ms(&self) -> u32 {
         self.last_mft_ms
+    }
+
+    /// 编码器是否**声明支持**渐进式帧内刷新（`CODECAPI_AVEncVideoGradualIntraRefresh`）。
+    ///
+    /// 仅硬件 MFT 且 `ICodecAPI::IsSupported` 成功时为 `true`；软件 MFT 路径按策略不启用，
+    /// 恒为 `false`。声明支持不等于实际生效，是否生效看 [`Self::intra_refresh_enabled`]。
+    #[must_use]
+    pub fn supports_intra_refresh(&self) -> bool {
+        self.intra_refresh_supported
+    }
+
+    /// 本次实例是否**真的启用**了 intra refresh（`SetValue` 成功且 `GetValue` 回读确认）。
+    ///
+    /// 为 `false` 时参考帧刷新由引擎的 10 s 周期 IDR 兜底；无限 GOP 策略不受影响。
+    #[must_use]
+    pub fn intra_refresh_enabled(&self) -> bool {
+        self.intra_refresh.is_enabled()
+    }
+
+    /// 已启用 intra refresh 时一轮刷新覆盖的帧数（与 NVENC 对齐的 1 秒周期：`fps × 1`）。
+    ///
+    /// 未启用时为 0。MFT 侧属性只是布尔开关、没有周期参数，本值是与 NVENC 对齐的**期望**
+    /// 周期（用于日志/观测），实际刷新节奏以厂商 MFT 为准。
+    #[must_use]
+    pub fn intra_refresh_period_frames(&self) -> u32 {
+        self.intra_refresh.period_frames()
     }
 
     /// 编码一帧 RGBA8。
@@ -590,17 +874,23 @@ impl MfVideoEncoder {
     /// # Errors
     /// 纹理格式/尺寸非法、设备不一致、VideoProcessor 初始化或 Blt 失败、GPU
     /// 表面缓冲创建失败、MFT 处理失败时返回 [`WinVideoError::Encode`]。任何 GPU
-    /// 环节失败都**不会**静默回退 CPU——回退由上层决定。
+    /// 环节失败都**不会**静默回退 CPU——回退由上层决定。软件编码器没有 D3D11 设备，
+    /// 调用本方法一律返回错误（只能走 [`Self::encode_rgba`]）。
     pub fn encode_texture(
         &mut self,
         frame: &CapturedTexture,
         force_keyframe: bool,
     ) -> Result<EncodedPacket, WinVideoError> {
         ensure_com_initialized()?;
-        if !Arc::ptr_eq(&frame.device, &self.encode_device.device) {
+        let Some(encode_device) = self.encode_device.as_ref() else {
+            return Err(WinVideoError::Encode(
+                "软件 H.264 编码器没有绑定 D3D11 设备，只能编码 CPU 帧".to_owned(),
+            ));
+        };
+        if !Arc::ptr_eq(&frame.device, &encode_device.device) {
             return Err(WinVideoError::Encode(format!(
                 "采集纹理与编码器不在同一个 D3D11 设备上（采集 {} vs 编码 {}）",
-                frame.device.adapter.name, self.encode_device.device.adapter.name
+                frame.device.adapter.name, encode_device.device.adapter.name
             )));
         }
         if frame.width == 0 || frame.height == 0 {
@@ -636,7 +926,7 @@ impl MfVideoEncoder {
         let convert_started = Instant::now();
         if needs_rebuild {
             self.video = Some(video_processor::Nv12Converter::new(
-                &self.encode_device.device,
+                &encode_device.device,
                 desc.Width,
                 desc.Height,
                 desc.Format,
@@ -1283,6 +1573,164 @@ fn apply_rate_control(
 /// 常量的语义。
 const GOP_SIZE_INFINITE: u32 = u32::MAX;
 
+/// [`configure_intra_refresh`] 的结论：声明支持度 + 实际启用结果。
+#[derive(Debug, Clone, Copy)]
+struct IntraRefreshConfig {
+    /// 硬件 MFT 且 `ICodecAPI::IsSupported(CODECAPI_AVEncVideoGradualIntraRefresh)` 成功。
+    supported: bool,
+    /// 最终结论（[`IntraRefreshOutcome::Enabled`] 才表示写入并回读确认）。
+    outcome: IntraRefreshOutcome,
+}
+
+/// 布尔属性的 `VARIANT` 编码方式：不同 MFT 对类型的要求不同。
+#[derive(Debug, Clone, Copy)]
+enum FlagEncoding {
+    /// `VT_BOOL` + `VARIANT_TRUE`/`VARIANT_FALSE`。
+    Bool,
+    /// `VT_UI4` + `1`/`0`（实测 NVIDIA MFT 只认这个；`VT_BOOL` 返回 `E_INVALIDARG`）。
+    UInt32,
+}
+
+/// 构造布尔开关的 `VARIANT`。
+fn flag_variant(on: bool, encoding: FlagEncoding) -> VARIANT {
+    let mut variant = VARIANT::default();
+    // SAFETY: VARIANT 已零初始化；先写 vt 再写对应 union 成员。
+    unsafe {
+        match encoding {
+            FlagEncoding::Bool => {
+                (*variant.Anonymous.Anonymous).vt = VT_BOOL;
+                (*variant.Anonymous.Anonymous).Anonymous.boolVal =
+                    windows::Win32::Foundation::VARIANT_BOOL(if on { -1 } else { 0 });
+            }
+            FlagEncoding::UInt32 => {
+                (*variant.Anonymous.Anonymous).vt = VT_UI4;
+                (*variant.Anonymous.Anonymous).Anonymous.ulVal = u32::from(on);
+            }
+        }
+    }
+    variant
+}
+
+/// 把 `GetValue` 回来的 `VARIANT` 解释为布尔开关。
+///
+/// 只接受整数/布尔类型（`VT_BOOL` / `VT_UI4` / `VT_I4` / `VT_UI8`），其他类型返回
+/// `None`（视为未知，不能据此判定已开启）。
+fn codec_flag_from_variant(variant: &VARIANT) -> Option<bool> {
+    // SAFETY: 先读 vt，仅在类型匹配时读取对应 union 成员。
+    unsafe {
+        let vt = (*variant.Anonymous.Anonymous).vt;
+        match vt {
+            VT_BOOL => Some((*variant.Anonymous.Anonymous).Anonymous.boolVal.0 != 0),
+            VT_UI4 => Some((*variant.Anonymous.Anonymous).Anonymous.ulVal != 0),
+            VT_I4 => Some((*variant.Anonymous.Anonymous).Anonymous.lVal != 0),
+            VT_UI8 => Some((*variant.Anonymous.Anonymous).Anonymous.ullVal != 0),
+            _ => None,
+        }
+    }
+}
+
+/// 尝试把 `CODECAPI_AVEncVideoGradualIntraRefresh` 写成开启，并用 `GetValue` 回读校验。
+///
+/// 依次尝试 `VT_BOOL(VARIANT_TRUE)` → `VT_UI4(1)`。**只有 `SetValue` 返回成功且紧接着的
+/// `GetValue` 回读为非零**才算 [`intra_refresh::EnableAttempt::Verified`]；写入成功但回读
+/// 未开启时继续试下一种编码。注意不能只看 `SetValue` 的 HRESULT：本机 Intel QSV 在
+/// 初始化前对 `VT_UI4(1)` 返回 `E_INVALIDARG` 却会把回读短暂改成 1、初始化后又对任意
+/// 类型返回 `S_OK` 而回读恒为 0——所以「失败后不读回值、成功后才校验」是刻意顺序。
+fn enable_gradual_intra_refresh(codec: &ICodecAPI) -> intra_refresh::EnableAttempt {
+    let mut accepted = false;
+    let mut last_error = None;
+    for encoding in [FlagEncoding::Bool, FlagEncoding::UInt32] {
+        let variant = flag_variant(true, encoding);
+        // SAFETY: `codec` 有效；`variant` 的类型与 encoding 一致。
+        match unsafe { codec.SetValue(&CODECAPI_AVEncVideoGradualIntraRefresh, &raw const variant) }
+        {
+            Ok(()) => {
+                accepted = true;
+                // SAFETY: `codec` 有效；只查询当前值。
+                match unsafe { codec.GetValue(&CODECAPI_AVEncVideoGradualIntraRefresh) } {
+                    Ok(current) => {
+                        let enabled = codec_flag_from_variant(&current);
+                        if enabled == Some(true) {
+                            return intra_refresh::EnableAttempt::Verified;
+                        }
+                        tracing::debug!(
+                            ?encoding,
+                            readback_enabled = ?enabled,
+                            "intra refresh 属性写入成功但回读未开启"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, ?encoding, "intra refresh 属性写入成功但回读失败");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%err, ?encoding, "intra refresh 属性 SetValue 被拒");
+                last_error = Some(err);
+            }
+        }
+    }
+    if accepted {
+        intra_refresh::EnableAttempt::Unverified
+    } else {
+        if let Some(err) = last_error {
+            tracing::debug!(%err, "渐进式帧内刷新属性全部被拒");
+        }
+        intra_refresh::EnableAttempt::Rejected
+    }
+}
+
+/// 尽力启用硬件 MFT 的渐进式帧内刷新（intra-refresh / GDR）。
+///
+/// # 策略（尽力而为，绝不拖垮编码器创建）
+///
+/// - **只对硬件 MFT 尝试**：软件 `H264 Encoder MFT` 虽声称支持、也接受 `VT_UI4(1)`，但
+///   语义无保证；软件路径一律不启用，继续靠引擎 10 s 周期 IDR 兜底。
+/// - `IsSupported` 失败 → 不支持；`SetValue` 被拒 → `NotApplied`；写入成功但回读未开启
+///   （本机 Intel QSV 驱动即如此）→ `NotApplied`。失败只记 `debug`，不返回错误。
+/// - 只写 `CODECAPI_AVEncVideoGradualIntraRefresh`，**不碰** `CODECAPI_AVEncMPVGOPSize`：
+///   无限 GOP 由 [`configure_gop`] 单独设置，二者互不覆盖。
+/// - 期望周期与 NVENC 对齐（`fps × 1` 帧刷完整屏、每帧约 `1/fps` 画面），但 MFT 属性只是
+///   布尔开关、没有周期参数，实际刷新节奏以厂商 MFT 为准；周期/比例只用于日志与观测。
+/// - 本机实测：NVIDIA H.264/HEVC MFT 接受 `VT_UI4(1)` 并回读 1（启用）；Intel QSV H.264
+///   MFT `IsSupported` 成功但写入后回读恒为 0（未启用）；软件 MFT 按策略跳过。
+fn configure_intra_refresh(codec: &ICodecAPI, fps: u32, hardware: bool) -> IntraRefreshConfig {
+    if !hardware {
+        tracing::debug!("软件 MFT 不启用 intra refresh，参考帧刷新由引擎 10 s 周期 IDR 兜底");
+        return IntraRefreshConfig {
+            supported: false,
+            outcome: IntraRefreshOutcome::Unsupported,
+        };
+    }
+    // SAFETY: `codec` 有效；`IsSupported` 只查询能力。
+    if let Err(err) = unsafe { codec.IsSupported(&CODECAPI_AVEncVideoGradualIntraRefresh) } {
+        tracing::debug!(
+            %err,
+            "编码器不支持渐进式帧内刷新（CODECAPI_AVEncVideoGradualIntraRefresh），\
+             继续用 10 s 周期 IDR 兜底"
+        );
+        return IntraRefreshConfig {
+            supported: false,
+            outcome: IntraRefreshOutcome::Unsupported,
+        };
+    }
+    let attempt = enable_gradual_intra_refresh(codec);
+    let outcome = intra_refresh::refresh_policy(fps, hardware, true, attempt);
+    if outcome.is_enabled() {
+        tracing::debug!(
+            period_frames = outcome.period_frames(),
+            refresh_ratio_ppm = outcome.refresh_ratio_ppm(),
+            "编码器已启用渐进式帧内刷新（期望 1 秒周期；实际节奏以厂商 MFT 为准）"
+        );
+    } else {
+        tracing::debug!(?attempt, "渐进式帧内刷新未生效，继续用 10 s 周期 IDR 兜底");
+    }
+    IntraRefreshConfig {
+        supported: true,
+        outcome,
+    }
+}
+
 /// 关闭编码器的**周期 IDR**（GOP = 无限）。
 ///
 /// # 为什么必须关
@@ -1303,11 +1751,25 @@ const GOP_SIZE_INFINITE: u32 = u32::MAX;
 /// 支持度按「尽力而为」处理：`IsSupported` 不通过、或 `SetValue` 被拒都只记 `debug`，
 /// 用驱动默认 GOP 继续——不能让一个带宽优化把编码器整体拖死。媒体类型侧的
 /// `MF_MT_MAX_KEYFRAME_SPACING` 是同一语义的兜底（有些 MFT 只读输出类型）。
-fn configure_gop(codec: &ICodecAPI) {
+///
+/// # 与 intra refresh 的关系
+///
+/// 二者**互不覆盖**：intra refresh（[`configure_intra_refresh`]）只写
+/// `CODECAPI_AVEncVideoGradualIntraRefresh`，GOP 值始终由
+/// [`intra_refresh::gop_size_with_intra_refresh`] 给出——无论 intra refresh 是否启用都是
+/// `0xFFFFFFFF`（无限 GOP）。因此：
+/// - intra refresh 生效时：参考帧由渐进刷新自愈，没有周期 IDR 尖峰，也不额外插 GOP IDR；
+/// - intra refresh 未生效（软件 MFT / QSV 拒绝 / 不支持）时：仍靠引擎侧 10 s 周期 IDR 兜底。
+fn configure_gop(codec: &ICodecAPI, intra_refresh: IntraRefreshOutcome) {
+    let gop = intra_refresh::gop_size_with_intra_refresh(intra_refresh);
     // SAFETY: `codec` 有效；`IsSupported` 只查询能力。
     match unsafe { codec.IsSupported(&CODECAPI_AVEncMPVGOPSize) } {
-        Ok(()) => match set_codec_u32(codec, &CODECAPI_AVEncMPVGOPSize, GOP_SIZE_INFINITE) {
-            Ok(()) => tracing::debug!(gop = GOP_SIZE_INFINITE, "编码器 GOP：无限（不周期插 IDR）"),
+        Ok(()) => match set_codec_u32(codec, &CODECAPI_AVEncMPVGOPSize, gop) {
+            Ok(()) => tracing::debug!(
+                gop,
+                intra_refresh = intra_refresh.is_enabled(),
+                "编码器 GOP：无限（不周期插 IDR）；intra refresh 不改变 GOP"
+            ),
             Err(err) => tracing::debug!(
                 %err,
                 "编码器拒绝无限 GOP（AVEncMPVGOPSize），按驱动默认 GOP 继续；\
@@ -1322,18 +1784,23 @@ fn configure_gop(codec: &ICodecAPI) {
 }
 
 /// 设置编码器的默认参数（码率控制、低延迟、无 B 帧）；失败只记 debug。
+///
+/// `intra_refresh` 只用于让 [`configure_gop`] 记录/保持「无限 GOP 不被 intra refresh
+/// 覆盖」的组合决策（见 [`intra_refresh::gop_size_with_intra_refresh`]）。
 fn configure_codec_defaults(
     codec: &ICodecAPI,
     bitrate_bps: u32,
     fps: u32,
     width: u32,
     height: u32,
+    intra_refresh: IntraRefreshOutcome,
 ) {
     if let Err(err) = apply_rate_control(codec, bitrate_bps, fps, width, height) {
         tracing::debug!(%err, "编码器拒绝码率控制参数，按 MFT 默认值继续");
     }
-    // 无限 GOP：见 [`configure_gop`]。H.264 / H.265 同一个属性，不区分 codec。
-    configure_gop(codec);
+    // 无限 GOP：见 [`configure_gop`]。H.264 / H.265 同一个属性，不区分 codec；
+    // intra refresh 与它互不覆盖（GOP 恒为无限）。
+    configure_gop(codec, intra_refresh);
     // `AVEncCommonQuality` 是 0..100 的**质量优先**提示（越高越照顾画质）。硬件 MFT 默认
     // 往往落在「速度优先」一侧，桌面文本的高频细节（笔画边缘）会先被量化掉。取 70：
     // 明确偏向画质，又不到 100 那种可能明显增加编码耗时的程度。驱动不支持时只记 debug。
@@ -1807,5 +2274,279 @@ mod tests {
             unsafe { default_gop.GetUINT32(&MF_MT_MAX_KEYFRAME_SPACING) }.is_err(),
             "重试路径不能再带无限 GOP 属性"
         );
+    }
+
+    /// 软件编码器候选排序：Windows 自带的 `H264 Encoder MFT` 必须排最前，
+    /// DX12 异步编码器排最后，其它软件 MFT 居中；CLSID 判定大小写不敏感。
+    #[test]
+    fn software_encoder_rank_prefers_inbox_h264_mft() {
+        assert_eq!(
+            software_encoder_rank("H264 Encoder MFT", "（未知 CLSID）"),
+            0,
+            "系统自带 H264 Encoder MFT 按名字识别"
+        );
+        assert_eq!(
+            software_encoder_rank("任意名字", SOFTWARE_H264_ENCODER_CLSID),
+            0,
+            "系统自带 H264 Encoder MFT 按 CLSID 识别"
+        );
+        assert_eq!(
+            software_encoder_rank("任意名字", &SOFTWARE_H264_ENCODER_CLSID.to_lowercase()),
+            0,
+            "CLSID 比较应大小写不敏感"
+        );
+        assert_eq!(software_encoder_rank("Some Other H264 MFT", "{...}"), 1);
+        assert_eq!(
+            software_encoder_rank("Microsoft AVC DX12 Encoder", "（未知 CLSID）"),
+            2,
+            "DX12 异步编码器排最后"
+        );
+        // CLSID 命中优先于名字规则。
+        assert_eq!(
+            software_encoder_rank("DX12 weird name", SOFTWARE_H264_ENCODER_CLSID),
+            0
+        );
+    }
+
+    /// `ICodecAPI::GetValue` 回读的 `VARIANT` 解释：布尔/整数类型均可，其他类型与零值
+    /// 都不算开启（QSV 回读 `VT_UI4(0)` 判为未生效的依据）。
+    #[test]
+    fn codec_flag_variant_roundtrip_and_unknown_types() {
+        for (encoding, label) in [
+            (FlagEncoding::Bool, "VT_BOOL"),
+            (FlagEncoding::UInt32, "VT_UI4"),
+        ] {
+            let on = flag_variant(true, encoding);
+            let off = flag_variant(false, encoding);
+            assert_eq!(codec_flag_from_variant(&on), Some(true), "{label} 开");
+            assert_eq!(codec_flag_from_variant(&off), Some(false), "{label} 关");
+        }
+        assert_eq!(
+            codec_flag_from_variant(&VARIANT::default()),
+            None,
+            "VT_EMPTY 视为未知类型"
+        );
+        let mut i4 = VARIANT::default();
+        // SAFETY: VARIANT 已零初始化；写 vt 与 VT_I4 成员。
+        unsafe {
+            (*i4.Anonymous.Anonymous).vt = VT_I4;
+            (*i4.Anonymous.Anonymous).Anonymous.lVal = -1;
+        }
+        assert_eq!(codec_flag_from_variant(&i4), Some(true), "VT_I4 非零为开");
+        let mut ui8 = VARIANT::default();
+        // SAFETY: VARIANT 已零初始化；写 vt 与 VT_UI8 成员。
+        unsafe {
+            (*ui8.Anonymous.Anonymous).vt = VT_UI8;
+            (*ui8.Anonymous.Anonymous).Anonymous.ullVal = 0;
+        }
+        assert_eq!(codec_flag_from_variant(&ui8), Some(false), "VT_UI8 零为关");
+    }
+
+    /// 真实 MFT 的 intra-refresh 能力探测：只打印实测结论（不依赖具体厂商支持），
+    /// 只断言跨厂商都成立的不变量（声明/启用/周期的一致性、软件路径恒不启用）。
+    #[test]
+    fn mft_intra_refresh_probe_reports_support_without_vendor_assertions() {
+        if let Err(err) = mfplat::ensure_started() {
+            eprintln!("跳过：Media Foundation 不可用 {err}");
+            return;
+        }
+        if let Ok(activates) = enumerate_activates(CodecKind::H264, true) {
+            for activate in &activates {
+                let name = friendly_name(activate);
+                let Ok(transform) = (unsafe { activate.ActivateObject::<IMFTransform>() }) else {
+                    eprintln!("[intra-refresh 探测] {name}: 激活失败，跳过");
+                    continue;
+                };
+                let Some(codec) = transform.cast::<ICodecAPI>().ok() else {
+                    eprintln!("[intra-refresh 探测] {name}: 未暴露 ICodecAPI");
+                    continue;
+                };
+                // SAFETY: `codec` 有效；只读查询。
+                let supported =
+                    unsafe { codec.IsSupported(&CODECAPI_AVEncVideoGradualIntraRefresh) }.is_ok();
+                // SAFETY: 同上。
+                let current = unsafe { codec.GetValue(&CODECAPI_AVEncVideoGradualIntraRefresh) }
+                    .ok()
+                    .and_then(|variant| codec_flag_from_variant(&variant));
+                eprintln!(
+                    "[intra-refresh 探测] 硬件 MFT {name}: IsSupported={supported} GetValue={current:?}"
+                );
+            }
+        }
+        match MfVideoEncoder::new(640, 360, 30, 2000) {
+            Ok(encoder) => {
+                eprintln!(
+                    "[intra-refresh 探测] MfVideoEncoder::new -> {}: supports={} enabled={} period_frames={}",
+                    encoder.mft_name(),
+                    encoder.supports_intra_refresh(),
+                    encoder.intra_refresh_enabled(),
+                    encoder.intra_refresh_period_frames()
+                );
+                if encoder.intra_refresh_enabled() {
+                    assert!(encoder.supports_intra_refresh(), "实际启用必然先声明支持");
+                    assert_eq!(
+                        encoder.intra_refresh_period_frames(),
+                        encoder
+                            .fps()
+                            .saturating_mul(intra_refresh::INTRA_REFRESH_SECONDS),
+                        "启用时期望周期与 NVENC 对齐：fps × 1 秒"
+                    );
+                } else {
+                    assert_eq!(
+                        encoder.intra_refresh_period_frames(),
+                        0,
+                        "未启用时周期应为 0"
+                    );
+                }
+            }
+            Err(err) => eprintln!("[intra-refresh 探测] 本机无可用硬件编码器，跳过：{err}"),
+        }
+        if let Ok(encoder) = MfVideoEncoder::new_software(640, 360, 30, 2000) {
+            eprintln!(
+                "[intra-refresh 探测] 软件编码器 {}: supports={} enabled={} period_frames={}",
+                encoder.mft_name(),
+                encoder.supports_intra_refresh(),
+                encoder.intra_refresh_enabled(),
+                encoder.intra_refresh_period_frames()
+            );
+            assert!(
+                !encoder.supports_intra_refresh(),
+                "软件 MFT 虽可能声称支持，但按策略不启用"
+            );
+            assert!(!encoder.intra_refresh_enabled());
+            assert_eq!(encoder.intra_refresh_period_frames(), 0);
+        }
+    }
+
+    /// 生成一帧带渐变的 RGBA（纯色会让编码器退化）。
+    fn synthetic_rgba(width: u32, height: u32, frame: u8) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.push(u8::try_from((x * 3 + u32::from(frame) * 7) % 256).unwrap_or(0));
+                rgba.push(u8::try_from((y * 5 + u32::from(frame) * 3) % 256).unwrap_or(0));
+                rgba.push(u8::try_from((x + y + u32::from(frame) * 11) % 256).unwrap_or(0));
+                rgba.push(255);
+            }
+        }
+        rgba
+    }
+
+    /// 真机验证（Windows 自带同步软件 MFT）：`new_software` 走 CPU 输入 NV12、无 D3D11
+    /// 设备，输出 Annex B；首帧即关键帧 + SPS/PPS，强制关键帧生效，在线改码率不插 IDR，
+    /// 复用前清空后仍能强制关键帧。
+    ///
+    /// 没有同步软件 H.264 编码器 MFT 的机器（精简系统）会打印跳过原因并返回。
+    #[test]
+    fn software_h264_encoder_encodes_annex_b_and_reconfigures() {
+        // 参数校验不依赖本机是否装了软件 MFT。
+        assert!(MfVideoEncoder::new_software(0, 360, 30, 2000).is_err());
+        assert!(MfVideoEncoder::new_software(640, 361, 30, 2000).is_err());
+
+        let listed = match enumerate_software_h264_encoders() {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("跳过：软件 H.264 编码器枚举失败 {err}");
+                return;
+            }
+        };
+        if listed.is_empty() {
+            eprintln!("跳过：本机没有同步软件 H.264 编码器 MFT");
+            return;
+        }
+        assert_eq!(
+            listed[0].clsid, SOFTWARE_H264_ENCODER_CLSID,
+            "系统自带 H264 Encoder MFT 应排在最前"
+        );
+        assert!(!listed[0].hardware, "软件枚举不得混入硬件 MFT");
+
+        let mut encoder =
+            MfVideoEncoder::new_software(640, 360, 30, 2000).expect("软件 H.264 编码器应能创建");
+        assert!(encoder.is_software());
+        assert_eq!(encoder.adapter_name(), "CPU");
+        assert_eq!(encoder.codec(), CodecKind::H264);
+        assert_eq!(encoder.dimensions(), (640, 360));
+        assert_eq!(encoder.bitrate_kbps(), 2000);
+        assert_eq!(encoder.fps(), 30);
+        // 软件 MFT 按策略不启用 intra refresh（继续靠 10 s 周期 IDR 兜底）。
+        assert!(
+            !encoder.supports_intra_refresh(),
+            "软件路径按策略不声明/不启用 intra refresh"
+        );
+        assert!(!encoder.intra_refresh_enabled());
+        assert_eq!(encoder.intra_refresh_period_frames(), 0);
+
+        // 1) 首帧强制关键帧：非空、Annex B、IDR + SPS/PPS、4 字节长度前缀自洽。
+        let first = encoder
+            .encode_rgba(&synthetic_rgba(640, 360, 0), true)
+            .expect("软件 H.264 首帧编码");
+        assert!(first.keyframe, "首帧应为关键帧");
+        let payload = first.data.get(4..).expect("应带 4 字节大端长度前缀");
+        assert_eq!(
+            payload.len(),
+            first.data.get(..4).map_or(0, |prefix| {
+                u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize
+            }),
+            "长度前缀应等于负载长度"
+        );
+        assert!(
+            payload.starts_with(&[0, 0, 0, 1]) || payload.starts_with(&[0, 0, 1]),
+            "输出应为 Annex B"
+        );
+        assert!(bitstream::has_keyframe(payload, CodecKind::H264));
+        assert!(bitstream::has_parameter_sets(payload, CodecKind::H264));
+
+        // 2) 后续普通帧是非关键帧 P 帧。
+        let second = encoder
+            .encode_rgba(&synthetic_rgba(640, 360, 1), false)
+            .expect("P 帧编码");
+        assert!(!second.keyframe, "第二帧不应是关键帧");
+        assert!(!second.data.is_empty());
+
+        // 3) 中途强制关键帧必须产出 IDR（且带参数集）。
+        let forced = encoder
+            .encode_rgba(&synthetic_rgba(640, 360, 2), true)
+            .expect("强制关键帧");
+        assert!(forced.keyframe, "强制关键帧应产出 IDR");
+        let forced_payload = forced.data.get(4..).unwrap_or_default();
+        assert!(bitstream::has_parameter_sets(
+            forced_payload,
+            CodecKind::H264
+        ));
+
+        // 4) 在线改码率：不重建、不插 IDR。
+        encoder
+            .set_bitrate(1200)
+            .expect("软件 MFT 支持在线改码率（ICodecAPI）");
+        assert_eq!(encoder.bitrate_kbps(), 1200);
+        let after_bitrate = encoder
+            .encode_rgba(&synthetic_rgba(640, 360, 3), false)
+            .expect("改码率后编码");
+        assert!(
+            !after_bitrate.keyframe,
+            "在线改码率不得插入 IDR（实测系统软件 MFT 不插）"
+        );
+
+        // 5) 在线改帧率：尽力而为。支持时不插 IDR；不支持时返回明确错误（上层保留逻辑帧率）。
+        match encoder.set_fps(15) {
+            Ok(()) => {
+                assert_eq!(encoder.fps(), 15);
+                let after_fps = encoder
+                    .encode_rgba(&synthetic_rgba(640, 360, 4), false)
+                    .expect("改帧率后编码");
+                assert!(!after_fps.keyframe, "在线改帧率不得插入 IDR");
+            }
+            Err(err) => {
+                assert_eq!(encoder.fps(), 30, "改帧率失败时保持原帧率");
+                eprintln!("软件 MFT 不支持在线改帧率（由上层保留逻辑帧率）：{err}");
+            }
+        }
+
+        // 6) 复用前清空（同步 MFT 排空残留输出），下一场首帧强制关键帧照常可用。
+        encoder.prepare_reuse().expect("同步 MFT 复用清空");
+        let reused_first = encoder
+            .encode_rgba(&synthetic_rgba(640, 360, 5), true)
+            .expect("复用后首帧");
+        assert!(reused_first.keyframe, "复用后的首帧强制关键帧应生效");
     }
 }

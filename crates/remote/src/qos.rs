@@ -146,6 +146,7 @@
 //!   `MIN_AUTO_FPS = 5` 是把「链路真差」的地板当成了常态——被控端硬件编码 30+ fps 完全供得起，
 //!   地板不该成为默认运行点。
 
+use crate::bw::{BandwidthEstimate, TrendState};
 use crate::screen::{EncodeOptions, EncodeRates};
 use std::time::{Duration, Instant};
 
@@ -188,6 +189,13 @@ const SEVERE_SENT_OVER_RECV: f64 = 1.2;
 
 /// 一步降档时对控制器实测收码率打的折扣（留 10% 余量，避免刚好压在容量上反复过冲）。
 const SEVERE_CAPACITY_MARGIN: f64 = 0.9;
+
+/// 传输层带宽估计（[`RateController::on_transport_estimate`]）过载时对估计值打的折扣。
+///
+/// 趋势线报过载说明队列**正在形成**，估计值（`est.kbps`）已接近当前可交付容量；留 10% 余量
+/// 一次降到 `est.kbps × 0.9`，让队列在几百毫秒内停止增长，而不是靠多轮 ×0.8 对半砍
+/// （40 Mbps → 10 Mbps 容量按 ×0.8 要 6–7 秒，期间链路里一直堆着视频）。
+const TRANSPORT_CAPACITY_MARGIN: f64 = 0.9;
 
 /// 会话刚开始、还没有任何交付样本时的「初始链路能力」估计（kbps）。
 ///
@@ -1232,6 +1240,79 @@ impl RateController {
         decision
     }
 
+    /// 处理一次**传输层带宽估计**（[`BandwidthEstimate`]，见 [`crate::bw`]），产出新的生效值。
+    ///
+    /// 这是 QoS 的第二个入口：旧入口 [`Self::on_feedback_at`] 每秒一条 `QosFeedback`，而延迟
+    /// 梯度（GCC Trendline 简化版）在队列**刚开始累积**时就能报过载，比心跳 RTT 抬升早几百
+    /// 毫秒到几秒。本入口把「排队正在形成」直接翻译成**一次到位**的码率收敛，而不是靠多轮
+    /// ×0.8 对半砍（2026-12-16 限速链路：首秒 40 Mbps 出码堆 1 s 队列，收敛 3–5 s）。
+    ///
+    /// # 语义（返回的 [`QosDecision`] 与 `on_feedback_at` 一致）
+    ///
+    /// - **共享冷却**：与 `on_feedback_at` 共用同一个 `next_decision_at`
+    ///   （[`QOS_DECISION_MIN_INTERVAL`]，1 s）。冷却期内两个入口一律 `Hold`——旧入口刚降过
+    ///   档时新入口不能补刀，新入口降过档时旧入口的严重拥塞/解码饱和路径也被同一道闸挡住，
+    ///   不存在两套冷却各自为政。
+    /// - **过载**（[`TrendState::Overuse`]）：一次降到 `est.kbps × 0.9`
+    ///   （[`TRANSPORT_CAPACITY_MARGIN`]），钳在
+    ///   `[min_bitrate_kbps, ceiling.target_bitrate_kbps]`；仅当结果确实低于当前 AIMD 码率时
+    ///   才动作并进入冷却。`est.kbps == 0`（尚无有效样本）视为无估计，不动作。
+    /// - **正常/排空**（`Normal` / `Underuse`）：复用既有的健康回升路径（[`Self::decide_increase`]
+    ///   的码率 → 帧率加性/比例爬坡），同样受上面那把冷却闸约束。**不恢复分辨率**：几何变化
+    ///   只由 `on_feedback_at` 的既有路径负责，本入口绝不置 `force_keyframe`。
+    /// - 只写 AIMD 状态（`bitrate_kbps` / `fps`）、`last_action` 与共享冷却时刻；不重建编码器、
+    ///   不动内容上限（只影响 `current()` 的生效值）、`delivered_peak_kbps` / `capacity_known`
+    ///   等容量探测状态一概不动。
+    pub fn on_transport_estimate(&mut self, est: &BandwidthEstimate, now: Instant) -> QosDecision {
+        // 共享冷却：与 `on_feedback_at` 同一个 `next_decision_at`。
+        if self.next_decision_at.is_some_and(|deadline| now < deadline) {
+            self.last_action = QosAction::Hold;
+            return self.decision(false);
+        }
+        if est.state == TrendState::Overuse {
+            return self.decide_transport_decrease(est.kbps, now);
+        }
+        if est.kbps == 0 {
+            // 尚无有效估计（Normal 是默认态）：没有证据就不动。
+            self.last_action = QosAction::Hold;
+            return self.decision(false);
+        }
+        // Normal / Underuse：复用既有回升路径；不允许恢复分辨率（不置 force_keyframe）。
+        self.decide_increase_impl(false)
+    }
+
+    /// 传输层估计报**过载**时的一步降档：`est.kbps × 0.9`，钳到地板与档位上限之间。
+    ///
+    /// 只动码率、不置关键帧、不动帧率/分辨率（与 [`Self::decide_decrease_severe`] 同一条
+    /// 「网络拥塞只动码率」原则）；降档后进入共享冷却（[`QOS_DECISION_MIN_INTERVAL`]）。
+    fn decide_transport_decrease(&mut self, est_kbps: u32, now: Instant) -> QosDecision {
+        if est_kbps == 0 {
+            self.last_action = QosAction::Hold;
+            return self.decision(false);
+        }
+        let raw = f64::from(est_kbps) * TRANSPORT_CAPACITY_MARGIN;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "估计值为有界正数，折扣后取整仍落在 u32 内"
+        )]
+        let scaled = raw.round() as u32;
+        let target = scaled.max(self.params.min_bitrate_kbps).min(
+            self.ceiling
+                .target_bitrate_kbps
+                .max(self.params.min_bitrate_kbps),
+        );
+        if target >= self.bitrate_kbps {
+            // 估计值已经不低于当前码率（或已在档位上限）：无需再降，也不进入冷却。
+            self.last_action = QosAction::Hold;
+            return self.decision(false);
+        }
+        self.bitrate_kbps = target;
+        self.last_action = QosAction::Decrease;
+        self.next_decision_at = Some(now + QOS_DECISION_MIN_INTERVAL);
+        self.decision(false)
+    }
+
     /// 解码瓶颈路径：**先降帧率**（直接减轻单位时间的解码量），再降分辨率，最后才砍码率。
     ///
     /// 与网络拥塞路径相反：这里砍码率对解码耗时几乎没有帮助（解码成本主要由像素数与帧数决定），
@@ -1385,6 +1466,12 @@ impl RateController {
     /// 恢复又排在码率、帧率之后——用户看到的就是「掉下去一分钟才回来」。快升阶段的过冲由
     /// 拥塞判据的连续 tick 确认兜住。
     fn decide_increase(&mut self) -> QosDecision {
+        self.decide_increase_impl(true)
+    }
+
+    /// [`Self::decide_increase`] 的实现；`allow_scale_recovery` 为假时只回升码率 / 帧率，
+    /// 不恢复分辨率（传输层估计入口用：该入口不得置 `force_keyframe` 或改几何）。
+    fn decide_increase_impl(&mut self, allow_scale_recovery: bool) -> QosDecision {
         let mut force_keyframe = false;
         if self.bitrate_kbps < self.ceiling.target_bitrate_kbps {
             let peak = self
@@ -1447,7 +1534,7 @@ impl RateController {
                 self.fps = target as u8;
             }
             self.last_action = QosAction::Increase;
-        } else if self.scale_level > 0 {
+        } else if allow_scale_recovery && self.scale_level > 0 {
             self.scale_level -= 1;
             force_keyframe = true;
             self.last_action = QosAction::Increase;
@@ -2961,5 +3048,305 @@ mod tests {
             c.current().bitrate_kbps >= low,
             "无 sent 样本时健康链路应正常回升/保持，而不是被假丢包压住"
         );
+    }
+
+    // ───────────────── 传输层延迟梯度估计接入（W1-4） ─────────────────
+
+    /// 构造一份传输层估计快照（trend 仅用于展示，判定只看 `state` 与 `kbps`）。
+    fn transport_est(kbps: u32, state: TrendState) -> BandwidthEstimate {
+        let trend = match state {
+            TrendState::Overuse => 0.5,
+            TrendState::Underuse => -0.5,
+            TrendState::Normal => 0.0,
+        };
+        BandwidthEstimate {
+            kbps,
+            trend,
+            state,
+            loss_permille: 0,
+        }
+    }
+
+    fn high_rate_controller() -> RateController {
+        RateController::new(EncodeOptions {
+            target_bitrate_kbps: 40_000,
+            scale: 1.0,
+            max_fps: 60,
+        })
+    }
+
+    /// 过载一次收敛到 `est.kbps × 0.9`：只降一次、不碰帧率/分辨率、不置关键帧。
+    #[test]
+    fn transport_overuse_converges_to_estimate_in_one_step() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        let d = c.on_transport_estimate(&transport_est(10_000, TrendState::Overuse), t0);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 9_000, "10 Mbps × 0.9，一步到位");
+        assert_eq!(d.rates.fps, 60, "网络拥塞只动码率");
+        assert!(!d.force_keyframe, "普通码率步进绝不插 IDR");
+        assert!(
+            (d.rates.scale - 1.0).abs() < f32::EPSILON,
+            "网络拥塞不改几何"
+        );
+
+        // 估计值乘折扣后低于地板 → 钳到 200 kbps；估计值高于档位 → 钳到档位上限（不反升）。
+        let mut floor = high_rate_controller();
+        let t1 = Instant::now();
+        let d = floor.on_transport_estimate(&transport_est(100, TrendState::Overuse), t1);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 200, "钳到码率地板");
+
+        let mut at_ceiling = high_rate_controller();
+        let t2 = Instant::now();
+        let d = at_ceiling.on_transport_estimate(&transport_est(50_000, TrendState::Overuse), t2);
+        assert_eq!(d.action, QosAction::Hold, "估计值不低于当前码率，不动作");
+        assert_eq!(d.rates.bitrate_kbps, 40_000);
+    }
+
+    /// 1 s 冷却内连续 Overuse 不重复砍；冷却结束后才允许下一次收敛。
+    #[test]
+    fn transport_overuse_within_cooldown_does_not_cut_again() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        let d = c.on_transport_estimate(&transport_est(10_000, TrendState::Overuse), t0);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+        for delay_ms in [100_u64, 250, 500, 900, 999] {
+            let d = c.on_transport_estimate(
+                &transport_est(5_000, TrendState::Overuse),
+                t0 + Duration::from_millis(delay_ms),
+            );
+            assert_eq!(d.action, QosAction::Hold, "{delay_ms} ms 时仍在冷却期");
+            assert_eq!(d.rates.bitrate_kbps, 9_000, "冷却期内码率保持不变");
+        }
+        // 冷却结束（1 s 整）：第二次 Overuse 才降到 5000 × 0.9 = 4500。
+        let d = c.on_transport_estimate(
+            &transport_est(5_000, TrendState::Overuse),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 4_500);
+    }
+
+    /// `est.kbps == 0` 是「尚无有效样本」哨兵：Normal/Overuse 都不动作、不占冷却。
+    #[test]
+    fn transport_zero_estimate_is_a_no_op() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        let d = c.on_transport_estimate(&transport_est(0, TrendState::Normal), t0);
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, 40_000);
+        let d = c.on_transport_estimate(&transport_est(0, TrendState::Overuse), t0);
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, 40_000);
+        // 没有进入冷却：同一时刻给出有效估计仍能立刻动作。
+        let d = c.on_transport_estimate(&transport_est(20_000, TrendState::Overuse), t0);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 18_000);
+    }
+
+    /// 容量回升时 Normal/Underuse 复用既有回坡路径，且遵守共享冷却、不越过档位上限。
+    #[test]
+    fn transport_normal_ramps_after_cooldown_without_exceeding_ceiling() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        let d = c.on_transport_estimate(&transport_est(10_000, TrendState::Overuse), t0);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+
+        // 冷却内 Normal 不升（共享冷却闸）。
+        let d = c.on_transport_estimate(
+            &transport_est(20_000, TrendState::Normal),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+
+        // 冷却结束：探测期按既有路径 ×1.5 比例回升（9000 → 13500），不置关键帧。
+        let d = c.on_transport_estimate(
+            &transport_est(20_000, TrendState::Normal),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(d.action, QosAction::Increase);
+        assert_eq!(d.rates.bitrate_kbps, 13_500);
+        assert!(!d.force_keyframe);
+
+        // 排空（Underuse）同样走回升路径，逐秒爬回档位上限且绝不越过。
+        let mut last = d.rates.bitrate_kbps;
+        for second in 2..=12_u64 {
+            let d = c.on_transport_estimate(
+                &transport_est(30_000, TrendState::Underuse),
+                t0 + Duration::from_secs(second),
+            );
+            assert!(d.rates.bitrate_kbps <= 40_000, "不得越过档位上限");
+            assert!(d.rates.bitrate_kbps >= last, "回升期码率不应倒退");
+            assert!(!d.force_keyframe, "传输层回升不恢复分辨率/不插 IDR");
+            last = d.rates.bitrate_kbps;
+        }
+        assert_eq!(last, 40_000, "最终回到档位上限");
+    }
+
+    /// 传输层入口与旧入口**共享同一个冷却**：任何一侧降档后，另一侧在 1 s 内都只能 Hold。
+    #[test]
+    fn transport_and_feedback_share_cooldown() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        // 先建立 RTT 基线（健康反馈，不动作）。
+        let d = c.on_feedback_at(fb(5, 10, 0), 0, None, t0);
+        assert_eq!(d.action, QosAction::Hold);
+
+        // 新入口过载：40 Mbps → 10 Mbps × 0.9 = 9000，并进入共享冷却。
+        let d = c.on_transport_estimate(
+            &transport_est(10_000, TrendState::Overuse),
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+
+        // 冷却内旧入口的解码饱和/深积压路径也不得再降（同一把 `next_decision_at` 闸）。
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 5,
+                recv_kbps: 9_000,
+                decode_ms: 25,
+                backlog: 6,
+                fps: 60,
+            },
+            0,
+            None,
+            t0 + Duration::from_millis(300),
+        );
+        assert_eq!(
+            d.action,
+            QosAction::Hold,
+            "新入口降档后旧入口冷却内不得连砍"
+        );
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+        assert_eq!(d.rates.fps, 60, "冷却内连帧率也不得再动");
+
+        // 冷却内新入口连续 Overuse 同样 Hold。
+        let d = c.on_transport_estimate(
+            &transport_est(6_000, TrendState::Overuse),
+            t0 + Duration::from_millis(800),
+        );
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+
+        // 冷却结束（t0 + 1.1 s，即首次降档后 1 s）：新入口可再次收敛到 6000 × 0.9 = 5400。
+        let d = c.on_transport_estimate(
+            &transport_est(6_000, TrendState::Overuse),
+            t0 + Duration::from_millis(1_100),
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 5_400);
+    }
+
+    /// 旧入口先降档时，新入口也受同一冷却约束（反向验证冷却共享）。
+    #[test]
+    fn feedback_decrease_blocks_transport_increase_and_decrease() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        c.on_feedback_at(fb(5, 10, 0), 0, None, t0);
+        // 解码饱和（60 fps × 25 ms ≥ 0.8，且积压 ≥ 4）先降帧率，进入 1 s 冷却。
+        c.on_feedback_at(
+            Feedback {
+                rtt_ms: 5,
+                recv_kbps: 40_000,
+                decode_ms: 25,
+                backlog: 6,
+                fps: 60,
+            },
+            0,
+            None,
+            t0 + Duration::from_millis(100),
+        );
+        let d = c.on_feedback_at(
+            Feedback {
+                rtt_ms: 5,
+                recv_kbps: 40_000,
+                decode_ms: 25,
+                backlog: 6,
+                fps: 60,
+            },
+            0,
+            None,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(d.action, QosAction::Decrease, "旧入口在冷却外先降帧率");
+        assert_eq!(d.rates.fps, 45);
+        let bitrate = d.rates.bitrate_kbps;
+
+        // 冷却内新入口的 Overuse 与 Normal 都被挡住。
+        let d = c.on_transport_estimate(
+            &transport_est(10_000, TrendState::Overuse),
+            t0 + Duration::from_millis(400),
+        );
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, bitrate);
+        let d = c.on_transport_estimate(
+            &transport_est(30_000, TrendState::Underuse),
+            t0 + Duration::from_millis(900),
+        );
+        assert_eq!(d.action, QosAction::Hold);
+        assert_eq!(d.rates.bitrate_kbps, bitrate);
+    }
+
+    /// 传输层入口**绝不**恢复分辨率（不置 `force_keyframe`）：即使码率/帧率都已在档位上限、
+    /// 且 `scale_level > 0`，Normal 也只能 Hold。
+    #[test]
+    fn transport_entry_never_recovers_resolution_or_requests_keyframe() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        c.scale_level = 1;
+        c.bitrate_kbps = 40_000;
+        c.fps = 60;
+        let d = c.on_transport_estimate(&transport_est(40_000, TrendState::Normal), t0);
+        assert_eq!(d.action, QosAction::Hold, "传输层入口不恢复分辨率");
+        assert!(!d.force_keyframe);
+        assert_eq!(c.scale_level, 1, "几何只能由旧入口的既有路径恢复");
+        // Overuse 同样只动码率，不改几何/帧率。
+        let d = c.on_transport_estimate(&transport_est(20_000, TrendState::Overuse), t0);
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 18_000);
+        assert_eq!(d.rates.fps, 60);
+        assert!(!d.force_keyframe);
+        assert_eq!(c.scale_level, 1);
+    }
+
+    /// 混用两个入口不破坏「即时反馈不连砍」的既有回归：新入口降档后 1.2 s 内的 150 ms 即时
+    /// 反馈仍只允许第一次（冷却外）降档，之后的全部 Hold，且不重复动码率。
+    #[test]
+    fn urgent_feedbacks_stay_single_after_transport_decrease() {
+        let mut c = high_rate_controller();
+        let t0 = Instant::now();
+        c.on_feedback_at(fb(5, 10, 0), 0, None, t0);
+        // 新入口先降一次（10 Mbps 估计 → 9000），进入冷却。
+        let d = c.on_transport_estimate(
+            &transport_est(10_000, TrendState::Overuse),
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(d.action, QosAction::Decrease);
+        assert_eq!(d.rates.bitrate_kbps, 9_000);
+
+        let urgent = Feedback {
+            rtt_ms: 5,
+            recv_kbps: 9_000,
+            decode_ms: 25,
+            backlog: 6,
+            fps: 60,
+        };
+        let mut decreases = 0;
+        for step in 1..=12_u64 {
+            let at = t0 + Duration::from_millis(50 + 150 * step);
+            let d = c.on_feedback_at(urgent, 0, Some(9_000), at);
+            if d.action == QosAction::Decrease {
+                decreases += 1;
+                assert_eq!(step, 7, "首次 50 ms + 7×150 ms = 1.1 s 冷却刚结束");
+            }
+        }
+        assert_eq!(
+            decreases, 1,
+            "新入口降档后的 1.2 s 即时反馈窗口里只允许冷却外再降一次"
+        );
+        assert_eq!(c.current().bitrate_kbps, 9_000, "解码瓶颈路径不动码率");
     }
 }

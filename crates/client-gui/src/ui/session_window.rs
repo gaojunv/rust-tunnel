@@ -35,6 +35,7 @@ use super::{
     theme, widgets,
 };
 use crate::remote::nv12_renderer::Nv12Callback;
+use crate::remote::zero_copy_renderer::ZeroCopyCallback;
 use crate::remote::{
     display_size, download_dir, FramePaint, ReconnectTarget, RemoteView, ViewScale, WindowSize,
     MIN_INNER,
@@ -1609,6 +1610,18 @@ fn paint_image(
                 },
             ));
         }
+        FramePaint::Gpu {
+            frame,
+            target_format,
+            ..
+        } => {
+            // 零拷贝直出：解码器 GPU 共享纹理经 DX12 导入后由单纹理着色器采样上屏；
+            // 视口/scissor 仍由 egui-wgpu 按回调 `rect` 设定（与 NV12 路径同一布局与缩放）。
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                ZeroCopyCallback::new(Arc::clone(frame), *target_format),
+            ));
+        }
     }
     v.view_scale_permille = view_scale_permille(rect, image.size(), ppp);
     // 只有「完全控制」模式捕获输入：仅观看 / 仅文件传输不该注入键鼠。
@@ -2353,12 +2366,37 @@ fn local_rows(
             text,
         ),
         ("渲染后端", v.render_backend().to_owned(), text),
+        ("上屏耗时", present_gpu_text(), text),
         ("缩放档位", v.scale.label().to_owned(), text),
     ]
 }
 
 /// 未知项占位符。
 const UNKNOWN: &str = "—";
+
+/// 详细统计里「上屏耗时」一行的文案：来自 [`crate::remote::present_stats`] 的进程内快照
+/// （解码完成/到达 → wgpu `paint` 回调的 `present_ms`，以及被合并跳过的中间帧数）。
+///
+/// 还没采样过时显示占位符；耗时用整数运算格式化成一位小数的毫秒（避免浮点 lint/精度抖动）。
+fn present_gpu_text() -> String {
+    let snap = crate::remote::present_stats::snapshot();
+    if snap.presents == 0 {
+        return UNKNOWN.to_owned();
+    }
+    let avg_tenths = (snap.avg_present_us + 50) / 100;
+    let last_tenths = (snap.last_present_us + 50) / 100;
+    let max_tenths = (snap.max_present_us + 50) / 100;
+    format!(
+        "平均 {}.{} ms / 最近 {}.{} ms / 最大 {}.{} ms（合并 {} 帧）",
+        avg_tenths / 10,
+        avg_tenths % 10,
+        last_tenths / 10,
+        last_tenths % 10,
+        max_tenths / 10,
+        max_tenths % 10,
+        snap.coalesced
+    )
+}
 
 /// 空串 / 缺值都显示 `—`。
 fn dash(text: &str) -> &str {

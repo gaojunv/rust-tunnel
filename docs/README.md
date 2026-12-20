@@ -10,6 +10,7 @@
 | [`remote/REMOTE-ACCESS.md`](remote/REMOTE-ACCESS.md) | 内置远程接入服务（会合 21115/21116 + 中继 21117）：协议、部署、防火墙、客户端互控与安全模型 |
 | [`remote/PUNCH-STRATEGY.md`](remote/PUNCH-STRATEGY.md) | 远程直连（打洞）能力提升方案：多候选、多协议、并行探测、中继先行的 ICE-lite 路线 |
 | [`remote/REMOTE-LATENCY-REVIEW.md`](remote/REMOTE-LATENCY-REVIEW.md) | 远程控制数据面延迟审查（Windows → Windows） |
+| [`remote/PERF-OPTIMIZATION-PLAN.md`](remote/PERF-OPTIMIZATION-PLAN.md) | 全链路性能优化方案：延迟、CPU/GPU/内存占用、弱网与极端网络稳定性（对标 ToDesk / UU 远程等） |
 
 ## Windows（`windows/`）
 

@@ -31,11 +31,14 @@
 
 ## 2. 分期与验收
 
-**当前状态（2026-11-22）**：阶段 A/B/C、**GPU 零拷贝**与 **P1 登录窗口只读 agent** 已完成，
-61 个纯逻辑测试通过；三个 macOS crate 与 `client-gui`（含真实 `opus` 模块）的
-aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法）。真正链接 Apple
-框架/VT/SCK/libopus 的构建与运行期行为仍只能在 Mac 或 CI 上验证。
-登录窗口**输入**仍未实现（平台不可行，见阶段 D）。
+**当前状态（2026-12-19）**：阶段 A/B/C、**GPU 零拷贝**、**P1 登录窗口只读 agent** 与
+**采集/编解码热路径减负（W3-3）** 已完成；`mac-video` 48 + `mac-capture` 7 个纯逻辑测试通过
+（Windows host 实跑；`mac-audio` 本轮未改动，其单测见 CI）；`mac-capture` / `mac-video`
+（含测试目标）的 aarch64-apple-darwin 交叉 clippy `--all-targets -D warnings` 通过；
+三个 macOS crate 与 `client-gui`（含真实 `opus` 模块）的 aarch64-apple-darwin 交叉 clippy
+均通过（见 3.1 的本机 ABI 桩做法）。**本轮新增的 macOS-only 改动只做过交叉编译与逻辑
+审查，运行期行为与耗时待真机按 §2.6 复测**。真正链接 Apple 框架/VT/SCK/libopus 的构建与
+运行期行为仍只能在 Mac 或 CI 上验证。登录窗口**输入**仍未实现（平台不可行，见阶段 D）。
 
 ### 阶段 A：VideoToolbox 硬件编解码（已完成）
 
@@ -89,6 +92,32 @@ aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法�
 
 验收：真 Mac 上 1080p/4K 帧率、静止带宽、补丁模式进出门槛、双显示器坐标。
 
+#### 阶段 B 热路径减负（W3-3，交叉编译通过、待真机验证）
+
+目标：把每帧都会发生的**堆分配、整块清零、重复拷贝**从采集/编解码稳态路径上拿掉；不改
+协议、不改像素/颜色口径、不改补丁矩形语义（仍由 320×180 网格推导，与 Windows/CPU 路径
+逐像素一致）。
+
+| 位置 | 改动 | 省掉什么 |
+|---|---|---|
+| `mac-video::change` | `ChangeDetector` 两块亮度网格缓冲交替复用；新增 `observe_report`（只要报告、不克隆网格）与 `observe_in_place`（原地刷新网格、零分配）；`downsample_luma_into` 复用输出缓冲 + 切片 `chunks_exact(4)` 累加 | 原来每帧 `downsample_luma` 分配 57.6 KB + 克隆网格 57.6 KB + 覆盖旧 `Vec` |
+| `mac-capture::sck` | 零脏矩形快路径返回无网格结果（不再 `DirtyGrid::empty()`）；变化检测在**锁定的 320×180 目标缓冲上直接比较**（`bytesPerRow` 紧包时零拷贝，带填充才抽进复用暂存）；`Shared::store` 把旧 `CVPixelBuffer` 的释放挪出槽锁；补丁提取的临时 BGRA 跨矩形复用；`copy_bgra` 用 `pack_rows_into` 不再先清零整帧 | 静止快路径每帧 57.6 KB 分配 + 清零；变化帧 225 KB 目标拷贝；每补丁矩形的 BGRA 分配；CPU 整帧路径 8/33 MB 零初始化 |
+| `mac-capture::geometry` | 新增 `scale_bgra_region_strided_into`：预计算列覆盖区间、行内 `chunks_exact(4)` 累加、输出缓冲复用 | 旧实现每个目标像素重算 `sx0/sx1` 并做 4 次逐通道边界检查 |
+| `mac-video::color` | `bgra_to_nv12` 一趟同时算 Y 与 UV（每个 2×2 块只读一次源像素）；`scale_bgra_box` 预计算列区间 + 切片累加；新增 `pack_rows_into` / `pack_rows`（带行填充平面抽紧：紧包时整块拷贝、不预先清零） | NV12 转换两遍读源；CPU 缩放每像素重算列区间；行填充拷贝的逐行边界检查与零初始化 |
+| `mac-video::vt_decoder` | 解码输出 Y/UV 平面改用 `color::pack_rows` 拷出 | 4K 每帧 `vec![0; n]` 的 12.4 MB 零初始化 + 逐行 `copy_nonoverlapping`；现在紧包 `pitch == width` 时一次整块拷贝 |
+| `mac-video::vt_encoder` / `annexb` | 编码回调把 Annex B **追加**进「4 字节长度前缀占位 + 码流」帧缓冲（`avcc_to_annex_b_into`）；关键帧参数集仍前置，字节布局与旧实现逐位一致 | 每帧一次临时 Annex B `Vec` 分配 + 整段复制 |
+| `mac-video` 测试门禁 | `lib.rs` 加 `cfg_attr(test, allow(...))`（与 `mac-capture` 同口径），`--all-targets -D warnings` 也覆盖测试代码 | 测试样板触发 pedantic deny |
+
+**评估后不做（需真机佐证或收益不划算）**：
+
+- SCK 直接输出 NV12（`SCWindow`/`SCStreamConfiguration.pixelFormat` 改成 `420v`）：当前 BGRA
+  帧由 VideoToolbox 内部转 4:2:0 且已是零拷贝直通；`SCStreamConfiguration` 支持的像素格式
+  与 limited/full 颜色口径必须在真机确认，改错会出现黑位发灰且只在真机可见。本轮不动格式。
+- 用 `SCStreamFrameInfoDirtyRects` 的矩形直接生成补丁：矩形单位/对齐（偶数）、面积预算、
+  与控制端持久帧缓冲的坐标映射尚无真机数据；当前只把「零脏矩形」作为平台权威信号（快路径），
+  非零时仍走 320×180 网格，保持两条路径一致。
+- 虚拟显示器（macOS `CGVirtualDisplay`）与真机首次 SCK 授权交互不在本轮范围（见 §2.6 末尾）。
+
 本机真机读数（M4 + Mi TV 4K，`capture-probe`，release）：`list` 第 2 次起 **0.13 ms**
 （改前每拍 70–80 ms）；`gpu 4 1920` 采集 **~3.4–4.1 ms/帧**、VT 编码 **~13 ms/帧**
 （H.264/H.265 接近），每帧 ~16–17 ms；4K 原生用流水线（`stream`）：H.265 深度 1
@@ -138,6 +167,40 @@ aarch64-apple-darwin 交叉 clippy 均通过（见 3.1 的本机 ABI 桩做法�
 | 登录窗口 agent | `--install-login-agent` 后文件属主/权限；注销到 LoginWindow 后 `launchctl print loginwindow/com.rust-tunnel.loginagent`；控制器只能选「仅观看」、完全控制/文件传输被拒；登录后 agent 退出、GUI 接管同一客户端名；屏幕录制授权状态 |
 | `mac-audio` | SCK 系统音频的 ASBD（应为 48 kHz/32-bit float；44.1k 会被拒绝并写 `last_error`）；AudioQueue 设备延迟；拔耳机/切设备重建；欠载/PLC 计数与听感；与画面的音画同步 |
 | 整体 | 两端 0.28.0 互控；macOS 作为控制端解码 Windows H.264/H.265；macOS 作为被控端被 Windows 控制；`RUST_TUNNEL_DISABLE_H265/HWCODEC` 排障开关 |
+
+## 2.6 性能验收项（待真机验证）
+
+> 阈值口径与 Windows 侧既有真机记录对齐（`docs/windows/WINDOWS-REMOTE-PERF.md` 的 4K60
+> 回环实测、`docs/remote/REMOTE-LATENCY-REVIEW.md` §4 的 LAN 验收、`docs/remote/PERF-OPTIMIZATION-PLAN.md`
+> 的 SLO：静止码率 < 50 kbps）。**本轮（2026-12-19）只能在本机做交叉编译与纯逻辑单测，
+> 下表全部需要在真 Mac 上复测并回填实测值**；"本轮改动"列注明该期望是否受本轮优化影响。
+
+| # | 项目 | 场景 / 测量方式 | 期望阈值 | 本轮改动状态 |
+|---|---|---|---|---|
+| P1 | LAN 1080p30 端到端延迟 | 真机双机局域网直连（或 `loopback_bench --no-window` 同口径），默认档 H.264 30 fps，`HostStats` 的 `e2e_ms` 每秒分位 | p50 **< 50 ms**、p95 **< 100 ms**；无 ≥ 500 ms 冻结；0 丢包 | 引擎侧未改；采集/编码耗时下降应使 p50/p95 不劣于上一轮 |
+| P2 | 1080p 采集 + 编码每帧耗时 | `capture-probe gpu 10 1920`（30 fps 节拍、每帧强制编码） | 采集均值 **≤ 5 ms/帧**（上一轮真机 3.4–4.1）；编码均值 **≤ 15 ms/帧**（上一轮 ~13）；`hardware=true` | 本轮改 `sck::observe_gpu_*` / `ChangeDetector`：省 225 KB 拷贝 + 稳态 2 次 57.6 KB 分配/帧；交叉编译通过、待真机验证 |
+| P3 | 4K 原生采集 + 流水线吞吐上限 | `capture-probe stream 180 3840`（`RT_VT_CODEC=h265` 与 `h264` 各一次）；`xfer 10 3840`；`enc 10 3840` | 4K H.265 流水线 **≥ 47 fps**（深度 1）；4K H.264（深度 2）**≥ 33 fps**；`xfer` 均值 **≤ 3 ms/帧**；首帧 **≤ 2 s**；`gpu 10 3840` 采集 ≤ 6 ms/帧（上一轮 ~4.6） | `stream`/`enc` 走同一零拷贝直通路径；本轮只省了变化检测/补丁侧开销，待真机确认不回退 |
+| P4 | 4K60 稳态会话（被控端 + 控制端） | Apple Silicon 被控端 4K60 H.265 动画/高熵视频（同 Windows 文档场景），会话统计 `HostStats`/`ControllerStats` 的 `enc`、`dec` p50/p95 与平均 fps | 稳态平均 **≥ 50 fps**（唯一帧全部送出）；编码 p50 **≤ 7 ms** / p95 **≤ 9 ms**；解码 p50 **≤ 12 ms** / p95 **≤ 14 ms**（Windows NVENC+DXVA 实测 10–14 ms 对照）；0 丢包、0 ≥ 500 ms 冻结 | `vt_decoder::copy_nv12` 去 12.4 MB/帧零初始化（紧包整块拷贝）；交叉编译通过、待真机验证 |
+| P5 | 静止不编码 / 静止码率 | 静止桌面 60 s：`capture-probe bench 10`（「有变化 %」与补丁「保活」计数）+ 会话 `HostStats` 出站 `out_kbps`/`out_bytes`（引擎 250 ms 保活另计） | `changed=false` 拍 **≥ 95%**；稳态出站 **< 50 kbps**；`changed_permille` 恒 0；`CaptureInfo.no_new_frame` 不异常增长 | 零脏矩形快路径去掉 57.6 KB 分配/帧（`ChangeOutcome::platform_unchanged` / `observe_report`）；交叉编译通过、待真机验证 |
+| P6 | 变化面积 `changed_permille` 口径 | `capture-probe bench` 与会话统计：静止、终端光标闪烁/打字、滚动网页、拖窗、全屏视频 | 静止 **0‰**；光标/单字 **1–20‰**；拖窗/滚动 **> 200‰**（越过补丁退出线）；与 Windows 同量级（引擎分档 5% / 20%） | 判据与网格未变（`PIXEL_DELTA=3`、320×180、亮度差 \|Δ\|=3 不触发 / 4 触发已有单测钉住）；待真机对照 |
+| P7 | 补丁模式进出门槛与带宽 | 低活跃（编辑器打字 10 s）vs 高活跃（拖窗/滚动/视频 10 s）：会话 `PatchMode`/`patches` 速率、`changed_permille`、`capture-probe bench` 的补丁平均 KB | 低活跃进入补丁：面积 **≤ 全帧 20%**、矩形 **≤ 16 块**、单拍 NV12 字节 **≤ 全帧 20%**；高活跃自动退回全帧并强制关键帧；补丁平均采集耗时 **≤ 全帧路径** | `capture_patches` 原地刷新网格、临时 BGRA 复用、区域缩放预计算列区间（`geometry.rs` 已有逐字节等价单测）；交叉编译通过、待真机验证 |
+| P8 | 补丁边缘 / 颜色一致性 / GPU 判定 | 真机会话截图与 `capture-probe bench` 对照；观察 `CaptureInfo.gpu_capture`；检查 `SCStreamFrameInfoDirtyRects` 在静止帧是否为**空数组** | 补丁区域无接缝/偏色（BT.709 limited：黑 16、白 235）；`capture_gpu` 成功时 `gpu_capture=true`、CPU 回退时 false；附件存在且静止为空数组时走快路径，否则自动退化为 320×180 比较（不崩、不误报静止） | 快路径与退化路径均已实现（逻辑审查）；`DirtyRects` 附件行为、紧包/带填充两条比较分支（`bytesPerRow` 实测）**待真机确认** |
+| P9 | 系统音频延迟与音画同步 | 被控端播放节奏音/对白，`mac-audio-probe` + 会话 `audio_hold_ms`/`av_skew_ms` | LAN 音频端到端 p50 **< 80 ms**；稳态与切设备后 \|音画偏差\| **< 40 ms**；欠载/PLC 计数可解释 | 阶段 C 本轮未改；待真机 |
+| P10 | 空闲自动停流 | 会话断开后等 > 5 s：观察「正在录屏」指示；再用 `capture-probe list` 确认；重连后测首帧 | 5 s 内 `stopCapture` 完成、指示熄灭、采集线程退出（无僵尸线程）；重连首帧 **≤ 2 s** | 阶段 B 既有行为，本轮未改（`Shared::store` 释放挪出锁不改变停流语义）；待真机 |
+| P11 | 24 h 长稳（macOS 被控端） | 24 h 动/静/切分辨率/采集流重建循环；会话 `HostStats` 每分钟采 `rss_mb`/`threads`/`capture_us` p95/`no_new_frame` | RSS 无单调增长（斜率 ≈ 0）；线程数稳定；`capture_us` p95 无逐时抬升；无 ≥ 500 ms 冻结 | 本轮移除稳态每帧分配（网格/暂存/22.5 万字节拷贝），预期正向；**待真机** |
+
+**本轮验证边界（如实）**：
+- 纯逻辑改动（`mac-video::color` / `change` / `annexb`、`mac-capture::geometry`）在 Windows
+  host 实跑单测通过：`cargo test -p rust-tunnel-mac-video -p rust-tunnel-mac-capture --lib
+  --target x86_64-pc-windows-gnu`（48 + 7 通过），并由 `cargo clippy ... --all-targets
+  --target aarch64-apple-darwin -- -D warnings` 门禁覆盖测试代码。
+- macOS-only 改动（`mac-capture::sck` 的锁定直读/暂存复用/释放移出锁、`mac-video::vt_decoder`
+  的平面拷贝、`vt_encoder` 的帧缓冲拼接）**仅交叉编译与逻辑审查通过**，上表 P1–P8、P11
+  中涉及它们的耗时、像素与附件行为必须真机复测；`mac-video-probe` 的首帧亮度平均绝对误差
+  应与上一轮记录同量级（验证解码平面拷贝路径未变）。
+- **不在本轮范围**：虚拟显示器（macOS `CGVirtualDisplay` 需系统扩展/签名与真机权限，
+  Windows `IddCx` 同样需签名驱动）、真机「屏幕录制」首次授权交互（必须由用户在系统设置
+  人工点一次，见 §4 与 §2.5 清单）。
 
 ## 3. 构建与验证
 

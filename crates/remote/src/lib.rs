@@ -56,13 +56,17 @@
 pub mod approval;
 pub mod audio;
 pub mod auth;
+pub mod bw;
 pub(crate) mod candidate;
+pub mod chunk;
+pub(crate) mod chunk_stream;
 pub mod clock;
 pub mod codec;
 pub mod controlled;
 pub mod controller;
 pub mod crypto;
 pub mod error;
+pub mod fec;
 pub mod file;
 pub(crate) mod input_buffer;
 pub mod latency;
@@ -83,7 +87,11 @@ pub mod transport;
 pub mod video;
 
 #[cfg(test)]
+mod impairment_tests;
+#[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod session_matrix_tests;
 
 pub use approval::{ApprovalPolicy, PendingApproval, APPROVAL_TIMEOUT, APPROVAL_WAIT_TIMEOUT};
 pub use audio::{

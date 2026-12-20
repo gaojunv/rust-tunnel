@@ -30,6 +30,49 @@
 //!
 //! 锁的边界：`take_upload` 在锁内完成「判定 + 拷贝 staging」，**锁外**才真正上传；临界区只与
 //! 脏面积成正比（整帧上传时才与整帧成正比）。
+//!
+//! # 帧节奏 / 合并上传
+//!
+//! - **到达侧**（[`super::GuiFrameSink`]）：每帧/每批补丁只做「更新共享合成帧 + 记埋点 +
+//!   `request_repaint_of`」，不直接上传。全帧到达是换一个新 [`CompositeFrame`]（数据 move，
+//!   零拷贝）；补丁在原地打补丁并把脏矩形累积进 `pending`。
+//! - **渲染侧**（[`Nv12Callback::prepare`]）：egui 把多次 `request_repaint` 合并成一次重绘，
+//!   每次重绘只 `prepare`/`paint` 一次；`take_upload` 一次取走**自上次重绘以来**累积的全部
+//!   脏矩形（超过 32 块或面积 ≥50% 自动合并成整帧上传），所以两次重绘之间到达的多帧只保留
+//!   最新画面、只上传最终差异，而不是每帧各上传一次。
+//! - **静止重绘**：egui 的 400 ms 定时重绘（工具条/延迟胶囊刷新）也会调 `prepare`，但
+//!   `take_upload` 返回 `None`，不会重复上传纹理。
+//! - **埋点**：到达与真正 `paint` 的时刻记在 [`super::present_stats`]，可读 `present_ms`
+//!   （解码完成 → wgpu 回调提交）与合并/跳过帧数；静止重绘不产生样本。
+//!
+//! # 全屏 / 隐藏 UI 时的呈现路径
+//!
+//! - **全屏 / 工具条隐藏**：仍是同一个 [`Nv12Callback`] 路径（`paint_image` 每帧照常挂回调），
+//!   工具条自动隐藏只是不再画 overlay；`desired_maximum_frame_latency = Some(1)` 仍由
+//!   `main.rs` 的 `WgpuConfiguration` 统一生效，不因全屏切换。
+//! - **隐藏窗口（「隐藏窗口」/ 最小化到托盘）**：`window_open = false` 后会话视口不再渲染、
+//!   [`super::GuiFrameSink`] 的唤醒闸门关闭（不再 `request_repaint_of`），但解码线程照常把
+//!   全帧/补丁写进共享 [`CompositeFrame`]（补丁累积到阈值会自动合并成整帧）。重新显示时第一次
+//!   `prepare` 按当时的脏区上传（通常已合并为整帧），`paint` 才记一次 `present_ms`；隐藏期间
+//!   的帧都算作本次上屏前的合并帧。
+//!
+//! # 零拷贝直出（现状与限制）
+//!
+//! 当前解码产物是 **CPU 紧包 NV12**（[`rust_tunnel_remote::DecodedNv12`] 的两个 `Vec<u8>`）：
+//! win-video 的 DXVA 路径已把 MFT 输出的 `ID3D11Texture2D` 经 staging 回读/拷到系统内存
+//! （见 `crates/win-video/src/decode/dxva.rs` 的 `with_mapped`），再交给 remote 控制器与
+//! 本回调。本 crate 能做的「零拷贝」只在 GPU 上传之后的阶段：共享 [`CompositeFrame`] 原地
+//! 打补丁 + 脏矩形增量 `write_texture`，不再有整帧 clone / 整帧 RGBA 转换。
+//!
+//! 真正的「DXVA 输出纹理 → wgpu 直接采样」需要跨 crate 改动（故本 crate 不引入
+//! `RUST_TUNNEL_PRESENT=zero-copy` 之类的空开关，避免无法兑现的配置项）：
+//! 1. `crates/win-video`：DXVA 输出不落 staging，改为暴露 D3D11 纹理/NT 共享句柄（含池化与
+//!    帧生命周期/引用计数）；`MfVideoDecoder` 增加「跳过回读、返回句柄」的输出模式。
+//! 2. `crates/remote`：`DecodedNv12`/`DecodedFrame` 携带该句柄（跨线程、可克隆，带尺寸与格式
+//!    描述），控制器与 `FrameSink`/`CompositeFrame` 的补丁模型需决定 GPU 帧是否参与补丁路径。
+//! 3. 本 crate：wgpu 后端需与 win-video 的 D3D11 设备同适配器（DX12 后端导入 D3D11 共享纹理需
+//!    走 `ID3D11Texture2D` 共享句柄/`DXGISharedHandle` + 兼容性检查；不一致时回退当前上传路径），
+//!    再把导入的纹理视图绑定进现有着色器（Y/UV 或 NV12 plane 视图）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -987,6 +1030,8 @@ impl egui_wgpu::CallbackTrait for Nv12Callback {
         if self.fsr_enabled() {
             if let Some(fsr) = resources.fsr.as_ref() {
                 if let Some(bind_group) = fsr.present_bind_group() {
+                    // 帧节奏埋点：真正录制绘制命令时采样（有新到达才记一次）。
+                    super::present_stats::record_paint();
                     render_pass.set_pipeline(fsr.present_pipeline());
                     render_pass.set_bind_group(0, bind_group, &[]);
                     render_pass.draw(0..3, 0..1);
@@ -998,6 +1043,8 @@ impl egui_wgpu::CallbackTrait for Nv12Callback {
         let Some(bind_group) = resources.bind_group.as_ref() else {
             return;
         };
+        // 帧节奏埋点：与 FSR 分支同一语义（一路只会走一次）。
+        super::present_stats::record_paint();
         render_pass.set_pipeline(&resources.pipeline);
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.draw(0..3, 0..1);

@@ -6,6 +6,7 @@
 
 use crate::audio::{AudioSink, AudioState, ReceivedAudio};
 use crate::auth::verify_ack_mac;
+use crate::bw::{BandwidthEstimate, BandwidthEstimator, TrendState};
 use crate::clock::{clock_offset_us, elapsed_ms, now_us, UNKNOWN_OFFSET};
 use crate::codec::{vp9_decoder_factory, VideoDecoderApi, VideoDecoderFactory};
 use crate::controlled::{send_cancellable, writer_loop, OutboundQueues};
@@ -23,8 +24,8 @@ use crate::screen::{
 };
 use crate::session::{
     trusted_rtt, CodecId, ControllerHandshake, RegionRect, SessionCodec, SessionEnd, SessionFrame,
-    SessionMessage, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_REGION_RECTS, REGION_FLAG_ZSTD,
-    VIDEO_FLAG_KEYFRAME,
+    SessionMessage, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_REGION_RECTS, QOS_TREND_NORMAL,
+    QOS_TREND_OVERUSE, QOS_TREND_UNDERUSE, REGION_FLAG_ZSTD, VIDEO_FLAG_KEYFRAME,
 };
 use crate::stats::{KeyframeReason, SessionStats, SessionStatsReporter, TransportStats};
 use crate::transfer::{TransferCommand, TransferHub, CHUNK_PAUSE};
@@ -59,15 +60,66 @@ const BYE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// 现值 40 帧（60 fps 下 660 ms）：这类停顿/限速链路的突发里**所有帧都照常解码**
 /// （参考链不断、不请 IDR），解码以 80–110 fps 的余量追 60 fps 的到达，约 1–3 个停顿
-/// 长度就能追平。**每解出一帧都交给 sink 呈现**（不按积压隐藏）：隐藏只是「照常解码
-/// 却不上屏」，屏幕会在积压追平前整段冻结（2026-12-16 限速链路实测 0.6–1 s 画面不动
-/// 再跳变），而实际呈现侧的渲染按自身节拍取最新帧，本来就不会慢放旧帧。
+/// 长度就能追平。呈现侧采用「**解码全部、呈现最新**」（见 [`STALE_BACKLOG_MIN`] /
+/// [`STALE_PRESENT_EVERY`]）：无积压时每解出一帧都交给 sink 呈现（与旧行为一致）；
+/// 积压时仍逐帧解码以维持参考链，但陈旧的整帧跳过 `on_frame`，每
+/// [`STALE_PRESENT_EVERY`] 帧强制呈现一次并让补丁/IDR 始终呈现——既不像旧版「隐藏到
+/// 追平」那样屏幕整段冻结（2026-12-16 限速链路实测 0.6–1 s 画面不动再跳变），也不像
+/// 「全部呈现」那样按显示节拍慢放几十帧旧画面。
 /// 40 帧 × 每帧典型 20–150 KB 只占 <6 MB，内存可忽略。真正的「解码持续跟不上」仍由满
 /// 队列的按参考链截断兜底（那是唯一安全的丢帧切点）。
 ///
 /// 队列满时的策略见 [`DecodeQueue`]：**按参考链截断**（保留最新关键帧之后那段），让新的包
 /// 一定有机会进队（旧实现用 `mpsc::try_send`，满了丢的是刚到的包，队列里继续解更旧的帧）。
 const DECODE_QUEUE: usize = 40;
+
+/// 呈现节流（方案 W4-2）：解码完成时待解码队列仍有 ≥ 该值（任务数）⇒ 本帧是「陈旧」候选。
+///
+/// 队列里还排着至少两个待解任务，说明解码已经落后于到达、本帧不是最新画面。正常无积压稳态
+/// （队列 0–1 项）不触发节流，行为与「每帧都呈现」完全一致（正常场景不增加任何延迟）。
+const STALE_BACKLOG_MIN: usize = 2;
+
+/// 呈现节流（方案 W4-2）：本帧 `capture_ts_us` 比最新入队视频包旧超过该值（微秒）⇒ 陈旧。
+///
+/// 两个时间戳来自**同一个被控端单调时钟**（同一会话内直接可比；绝不拿它和本端 [`now_us`]
+/// 相减——两端时钟起点不同，见 [`crate::clock`]）。取 120 ms（约 2 个 60 fps 帧间隔、4 个
+/// 30 fps 帧间隔）：既覆盖正常帧间隔抖动，又能在队列只剩 1 帧的追平尾巴上直接跳到最新。
+/// `capture_ts_us == 0`（未知，测试/旧对端哨兵）时不参与判定，只看队列积压。
+const STALE_AGE_US: u64 = 120_000;
+
+/// 呈现节流（方案 W4-2）：连续跳过的陈旧整帧达到该数时，必须强制呈现当前解出的帧一次。
+///
+/// 保证积压追平期间「屏幕仍持续更新」：任意连续积压里相邻两次呈现的间隔 ≤ 该值（4 帧，
+/// 60 fps 下约 67 ms），既不冻结也不逐帧慢放。IDR、补丁基底帧、队列排空后的最新帧不受此
+/// 节流限制（始终立即呈现，见 [`PresentThrottle::decide`]）。
+const STALE_PRESENT_EVERY: u32 = 4;
+
+/// 慢解码判定（方案 W4-3 兜底）：`2 × 帧间隔` 的下限（微秒）。
+///
+/// 高刷新率（120/144 Hz）下 `2 × 帧间隔` 只有 14–17 ms，正常解码抖动就可能越过；给 20 ms
+/// 下限保证「正常 60 fps 解码 10–14 ms / 帧」绝不会被误判成慢解码。
+const SLOW_DECODE_MIN_THRESHOLD_US: u64 = 20_000;
+
+/// 不知道帧间隔（`capture_ts_us` 缺失/只有一帧）时的兜底帧间隔：30 fps。
+const SLOW_DECODE_FALLBACK_INTERVAL_US: u64 = 33_333;
+
+/// 连续多少帧纯解码耗时超过 `max(2 × 帧间隔, 20 ms)` ⇒ 触发一次解码器重建 + 请求关键帧。
+const SLOW_DECODE_STREAK_LIMIT: u32 = 6;
+
+/// 单帧纯解码耗时超过它（500 ms）⇒ 立即视为慢解码（不必等连续计数；关键帧除外）。
+const SLOW_DECODE_SPIKE_US: u64 = 500_000;
+
+/// 新解码器就绪后的预热（非关键）帧数：不计入慢解码连续计数（configure/首帧预热）。
+const SLOW_DECODE_WARMUP_FRAMES: u32 = 2;
+
+/// 两次「慢解码触发重建」之间的最短间隔（微秒）：限频，避免坏适配器引发重建 ↔ IDR 风暴。
+const SLOW_DECODE_REBUILD_COOLDOWN_US: u64 = 10_000_000;
+
+/// 帧间隔估计（相邻 `capture_ts_us` 差）的有效范围（微秒）：2 ms（500 fps）.. 500 ms（2 fps）。
+/// 超出范围视为空闲/停帧造成的间隔，不更新估计。
+const SLOW_DECODE_INTERVAL_MIN_US: u64 = 2_000;
+/// 见 [`SLOW_DECODE_INTERVAL_MIN_US`]。
+const SLOW_DECODE_INTERVAL_MAX_US: u64 = 500_000;
 
 /// 关键帧请求的最小间隔（同时也是「等 IDR 期间的**重试周期**」）。
 ///
@@ -131,6 +183,103 @@ const URGENT_BACKLOG_FRAMES: u32 = 4;
 /// 都发反馈把被控端 AIMD 的逐步长/乘性降打成噪声。
 const URGENT_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
+/// 传输层带宽估计样本允许的**相对**时钟漂移上限（微秒，600 s）。
+///
+/// `capture_ts_us`（被控端进程内单调时钟）与本端 [`now_us`]（本端进程内单调时钟）是**两个
+/// 独立时钟**、起点不同，绝对值之差没有意义（两端进程寿命可差几小时到几天），所以这里只看
+/// 相邻样本的**间隔差** `(本端间隔 − 对端间隔)`。超过它说明对端时钟被重置、时间戳单位错位
+/// 或包本身异常：跳过该样本（不喂估计器），但仍把基准挪到该样本——否则后续每个正常样本都会
+/// 带着同一个跳变被一直拒绝（估计器停摆 600 s）。
+const BW_SAMPLE_MAX_DRIFT_US: i64 = 600_000_000;
+
+/// 把传输层 [`BandwidthEstimate`] 映射成 `QosFeedback` 的四个扩展字段
+/// `(bw_kbps, trend_permille, trend_state, loss_permille)`。
+///
+/// `trend` 在 [`crate::bw`] 里已钳在 `[-1, 1]`，这里再乘 1000 四舍五入并钳一次，保证落在
+/// `i16` 内；状态编码见 [`QOS_TREND_NORMAL`] / [`QOS_TREND_OVERUSE`] / [`QOS_TREND_UNDERUSE`]。
+/// 估计器尚无样本时 `estimate()` 恒为全零 → 四个字段全零（线上「无估计」哨兵）。
+#[must_use]
+fn feedback_bandwidth_fields(est: &BandwidthEstimate) -> (u32, i16, u8, u16) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "trend 已钳在 [-1, 1]，×1000 四舍五入并再钳一次后落在 i16 内"
+    )]
+    let trend_permille = (est.trend * 1000.0).round().clamp(-1000.0, 1000.0) as i16;
+    let trend_state = match est.state {
+        TrendState::Normal => QOS_TREND_NORMAL,
+        TrendState::Overuse => QOS_TREND_OVERUSE,
+        TrendState::Underuse => QOS_TREND_UNDERUSE,
+    };
+    (est.kbps, trend_permille, trend_state, est.loss_permille)
+}
+
+/// 校验并记录一个带宽估计样本的时间戳对 `(send_ts_us, recv_ts_us)`。
+///
+/// 返回 `None` = **跳过该样本**（不喂估计器）：
+/// - `capture_ts_us == 0`（对端未填时间戳，与端到端延迟同款哨兵）——不更新基准；
+/// - 任一时间戳塞不进 `i64`——不更新基准；
+/// - 相邻样本间隔差超过 [`BW_SAMPLE_MAX_DRIFT_US`]（相对时钟异常）——**仍把基准挪到本样本**，
+///   让异常只影响这一个包。
+#[must_use]
+fn bandwidth_sample(
+    capture_ts_us: u64,
+    recv_ts_us: u64,
+    last: &mut Option<(i64, i64)>,
+) -> Option<(i64, i64)> {
+    if capture_ts_us == 0 {
+        return None;
+    }
+    let (Ok(send), Ok(recv)) = (i64::try_from(capture_ts_us), i64::try_from(recv_ts_us)) else {
+        return None;
+    };
+    if let Some((last_send, last_recv)) = *last {
+        let send_delta = send.saturating_sub(last_send);
+        let recv_delta = recv.saturating_sub(last_recv);
+        if recv_delta.saturating_sub(send_delta).abs() > BW_SAMPLE_MAX_DRIFT_US {
+            *last = Some((send, recv));
+            return None;
+        }
+    }
+    *last = Some((send, recv));
+    Some((send, recv))
+}
+
+/// 喂一个到达的画面包样本给 [`BandwidthEstimator`]，并在趋势状态**变化**时打一条 `debug`
+/// （只在变化时打，避免每包刷屏）。
+///
+/// `capture_ts_us` 用被控端采集时刻作发送时间戳、`recv_ts_us` 用本端到达时刻；`size_bytes == 0`
+/// （空批保活）直接跳过。时间戳异常由 [`bandwidth_sample`] 挡掉。
+fn feed_bandwidth_sample(
+    estimator: &mut BandwidthEstimator,
+    last_sample: &mut Option<(i64, i64)>,
+    last_state: &mut TrendState,
+    capture_ts_us: u64,
+    recv_ts_us: u64,
+    size_bytes: u64,
+) {
+    if size_bytes == 0 {
+        return;
+    }
+    let Some((send_ts_us, recv_ts_us)) = bandwidth_sample(capture_ts_us, recv_ts_us, last_sample)
+    else {
+        return;
+    };
+    let size_bytes = u32::try_from(size_bytes).unwrap_or(u32::MAX);
+    let est = estimator.on_packet(send_ts_us, recv_ts_us, size_bytes);
+    if est.state != *last_state {
+        let (bw_kbps, trend_permille, _, loss_permille) = feedback_bandwidth_fields(&est);
+        debug!(
+            from = ?*last_state,
+            to = ?est.state,
+            bw_kbps,
+            trend_permille,
+            loss_permille,
+            "传输层带宽估计趋势状态变化"
+        );
+        *last_state = est.state;
+    }
+}
+
 /// 「长时间无帧」的判据（超过它即请求关键帧并告警）。
 ///
 /// 静止桌面**合法地**不产帧（被控端按「无变化」去重后完全不喂编码器），所以这不是错误检测，而是
@@ -138,6 +287,28 @@ const URGENT_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(150);
 /// 「静止」与「卡死」，代价是被控端在静止桌面上每 3s 补一个 IDR（1080p 静止帧只有几十字节到
 /// 几 KB，取决于编码器与码率控制模式，可忽略）。请求本身也按同一窗口限频，避免刷屏。
 const NO_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 画面冻结分级自愈（方案 W7-2）第 2 级的阈值：本轮冻结里第几次关键帧请求触发「重置解码链路」。
+///
+/// 语义是「上一次请求也没换回任何帧」。静止桌面**合法地**可能 3 s 不产新帧，但被控端每
+/// 66 ms 有保活 P 帧（`controlled.rs` 的 `UNCHANGED_RESEND_INTERVAL`），即便这些保活帧全丢，
+/// 一次 `RequestKeyframe` 也会在 [`NO_FRAME_TIMEOUT`] 窗口内换回一张 IDR；因此只有连续 **2**
+/// 次请求（第 1 次在 3 s，第 2 次在 6 s）都拿不到任何帧才算异常——此时才升级为「重置本地解码
+/// 链路并再请一张关键帧」。`1` 表示永不升级；`2` 表示第 2 次请求同拍进入第 2 级。
+const FREEZE_RESET_AFTER_REQUESTS: u32 = 2;
+
+/// 画面冻结分级自愈第 3 级的阈值：自最近一次收到画面帧起超过它仍无帧 → 结束会话交给上层重连。
+///
+/// 时间线（正常/静止桌面都不会走到这里）：3 s 第 1 次请求关键帧 → 6 s 第 2 次请求同拍
+/// 重置解码链路（丢弃解码器 / 参考链 / 积压）并立即再请一次 IDR → 留 ~4 s 给新解码实例与
+/// 对端重新编码恢复；10 s 仍无任何画面帧（连保活 P 帧都没有）即判定本端自愈手段已用尽，以
+/// `deliberate: false` 收尾，由 `client-gui` 的自动重连
+/// （`crates/client-gui/src/remote/reconnect.rs`：`deliberate == false` 才会重连）重建整条会话。
+/// 必须大于 `FREEZE_RESET_AFTER_REQUESTS × NO_FRAME_TIMEOUT`（= 6 s），留出一整个恢复观测窗口。
+const FREEZE_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 第 3 级收尾时写进 `SessionEnd::reason` 与 `Bye` 的中文原因（单测也按它断言）。
+const FREEZE_ABORT_REASON: &str = "长时间无画面帧且自愈失败（对端采集/编码或解码链路无响应）";
 
 /// 慢解码判据（微秒）：超过它才把解码的四段细分打进延迟日志。
 ///
@@ -218,12 +389,16 @@ enum DecodeJob {
         /// 本端收到该批补丁的时刻（本端单调时钟，微秒）。诊断用。
         recv_us: u64,
     },
+    /// 重置解码链路（无帧看门狗第 2 级自愈，见 [`FREEZE_RESET_AFTER_REQUESTS`]）：丢弃当前
+    /// 解码器实例与参考链/序号状态，等下一张关键帧时重建。与「解码失败」走同一条恢复路径，
+    /// 只是它由主循环主动发起（解码器对象归解码任务所有，只能经队列把命令递过去）。
+    Reset,
 }
 
 /// [`DecodeJob`] 的类别（截断策略只关心类别，不需要整条载荷）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobKind {
-    /// `SelectCodec`：控制项，**永不丢弃**（丢了它解码器就不会切 codec）。
+    /// 控制项（`SelectCodec` / `Reset`）：**永不丢弃**（丢了它解码器就不会切 codec / 重置）。
     Codec,
     /// 关键帧：参考链上**唯一安全的切点**。
     Keyframe,
@@ -236,7 +411,7 @@ enum JobKind {
 impl DecodeJob {
     fn kind(&self) -> JobKind {
         match self {
-            Self::SelectCodec(_) => JobKind::Codec,
+            Self::SelectCodec(_) | Self::Reset => JobKind::Codec,
             Self::Packet { flags, .. } if flags & VIDEO_FLAG_KEYFRAME != 0 => JobKind::Keyframe,
             Self::Packet { .. } => JobKind::Frame,
             Self::Region { .. } => JobKind::Patch,
@@ -251,7 +426,7 @@ impl DecodeJob {
     fn seq(&self) -> Option<u64> {
         match self {
             Self::Packet { seq, .. } => Some(*seq),
-            Self::SelectCodec(_) | Self::Region { .. } => None,
+            Self::SelectCodec(_) | Self::Region { .. } | Self::Reset => None,
         }
     }
 }
@@ -329,6 +504,11 @@ struct DecodeQueue {
     notify: tokio::sync::Notify,
     /// 会话结束（主循环收尾）：之后的 `push` 一律 `Closed`，等待中的 `pop` 返回 `None`。
     closed: AtomicBool,
+    /// 最近一次**入队**视频包的采集时间戳（被控端单调时钟，微秒；`0` = 尚未记录/未知）。
+    ///
+    /// 只给呈现节流的「按年龄陈旧」判定用（见 [`PresentContext::for_frame`]）：在同一被控端
+    /// 时钟轴上比较本帧与最新入队帧，不跨端做时钟换算。补丁/控制项不更新它。
+    latest_capture_ts_us: AtomicU64,
 }
 
 impl DecodeQueue {
@@ -337,6 +517,27 @@ impl DecodeQueue {
             jobs: std::sync::Mutex::new(VecDeque::with_capacity(DECODE_QUEUE)),
             notify: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
+            latest_capture_ts_us: AtomicU64::new(0),
+        }
+    }
+
+    /// 记录最新入队视频包的采集时间戳（`0` = 未知，不覆盖已有值）。
+    fn note_capture_ts(&self, job: &DecodeJob) {
+        if let DecodeJob::Packet { capture_ts_us, .. } = job {
+            if *capture_ts_us != 0 {
+                self.latest_capture_ts_us
+                    .store(*capture_ts_us, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 解码完成时的队列视图（一次加锁取全；供呈现节流判定）。
+    fn pending_view(&self) -> PendingView {
+        let jobs = self.lock();
+        PendingView {
+            backlogged: jobs.len() >= STALE_BACKLOG_MIN,
+            patch_pending: jobs.iter().any(|job| job.kind() == JobKind::Patch),
+            latest_capture_ts_us: self.latest_capture_ts_us.load(Ordering::Relaxed),
         }
     }
 
@@ -354,6 +555,7 @@ impl DecodeQueue {
         }
         let mut jobs = self.lock();
         if jobs.len() < DECODE_QUEUE {
+            self.note_capture_ts(&job);
             jobs.push_back(job);
             drop(jobs);
             self.notify.notify_one();
@@ -407,6 +609,7 @@ impl DecodeQueue {
         // 已经断开了。
         let admitted = incoming_keyframe || (anchored && jobs.len() < DECODE_QUEUE);
         if admitted {
+            self.note_capture_ts(&job);
             jobs.push_back(job);
             drop(jobs);
             self.notify.notify_one();
@@ -455,12 +658,203 @@ impl DecodeQueue {
             .any(|job| job.kind() == JobKind::Keyframe)
     }
 
+    /// 丢弃积压的待解码载荷（保留 `SelectCodec` / `Reset` 这类控制项），返回丢弃条数。
+    ///
+    /// 第 2 级冻结自愈用：解码器即将被重建，积压的旧帧/补丁引用的是已作废的参考链，留着只会
+    /// 被丢弃或解出花屏。不单独发唤醒——调用方随后 `push(DecodeJob::Reset)` 会唤醒解码任务。
+    fn clear_pending(&self) -> usize {
+        let mut jobs = self.lock();
+        let before = jobs.len();
+        jobs.retain(|job| job.kind() == JobKind::Codec);
+        before - jobs.len()
+    }
+
     /// 关闭队列：等待中的 `pop` 立即醒来并返回 `None`。
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         // `notify_one` 会存 permit（`notify_waiters` 不会），故「检查 closed 之后才注册等待」
         // 的那一瞬也不会漏唤醒。
         self.notify.notify_one();
+    }
+}
+
+/// 解码完成时的队列视图（见 [`DecodeQueue::pending_view`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingView {
+    /// 队列里仍有 ≥ [`STALE_BACKLOG_MIN`] 个待解任务。
+    backlogged: bool,
+    /// 队列里还有补丁批（当前整帧是它们的合成基底，必须呈现）。
+    patch_pending: bool,
+    /// 最新入队视频包的采集时间戳（`0` = 尚未记录/未知）。
+    latest_capture_ts_us: u64,
+}
+
+/// 呈现节流（方案 W4-2）对一帧整帧的判定输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentContext {
+    /// 本帧是否为关键帧（IDR）；IDR 始终呈现。
+    keyframe: bool,
+    /// 本帧是否「陈旧」：解码完成时队列已积压（≥ [`STALE_BACKLOG_MIN`] 个待解任务），或
+    /// 采集时间戳比最新入队视频包旧超过 [`STALE_AGE_US`]。
+    stale: bool,
+    /// 队列里还有补丁批；补丁建立在当前整帧之上，基底帧必须呈现。
+    patch_pending: bool,
+}
+
+impl PresentContext {
+    /// 由帧属性与队列视图构造。年龄陈旧只在两个时间戳都非零（同一被控端时钟）时判定。
+    fn for_frame(keyframe: bool, capture_ts_us: u64, view: PendingView) -> Self {
+        let aged = capture_ts_us != 0
+            && view.latest_capture_ts_us != 0
+            && view.latest_capture_ts_us.saturating_sub(capture_ts_us) > STALE_AGE_US;
+        Self {
+            keyframe,
+            stale: view.backlogged || aged,
+            patch_pending: view.patch_pending,
+        }
+    }
+}
+
+/// 呈现节流对本帧的决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentOutcome {
+    /// 非陈旧的最新帧（含 IDR / 补丁基底帧）：立即呈现并清零连续跳过计数。
+    Fresh,
+    /// 陈旧帧，但按 [`STALE_PRESENT_EVERY`] 到期强制呈现。
+    ForcedStale,
+    /// 陈旧帧被跳过呈现（只完成解码以维持参考链）。
+    Skipped,
+}
+
+/// 「解码全部、呈现最新」的呈现节流状态机（方案 W4-2；纯逻辑，便于单测）。
+///
+/// - 非陈旧帧、IDR（关键帧）、补丁基底帧 → [`PresentOutcome::Fresh`]，清零连续跳过计数；
+/// - 陈旧帧每 [`STALE_PRESENT_EVERY`] 帧强制呈现一次（[`PresentOutcome::ForcedStale`]），
+///   其余跳过（[`PresentOutcome::Skipped`]）——连续积压期间相邻两次呈现的间隔 ≤ 4 帧，
+///   既不整段冻结也不逐帧慢放；队列排空后的下一帧（非陈旧）立即呈现。
+///
+/// 注意：本状态机只决定**是否调用 `FrameSink::on_frame`**；解码本身永远逐帧执行（H.264 /
+/// H.265 线性参考链不能跳），补丁 `on_patch` 也永不经此节流。
+#[derive(Debug, Default)]
+struct PresentThrottle {
+    /// 自上次呈现以来连续跳过的陈旧帧数。
+    skipped_since_present: u32,
+}
+
+impl PresentThrottle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 解码器重置 / codec 切换后调用：清零连续跳过计数（新链路首帧是 IDR，本就会呈现）。
+    fn reset(&mut self) {
+        self.skipped_since_present = 0;
+    }
+
+    fn decide(&mut self, ctx: PresentContext) -> PresentOutcome {
+        if !ctx.stale || ctx.keyframe || ctx.patch_pending {
+            self.skipped_since_present = 0;
+            return PresentOutcome::Fresh;
+        }
+        if self.skipped_since_present.saturating_add(1) >= STALE_PRESENT_EVERY {
+            self.skipped_since_present = 0;
+            return PresentOutcome::ForcedStale;
+        }
+        self.skipped_since_present += 1;
+        PresentOutcome::Skipped
+    }
+}
+
+/// 慢解码健康观察（方案 W4-3 控制器侧兜底；纯状态机）。
+///
+/// 只在**纯解码耗时**（剔除渲染背压 `credit_wait_us`，与喂 QoS 的 `decode_ms` 同口径）上
+/// 判定：连续 [`SLOW_DECODE_STREAK_LIMIT`] 帧超过 `max(2 × 帧间隔, 20 ms)`，或单帧超过
+/// [`SLOW_DECODE_SPIKE_US`]，即建议重建解码器一次（调用方丢弃实例并经既有
+/// [`report_break`] 通道请一张 IDR）。防误触发：
+/// - 正常 60 fps 解码 10–14 ms 远低于 `2 × 16.7 ms = 33.3 ms`（且下限 20 ms），不会触发；
+/// - **关键帧不计**（IDR 本身可能偏慢，且能解出 IDR 说明解码器仍在出帧）；
+/// - 新解码器就绪后的前 [`SLOW_DECODE_WARMUP_FRAMES`] 个非关键帧不计（预热）；
+/// - 帧间隔取自相邻视频包 `capture_ts_us` 的差（同一被控端时钟），缺失时按 30 fps 兜底；
+/// - 触发后 [`SLOW_DECODE_REBUILD_COOLDOWN_US`] 内不再触发（限频）。
+///
+/// 与 QoS 的关系：QoS 的「解码饱和降档」仍按 `decode_ms` 每秒调低编码分辨率；本状态机是它
+/// 之外的兜底——只在明显异常时动手（坏适配器一直慢却无人察觉），且一次只走既有恢复路径。
+#[derive(Debug, Default)]
+struct SlowDecodeWatch {
+    /// 连续慢解码帧数。
+    streak: u32,
+    /// 剩余预热帧数（新解码器就绪后）。
+    warmup: u32,
+    /// 帧间隔估计（微秒，来自相邻 `capture_ts_us` 差）。
+    interval_us: Option<u64>,
+    /// 上一帧的采集时间戳（被控端单调时钟）。
+    last_capture_ts_us: Option<u64>,
+    /// 上一次触发重建的本端时刻（[`now_us`]），用于限频。
+    last_rebuild_us: Option<u64>,
+}
+
+impl SlowDecodeWatch {
+    /// 新解码器实例就绪（创建成功 / codec 切换 / Reset）：清连续计数并进入预热。
+    ///
+    /// 不清 `interval_us`（相邻视频包时间戳在重建前后仍连续）与 `last_rebuild_us`（限频跨实例）。
+    fn on_new_decoder(&mut self) {
+        self.streak = 0;
+        self.warmup = SLOW_DECODE_WARMUP_FRAMES;
+    }
+
+    /// 记录一帧解码结果；返回 `true` = 触发一次「重建解码器 + 请求关键帧」。
+    ///
+    /// `pure_us` 为剔除渲染背压后的纯解码耗时；`capture_ts_us` 来自被控端单调时钟
+    /// （`0` = 未知）；`now_us` 是本端 [`now_us`]（只用于重建限频）。
+    fn observe(&mut self, pure_us: u64, capture_ts_us: u64, keyframe: bool, now_us: u64) -> bool {
+        if capture_ts_us != 0 {
+            if let Some(prev) = self.last_capture_ts_us {
+                if capture_ts_us > prev {
+                    let delta = capture_ts_us - prev;
+                    if (SLOW_DECODE_INTERVAL_MIN_US..=SLOW_DECODE_INTERVAL_MAX_US).contains(&delta)
+                    {
+                        self.interval_us = Some(delta);
+                    }
+                }
+            }
+            self.last_capture_ts_us = Some(capture_ts_us);
+        }
+        // 关键帧不计入慢解码（IDR 可能天生偏慢），同时打断「连续」计数。
+        if keyframe {
+            self.streak = 0;
+            return false;
+        }
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            self.streak = 0;
+            return false;
+        }
+        let interval = self.interval_us.unwrap_or(SLOW_DECODE_FALLBACK_INTERVAL_US);
+        let threshold = interval.saturating_mul(2).max(SLOW_DECODE_MIN_THRESHOLD_US);
+        if pure_us > threshold {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.streak = 0;
+        }
+        let spike = pure_us > SLOW_DECODE_SPIKE_US;
+        if !(spike || self.streak >= SLOW_DECODE_STREAK_LIMIT) {
+            return false;
+        }
+        if self
+            .last_rebuild_us
+            .is_some_and(|last| now_us.saturating_sub(last) < SLOW_DECODE_REBUILD_COOLDOWN_US)
+        {
+            return false;
+        }
+        self.streak = 0;
+        self.warmup = SLOW_DECODE_WARMUP_FRAMES;
+        self.last_rebuild_us = Some(now_us);
+        true
+    }
+
+    /// 当前帧间隔估计（诊断日志用）。
+    fn interval_us(&self) -> Option<u64> {
+        self.interval_us
     }
 }
 
@@ -471,9 +865,16 @@ impl DecodeQueue {
 struct DecodeShared {
     /// 最近一帧的解码耗时（毫秒）。
     decode_ms: Arc<AtomicU32>,
-    /// 解码任务**已解码并交给 `FrameSink`** 的整帧数（主循环每秒 `swap(0)` 取走，填进
-    /// [`SessionStats::Decode`] 的 `frames` 字段；与 `applied_patches` 相加即实测上屏更新率）。
+    /// 解码任务**已解码并呈现（交给 `FrameSink::on_frame`）** 的整帧数（主循环每秒 `swap(0)`
+    /// 取走，填进 [`SessionStats::Decode`] 的 `frames` 字段；与 `applied_patches` 相加即实测
+    /// 上屏更新率）。积压时被「解码全部、呈现最新」节流跳过的陈旧帧不计入（见
+    /// [`DecodeShared::stale_skipped`]）。
     decoded_frames: Arc<AtomicU32>,
+    /// 「解码全部、呈现最新」（W4-2）：因陈旧被跳过呈现的整帧数（只解码维持参考链）。
+    stale_skipped: Arc<AtomicU32>,
+    /// 「解码全部、呈现最新」（W4-2）：陈旧帧中仍被呈现的整帧数（每
+    /// [`STALE_PRESENT_EVERY`] 帧的强制呈现、IDR、补丁基底帧等）。
+    stale_presented: Arc<AtomicU32>,
     /// 解码任务**已应用**到合成帧的补丁批数（主循环每秒 `swap(0)` 取走，填进
     /// [`SessionStats::Decode`] 的 `patches` 字段）。
     ///
@@ -495,6 +896,8 @@ impl DecodeShared {
         Self {
             decode_ms: Arc::new(AtomicU32::new(0)),
             decoded_frames: Arc::new(AtomicU32::new(0)),
+            stale_skipped: Arc::new(AtomicU32::new(0)),
+            stale_presented: Arc::new(AtomicU32::new(0)),
             applied_patches: Arc::new(AtomicU32::new(0)),
             clock_offset_us: Arc::new(AtomicI64::new(UNKNOWN_OFFSET)),
             e2e_ms: Arc::new(AtomicU32::new(0)),
@@ -766,6 +1169,15 @@ pub(crate) async fn run_controller_inner(
         }
         None => (duplex, None),
     };
+    // 分片帧流适配层：包在迁移包装的**外层**——迁移只切换其下方的字节流（读/写半），
+    // 分片编号、重组器与重排状态在会话内保持连续，对迁移透明。写侧的 flush 只到入队，
+    // 迁移屏障帧（PathCommit）切写前由 `writer_loop` 经 `chunk_drain` 等旧流真正排空。
+    let chunk_stream = crate::chunk_stream::ChunkStream::new(
+        duplex,
+        crate::chunk_stream::ChunkStreamConfig::for_controller(),
+    )?;
+    let chunk_drain = chunk_stream.drain_handle();
+    let duplex = Box::new(chunk_stream) as BoxDuplex;
     let (read_half, write_half) = tokio::io::split(duplex);
     let mut reader = FramedRead::new(read_half, SessionCodec::new());
     let mut writer = FramedWrite::new(write_half, SessionCodec::new());
@@ -873,9 +1285,11 @@ pub(crate) async fn run_controller_inner(
         None,
         // 控制器不产生 IDR（它只发输入/心跳/文件消息），IDR 去重是**被控端**的发送侧策略。
         None,
-        // 迁移句柄：写任务据此在屏障帧（本端是 `PathCommit`）flush 之后切换写方向。
+        // 迁移句柄：写任务据此在屏障帧（本端是 `PathCommit`）落旧流之后切换写方向。
         mig_handle.clone(),
         mig_evt_tx.clone(),
+        // 分片帧流的排空句柄：屏障帧写完先等旧流真正排空，再切写方向。
+        Some(chunk_drain),
     ));
 
     // 解码任务：解码是 CPU 密集的**同步**调用，放在会话 `select!` 的分支里执行会让输入转发
@@ -932,6 +1346,13 @@ pub(crate) async fn run_controller_inner(
     // 最近一次可信 RTT（毫秒）：填进 `QosFeedback`。无样本时为 0（闭环此时按「未知」处理，
     // 不会误判为健康——`0 < fast_threshold` 但队列非空时仍可能判拥塞）。
     let mut last_rtt_ms: Option<u32> = None;
+    // 传输层带宽估计（W1-4；v14 起随每条 `QosFeedback` 上报被控端）：对每个收到的画面包
+    // （视频包 / 补丁批）喂 `(被控端 capture_ts_us, 本端到达 now_us)`。`bw_last_sample` 是上
+    // 一个被检视样本的时间戳对（做相对时钟漂移防护），`bw_last_state` 只在趋势状态变化时
+    // 打日志。
+    let mut bw_estimator = BandwidthEstimator::new();
+    let mut bw_last_sample: Option<(i64, i64)> = None;
+    let mut bw_last_state = TrendState::Normal;
     // QoS 窗口内收到的画面字节数（算收码率）。
     let mut recv_bytes: u64 = 0;
     // 累计收到的画面字节数（**不随 1 s 统计窗口清零**）：给每一条 `QosFeedback` 算收码率。
@@ -985,8 +1406,10 @@ pub(crate) async fn run_controller_inner(
     });
     // 最近一次收到画面帧的时刻（「长时间无帧」看门狗用）。
     let mut last_frame_at = Instant::now();
-    // 最近一次请求关键帧的时刻（限频，避免静止桌面上刷屏）。语义是**无帧看门狗**的 3s 限频。
-    let mut last_keyframe_request_at: Option<Instant> = None;
+    // 无帧看门狗的分级自愈状态（方案 W7-2）：第 1 级请求关键帧 → 第 2 级重置解码链路 →
+    // 第 3 级结束会话交给上层重连。它同时承担原 `last_keyframe_request_at` 的 3 s 限频。
+    // 收到任何画面帧即清零（见 `FreezeWatchdog::on_frame`）。
+    let mut freeze = FreezeWatchdog::default();
     // 主循环独占的「参考链已断」闸门：见 [`ChainGate`]。
     let mut chain = ChainGate::default();
     // 关键帧请求闸门（单飞 + 去重 + 重试）：见 [`KeyframeGate`]。**只有它**发 `RequestKeyframe`，
@@ -998,9 +1421,6 @@ pub(crate) async fn run_controller_inner(
         KEYFRAME_REQUEST_INTERVAL,
     );
     keyframe_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // 自最近一次收到画面帧以来已发出的关键帧请求数：0 = 这次是首次请求（静止桌面的常规情况，
-    // 只记 `debug`），≥1 = 上次请求没换回帧（对端可能真挂住，升到 `warn`）。收到帧即清零。
-    let mut stall_requests: u32 = 0;
     // 被控端通告的 codec（收到 `CodecSelect` 之前为 `None`）。用于校验后续帧的声明。
     let mut selected_codec: Option<CodecId> = None;
     // 当前观看的显示器：请求关键帧要指名道姓（被控端只认自己正在采集的那台）。
@@ -1121,11 +1541,17 @@ pub(crate) async fn run_controller_inner(
                 feedback_recv_bytes = recv_bytes_total;
                 let decode_ms = decode_shared.decode_ms.load(Ordering::Relaxed);
                 let backlog = decode_queue.backlog();
+                let (bw_kbps, trend_permille, trend_state, loss_permille) =
+                    feedback_bandwidth_fields(&bw_estimator.estimate());
                 let feedback = SessionMessage::QosFeedback {
                     rtt_ms: last_rtt_ms.unwrap_or(0),
                     recv_kbps,
                     decode_ms,
                     backlog,
+                    bw_kbps,
+                    trend_permille,
+                    trend_state,
+                    loss_permille,
                 };
                 // `QosFeedback` 在线上仍是 `Screen` lane，但内容只有几十字节且时延敏感，
                 // 按 `outbound_class` 走控制队列（见 `OutboundClass`）。
@@ -1197,30 +1623,35 @@ pub(crate) async fn run_controller_inner(
                 jitter_samples = 0;
                 qos_window_start = Instant::now();
 
-                // 「长时间无帧」看门狗（阶段 3）：对端采集/编码挂住、或中继半死时，画面会永久冻结
-                // 且毫无报错。静止桌面**合法地**不产帧（被控端 memcmp 去重），故这不是错误检测——
-                // 只请求一次关键帧并按同一窗口限频（见 [`NO_FRAME_TIMEOUT`]）。
-                if last_frame_at.elapsed() >= NO_FRAME_TIMEOUT {
-                    let due = last_keyframe_request_at.is_none_or(|t| t.elapsed() >= NO_FRAME_TIMEOUT);
-                    if due {
+                // 「长时间无帧」看门狗（阶段 3 + 方案 W7-2 分级自愈）：对端采集/编码挂住、解码器
+                // 卡死、或中继半死时，画面会永久冻结且毫无报错。静止桌面**合法地**不产新帧
+                // （被控端 memcmp 去重），故不是一上来就报错，而是按 [`FreezeWatchdog`] 分级升级：
+                //   第 1 级（3 s）：请求一张关键帧（既有行为；常规情况只记 `debug`）；
+                //   第 2 级（6 s，上一次请求仍没换回任何帧）：重置解码链路 + 立即再请求关键帧；
+                //   第 3 级（10 s）：以 `deliberate: false` 收尾，交给上层自动重连。
+                // 收到任何画面帧（视频包 / 补丁）都会把计数与级别清零（`FreezeWatchdog::on_frame`）。
+                let now = Instant::now();
+                match freeze.action(now, last_frame_at) {
+                    FreezeAction::None => {}
+                    FreezeAction::RequestKeyframe => {
                         // **静止桌面上这条看门狗每 3s 必触发一次，且是假警报**：被控端的 memcmp 去重
                         // 让静止画面合法地不产帧，关键帧请求会立刻换回一帧。所以常规情况只记 `debug`——
                         // `warn` 会被 `ClientLogLayer` 批量上报到服务端并落 SQLite，一个静止会话就是
                         // 1200 条/小时，既冲垮服务端日志库也淹没真正的告警。只有**上一次请求也没换回帧**
                         // （对端采集/编码真的挂住）才升到 `warn`，那时它才是真信号。
-                        if stall_requests == 0 {
-                            debug!(
-                                since_ms = last_frame_at.elapsed().as_millis(),
-                                "长时间未收到画面帧，请求关键帧"
-                            );
+                        let since_ms = now.saturating_duration_since(last_frame_at).as_millis();
+                        let next = freeze.on_request(now);
+                        let level = freeze.level();
+                        if next == 1 {
+                            debug!(since_ms, stall_requests = next, level, "长时间未收到画面帧，请求关键帧");
                         } else {
                             warn!(
-                                since_ms = last_frame_at.elapsed().as_millis(),
-                                stall_requests,
+                                since_ms,
+                                stall_requests = next,
+                                level,
                                 "请求关键帧后仍无画面帧，对端采集或编码可能已挂住"
                             );
                         }
-                        stall_requests = stall_requests.saturating_add(1);
                         let request = SessionMessage::RequestKeyframe {
                             display: selected_display,
                         };
@@ -1233,7 +1664,59 @@ pub(crate) async fn run_controller_inner(
                         config.stats.report(SessionStats::KeyframeRequest {
                             reason: KeyframeReason::StalledNoFrame,
                         });
-                        last_keyframe_request_at = Some(Instant::now());
+                    }
+                    FreezeAction::ResetDecode => {
+                        // 第 2 级：上一次关键帧请求已发满一个窗口仍无任何画面帧 —— 本地解码链路
+                        // （卡死的解码器 / 作废的参考链 / 积压的旧帧）也是嫌疑，先整条重置再请一张
+                        // IDR 起步。解码器对象归解码任务所有，故经既有解码队列递 `Reset` 命令，
+                        // 复用其「解码失败」的恢复路径（丢实例 + 清序号 + 等下一张关键帧）。
+                        let since_ms = now.saturating_duration_since(last_frame_at).as_millis();
+                        let next = freeze.on_decode_reset(now);
+                        let dropped = decode_queue.clear_pending();
+                        if matches!(decode_queue.push(DecodeJob::Reset), PushOutcome::Closed) {
+                            break Err(RemoteError::Platform("画面解码任务已结束".to_owned()));
+                        }
+                        // 参考链作废：解码器已丢弃，新 IDR 入队前不放行 P 帧（见 [`ChainGate`]）。
+                        chain.on_drop();
+                        // 立即再请求一次关键帧：绕开 [`KeyframeGate`] 的去重窗口与退避。
+                        let request = keyframe_gate.on_reset(
+                            selected_display,
+                            KeyframeReason::StalledNoFrame,
+                            now,
+                        );
+                        warn!(
+                            since_ms,
+                            stall_requests = next,
+                            level = freeze.level(),
+                            dropped_jobs = dropped,
+                            "请求关键帧后仍无画面帧，重置解码链路并再次请求关键帧（第 2 级自愈）"
+                        );
+                        if let Err(err) = dispatch_keyframe_request(
+                            &mut queues,
+                            &cancel,
+                            &config.stats,
+                            request,
+                        )
+                        .await
+                        {
+                            break 'session Err(err);
+                        }
+                    }
+                    FreezeAction::EndSession => {
+                        // 第 3 级：请求关键帧 + 重置解码链路都没能换回任何画面帧 —— 判定本端自愈
+                        // 手段已用尽，以非主动方式收尾（`deliberate: false`）交给上层自动重连。
+                        warn!(
+                            since_ms = now.saturating_duration_since(last_frame_at).as_millis(),
+                            stall_requests = freeze.stall_requests,
+                            level = 3_u8,
+                            reached_level = freeze.level(),
+                            "长时间无画面帧且分级自愈均未恢复，结束会话交给上层重连"
+                        );
+                        FREEZE_ABORT_REASON.clone_into(&mut reason);
+                        break 'session Ok(SessionEnd {
+                            reason: reason.clone(),
+                            deliberate: false,
+                        });
                     }
                 }
             }
@@ -1602,10 +2085,21 @@ pub(crate) async fn run_controller_inner(
                             recv_bytes = recv_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
                             recv_bytes_total = recv_bytes_total
                                 .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-                            // 帧到了：看门狗若是「首次请求」路径，计数回到 0，下次仍只记 `debug`。
+                            // 带宽估计（v14）：**与收码率同一处**统计——所有收到的视频包（含后面
+                            // 等待 IDR 时被丢的 P 帧），口径是「链路送达了什么」而不是「解码了什么」。
+                            feed_bandwidth_sample(
+                                &mut bw_estimator,
+                                &mut bw_last_sample,
+                                &mut bw_last_state,
+                                capture_ts_us,
+                                now_us(),
+                                u64::try_from(data.len()).unwrap_or(u64::MAX),
+                            );
+                            // 帧到了：看门狗若是「首次请求」路径，计数回到 0，下次仍只记 `debug`；
+                            // 分级自愈状态同样清零（恢复供帧后不会误升级到第 2/3 级）。
                             // 注意 `last_frame_at` 衡量的是「收到包」，不是「解出帧」，故下面
                             // 主动丢弃 P 帧时也要更新它。
-                            stall_requests = 0;
+                            freeze.on_frame();
                             last_frame_at = Instant::now();
                             window_packets = window_packets.saturating_add(1);
                             // 帧到达抖动（A5）：相邻到达间隔的**二阶差分**，间隔 > 1s 的样本
@@ -1767,6 +2261,8 @@ pub(crate) async fn run_controller_inner(
                                         (bytes as f64 * 8.0 / 1000.0 / elapsed).round() as u32;
                                     feedback_sent_at = Instant::now();
                                     feedback_recv_bytes = recv_bytes_total;
+                                    let (bw_kbps, trend_permille, trend_state, loss_permille) =
+                                        feedback_bandwidth_fields(&bw_estimator.estimate());
                                     let feedback = SessionMessage::QosFeedback {
                                         rtt_ms: last_rtt_ms.unwrap_or(0),
                                         recv_kbps,
@@ -1774,6 +2270,10 @@ pub(crate) async fn run_controller_inner(
                                             .decode_ms
                                             .load(Ordering::Relaxed),
                                         backlog: backlog_after,
+                                        bw_kbps,
+                                        trend_permille,
+                                        trend_state,
+                                        loss_permille,
                                     };
                                     if let Err(err) = queues
                                         .enqueue_ctrl(&cancel, SessionFrame::screen(feedback))
@@ -1798,8 +2298,9 @@ pub(crate) async fn run_controller_inner(
                             capture_ts_us,
                         } => {
                             // 补丁也是「收到画面帧」：它证明对端采集/编码还活着，「长时间无帧」
-                            // 看门狗必须因此保持安静（否则静止桌面在补丁模式下每 3s 白请 IDR）。
-                            stall_requests = 0;
+                            // 看门狗必须因此保持安静（否则静止桌面在补丁模式下每 3s 白请 IDR），
+                            // 分级自愈的计数/级别也一并清零。
+                            freeze.on_frame();
                             last_frame_at = Instant::now();
                             // 抖动读数跨模式切换不采样：补丁模式期间没有视频包，若沿用上一个
                             // 视频包的到达时刻，模式切换那一刻会被算成一个巨大的「帧间隔」，
@@ -1820,6 +2321,16 @@ pub(crate) async fn run_controller_inner(
                             });
                             recv_bytes = recv_bytes.saturating_add(patch_bytes);
                             recv_bytes_total = recv_bytes_total.saturating_add(patch_bytes);
+                            // 补丁批同样喂带宽估计（与 `recv_bytes_total` 同一处）：补丁模式下
+                            // 没有视频包，不喂就会让估计器窗口里没有到达样本（吞吐跌到 0/无样本）。
+                            feed_bandwidth_sample(
+                                &mut bw_estimator,
+                                &mut bw_last_sample,
+                                &mut bw_last_state,
+                                capture_ts_us,
+                                now_us(),
+                                patch_bytes,
+                            );
                             // 廉价校验放在主循环：畸形几何/超量矩形不该占用解码队列。
                             // 补丁**不允许静默丢弃**——丢弃必须换回一个关键帧。
                             if width == 0
@@ -2399,6 +2910,24 @@ impl KeyframeGate {
         self.interval = KEYFRAME_REQUEST_INTERVAL;
     }
 
+    /// 第 2 级冻结自愈：**立即**强制发一次请求（忽略去重窗口与退避）。
+    ///
+    /// 主循环刚把解码链路重置掉（见 [`DecodeJob::Reset`]），新解码器必须从一张新 IDR 起步；
+    /// 此时闸门若正在等待，退避可能把下一次重试推到 2.4 s 后，白白拖慢恢复——故直接发，并把
+    /// 退避重置回基础间隔。等待态置位，保持「只要还在等，就一定有请求在路上」的不变量。
+    fn on_reset(
+        &mut self,
+        display: u32,
+        reason: KeyframeReason,
+        now: Instant,
+    ) -> (u32, KeyframeReason) {
+        self.waiting = true;
+        self.desired = Some((display, reason));
+        self.last_sent = Some(now);
+        self.interval = KEYFRAME_REQUEST_INTERVAL;
+        (display, reason)
+    }
+
     #[must_use]
     fn is_waiting(&self) -> bool {
         self.waiting
@@ -2407,6 +2936,96 @@ impl KeyframeGate {
     fn due(&self, now: Instant) -> bool {
         self.last_sent
             .is_none_or(|sent| now.saturating_duration_since(sent) >= self.interval)
+    }
+}
+
+/// 无帧看门狗在某一拍上的动作（[`FreezeWatchdog::action`] 的输出）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FreezeAction {
+    /// 无帧未到判据，或仍在本轮请求的限频窗口内。
+    None,
+    /// 第 1 级：请求一次关键帧（[`NO_FRAME_TIMEOUT`] 窗口限频）。
+    RequestKeyframe,
+    /// 第 2 级：重置解码链路并立即再请求一次关键帧（绕过去重/退避）。
+    ResetDecode,
+    /// 第 3 级：自愈手段已用尽，以非主动方式结束会话交给上层重连。
+    EndSession,
+}
+
+/// 无帧看门狗的分级自愈状态（方案 W7-2；主循环独占，纯决策 → 可单测）。
+///
+/// 升级只发生在「请求过关键帧仍整窗口无帧」之后，且**单调递进**：同一轮冻结里只做一次
+/// 第 2 级重置（避免解码器重建风暴）；收到任何画面帧（视频包 / 补丁）即回到初始态。
+/// 级别由两个计数派生、不另存一份可能失配的状态（见 [`Self::level`]）。
+#[derive(Debug, Default)]
+struct FreezeWatchdog {
+    /// 自最近一次收到画面帧以来看门狗已发出的关键帧请求数（收到帧即归 0）。
+    stall_requests: u32,
+    /// 本轮冻结是否已经做过第 2 级「重置解码链路」。
+    decode_reset_done: bool,
+    /// 最近一次看门狗请求的时刻（[`NO_FRAME_TIMEOUT`] 窗口限频，避免静止桌面刷屏）。
+    last_request_at: Option<Instant>,
+}
+
+impl FreezeWatchdog {
+    /// 收到任何画面帧（视频包 / 补丁）：本轮冻结清零，下次无帧从第 1 级重新起算。
+    ///
+    /// `last_request_at` 不清也无妨：下次无帧满 [`NO_FRAME_TIMEOUT`] 时它必然也已过期。
+    fn on_frame(&mut self) {
+        self.stall_requests = 0;
+        self.decode_reset_done = false;
+    }
+
+    /// 当前升级级别（0 = 健康、1 = 已请求关键帧、2 = 已重置解码链路），供日志/断言使用。
+    fn level(&self) -> u8 {
+        if self.decode_reset_done {
+            2
+        } else {
+            u8::from(self.stall_requests > 0)
+        }
+    }
+
+    /// `now` 这一拍看门狗该做什么（**纯决策**，不改状态；调用方按动作调 [`Self::on_request`]
+    /// 或 [`Self::on_decode_reset`]）。
+    ///
+    /// 第 3 级先判：总无帧达 [`FREEZE_ABORT_TIMEOUT`] 时不再续命（即使这一拍本来不欠新请求）。
+    /// 第 1/2 级共用 [`NO_FRAME_TIMEOUT`] 作为请求窗口：窗口未满就什么都不做。
+    /// 第 2 级判据：本轮尚未重置过、且本次请求将是第 [`FREEZE_RESET_AFTER_REQUESTS`] 次
+    /// （即上一次请求已发满一个窗口仍无帧）。
+    fn action(&self, now: Instant, last_frame_at: Instant) -> FreezeAction {
+        let since_frame = now.saturating_duration_since(last_frame_at);
+        if since_frame >= FREEZE_ABORT_TIMEOUT {
+            return FreezeAction::EndSession;
+        }
+        if since_frame < NO_FRAME_TIMEOUT {
+            return FreezeAction::None;
+        }
+        if self
+            .last_request_at
+            .is_some_and(|at| now.saturating_duration_since(at) < NO_FRAME_TIMEOUT)
+        {
+            return FreezeAction::None;
+        }
+        if !self.decode_reset_done
+            && self.stall_requests.saturating_add(1) >= FREEZE_RESET_AFTER_REQUESTS
+        {
+            FreezeAction::ResetDecode
+        } else {
+            FreezeAction::RequestKeyframe
+        }
+    }
+
+    /// 记一次第 1 级（或第 2 级之后的常规）关键帧请求：返回累计请求数。
+    fn on_request(&mut self, now: Instant) -> u32 {
+        self.stall_requests = self.stall_requests.saturating_add(1);
+        self.last_request_at = Some(now);
+        self.stall_requests
+    }
+
+    /// 记一次第 2 级重置（其中包含一次立即请求）：返回累计请求数。
+    fn on_decode_reset(&mut self, now: Instant) -> u32 {
+        self.decode_reset_done = true;
+        self.on_request(now)
     }
 }
 
@@ -2472,6 +3091,10 @@ async fn decode_loop(
     // 上一次**解码完成**的时刻（`now_us()`）。真机的 300–505 ms 单帧停顿 18/18 次都出现在
     // 「距上一帧超过 600 ms 的空闲」之后，故把空闲间隔一并打进逐帧日志，现场才能对上号。
     let mut last_decode_done_us: u64 = 0;
+    // 「解码全部、呈现最新」的呈现节流状态（W4-2；只影响是否 `on_frame`，不影响解码/补丁）。
+    let mut present_throttle = PresentThrottle::new();
+    // 慢解码健康兜底（W4-3）：通常只观察，异常持续时触发一次「重建解码器 + 请求关键帧」。
+    let mut slow_decode = SlowDecodeWatch::default();
     // 本任务只发「断链 / IDR 解出」通知；请求的去重、限频与重试全部在主循环的
     // [`KeyframeGate`] 里（本任务会卡在 `spawn_blocking` 中，放这里的 tick 会被一起挡住）。
     loop {
@@ -2496,6 +3119,8 @@ async fn decode_loop(
                         configured_dims = None;
                         awaiting_keyframe = true;
                         expected_seq = None;
+                        present_throttle.reset();
+                        slow_decode.on_new_decoder();
                         if let Some(factory) = decoder_factory_for(
                             selected,
                             h264_decoder_factory.as_ref(),
@@ -2517,6 +3142,20 @@ async fn decode_loop(
                             warn!(?selected, "没有对应 codec 的解码器工厂");
                         }
                     }
+                    continue;
+                }
+                // 第 2 级冻结自愈（主循环发起）：解码器实例与参考链状态一律作废，等下一张关键帧
+                // 时按下方 `decoder.is_none()` 分支重建并 configure。与「解码失败 / 配置失败」
+                // 完全同一条恢复路径，只是触发源是主循环的 `DecodeJob::Reset`。
+                DecodeJob::Reset => {
+                    info!(?codec, "画面冻结自愈：按主循环要求重置解码器与参考链");
+                    decoder = None;
+                    configured_dims = None;
+                    awaiting_keyframe = true;
+                    awaiting_reason = KeyframeReason::DecodeError;
+                    expected_seq = None;
+                    present_throttle.reset();
+                    slow_decode.on_new_decoder();
                     continue;
                 }
                 // 补丁批：校验/解压后交给 `FrameSink::on_patch`。
@@ -2734,6 +3373,7 @@ async fn decode_loop(
                     decoder = Some(dec);
                     // 新实例尚未 configure：下面立即按本包的编码尺寸配置。
                     configured_dims = None;
+                    slow_decode.on_new_decoder();
                 }
                 Err(err) => {
                     warn!(error = %err, "解码器创建失败");
@@ -2794,7 +3434,6 @@ async fn decode_loop(
             Ok((dec, Ok(Some(frame)), elapsed)) => {
                 // 子阶段读数要在把解码器放回 `decoder` 之前读（`decoder` 另行持有它）。
                 let phase = dec.last_decode_timings();
-                decoder = Some(dec);
                 // 喂给 QoS 的 `decode_ms` **剔除渲染背压等待**（安卓 Surface 输出专用；
                 // 其余平台 `credit_wait_us == 0`）：等渲染线程取走上一帧是上屏节奏问题，
                 // 不是解码算力，混进来会让 QoS 把"渲染慢"误判成"解码器饱和"而乘性降帧。
@@ -2803,6 +3442,11 @@ async fn decode_loop(
                 let pure = elapsed.saturating_sub(Duration::from_micros(credit_us));
                 let decode_ms = u32::try_from(pure.as_millis()).unwrap_or(u32::MAX);
                 decode_shared.decode_ms.store(decode_ms, Ordering::Relaxed);
+                // W4-3 慢解码兜底：纯解码耗时（同 `decode_ms` 口径）连续超过 `2 × 帧间隔`
+                // 或单帧 >500 ms 时，稍后丢弃当前实例并走既有「重建 + 请求关键帧」路径。
+                let pure_us = u64::try_from(pure.as_micros()).unwrap_or(u64::MAX);
+                let rebuild_decoder =
+                    slow_decode.observe(pure_us, capture_ts_us, keyframe, decode_done_us);
                 awaiting_keyframe = false;
                 // IDR 已**解出**：本次等待事件结束，主循环清空重试状态（下一次断链会立刻重发）。
                 // 注意主循环的入队闸门比这里早一步打开（IDR 入队即打开），两者语义不同：
@@ -2860,11 +3504,51 @@ async fn decode_loop(
                     nv12: frame.nv12,
                     capture_ts_us,
                 };
-                // 每解码一帧都交给 sink。H.264/H.265 的 P 帧线性参考不能跳解码，而
-                // 「解码了却隐藏」只会让屏幕冻结到积压追平（见 `DECODE_QUEUE` 注释）；
-                // 渲染侧按自身节拍取最新帧，天然合并过期帧。
-                decode_shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
-                sink.on_frame(out_frame);
+                // 呈现节流（W4-2）：**解码全部、呈现最新**（见 [`DECODE_QUEUE`] /
+                // [`STALE_BACKLOG_MIN`] / [`STALE_PRESENT_EVERY`]）。解码已照常完成（参考链
+                // 不断），这一步只决定是否调用 `FrameSink::on_frame`：无积压/IDR/补丁基底/
+                // 队列排空后的最新帧立即呈现；积压时陈旧帧每 4 帧强制呈现一次、其余跳过。
+                let view = queue.pending_view();
+                let ctx = PresentContext::for_frame(keyframe, capture_ts_us, view);
+                match present_throttle.decide(ctx) {
+                    PresentOutcome::Skipped => {
+                        decode_shared.stale_skipped.fetch_add(1, Ordering::Relaxed);
+                        // 零拷贝占位帧（安卓 Surface）：解码输出要交还渲染侧消费并归还渲染
+                        // 信用，但**不上屏**（`FrameSink::on_frame_stale` 的约定语义）；普通
+                        // CPU 帧被跳过时直接丢弃即可（结果不上屏）。
+                        if out_frame.is_surface_frame() {
+                            sink.on_frame_stale(out_frame);
+                        }
+                    }
+                    outcome => {
+                        if matches!(outcome, PresentOutcome::ForcedStale) || ctx.stale {
+                            decode_shared
+                                .stale_presented
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        decode_shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                        sink.on_frame(out_frame);
+                    }
+                }
+                if rebuild_decoder {
+                    // 慢解码兜底（W4-3）：实例不可信/不适配，丢弃它并走与「解码失败」相同的
+                    // 恢复路径——等下一张关键帧重建，经 `report_break` 由主循环统一请求 IDR。
+                    drop(dec);
+                    warn!(
+                        seq,
+                        pure_us,
+                        interval_us = slow_decode.interval_us(),
+                        "连续慢解码，重建解码器并请求关键帧"
+                    );
+                    decoder = None;
+                    configured_dims = None;
+                    awaiting_keyframe = true;
+                    awaiting_reason = KeyframeReason::DecodeError;
+                    present_throttle.reset();
+                    report_break(&queue, &notice_tx, monitor, awaiting_reason);
+                } else {
+                    decoder = Some(dec);
+                }
             }
             // 本批无输出（理论路径；`lag_in_frames = 1` 下每次都有）。
             Ok((dec, Ok(None), _elapsed)) => {
@@ -2901,6 +3585,15 @@ async fn decode_loop(
         // 下一次「空闲间隔」的起点。失败/panic 也算一次解码尝试完成——它们同样结束了
         // 「解码器闲着」的状态，不计的话下一次正常解码会被报成超长空闲。
         last_decode_done_us = decode_done_us;
+    }
+    // 会话结束汇总本次呈现节流（W4-2）：只在真的发生过节流时打一条 debug，避免正常会话刷屏。
+    let stale_skipped = decode_shared.stale_skipped.load(Ordering::Relaxed);
+    let stale_presented = decode_shared.stale_presented.load(Ordering::Relaxed);
+    if stale_skipped > 0 || stale_presented > 0 {
+        debug!(
+            stale_skipped,
+            stale_presented, "解码任务结束：呈现节流（解码全部、呈现最新）统计"
+        );
     }
 }
 
@@ -3113,6 +3806,8 @@ mod tests {
         token: &str,
         session_id: &str,
     ) -> (PeerRead, PeerWrite) {
+        // 被测控制器引擎现在走 ChunkStream：对端替身需同层对讲（首写 HelloAck 保持原始帧）。
+        let stream = crate::chunk_stream::wrap_test_peer_controlled(stream);
         let (read_half, write_half) = tokio::io::split(stream);
         let mut reader = FramedRead::new(read_half, SessionCodec::new());
         let mut writer = FramedWrite::new(write_half, SessionCodec::new());
@@ -4353,6 +5048,715 @@ mod tests {
         }
     }
 
+    // ── W4-2 解码全部、呈现最新 / W4-3 慢解码健康兜底 ─────────────────────
+
+    /// 记录 `on_frame`（呈现）与 `on_frame_stale`（跳过呈现的零拷贝占位帧）序号的假上报目标。
+    #[derive(Default)]
+    struct SeqSink {
+        presented: Mutex<Vec<u64>>,
+        stale: Mutex<Vec<u64>>,
+    }
+
+    impl SeqSink {
+        fn presented(&self) -> Vec<u64> {
+            self.presented
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn stale(&self) -> Vec<u64> {
+            self.stale
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl FrameSink for SeqSink {
+        fn on_displays(&self, _displays: Vec<DisplayInfo>) {}
+        fn on_frame(&self, frame: DecodedFrame) {
+            self.presented
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame.seq);
+        }
+        fn on_frame_stale(&self, frame: DecodedFrame) {
+            self.stale
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame.seq);
+        }
+        fn on_closed(&self, _reason: String) {}
+    }
+
+    /// 记录全帧（带序号）/ 补丁顺序的假上报目标（验证补丁永不被呈现节流）。
+    #[derive(Default)]
+    struct PatchSeqSink {
+        events: Mutex<Vec<PatchSeqEvent>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PatchSeqEvent {
+        Frame(u64),
+        Patch,
+    }
+
+    impl FrameSink for PatchSeqSink {
+        fn on_displays(&self, _displays: Vec<DisplayInfo>) {}
+        fn on_frame(&self, frame: DecodedFrame) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(PatchSeqEvent::Frame(frame.seq));
+        }
+        fn on_patch(&self, _patch: DecodedPatch) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(PatchSeqEvent::Patch);
+        }
+        fn on_closed(&self, _reason: String) {}
+    }
+
+    /// 造一条带采集时间戳的视频包（W4-2 年龄陈旧 / W4-3 帧间隔估计用）。
+    fn packet_at(seq: u64, keyframe: bool, capture_ts_us: u64) -> DecodeJob {
+        DecodeJob::Packet {
+            display: 0,
+            seq,
+            codec: CodecId::H264,
+            flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+            width: 2,
+            height: 2,
+            data: vec![1, 2, 3],
+            capture_ts_us,
+            recv_us: 0,
+        }
+    }
+
+    /// 起一个 `decode_loop`（自定义 sink + 注入 H.264 工厂），返回测试所需句柄。
+    fn spawn_decode_loop<S: FrameSink>(
+        sink: Arc<S>,
+        factory: Arc<dyn VideoDecoderFactory>,
+    ) -> (
+        Arc<DecodeQueue>,
+        mpsc::UnboundedReceiver<DecodeNotice>,
+        Arc<DecodeShared>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let sink: Arc<dyn FrameSink> = sink;
+        let queue = Arc::new(DecodeQueue::new());
+        let (notice_tx, notices) = mpsc::unbounded_channel::<DecodeNotice>();
+        let shared = Arc::new(DecodeShared::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(decode_loop(
+            Arc::clone(&queue),
+            notice_tx,
+            sink,
+            cancel.clone(),
+            Arc::clone(&shared),
+            Some(factory),
+            None,
+            SessionStatsReporter::noop(),
+        ));
+        (queue, notices, shared, cancel, task)
+    }
+
+    /// 每次 `decode` 固定耗时 `sleep` 的假解码器工厂（W4-3 慢解码用例）。
+    #[derive(Debug)]
+    struct TimedDecoderFactory {
+        sleep: Duration,
+        created: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoDecoderFactory for TimedDecoderFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
+            self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TimedDecoder {
+                sleep: self.sleep,
+                dropped: Arc::clone(&self.dropped),
+                decode_calls: Arc::clone(&self.decode_calls),
+            }))
+        }
+    }
+
+    /// 固定耗时、丢弃时递增计数的假解码器。
+    #[derive(Debug)]
+    struct TimedDecoder {
+        sleep: Duration,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TimedDecoder {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VideoDecoderApi for TimedDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+        ) -> RemoteResult<Option<crate::video::DecodedVideoFrame>> {
+            self.decode_calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.sleep);
+            Ok(Some(crate::video::DecodedVideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0_u8; 2 * 2 * 4],
+                nv12: None,
+            }))
+        }
+    }
+
+    /// **W4-2 纯状态机**：连续积压时每 ≤4 帧呈现一次（不冻结、不逐帧慢放）；
+    /// 追平后的最新帧立即呈现；IDR、补丁基底帧始终呈现并清零计数；`reset` 清连续计数。
+    #[test]
+    fn present_throttle_presents_at_least_once_per_four_stale_frames() {
+        let ctx = |keyframe: bool, stale: bool, patch_pending: bool| PresentContext {
+            keyframe,
+            stale,
+            patch_pending,
+        };
+        // 连续 20 帧积压：跳过 3 帧 → 第 4 帧强制呈现（呈现间隔 ≤ 4 帧）。
+        let mut throttle = PresentThrottle::new();
+        let outcomes: Vec<PresentOutcome> = (0..20)
+            .map(|_| throttle.decide(ctx(false, true, false)))
+            .collect();
+        let mut skipped_run = 0_u32;
+        for (index, outcome) in outcomes.iter().enumerate() {
+            match outcome {
+                PresentOutcome::Skipped => {
+                    skipped_run += 1;
+                    assert!(
+                        skipped_run < STALE_PRESENT_EVERY,
+                        "呈现间隔不得超过 {STALE_PRESENT_EVERY} 帧（index={index}）"
+                    );
+                }
+                PresentOutcome::ForcedStale => {
+                    skipped_run = 0;
+                    assert_eq!(index % 4, 3, "第 {} 帧应到期强制呈现", index + 1);
+                }
+                PresentOutcome::Fresh => panic!("积压的普通帧不应判为 Fresh"),
+            }
+        }
+
+        // 按年龄陈旧与按积压陈旧同款节流；追平的下一帧（不陈旧）立即呈现并清零计数。
+        let mut throttle = PresentThrottle::new();
+        for _ in 0..3 {
+            assert_eq!(
+                throttle.decide(ctx(false, true, false)),
+                PresentOutcome::Skipped
+            );
+        }
+        assert_eq!(
+            throttle.decide(ctx(false, false, false)),
+            PresentOutcome::Fresh
+        );
+        // 清零后再来 3 帧陈旧才到期强制呈现（不是从旧计数继续）。
+        for _ in 0..3 {
+            assert_eq!(
+                throttle.decide(ctx(false, true, false)),
+                PresentOutcome::Skipped
+            );
+        }
+        assert_eq!(
+            throttle.decide(ctx(false, true, false)),
+            PresentOutcome::ForcedStale
+        );
+
+        // IDR 始终呈现（即使积压/老化），并清零连续计数。
+        let mut throttle = PresentThrottle::new();
+        assert_eq!(
+            throttle.decide(ctx(false, true, false)),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            throttle.decide(ctx(true, true, false)),
+            PresentOutcome::Fresh
+        );
+        assert_eq!(
+            throttle.decide(ctx(false, true, false)),
+            PresentOutcome::Skipped
+        );
+
+        // 补丁基底帧始终呈现（补丁本身不经过节流）。
+        let mut throttle = PresentThrottle::new();
+        assert_eq!(
+            throttle.decide(ctx(false, true, true)),
+            PresentOutcome::Fresh
+        );
+
+        // reset（Reset / codec 切换 / 慢解码重建）清连续计数。
+        let mut throttle = PresentThrottle::new();
+        for _ in 0..2 {
+            assert_eq!(
+                throttle.decide(ctx(false, true, false)),
+                PresentOutcome::Skipped
+            );
+        }
+        throttle.reset();
+        for _ in 0..3 {
+            assert_eq!(
+                throttle.decide(ctx(false, true, false)),
+                PresentOutcome::Skipped
+            );
+        }
+        assert_eq!(
+            throttle.decide(ctx(false, true, false)),
+            PresentOutcome::ForcedStale
+        );
+    }
+
+    /// **W4-2 年龄陈旧**：只用同一被控端 `capture_ts_us` 时钟比较；缺少时间戳不参与判定；
+    /// 阈值边界为严格大于 [`STALE_AGE_US`]。
+    #[test]
+    fn present_context_age_uses_only_remote_capture_clock() {
+        let view = |latest_capture_ts_us| PendingView {
+            backlogged: false,
+            patch_pending: false,
+            latest_capture_ts_us,
+        };
+        assert!(!PresentContext::for_frame(false, 1_000_000, view(1_000_000 + STALE_AGE_US)).stale);
+        assert!(
+            PresentContext::for_frame(false, 1_000_000, view(1_000_000 + STALE_AGE_US + 1)).stale
+        );
+        // 时间戳缺失（0）不参与年龄判定。
+        assert!(!PresentContext::for_frame(false, 0, view(1_000_000)).stale);
+        assert!(!PresentContext::for_frame(false, 1_000_000, view(0)).stale);
+        // 最新时间戳不晚于本帧（乱序/时钟重置）不算陈旧。
+        assert!(!PresentContext::for_frame(false, 2_000_000, view(1_000_000)).stale);
+    }
+
+    /// **W4-3 不误触发**：正常 60 fps 解码（10–14 ms/帧）即使时间戳缺失走兜底帧间隔也绝不
+    /// 触发重建。
+    #[test]
+    fn slow_decode_watch_ignores_normal_60fps_decode() {
+        let mut watch = SlowDecodeWatch::default();
+        watch.on_new_decoder();
+        let mut ts = 1_000_000_u64;
+        // 关键帧即使偏慢也不算（并且不消耗预热）。
+        assert!(!watch.observe(18_000, ts, true, 0));
+        for index in 0..64_u64 {
+            ts += 16_667;
+            let dec_us = 10_000 + (index % 5) * 1_000; // 10–14 ms/帧
+            assert!(
+                !watch.observe(dec_us, ts, false, 1_000 + index * 16_667),
+                "正常 60 fps 解码（10–14 ms/帧）不得触发慢解码重建（第 {index} 帧）"
+            );
+        }
+        // 帧间隔缺失（capture_ts_us == 0）按 30 fps 兜底（阈值 66.7 ms），同样不触发。
+        let mut watch = SlowDecodeWatch::default();
+        watch.on_new_decoder();
+        for index in 0..32_u64 {
+            assert!(!watch.observe(14_000, 0, index == 0, 1_000 + index * 33_333));
+        }
+    }
+
+    /// **W4-3 触发与限频**：连续 6 帧慢（> 2×帧间隔）才触发；关键帧与预热帧不计；单帧
+    /// >500 ms 立即触发；触发后 10 s 冷却内不重复触发，冷却到期仍慢才再触发。
+    #[test]
+    fn slow_decode_watch_triggers_on_streak_spike_and_is_rate_limited() {
+        let mut watch = SlowDecodeWatch::default();
+        watch.on_new_decoder();
+        let mut ts = 0_u64;
+        // 关键帧不计数（即使单帧 800 ms）。
+        assert!(!watch.observe(800_000, 0, true, 0));
+        // 预热 2 帧（慢也不计）。
+        for _ in 0..2 {
+            ts += 16_667;
+            assert!(!watch.observe(50_000, ts, false, 100_000));
+        }
+        // 连续 5 帧慢不触发，第 6 帧触发。
+        for index in 0..5_u64 {
+            ts += 16_667;
+            assert!(
+                !watch.observe(50_000, ts, false, 100_000 + index),
+                "连续慢解码未达阈值不应触发"
+            );
+        }
+        ts += 16_667;
+        assert!(watch.observe(50_000, ts, false, 100_000));
+        // 触发后预热 2 帧不算；冷却期内即便再连续 6 帧慢也不重复触发。
+        for _ in 0..2 {
+            ts += 16_667;
+            assert!(!watch.observe(50_000, ts, false, 200_000));
+        }
+        for index in 0..6_u64 {
+            ts += 16_667;
+            assert!(
+                !watch.observe(50_000, ts, false, 200_000 + index),
+                "冷却期内不得重复触发重建"
+            );
+        }
+        // 冷却到期（≥10 s）且仍然连续慢 → 再触发一次。
+        ts += 16_667;
+        assert!(watch.observe(50_000, ts, false, 100_000 + SLOW_DECODE_REBUILD_COOLDOWN_US));
+
+        // 单帧 >500 ms 立即触发；恰好 500 ms 只算一帧慢（不触发）。
+        let mut watch = SlowDecodeWatch::default();
+        watch.on_new_decoder();
+        let mut ts = 0_u64;
+        for _ in 0..SLOW_DECODE_WARMUP_FRAMES {
+            ts += 16_667;
+            assert!(!watch.observe(10_000, ts, false, 1_000));
+        }
+        ts += 16_667;
+        assert!(
+            !watch.observe(SLOW_DECODE_SPIKE_US, ts, false, 1_000),
+            "恰好 500 ms 不算 spike（阈值是严格大于）"
+        );
+        ts += 16_667;
+        assert!(
+            watch.observe(SLOW_DECODE_SPIKE_US + 1, ts, false, 1_000),
+            "单帧 >500 ms 应立即触发重建"
+        );
+    }
+
+    /// **W4-2 集成（积压）**：一次性入队 20 帧（1 张 IDR + 19 张 P）后关闭队列。解码任务
+    /// 必须**逐帧解完**（参考链不断），呈现侧跳过陈旧帧但每 ≤4 帧呈现一次；IDR 始终呈现；
+    /// 队列排空后的最新帧立即呈现。
+    #[tokio::test]
+    async fn backlog_decodes_every_frame_but_presents_latest_with_pacing() {
+        let sink = Arc::new(SeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(RecordingDecoderFactory {
+            codec: CodecId::H264,
+            created: Arc::clone(&created),
+            calls: Arc::clone(&calls),
+        });
+        let (queue, _notices, shared, cancel, task) = spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        for seq in 2..=20 {
+            queue.push(packet(seq, false));
+        }
+        // 关闭队列：解码任务把已入队的 20 帧全部解完后自行退出（确定性等待，不用轮询）。
+        queue.close();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("解码任务应排空并退出")
+            .expect("解码任务不应 panic");
+
+        // 参考链完整：每一帧都真的解码了（1 次 configure + 20 次 decode）。
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(calls.first(), Some(&DecoderCall::Configure(2, 2)));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, DecoderCall::Decode))
+                .count(),
+            20,
+            "积压帧必须逐帧解码以维持参考链（不能跳过解码）"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1, "不应重建解码器");
+        assert!(
+            sink.stale().is_empty(),
+            "普通 CPU 帧被跳过时不应调用 on_frame_stale"
+        );
+
+        let presented = sink.presented();
+        assert_eq!(
+            presented,
+            vec![1, 5, 9, 13, 17, 19, 20],
+            "IDR 始终呈现；积压中每 4 帧强制呈现一次；队列排空后的最新帧立即呈现"
+        );
+        for pair in presented.windows(2) {
+            assert!(
+                pair[1] - pair[0] <= u64::from(STALE_PRESENT_EVERY),
+                "任意两次呈现的间隔不得超过 {STALE_PRESENT_EVERY} 帧：{pair:?}"
+            );
+        }
+        assert_eq!(
+            shared.decoded_frames.load(Ordering::Relaxed),
+            7,
+            "decoded_frames 只统计真正呈现的帧"
+        );
+        assert_eq!(shared.stale_skipped.load(Ordering::Relaxed), 13);
+        assert_eq!(shared.stale_presented.load(Ordering::Relaxed), 5);
+        cancel.cancel();
+    }
+
+    /// **W4-2 集成（积压中的 IDR）**：积压队列中间的 keyframe（seq 10）必须始终呈现，
+    /// 不被陈旧节流跳过。
+    #[tokio::test]
+    async fn backlogged_keyframe_is_always_presented() {
+        let sink = Arc::new(SeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(RecordingDecoderFactory {
+            codec: CodecId::H264,
+            created: Arc::clone(&created),
+            calls: Arc::clone(&calls),
+        });
+        let (queue, _notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        for seq in 2..=20 {
+            queue.push(packet(seq, seq == 10));
+        }
+        queue.close();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("解码任务应排空并退出")
+            .expect("解码任务不应 panic");
+
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|call| matches!(call, DecoderCall::Decode))
+                .count(),
+            20,
+            "中间 IDR 不改变「每帧都解码」"
+        );
+        let presented = sink.presented();
+        assert!(
+            presented.contains(&10),
+            "积压中的 IDR 必须始终呈现：{presented:?}"
+        );
+        assert_eq!(presented, vec![1, 5, 9, 10, 14, 18, 19, 20]);
+        cancel.cancel();
+    }
+
+    /// **W4-2 集成（补丁）**：补丁永不被呈现节流跳过；紧邻补丁之前的基底整帧（P6）即使在
+    /// 积压中也必须呈现，且补丁严格排在它的基底帧之后。
+    #[tokio::test]
+    async fn backlogged_patches_are_never_skipped_and_their_base_frame_is_presented() {
+        let sink = Arc::new(PatchSeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(RecordingDecoderFactory {
+            codec: CodecId::H264,
+            created: Arc::clone(&created),
+            calls: Arc::clone(&calls),
+        });
+        let (queue, _notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        for seq in 2..=6 {
+            queue.push(packet(seq, false));
+        }
+        queue.push(patch_batch());
+        queue.push(packet(7, false));
+        queue.push(packet(8, false));
+        queue.close();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("解码任务应排空并退出")
+            .expect("解码任务不应 panic");
+
+        let events = sink
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PatchSeqEvent::Patch))
+                .count(),
+            1,
+            "积压中补丁也必须全部 on_patch（不得被呈现节流跳过）：{events:?}"
+        );
+        let patch_index = events
+            .iter()
+            .position(|event| matches!(event, PatchSeqEvent::Patch))
+            .expect("补丁应送达 sink");
+        assert!(patch_index >= 1, "补丁前必须有它的基底整帧：{events:?}");
+        assert_eq!(
+            events.get(patch_index - 1),
+            Some(&PatchSeqEvent::Frame(6)),
+            "补丁的基底整帧（紧邻其前的 P6）必须呈现，且补丁严格排在其后：{events:?}"
+        );
+        cancel.cancel();
+    }
+
+    /// **W4-2 无积压回归**：逐帧到达（解码完成时队列为空）时每帧立即呈现，不触发任何节流。
+    #[tokio::test]
+    async fn steady_state_presents_every_frame_without_throttling() {
+        let sink = Arc::new(SeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(RecordingDecoderFactory {
+            codec: CodecId::H264,
+            created: Arc::clone(&created),
+            calls: Arc::clone(&calls),
+        });
+        let (queue, _notices, shared, cancel, task) = spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        for seq in 1..=6_u64 {
+            queue.push(packet_at(seq, seq == 1, 1_000_000 + (seq - 1) * 16_667));
+            // 逐帧等待上一帧呈现后再投下一帧：解码完成时队列为空（正常 60 fps 稳态）。
+            let expected = usize::try_from(seq).unwrap();
+            let ok = tokio::time::timeout(WAIT, async {
+                loop {
+                    if sink.presented().len() >= expected {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("解码任务应及时出帧");
+            assert!(ok);
+        }
+        assert_eq!(sink.presented(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(shared.stale_skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.stale_presented.load(Ordering::Relaxed), 0);
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+    }
+
+    /// **W4-3 集成**：连续慢解码（30 ms/帧、帧间隔 5 ms）在关键帧 + 预热后第 6 帧触发：
+    /// 丢弃旧实例、经既有通知通道报告断链（→ 主循环 KeyframeGate 请求 IDR），下一张关键帧
+    /// 到达才重建新实例。
+    #[tokio::test]
+    async fn slow_decode_streak_rebuilds_decoder_and_requests_keyframe() {
+        let sink = Arc::new(SeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(TimedDecoderFactory {
+            // 30 ms > max(2 × 5 ms, 20 ms) = 20 ms：每帧都算慢。9 帧 ≈ 300 ms。
+            sleep: Duration::from_millis(30),
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+            decode_calls: Arc::clone(&decode_calls),
+        });
+        let (queue, mut notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        for seq in 1..=9_u64 {
+            queue.push(packet_at(seq, seq == 1, 1_000_000 + (seq - 1) * 5_000));
+        }
+
+        // 第 9 帧（关键帧 + 2 帧预热 + 6 帧连续慢）触发：旧实例被丢弃。
+        let dropped_ok = tokio::time::timeout(WAIT, async {
+            loop {
+                if dropped.load(Ordering::SeqCst) >= 1 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("慢解码应触发重建");
+        assert!(dropped_ok);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 9);
+
+        // 通知里应出现一条 Broken(DecodeError)（此前的 Satisfied 跳过）。
+        let mut broken = None;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while broken.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, notices.recv()).await {
+                Ok(Some(DecodeNotice::Broken { display, reason })) => {
+                    broken = Some((display, reason));
+                }
+                Ok(Some(DecodeNotice::Satisfied)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(broken, Some((0, KeyframeReason::DecodeError)));
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "触发时只丢弃旧实例，等关键帧到达才重建"
+        );
+
+        // 新关键帧到达才重建解码器（created → 2）。
+        queue.push(packet_at(10, true, 1_000_000 + 9 * 5_000));
+        let rebuilt = tokio::time::timeout(WAIT, async {
+            loop {
+                if created.load(Ordering::SeqCst) >= 2 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("新关键帧应重建解码器");
+        assert!(rebuilt);
+        assert!(!task.is_finished(), "解码任务应继续运行");
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+    }
+
+    /// **W4-3 集成（不误触发）**：正常 60 fps 解码（12 ms/帧、16.667 ms 帧间隔）即使连续
+    /// 处理一批帧也绝不触发重建、不报告断链。
+    #[tokio::test]
+    async fn normal_60fps_decode_does_not_trigger_slow_rebuild() {
+        let sink = Arc::new(SeqSink::default());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(TimedDecoderFactory {
+            sleep: Duration::from_millis(12),
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+            decode_calls: Arc::clone(&decode_calls),
+        });
+        let (queue, mut notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        for seq in 1..=11_u64 {
+            queue.push(packet_at(seq, seq == 1, 1_000_000 + (seq - 1) * 16_667));
+        }
+        queue.close();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("解码任务应排空并退出")
+            .expect("解码任务不应 panic");
+
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "正常 60 fps 解码不得触发重建"
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            11,
+            "全部帧都应正常解码"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "只有任务退出时丢弃一次实例"
+        );
+        while let Ok(notice) = notices.try_recv() {
+            assert!(
+                !matches!(notice, DecodeNotice::Broken { .. }),
+                "正常解码不得报告断链：{notice:?}"
+            );
+        }
+        cancel.cancel();
+    }
+
     /// **按参考链截断**：只保留最新关键帧及其之后的条目（`SelectCodec` 永远保留）。
     ///
     /// H.264/VP9 的参考链是线性的：`P5` 依赖 `P4` 依赖 `P3`……单独丢一帧会让排在它后面的
@@ -4752,5 +6156,640 @@ mod tests {
             false,
             RemoteMode::FileTransfer
         ));
+    }
+
+    // ── 画面冻结分级自愈（方案 W7-2）──────────────────────────────────
+
+    /// 分级自愈（纯状态机）：3 s 第 1 级请求 → 6 s 第 2 级重置 → 9 s 再请求 → 10 s 第 3 级收尾；
+    /// 恢复供帧后计数与级别清零，下一次无帧从第 1 级重新起算（不会误升级）。
+    #[test]
+    fn freeze_watchdog_escalates_three_levels_within_ten_seconds() {
+        let t0 = Instant::now();
+        let at = |millis: u64| t0 + Duration::from_millis(millis);
+        let frame_at = t0;
+        let mut watchdog = FreezeWatchdog::default();
+        assert_eq!(watchdog.level(), 0);
+
+        // 正常收帧：无帧未满 3 s，看门狗不触发。
+        assert_eq!(watchdog.action(at(2_000), frame_at), FreezeAction::None);
+
+        // 第 1 级：无帧满 3 s → 请求关键帧；此后同一 3 s 窗口内限频。
+        assert_eq!(
+            watchdog.action(at(3_000), frame_at),
+            FreezeAction::RequestKeyframe
+        );
+        assert_eq!(watchdog.on_request(at(3_000)), 1);
+        assert_eq!(watchdog.level(), 1);
+        assert_eq!(watchdog.action(at(4_000), frame_at), FreezeAction::None);
+        assert_eq!(watchdog.action(at(5_999), frame_at), FreezeAction::None);
+
+        // 第 2 级：上一次请求整窗口没换回任何帧（6 s）→ 重置解码链路；同一轮只重置一次。
+        assert_eq!(
+            watchdog.action(at(6_000), frame_at),
+            FreezeAction::ResetDecode
+        );
+        assert_eq!(watchdog.on_decode_reset(at(6_000)), 2);
+        assert_eq!(watchdog.level(), 2);
+        assert_eq!(watchdog.action(at(7_000), frame_at), FreezeAction::None);
+        assert_eq!(watchdog.action(at(8_999), frame_at), FreezeAction::None);
+
+        // 第 2 级之后仍无帧：按窗口继续请求关键帧（不再重复重置）。
+        assert_eq!(
+            watchdog.action(at(9_000), frame_at),
+            FreezeAction::RequestKeyframe
+        );
+        assert_eq!(watchdog.on_request(at(9_000)), 3);
+
+        // 第 3 级：总无帧满 10 s → 结束会话（即便这一拍本来不欠新请求）。
+        assert_eq!(
+            watchdog.action(at(10_000), frame_at),
+            FreezeAction::EndSession
+        );
+        assert_eq!(
+            watchdog.action(at(11_500), frame_at),
+            FreezeAction::EndSession
+        );
+
+        // 恢复供帧：计数与级别清零，下一次无帧从 3 s 的第 1 级重新起算。
+        watchdog.on_frame();
+        assert_eq!(watchdog.level(), 0);
+        assert_eq!(watchdog.stall_requests, 0);
+        let resumed = at(20_000);
+        assert_eq!(watchdog.action(at(21_000), resumed), FreezeAction::None);
+        assert_eq!(
+            watchdog.action(at(23_000), resumed),
+            FreezeAction::RequestKeyframe
+        );
+        assert_eq!(watchdog.on_request(at(23_000)), 1);
+    }
+
+    /// 第 2 级重置前必须丢弃积压：清掉旧 P 帧/补丁，但控制项（`SelectCodec` / `Reset`）保留。
+    #[test]
+    fn clear_pending_drops_backlog_but_keeps_control_items() {
+        let queue = DecodeQueue::new();
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(DecodeJob::Reset);
+        for seq in 1..=5 {
+            queue.push(packet(seq, false));
+        }
+        queue.push(patch_batch());
+        assert_eq!(queue.clear_pending(), 6, "5 帧 + 1 批补丁都应被丢弃");
+        assert_eq!(queue.backlog(), 2, "只留控制项");
+        let kinds: Vec<JobKind> = queue.lock().iter().map(DecodeJob::kind).collect();
+        assert_eq!(kinds, vec![JobKind::Codec, JobKind::Codec]);
+    }
+
+    /// 记录创建数与丢弃数的假解码器工厂（第 2 级自愈用例：验证 Reset 真的丢弃/重建实例）。
+    #[derive(Debug)]
+    struct DropCountingDecoderFactory {
+        created: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoDecoderFactory for DropCountingDecoderFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
+            self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(DropCountingDecoder {
+                dropped: Arc::clone(&self.dropped),
+            }))
+        }
+    }
+
+    /// 丢弃时递增计数、固定解出一帧 2×2 的假解码器。
+    struct DropCountingDecoder {
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for DropCountingDecoder {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VideoDecoderApi for DropCountingDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+        ) -> RemoteResult<Option<crate::video::DecodedVideoFrame>> {
+            Ok(Some(crate::video::DecodedVideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0_u8; 2 * 2 * 4],
+                nv12: None,
+            }))
+        }
+    }
+
+    /// 等假解码器累计解出 `expected` 帧（真时钟短轮询，与既有解码用例同款）。
+    async fn wait_decoded_frames(sink: &CountingSink, expected: usize) {
+        let ok = tokio::time::timeout(WAIT, async {
+            for _ in 0..200 {
+                if sink.frames.load(Ordering::SeqCst) >= expected {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        })
+        .await
+        .expect("解码任务应及时出帧");
+        assert!(ok, "应累计解出 {expected} 帧");
+    }
+
+    /// 等原子计数达到 `expected`（真时钟短轮询，只用于非暂停时钟的用例）。
+    async fn wait_for_counter(counter: &std::sync::atomic::AtomicUsize, expected: usize) {
+        let ok = tokio::time::timeout(WAIT, async {
+            for _ in 0..200 {
+                if counter.load(Ordering::SeqCst) >= expected {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        })
+        .await
+        .expect("计数应在限定时间内达到期望值");
+        assert!(ok, "计数应达到 {expected}");
+    }
+
+    /// 第 2 级重置的解码任务侧：`DecodeJob::Reset` 必须丢弃解码器实例并清参考链/序号状态；
+    /// 之后到达的 P 帧被挡下，下一张关键帧才重建新实例（与解码失败同一条恢复路径）。
+    #[tokio::test]
+    async fn reset_job_drops_decoder_and_waits_for_next_keyframe() {
+        let queue = Arc::new(DecodeQueue::new());
+        let (notice_tx, _notice_rx) = mpsc::unbounded_channel::<DecodeNotice>();
+        let sink = Arc::new(CountingSink::default());
+        let cancel = CancellationToken::new();
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DropCountingDecoderFactory {
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+        });
+        let task = tokio::spawn(decode_loop(
+            Arc::clone(&queue),
+            notice_tx,
+            sink.clone(),
+            cancel.clone(),
+            Arc::new(DecodeShared::new()),
+            Some(factory),
+            None,
+            SessionStatsReporter::noop(),
+        ));
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        wait_decoded_frames(&sink, 1).await;
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        // 第 2 级重置：旧实例被丢弃，解码任务回到「等关键帧」。
+        queue.push(DecodeJob::Reset);
+        wait_for_counter(&dropped, 1).await;
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "Reset 不应立刻新建解码器"
+        );
+
+        // 重置后先到的 P 帧不能解码（没有参考帧），也不重建实例。
+        queue.push(packet(2, false));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            sink.frames.load(Ordering::SeqCst),
+            1,
+            "重置后的 P 帧必须被丢弃"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        // 下一张关键帧：按需重建并配置新实例。
+        queue.push(packet(3, true));
+        wait_decoded_frames(&sink, 2).await;
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            2,
+            "关键帧到达后才重建解码器"
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+    }
+
+    /// 无帧看门狗用例里测试任务投递给被控端替身的命令。
+    enum WatchdogPeerCmd {
+        /// 发一个视频包（H.264、2×2，载荷无所谓——解码器是假的）。
+        Packet { seq: u64, keyframe: bool },
+    }
+
+    /// 无帧看门狗用例的被控端替身：持续应答心跳（否则 4 s 的 `LIVENESS_TIMEOUT` 会先结束会话），
+    /// 把收到的每个 `RequestKeyframe` 的（虚拟）时刻送进 `requests`，并按命令投递视频包。
+    fn spawn_watchdog_peer(
+        mut reader: PeerRead,
+        mut writer: PeerWrite,
+        mut cmd_rx: mpsc::UnboundedReceiver<WatchdogPeerCmd>,
+        requests: mpsc::UnboundedSender<Instant>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut cmd_open = true;
+            loop {
+                tokio::select! {
+                    frame = reader.next() => match frame {
+                        Some(Ok(frame)) => match frame.message {
+                            SessionMessage::Heartbeat { .. } => {
+                                let ack = SessionFrame::control(SessionMessage::HeartbeatAck {
+                                    t2_us: 1,
+                                    t3_us: 2,
+                                });
+                                if writer.send(ack).await.is_err() {
+                                    break;
+                                }
+                            }
+                            SessionMessage::RequestKeyframe { .. } => {
+                                if requests.send(Instant::now()).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => break,
+                    },
+                    cmd = cmd_rx.recv(), if cmd_open => match cmd {
+                        Some(WatchdogPeerCmd::Packet { seq, keyframe }) => {
+                            let msg = SessionMessage::VideoPacket {
+                                display: 0,
+                                seq,
+                                codec: CodecId::H264,
+                                flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+                                width: 2,
+                                height: 2,
+                                data: vec![1, 2, 3],
+                                capture_ts_us: 0,
+                            };
+                            if writer.send(SessionFrame::screen(msg)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => cmd_open = false,
+                    },
+                }
+            }
+        })
+    }
+
+    /// 正常收帧期间看门狗完全安静：每秒一帧的持续供帧（间隔 1 s ≪ 3 s）不触发任何关键帧请求。
+    #[tokio::test(start_paused = true)]
+    async fn frames_keep_arriving_never_trigger_watchdog() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
+        let (peer_reader, peer_writer) =
+            controlled_peer_handshake(Box::new(b), &plan, "TOK", "sess-1").await;
+        let (peer_cmd_tx, peer_cmd_rx) = mpsc::unbounded_channel();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        let peer = spawn_watchdog_peer(peer_reader, peer_writer, peer_cmd_rx, req_tx);
+
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DropCountingDecoderFactory {
+            created: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dropped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let sink = Arc::new(FakeSink::default());
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_controller(
+            Box::new(a),
+            ControllerConfig {
+                h264_decoder_factory: Some(factory),
+                ..config("sess-1", "TOK")
+            },
+            plan,
+            cmd_rx,
+            transfer_hub().0,
+            sink,
+            cancel.clone(),
+        ));
+
+        // 首帧是关键帧（新解码器必须从关键帧起步），此后每秒一帧 P，持续 8 s。
+        peer_cmd_tx
+            .send(WatchdogPeerCmd::Packet {
+                seq: 1,
+                keyframe: true,
+            })
+            .expect("投递首帧");
+        for seq in 2..=9 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            peer_cmd_tx
+                .send(WatchdogPeerCmd::Packet {
+                    seq,
+                    keyframe: false,
+                })
+                .expect("投递 P 帧");
+        }
+
+        assert!(
+            req_rx.try_recv().is_err(),
+            "持续收帧期间不该请求关键帧（看门狗不应触发）"
+        );
+        assert!(!task.is_finished(), "收帧期间会话必须仍在运行");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+        peer.abort();
+    }
+
+    /// 无帧 3 s 发一次关键帧请求；对端补一帧后计数与级别清零，不会继续请求或升级；
+    /// 再次静止时仍从第 1 级（3 s 只请求关键帧，不重置解码器）重新起算。
+    #[tokio::test(start_paused = true)]
+    async fn stall_requests_once_then_recovers_without_escalation() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
+        let (peer_reader, peer_writer) =
+            controlled_peer_handshake(Box::new(b), &plan, "TOK", "sess-1").await;
+        let (peer_cmd_tx, peer_cmd_rx) = mpsc::unbounded_channel();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        let peer = spawn_watchdog_peer(peer_reader, peer_writer, peer_cmd_rx, req_tx);
+
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DropCountingDecoderFactory {
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+        });
+        let sink = Arc::new(FakeSink::default());
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_controller(
+            Box::new(a),
+            ControllerConfig {
+                h264_decoder_factory: Some(factory),
+                ..config("sess-1", "TOK")
+            },
+            plan,
+            cmd_rx,
+            transfer_hub().0,
+            sink,
+            cancel.clone(),
+        ));
+        let started = Instant::now();
+
+        // 首帧关键帧：看门狗从此刻起算。
+        peer_cmd_tx
+            .send(WatchdogPeerCmd::Packet {
+                seq: 1,
+                keyframe: true,
+            })
+            .expect("投递首帧");
+
+        // 3 s 无帧 → 第 1 级只请求一次关键帧（不动解码器）。
+        let first = tokio::time::timeout(NO_FRAME_TIMEOUT + Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("3 s 无帧后应请求关键帧")
+            .expect("关键帧请求通道不应关闭");
+        let first_after = first.saturating_duration_since(started);
+        assert!(
+            first_after >= NO_FRAME_TIMEOUT && first_after < NO_FRAME_TIMEOUT + QOS_INTERVAL,
+            "首次请求应在 3~4 s 之间，实得 {first_after:?}"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "第 1 级不得重置解码器");
+
+        // 对端回应请求补一张关键帧，随后每秒一帧 P 持续 4 s：计数清零，不再请求也不升级。
+        peer_cmd_tx
+            .send(WatchdogPeerCmd::Packet {
+                seq: 2,
+                keyframe: true,
+            })
+            .expect("投递恢复关键帧");
+        for seq in 3..=6 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            peer_cmd_tx
+                .send(WatchdogPeerCmd::Packet {
+                    seq,
+                    keyframe: false,
+                })
+                .expect("投递 P 帧");
+        }
+        let last_frame_sent = Instant::now();
+        assert!(req_rx.try_recv().is_err(), "恢复供帧后不该再请求关键帧");
+        assert!(!task.is_finished(), "恢复供帧后会话必须继续");
+
+        // 再次停止供帧：仍从第 1 级（3 s 后首次请求）重新起算，而不是立刻升级重置解码器。
+        let second = tokio::time::timeout(NO_FRAME_TIMEOUT + Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("再次 3 s 无帧应请求关键帧")
+            .expect("关键帧请求通道不应关闭");
+        let second_after = second.saturating_duration_since(last_frame_sent);
+        assert!(
+            second_after >= NO_FRAME_TIMEOUT && second_after < NO_FRAME_TIMEOUT + QOS_INTERVAL,
+            "恢复后的下一轮无帧仍应在 3~4 s 才首次请求，实得 {second_after:?}"
+        );
+        // 给第 2 级（若被误触发）足够时间执行：解码器不应被丢弃/重建，会话也不该结束。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            0,
+            "恢复供帧后计数清零，不得误升级到第 2 级"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1, "解码器应保持原实例");
+        assert!(!task.is_finished());
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+        peer.abort();
+    }
+
+    /// 方案 W7-2 第 2/3 级：请求关键帧后持续无帧 → 约 6 s 重置解码链路（旧解码器实例被丢弃）
+    /// 并立即再请求一次关键帧 → 10 s 仍无帧则以 `deliberate: false` 收尾交给上层自动重连；
+    /// 请求总数受退避与 10 s 上界约束（不是无限刷请求）。
+    #[tokio::test(start_paused = true)]
+    async fn persistent_stall_resets_decoder_then_ends_session_for_reconnect() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let plan = plan_controller_handshake("sess-1", "TOK", "111111111").expect("造握手材料");
+        let (peer_reader, peer_writer) =
+            controlled_peer_handshake(Box::new(b), &plan, "TOK", "sess-1").await;
+        let (peer_cmd_tx, peer_cmd_rx) = mpsc::unbounded_channel();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        let peer = spawn_watchdog_peer(peer_reader, peer_writer, peer_cmd_rx, req_tx);
+
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DropCountingDecoderFactory {
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+        });
+        let sink = Arc::new(FakeSink::default());
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_controller(
+            Box::new(a),
+            ControllerConfig {
+                h264_decoder_factory: Some(factory),
+                ..config("sess-1", "TOK")
+            },
+            plan,
+            cmd_rx,
+            transfer_hub().0,
+            sink.clone(),
+            cancel.clone(),
+        ));
+        let started = Instant::now();
+
+        // 先供一张关键帧让解码器实例建起来（之后才能观察第 2 级把它丢弃），随后彻底停供。
+        peer_cmd_tx
+            .send(WatchdogPeerCmd::Packet {
+                seq: 1,
+                keyframe: true,
+            })
+            .expect("投递首帧");
+
+        let end = tokio::time::timeout(FREEZE_ABORT_TIMEOUT + Duration::from_secs(3), task)
+            .await
+            .expect("持续无帧应在第 3 级阈值附近结束会话，而不是无限重复请求")
+            .expect("任务不应 panic")
+            .expect("冻结自愈失败属于正常收尾（不是 IO 错误）");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= FREEZE_ABORT_TIMEOUT
+                && elapsed < FREEZE_ABORT_TIMEOUT + Duration::from_secs(2),
+            "第 3 级应在总无帧约 {FREEZE_ABORT_TIMEOUT:?} 时触发，实得 {elapsed:?}"
+        );
+        assert_eq!(end.reason, FREEZE_ABORT_REASON);
+        assert!(
+            !end.deliberate,
+            "冻结自愈失败必须 deliberate:false 才会触发自动重连"
+        );
+        assert_eq!(
+            sink.closed.lock().unwrap().as_deref(),
+            Some(FREEZE_ABORT_REASON),
+            "on_closed 也应收到同一原因"
+        );
+
+        // 第 2 级已生效：旧解码器实例被丢弃（新关键帧未到，不会提前重建）。
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "只在首帧关键帧创建过一次解码器"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "第 2 级必须丢弃旧解码器实例"
+        );
+
+        // 请求序列：第 1 次在 ~3 s，第 2 次（第 2 级重置后的立即请求）在 ~6 s；总数有界。
+        let mut requests = Vec::new();
+        while let Ok(at) = req_rx.try_recv() {
+            requests.push(at.saturating_duration_since(started));
+        }
+        assert!(
+            requests.len() >= 2,
+            "至少应有第 1 级请求与第 2 级重置后的立即请求，实得 {requests:?}"
+        );
+        assert!(
+            requests.len() <= 10,
+            "请求总数必须有界（不是无限刷请求），实得 {} 次：{requests:?}",
+            requests.len()
+        );
+        let first = requests[0];
+        assert!(
+            first >= NO_FRAME_TIMEOUT && first < NO_FRAME_TIMEOUT + QOS_INTERVAL,
+            "第 1 级应在 3~4 s 触发，实得 {first:?}"
+        );
+        let reset_at = requests[1];
+        let expected_reset = NO_FRAME_TIMEOUT * FREEZE_RESET_AFTER_REQUESTS;
+        assert!(
+            reset_at >= expected_reset && reset_at < expected_reset + QOS_INTERVAL,
+            "第 2 级（第 {FREEZE_RESET_AFTER_REQUESTS} 次请求同拍重置并立即再请求）应在约 {expected_reset:?} 触发，实得 {reset_at:?}"
+        );
+
+        peer.abort();
+    }
+
+    // ───────────────── v14：传输层带宽估计采样与上报字段 ─────────────────
+
+    /// 采样时间戳防护：`capture_ts_us == 0` 跳过且不建基准；两时钟起点相差数天仍正常
+    /// （只依赖差值）；单次相对漂移超 600 s 只跳过该包并把基准挪过去（下一包恢复）。
+    #[test]
+    fn bandwidth_sample_guard_handles_independent_clocks_and_drift() {
+        let mut last = None;
+        assert_eq!(bandwidth_sample(0, 1_000_000, &mut last), None);
+        assert_eq!(last, None, "0 时间戳不得成为基准");
+
+        let peer_base: u64 = 1_000_000_000_000; // 对端进程已跑 ~11.6 天
+        let local_base: u64 = 10_000; // 本端进程刚启动
+        assert_eq!(
+            bandwidth_sample(peer_base, local_base, &mut last),
+            Some((1_000_000_000_000, 10_000)),
+            "两端时钟起点相差数天不影响采样（趋势线只看差值）"
+        );
+
+        // 正常下一包：对端 +10 ms、本端 +12 ms（排队 +2 ms）。
+        let second_send = peer_base + 10_000;
+        let second_recv = local_base + 12_000;
+        assert_eq!(
+            bandwidth_sample(second_send, second_recv, &mut last),
+            Some((1_000_000_010_000, 22_000))
+        );
+
+        // 异常：本端间隔比对端间隔多 600.002 s（时钟重置/单位错位）→ 跳过本包，基准已挪过去。
+        let drifted_send = peer_base + 20_000;
+        let drifted_recv = local_base + 602_022_000;
+        assert_eq!(
+            bandwidth_sample(drifted_send, drifted_recv, &mut last),
+            None
+        );
+        assert_eq!(
+            last,
+            Some((1_000_000_020_000, 602_032_000)),
+            "异常样本仍要推进基准，否则后续正常样本会被同一跳变一直拒绝"
+        );
+
+        // 下一包恢复正常间隔 → 重新采信。
+        assert_eq!(
+            bandwidth_sample(drifted_send + 10_000, drifted_recv + 10_000, &mut last),
+            Some((1_000_000_030_000, 602_042_000))
+        );
+    }
+
+    /// 上报字段映射：状态三值对应线上常量，`trend × 1000` 四舍五入并钳在 ±1000；
+    /// 无样本（默认快照）映射为全零。
+    #[test]
+    fn feedback_bandwidth_fields_map_state_and_clamp_trend() {
+        assert_eq!(
+            feedback_bandwidth_fields(&BandwidthEstimate::default()),
+            (0, 0, QOS_TREND_NORMAL, 0)
+        );
+        let over = feedback_bandwidth_fields(&BandwidthEstimate {
+            kbps: 8_000,
+            trend: 0.123_45,
+            state: TrendState::Overuse,
+            loss_permille: 37,
+        });
+        assert_eq!(over, (8_000, 123, QOS_TREND_OVERUSE, 37));
+        let under = feedback_bandwidth_fields(&BandwidthEstimate {
+            kbps: 12_000,
+            trend: -0.5,
+            state: TrendState::Underuse,
+            loss_permille: 0,
+        });
+        assert_eq!(under, (12_000, -500, QOS_TREND_UNDERUSE, 0));
+        // 越界 trend（bw.rs 不会产生，防御性钳制）：钳在 ±1000。
+        let clamp_hi = feedback_bandwidth_fields(&BandwidthEstimate {
+            kbps: 1,
+            trend: 9.0,
+            state: TrendState::Overuse,
+            loss_permille: 0,
+        });
+        assert_eq!(clamp_hi.1, 1_000);
+        let clamp_lo = feedback_bandwidth_fields(&BandwidthEstimate {
+            kbps: 1,
+            trend: -9.0,
+            state: TrendState::Underuse,
+            loss_permille: 0,
+        });
+        assert_eq!(clamp_lo.1, -1_000);
     }
 }

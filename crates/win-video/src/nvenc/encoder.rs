@@ -61,16 +61,67 @@
 //! 重建编码器会强制一个 IDR。QoS 闭环每秒都可能调整码率，若每次都插 IDR，
 //! 就等于每秒制造一次带宽尖峰。因此这里走 `nvEncReconfigureEncoder` 的
 //! **在线重配置**路径：`resetEncoder = 0`、`forceIDR = 0`。
+//!
+//! # 异步编码流水（W2-4）
+//!
+//! 会话按 `enableEncodeAsync = 1` 初始化；只有驱动声明
+//! `NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT > 0` 且 `nvEncRegisterAsyncEvent` 注册 Win32
+//! 手动重置事件成功才启用异步（环境变量 `RUST_TUNNEL_NVENC_ASYNC=0`/`off`/`false`
+//! 强制同步；缺省启用）。流水图：
+//!
+//! ```text
+//! submit_*_async(pixels / texture)                         ── 调用方此时可准备下一帧 ──
+//!   ├─ CPU 像素：UpdateSubresource → 空闲输入槽 i（i ∈ 0..ASYNC_MAX_IN_FLIGHT）
+//!   ├─ GPU 纹理：direct 缓存借出注册 → nvEncMapInputResource（在飞期间不解映射）
+//!   └─ nvEncEncodePicture{ inputBuffer=槽映射, outputBitstream=池 j,
+//!                          completionEvent=已注册事件 } → 立即返回 EncodeTicket{seq}
+//!             │
+//!             ▼
+//! collect_one(timeout) / try_collect()
+//!   └─ ResetEvent → WaitForSingleObject(事件, ≤2 ms 切片) → nvEncLockBitstream(doNotWait=1)
+//!        ├─ NV_ENC_SUCCESS：拷出码流 → nvEncUnlockBitstream → 释放输入（CPU 槽归还 /
+//!        │                  纹理解映射并归还 direct 缓存）→ 喂 AdaptiveQp → 返回包
+//!        ├─ LOCK_BUSY / ENCODER_BUSY：未完成，等到 deadline（超时返回错误，不永久阻塞）
+//!        └─ 其他错误：返回错误，帧留在队列（调用方重试或 Drop 收尾）
+//! ```
+//!
+//! - **输入生命周期**：在飞帧输出被锁出之前，输入纹理/槽位不改写、不解映射；同一条
+//!   GPU 纹理在飞期间重复 `submit_texture_async` 返回错误。CPU 槽与输出 bitstream
+//!   池各 `ASYNC_MAX_IN_FLIGHT`（3）份，一一对应在飞帧。
+//! - **输出顺序**：FIFO（`VecDeque`：`Ready` 前缀 + `InFlight` 后缀），与提交顺序一致。
+//! - **在飞上限**：在飞已满时 `submit_*` 先把最老一帧收成 `Ready`（保序、不丢帧，等待
+//!   上限 `ASYNC_SUBMIT_DRAIN_TIMEOUT`），再提交新帧；未取输出总数上限
+//!   `ASYNC_MAX_PENDING`（16），超过返回错误。`in_flight()` 返回全部未 collect 帧数
+//!   （在飞 + 已就绪）。
+//! - **重配置时机**：`set_bitrate`/`set_fps`/同步 API/自适应 QP 触发
+//!   `nvEncReconfigureEncoder` 前，先把在飞帧锁出转成 `Ready`（限时、保序、不丢帧），
+//!   确认没有在飞帧才会话参数变化；自适应 QP 更新先记为 `deferred_qp`，在 collect
+//!   尾部或空闲 submit 时排空并应用。
+//! - **粘性回退**：初始化任一步（初始化/能力/事件注册/槽位或 bitstream 创建）失败时
+//!   销毁本次会话并以同步模式重建（只 warn 一次）；运行期 `nvEncEncodePicture` 失败
+//!   且没有在飞帧时把 `async_enabled` 置 false 并把本帧落到同步编码（不丢帧）；失败
+//!   后不会自动恢复，直到重建编码器。同步回退模式下 `submit_*_async` 直接同步编码进
+//!   `Ready` 队列，`collect_*` 语义不变。
+//! - **同步 API**：`encode*`/`encode_into`/`encode_texture*` 签名与行为不变；在异步会话
+//!   上照常可用（先排空在飞异步帧，再走 `completionEvent` + 阻塞 lock 的旧路径）。
+//! - **adapter 接线建议**：`NvencAdapter` 把「读回/缩放/上传」与「取包」拆开——每帧
+//!   `submit_*_async` 拿到票据后立刻准备下一帧，再用 `collect_one` 取上一帧的
+//!   `EncodedPacket`（发送队列持有的 `EncodedVideo` 可直接接管 `packet.data`，无需拷贝）；
+//!   首次需等包时先 `collect_one` 再准备帧即可维持 2 帧在飞。解码/发送慢于编码时在
+//!   `in_flight() == ASYNC_MAX_IN_FLIGHT` 处自然背压（或继续 submit 自动排空最老帧）。
 
 use super::{codec_guid, status_err, status_ok, sys, NvencApi, NvencSession};
 use crate::codec::CodecKind;
 use crate::d3d11::D3d11;
 use crate::WinVideoError;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::Arc;
-use windows::core::Interface as _;
+use std::time::{Duration, Instant};
+use windows::core::{Interface as _, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -79,6 +130,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 /// 允许的最大编码宽度（像素）。
 ///
@@ -267,6 +319,47 @@ impl EncodedPacket {
     }
 }
 
+/// 异步提交票据：`submit_*_async` 返回的顺序号。
+///
+/// 输出严格按提交顺序返回（NVENC 按提交顺序产出，队列也是 FIFO），所以票据主要
+/// 用于日志/对账；`collect_one`/`try_collect` 不需要传票据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EncodeTicket {
+    /// 提交顺序号（从 0 单调递增，进程内每个编码器独立）。
+    seq: u64,
+}
+
+impl EncodeTicket {
+    /// 提交顺序号。
+    #[must_use]
+    pub const fn seq(self) -> u64 {
+        self.seq
+    }
+}
+
+/// 异步编码运行状态快照（观测/排障用，`NvencEncoder::async_stats()` 返回）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AsyncEncodeStats {
+    /// 硬件异步是否生效（`false` = 同步回退路径：环境关闭、初始化失败或运行期回退）。
+    pub async_enabled: bool,
+    /// 尚未被 collect 的帧数（在飞 + 已就绪）。
+    pub pending: usize,
+    /// 真正在硬件中编码、尚未锁出码流的帧数。
+    pub in_flight: usize,
+    /// 在飞上限（[`ASYNC_MAX_IN_FLIGHT`]）。
+    pub max_in_flight: usize,
+    /// 累计 `submit_*_async` 成功次数。
+    pub submitted: u64,
+    /// 累计 `collect_*` 取出的帧数。
+    pub collected: u64,
+    /// 是否发生过回退（初始化失败转同步或运行期粘性回退）。
+    pub fell_back: bool,
+    /// 最近一次 submit 的耗时（微秒，含像素上传/纹理映射 + `nvEncEncodePicture`）。
+    pub last_submit_us: u64,
+    /// 最近一次带等待的 collect 耗时（微秒，含等待输出 + 锁码流拷贝 + 释放输入）。
+    pub last_collect_us: u64,
+}
+
 fn check(status: sys::NVENCSTATUS, context: &str) -> Result<(), WinVideoError> {
     if status_ok(status) {
         Ok(())
@@ -372,6 +465,24 @@ fn intra_refresh_frames(fps: u32) -> u32 {
 /// 而编码预算跳帧时实际帧率只有 7 fps，一个 15 帧窗口被拉长到 2 秒，QP 还没放宽
 /// 就已经卡了好几秒。时间窗口让高帧率时行为不变、低帧率时仍按真实时间收敛。
 ///
+/// # 内容自适应（W2-3）
+///
+/// 仅看字节 vs 预算分不清「整屏视频」和「打字/页面重绘的文本 UI」——两者都可能瞬间
+/// 超预算，但文本 UI 宁可让 VBV 吃尖峰也不该把字量化糊。这里叠加**零成本**的驱动
+/// 统计（`NV_ENC_LOCK_BITSTREAM` 已返回的 `averageMVX/Y`、`intraMBCount/interMBCount`，
+/// 不增加驱动调用、不需要 `nvEncGetEncodeStats` 绑定），把每个结算窗口归为三类：
+/// - [`ContentClass::Static`]（静止/准静止）：远低于预算，或欠预算且平均运动矢量≈0
+///   → 直接回画质地板上限（`base_qp`）；打字/光标/时钟这类「低码率文本」也走这条，
+///   文字始终停在地板质量。
+/// - [`ContentClass::TextUi`]（低熵文本/UI）：低运动、窗口比值 ≤ 1.5× → 升 QP 更谨慎
+///   （每窗 +1，上限收紧到 `base_qp + 12`），一欠预算（< 0.5×）就回地板，不按 -4 磨。
+/// - [`ContentClass::HighEntropy`]（运动/高熵）：沿用旧策略（超预算 +3 直到硬上限 46，
+///   欠预算 -4，远低于预算回地板）；**只在超预算时升**，QP 不会在预算内无故上跳。
+///
+/// 驱动未返回统计（字段全零）或关闭开关（[`CONTENT_ADAPT_ENV`] = `0`/`off`/`false`）
+/// 时行为与旧实现逐位一致（无统计时分类退化为「远低于预算 = 静止，其余按高熵」，而
+/// 高熵路径与旧策略完全相同）。
+///
 /// 调整通过 `nvEncReconfigureEncoder` 在线完成（不重建、不插 IDR）。
 #[derive(Debug, Clone)]
 struct AdaptiveQp {
@@ -388,6 +499,10 @@ struct AdaptiveQp {
     /// 本窗口累计的编码帧数与字节数。
     window: u32,
     bytes: u64,
+    /// 内容自适应策略开关（`false` = 旧「仅按字节 vs 预算」逻辑）。
+    content_adapt: bool,
+    /// 本窗口内带驱动统计的帧数与运动幅度累加（见 [`MotionSummary`]）。
+    motion: MotionSummary,
     /// 本窗口的起始时刻（时间窗口，见类型文档）。
     window_started: std::time::Instant,
     /// 上一窗口是否超预算：超预算时窗口缩短到 60 ms 快速收敛（码率刚被 QoS 砍半或会话
@@ -410,6 +525,296 @@ const ADAPTIVE_QP_WINDOW: std::time::Duration = std::time::Duration::from_millis
 
 /// 超预算（`hot`）时的快速窗口：约 60 ms（`fps / 16` 帧，至少 2 帧）。
 const ADAPTIVE_QP_FAST_WINDOW: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// 内容自适应 QP 策略的开关环境变量名：`0`/`off`/`false` 关闭（回退旧「仅按帧字节
+/// vs 预算」逻辑），缺省/空/其他值启用。
+const CONTENT_ADAPT_ENV: &str = "RUST_TUNNEL_NVENC_CONTENT_ADAPT";
+
+/// 解析内容自适应开关（缺省/空/非法值一律启用，保证真机默认走新策略）。
+fn parse_content_adapt(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(value)
+            if value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+    )
+}
+
+/// 本次进程是否启用 NVENC 内容自适应 QP 策略（见 [`AdaptiveQp`] 类型文档）。
+fn content_adapt_enabled() -> bool {
+    parse_content_adapt(std::env::var(CONTENT_ADAPT_ENV).ok().as_deref())
+}
+
+/// 异步编码开关环境变量：`0`/`off`/`false` 强制同步路径（缺省/空/其他值启用异步）。
+const ASYNC_ENV: &str = "RUST_TUNNEL_NVENC_ASYNC";
+
+/// 解析异步编码开关（缺省/空/其他值启用；`0`/`off`/`false` 关闭，容忍空白与大小写）。
+fn parse_async_switch(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(value)
+            if value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+    )
+}
+
+/// 本次进程是否希望启用 NVENC 异步编码（仍以驱动能力与事件注册成功为准）。
+fn async_preference() -> bool {
+    parse_async_switch(std::env::var(ASYNC_ENV).ok().as_deref())
+}
+
+/// 异步流水同时在飞的帧数上限（= 输入槽数 = 输出 bitstream 池大小）。
+///
+/// 3 帧在飞足以覆盖「提交下一帧时上一帧还在硬件里」的流水重叠，同时把 4K 输入槽
+/// 的额外显存控制在可接受范围（每槽约为 `source_width × source_height × 4`）。
+pub const ASYNC_MAX_IN_FLIGHT: usize = 3;
+
+/// 尚未被 `collect_*` 取走的总帧数上限（含在飞与已就绪）。
+///
+/// 防止调用方只 submit 不 collect 时 `Ready` 队列无限涨内存；超过时 `submit_*`
+/// 返回 [`WinVideoError::Nvenc`] 而不丢帧。
+const ASYNC_MAX_PENDING: usize = 16;
+
+/// `collect_one` 的推荐等待上限；调用方也可传自己的 `Duration`（测试用 ≤5 s）。
+pub const DEFAULT_ASYNC_COLLECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 等待异步输出时，每次阻塞在完成事件上的时间切片上限。
+///
+/// 手动重置事件在「锁码流失败 → ResetEvent」与「驱动置位」之间存在丢唤醒窗口，
+/// 所以只用它做短切片等待（省 CPU），正确性由切片后的 `doNotWait=1` 重试保证。
+const ASYNC_WAIT_SLICE: Duration = Duration::from_millis(2);
+
+/// 在飞已满时 `submit_*` 内部自动收集最老一帧的等待上限。
+const ASYNC_SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 重配置（`set_bitrate`/`set_fps`/自适应 QP/同步 API）前排空在飞帧的等待上限。
+const ASYNC_RECONFIG_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// `Drop` 时等待在飞帧收尾的上限（超时仍会清理资源并记录 warn）。
+const ASYNC_DROP_DRAIN_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// 首个 `true` 的下标（纯逻辑，队列定位用）。
+fn first_true(flags: impl IntoIterator<Item = bool>) -> Option<usize> {
+    flags.into_iter().position(|flag| flag)
+}
+
+/// 首个 `false` 的下标（纯逻辑，输入槽/bitstream 分配用：`used[i] == true` 表示占用）。
+fn first_free(used: impl IntoIterator<Item = bool>) -> Option<usize> {
+    used.into_iter().position(|taken| !taken)
+}
+
+/// 等待切片的毫秒数：至少 1 ms（`WaitForSingleObject` 的 0 是「只查一次」），
+/// 超出 `u32` 的大切片饱和到 `u32::MAX`。
+fn wait_slice_ms(slice: Duration) -> u32 {
+    let millis = slice.as_millis().max(1);
+    u32::try_from(millis).unwrap_or(u32::MAX)
+}
+
+/// 驱动在 `nvEncLockBitstream(doNotWait=1)` 时表示「输出尚未就绪」的状态码。
+fn is_lock_busy(status: sys::NVENCSTATUS) -> bool {
+    status == sys::_NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY
+        || status == sys::_NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY
+}
+
+/// 把 `Instant` 起点换算成微秒耗时（饱和到 `u64`）。
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// 窗口比值阈值（千分比：`实际字节 / 窗口目标均值预算 × 1000`）。
+const RATIO_OVER_PERMILLE: u128 = 1250;
+const RATIO_UNDER_PERMILLE: u128 = 500;
+const RATIO_VERY_UNDER_PERMILLE: u128 = 250;
+
+/// 平均运动矢量幅度阈值（`|averageMVX| + |averageMVY|`，驱动单位约 1/4 像素）。
+///
+/// 阈值是启发式的：不高于 [`CONTENT_STATIC_MV_MAX`] 视为「几乎无运动」，不高于
+/// [`CONTENT_TEXT_MV_MAX`]（约 1 像素/帧）视为「低运动（打字/页面重绘/小范围滚动）」。
+/// 无真机标定条件时宁可保守：拿不准的归到高熵（旧行为），只在明显低运动时收紧。
+const CONTENT_STATIC_MV_MAX: u64 = 1;
+const CONTENT_TEXT_MV_MAX: u64 = 4;
+
+/// 文本/UI 类别的窗口比值上界（1.5×）：再高说明是整屏剧烈变化，按高熵处理。
+const CONTENT_TEXT_RATIO_MAX_PERMILLE: u128 = 1500;
+
+/// 高熵/运动的升 QP 阶梯（沿用旧实现 +3）与欠预算回落阶梯（-4）。
+const HIGH_ENTROPY_QP_STEP: u32 = 3;
+const RECOVER_QP_STEP: u32 = 4;
+/// 文本/UI 的升 QP 阶梯（+1/窗）与相对画质地板的收紧上限（base + 12 = 32 @ 默认 20）。
+const TEXT_QP_STEP: u32 = 1;
+const TEXT_QP_CAP_ABOVE_FLOOR: u32 = 12;
+
+/// 内容类别（按窗口内的字节/预算比值 + 驱动运动统计区分，见 [`AdaptiveQp`] 文档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentClass {
+    /// 静止/准静止画面：直接回画质地板上限。
+    Static,
+    /// 低熵文本/UI：少升 QP、封顶收紧、一欠预算就回地板。
+    TextUi,
+    /// 高熵/运动画面：沿用旧策略（超预算 +3，硬上限 46）。
+    HighEntropy,
+}
+
+/// 单帧的驱动侧内容统计（取自 `nvEncLockBitstream` 已返回的字段，不增加驱动调用，
+/// 也无需 `nvEncGetEncodeStats` 绑定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameStats {
+    /// `|averageMVX| + |averageMVY|`（驱动单位，约 1/4 像素）。
+    mv_abs: u64,
+}
+
+/// 一帧的编码反馈（窗口统计的输入）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrameFeedback {
+    /// 本帧码流字节数（不含 4 字节长度前缀）。
+    bytes: usize,
+    /// 驱动填充的统计；驱动未填（`intra/inter` 宏块计数全零）时为 `None`。
+    stats: Option<FrameStats>,
+}
+
+/// 由 `NV_ENC_LOCK_BITSTREAM` 的输出字段构造单帧统计。
+///
+/// `intra_mb`/`inter_mb` 在这里只当「驱动是否真的填了统计」的探针：`lock_params`
+/// 每帧复用，若驱动没写这些字段它们保持清零（见 [`NvencEncoder::lock_bitstream_into`]），
+/// 返回 `None` 让策略退回纯字节比值（旧逻辑），绝不拿陈旧/零值误判成静止。
+fn frame_stats_from_counts(
+    intra_mb: u32,
+    inter_mb: u32,
+    mv_x: i32,
+    mv_y: i32,
+) -> Option<FrameStats> {
+    if intra_mb == 0 && inter_mb == 0 {
+        return None;
+    }
+    Some(FrameStats {
+        mv_abs: u64::from(mv_x.unsigned_abs()) + u64::from(mv_y.unsigned_abs()),
+    })
+}
+
+/// 窗口码率比值（千分比：`实际字节 / 窗口目标均值预算 × 1000`）。
+///
+/// 返回 `(floor, ceil)` 两个整数近似，**与旧实现的交叉相乘判定在边界上完全等价**：
+/// - `<` 判定用 `floor`：`floor < K` ⇔ 真实比值 `< K/1000`；
+/// - `>` 判定用 `ceil`：`ceil > K` ⇔ 真实比值 `> K/1000`。
+///
+/// 全程 `u128` 整数，无浮点、无分配。
+fn window_ratio(bytes: u64, frames: u32, fps: u32, avg_bps: u32) -> (u128, u128) {
+    let numerator = u128::from(bytes) * 8 * u128::from(fps) * 1000;
+    let denominator = u128::from(avg_bps.max(1)) * u128::from(frames.max(1));
+    (numerator / denominator, numerator.div_ceil(denominator))
+}
+
+/// 一个窗口内的运动统计汇总（纯数据，便于单测分类边界）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MotionSummary {
+    /// 带驱动统计的帧数；0 = 本窗口没有可用统计。
+    samples: u32,
+    /// Σ(|averageMVX| + |averageMVY|)。
+    mv_abs_sum: u64,
+}
+
+impl MotionSummary {
+    /// 平均运动矢量幅度（无样本时返回 0，调用方应先看 `samples`）。
+    fn avg_mv_abs(self) -> u64 {
+        self.mv_abs_sum / u64::from(self.samples.max(1))
+    }
+}
+
+/// 窗口结算时的一次 QP 更新。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QpUpdate {
+    /// 新的 QP 上限。
+    qp: u32,
+    /// 本窗口的内容分类（日志/排障用；关闭内容自适应时仅作观测）。
+    class: ContentClass,
+}
+
+/// 把窗口归为三类内容（纯函数）。
+///
+/// - 比值 < 0.25×：静止（不管有没有统计）；
+/// - 无统计（`samples == 0`）：非静止一律高熵 → 与旧逻辑逐位等价；
+/// - 欠预算（< 0.5×）且平均运动 ≤ [`CONTENT_STATIC_MV_MAX`]：准静止 → 直接回地板；
+/// - 比值 ≤ 1.5× 且平均运动 ≤ [`CONTENT_TEXT_MV_MAX`]：文本/UI；
+/// - 其余：高熵。
+fn classify_content(ratio: (u128, u128), motion: MotionSummary) -> ContentClass {
+    if ratio.0 < RATIO_VERY_UNDER_PERMILLE {
+        return ContentClass::Static;
+    }
+    if motion.samples == 0 {
+        return ContentClass::HighEntropy;
+    }
+    let avg_mv = motion.avg_mv_abs();
+    if ratio.0 < RATIO_UNDER_PERMILLE && avg_mv <= CONTENT_STATIC_MV_MAX {
+        return ContentClass::Static;
+    }
+    if ratio.1 <= CONTENT_TEXT_RATIO_MAX_PERMILLE && avg_mv <= CONTENT_TEXT_MV_MAX {
+        return ContentClass::TextUi;
+    }
+    ContentClass::HighEntropy
+}
+
+/// 按内容类别给出下一窗口的 QP 上限（纯函数）。
+///
+/// 不变量：任何分支都不会低于 `base_qp`、不会高于 `hard_cap`；静止/文本在欠预算时
+/// 直接回地板；高熵只在超预算（`ceil > 1.25×`）时升 QP。
+fn next_qp_for_class(
+    class: ContentClass,
+    ratio: (u128, u128),
+    current_qp: u32,
+    base_qp: u32,
+    hard_cap: u32,
+) -> u32 {
+    let hard_cap = hard_cap.max(base_qp);
+    let over = ratio.1 > RATIO_OVER_PERMILLE;
+    let under = ratio.0 < RATIO_UNDER_PERMILLE;
+    let next = match class {
+        ContentClass::Static => base_qp,
+        ContentClass::TextUi => {
+            if under {
+                base_qp
+            } else if over {
+                let cap = base_qp
+                    .saturating_add(TEXT_QP_CAP_ABOVE_FLOOR)
+                    .min(hard_cap);
+                current_qp.saturating_add(TEXT_QP_STEP).min(cap)
+            } else {
+                current_qp
+            }
+        }
+        ContentClass::HighEntropy => {
+            if ratio.0 < RATIO_VERY_UNDER_PERMILLE {
+                base_qp
+            } else if over {
+                current_qp
+                    .saturating_add(HIGH_ENTROPY_QP_STEP)
+                    .min(hard_cap)
+            } else if under {
+                current_qp.saturating_sub(RECOVER_QP_STEP).max(base_qp)
+            } else {
+                current_qp
+            }
+        }
+    };
+    next.clamp(base_qp, hard_cap)
+}
+
+/// 旧策略（仅按字节 vs 预算）：`content_adapt = false` 时使用，与原实现逐位一致。
+fn legacy_next_qp(ratio: (u128, u128), current_qp: u32, base_qp: u32, hard_cap: u32) -> u32 {
+    let hard_cap = hard_cap.max(base_qp);
+    if ratio.1 > RATIO_OVER_PERMILLE {
+        current_qp
+            .saturating_add(HIGH_ENTROPY_QP_STEP)
+            .min(hard_cap)
+    } else if ratio.0 < RATIO_VERY_UNDER_PERMILLE {
+        base_qp
+    } else if ratio.0 < RATIO_UNDER_PERMILLE {
+        current_qp.saturating_sub(RECOVER_QP_STEP).max(base_qp)
+    } else {
+        current_qp
+    }
+}
 
 /// 起步 QP 估计：目标码率相对像素吞吐越低，首帧就应量化得越狠。
 ///
@@ -455,9 +860,17 @@ impl AdaptiveQp {
             fps: fps.max(1),
             window: 0,
             bytes: 0,
+            content_adapt: true,
+            motion: MotionSummary::default(),
             window_started: std::time::Instant::now(),
             hot: true,
         }
+    }
+
+    /// 关闭/启用内容自适应（`false` = 旧「仅按字节 vs 预算」逻辑，逐位一致）。
+    fn with_content_adapt(mut self, enabled: bool) -> Self {
+        self.content_adapt = enabled;
+        self
     }
 
     fn window_frames(&self) -> u32 {
@@ -485,6 +898,7 @@ impl AdaptiveQp {
     fn reset_window(&mut self) {
         self.window = 0;
         self.bytes = 0;
+        self.motion = MotionSummary::default();
         self.window_started = std::time::Instant::now();
     }
 
@@ -503,43 +917,52 @@ impl AdaptiveQp {
         self.reset_window();
     }
 
-    /// 记一帧实际编码字节数；窗口满时返回需要应用的新 QP 上限（`None` = 不调整）。
+    /// 记一帧实际编码字节数（无驱动统计，单测/旧路径用）；窗口满时返回新 QP 上限。
+    #[cfg(test)]
     fn on_frame(&mut self, bytes: usize) -> Option<u32> {
+        self.on_frame_feedback(FrameFeedback { bytes, stats: None })
+            .map(|update| update.qp)
+    }
+
+    /// 记一帧编码反馈（字节数 + 可选驱动统计，零分配）；窗口满时返回需要应用的
+    /// QP 上限（`None` = 不调整）。
+    fn on_frame_feedback(&mut self, feedback: FrameFeedback) -> Option<QpUpdate> {
         self.window = self.window.saturating_add(1);
         self.bytes = self
             .bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+            .saturating_add(u64::try_from(feedback.bytes).unwrap_or(u64::MAX));
+        if let Some(stats) = feedback.stats {
+            self.motion.samples = self.motion.samples.saturating_add(1);
+            self.motion.mv_abs_sum = self.motion.mv_abs_sum.saturating_add(stats.mv_abs);
+        }
         let window_full = self.window >= self.window_frames()
             || self.window_started.elapsed() >= self.window_duration();
         if !window_full {
             return None;
         }
         // 窗口预算（字节）= 均值码率 / 8 / fps × 帧数 = vbr_average(peak) × n / (8 × fps)。
-        // 比较全程整数化（u128）：实际字节 > 预算 × 1.25 判超，< 预算 × 0.5 判欠，
-        // < 预算 × 0.25 判「远欠」（静止/保活，直接回地板）。
-        let total = u128::from(self.bytes);
-        let frames = u128::from(self.window);
-        let fps = u128::from(self.fps);
-        let avg_bps = u128::from(vbr_average(self.peak_bps));
-        let over = total * 8 * fps * 4 > avg_bps * frames * 5;
-        let under = total * 16 * fps < avg_bps * frames;
-        let very_under = total * 32 * fps < avg_bps * frames;
+        // 比值全程 u128 整数化，边界与旧的交叉相乘判定完全等价。
+        let ratio = window_ratio(
+            self.bytes,
+            self.window,
+            self.fps,
+            vbr_average(self.peak_bps),
+        );
+        let over = ratio.1 > RATIO_OVER_PERMILLE;
+        let motion = self.motion;
+        let class = classify_content(ratio, motion);
+        let next = if self.content_adapt {
+            next_qp_for_class(class, ratio, self.current_qp, self.base_qp, self.hard_cap)
+        } else {
+            legacy_next_qp(ratio, self.current_qp, self.base_qp, self.hard_cap)
+        };
         self.reset_window();
         self.hot = over;
-        let next = if over {
-            self.current_qp.saturating_add(3).min(self.hard_cap)
-        } else if very_under {
-            self.base_qp
-        } else if under {
-            self.current_qp.saturating_sub(4).max(self.base_qp)
-        } else {
-            self.current_qp
-        };
         if next == self.current_qp {
             None
         } else {
             self.current_qp = next;
-            Some(next)
+            Some(QpUpdate { qp: next, class })
         }
     }
 }
@@ -547,6 +970,30 @@ impl AdaptiveQp {
 /// 峰值受限 VBR 的均值码率（峰值的 70%，与 MFT 路径保持一致）。
 fn vbr_average(peak_bps: u32) -> u32 {
     (peak_bps.saturating_mul(70) / 100).max(1)
+}
+
+/// 把一帧码流写成「4 字节大端长度前缀 + Annex B」写入 `dst`：先 `clear()`、复用容量。
+///
+/// 抽成纯函数是为了单测「缓冲复用 / 长度前缀 / 长度校验 / 错误语义」这些不依赖 GPU 的
+/// 机械不变量。逐帧只剩一次从驱动锁定缓冲到 `dst` 的拷贝——解锁后该内存即失效，
+/// 这次拷贝不可避免；但分配只发生在 `dst` 首次增长时（或容量不足时翻倍）。
+fn write_packet(dst: &mut Vec<u8>, size: u32, payload: &[u8]) -> Result<(), WinVideoError> {
+    if size == 0 {
+        return Err(WinVideoError::Nvenc("NVENC 返回空码流".to_owned()));
+    }
+    let len = usize::try_from(size)
+        .map_err(|_| WinVideoError::Nvenc("码流长度无法转为 usize".to_owned()))?;
+    if payload.len() != len {
+        return Err(WinVideoError::Nvenc(format!(
+            "码流长度不一致：size={size}，实际 {} 字节",
+            payload.len()
+        )));
+    }
+    dst.clear();
+    dst.reserve(4 + len);
+    dst.extend_from_slice(&size.to_be_bytes());
+    dst.extend_from_slice(payload);
+    Ok(())
 }
 
 fn create_texture(
@@ -670,25 +1117,50 @@ fn create_bitstream(session: &NvencSession<'_>) -> Result<sys::NV_ENC_OUTPUT_PTR
     Ok(params.bitstreamBuffer)
 }
 
-fn destroy_bitstream(session: &NvencSession<'_>, bitstream: sys::NV_ENC_OUTPUT_PTR) {
-    if let Some(destroy) = session.api().fns.nvEncDestroyBitstreamBuffer {
+fn destroy_bitstream_raw(api: &NvencApi, handle: *mut c_void, bitstream: sys::NV_ENC_OUTPUT_PTR) {
+    if bitstream.is_null() {
+        return;
+    }
+    if let Some(destroy) = api.fns.nvEncDestroyBitstreamBuffer {
         // SAFETY: bitstream 由本模块创建且只销毁一次；会话仍存活。
-        unsafe { destroy(session.handle(), bitstream) };
+        unsafe { destroy(handle, bitstream) };
+    }
+}
+
+fn destroy_bitstream(session: &NvencSession<'_>, bitstream: sys::NV_ENC_OUTPUT_PTR) {
+    destroy_bitstream_raw(session.api(), session.handle(), bitstream);
+}
+
+fn unmap_input_raw(api: &NvencApi, handle: *mut c_void, mapped: sys::NV_ENC_INPUT_PTR) {
+    if mapped.is_null() {
+        return;
+    }
+    if let Some(unmap) = api.fns.nvEncUnmapInputResource {
+        // SAFETY: mapped 由本模块映射且只注销一次；会话仍存活。
+        unsafe { unmap(handle, mapped) };
     }
 }
 
 fn unmap_input(session: &NvencSession<'_>, mapped: sys::NV_ENC_INPUT_PTR) {
-    if let Some(unmap) = session.api().fns.nvEncUnmapInputResource {
-        // SAFETY: mapped 由本模块映射且只注销一次；会话仍存活。
-        unsafe { unmap(session.handle(), mapped) };
+    unmap_input_raw(session.api(), session.handle(), mapped);
+}
+
+fn unregister_input_raw(
+    api: &NvencApi,
+    handle: *mut c_void,
+    registered: sys::NV_ENC_REGISTERED_PTR,
+) {
+    if registered.is_null() {
+        return;
+    }
+    if let Some(unregister) = api.fns.nvEncUnregisterResource {
+        // SAFETY: registered 由本模块注册且只注销一次；会话仍存活。
+        unsafe { unregister(handle, registered) };
     }
 }
 
 fn unregister_input(session: &NvencSession<'_>, registered: sys::NV_ENC_REGISTERED_PTR) {
-    if let Some(unregister) = session.api().fns.nvEncUnregisterResource {
-        // SAFETY: registered 由本模块注册且只注销一次；会话仍存活。
-        unsafe { unregister(session.handle(), registered) };
-    }
+    unregister_input_raw(session.api(), session.handle(), registered);
 }
 
 /// 有界 LRU 表：容量满时淘汰最久未使用项。
@@ -802,10 +1274,186 @@ impl DirectInputCache {
         self.entries.remove(key).map(|(_, registered)| registered)
     }
 
+    /// 取走 `key` 的（纹理引用, 注册句柄）——异步纹理直通在飞期间由在飞帧独占持有，
+    /// 避免注册缓存淘汰/注销仍被驱动读取的资源；`collect` 后再 [`Self::insert`] 归还。
+    fn take(&mut self, key: usize) -> Option<(ID3D11Texture2D, sys::NV_ENC_REGISTERED_PTR)> {
+        self.entries.remove(key)
+    }
+
     /// 取走全部（纹理引用, 注册句柄），供 `Drop` 统一注销。
     fn drain(&mut self) -> Vec<(ID3D11Texture2D, sys::NV_ENC_REGISTERED_PTR)> {
         self.entries.drain()
     }
+}
+
+/// 异步 CPU 像素输入的独立槽位：自有纹理 + 注册句柄 + 映射句柄。
+///
+/// 一张纹理同时只服务一帧在飞帧（`PendingInput::Slot` 引用），在 `collect` 锁出该帧
+/// 之前不会被 `UpdateSubresource` 改写——驱动异步读取期间输入保持不变。
+struct AsyncInputSlot {
+    texture: ID3D11Texture2D,
+    registered: sys::NV_ENC_REGISTERED_PTR,
+    mapped: sys::NV_ENC_INPUT_PTR,
+    mapped_format: sys::NV_ENC_BUFFER_FORMAT,
+}
+
+/// 异步流水资源：完成事件、CPU 输入槽池、输出 bitstream 池。
+///
+/// 由 [`NvencEncoder`] 独占持有；`Drop`（或初始化失败回滚）时按「注销完成事件 →
+/// 关事件句柄 → 销毁 bitstream 池 → 解映射/注销输入槽」清理。**必须先于会话销毁**
+/// （`NvencEncoder::drop` 显式调用 `shutdown`，之后 `NvencSession` 才销毁编码器句柄）。
+struct AsyncResources<'a> {
+    api: &'a NvencApi,
+    session_handle: *mut c_void,
+    event: HANDLE,
+    event_registered: bool,
+    slots: Vec<AsyncInputSlot>,
+    bitstreams: Vec<sys::NV_ENC_OUTPUT_PTR>,
+}
+
+impl<'a> AsyncResources<'a> {
+    /// 创建事件并注册到 NVENC，再建好输入槽与输出 bitstream 池。
+    ///
+    /// 任一步失败时返回错误，已创建的资源由本结构体的 `Drop` 回滚清理。
+    fn create(
+        api: &'a NvencApi,
+        session: &NvencSession<'_>,
+        device: &ID3D11Device,
+        config: EncoderConfig,
+    ) -> Result<Self, WinVideoError> {
+        let mut res = Self {
+            api,
+            session_handle: session.handle(),
+            event: HANDLE(ptr::null_mut()),
+            event_registered: false,
+            slots: Vec::with_capacity(ASYNC_MAX_IN_FLIGHT),
+            bitstreams: Vec::with_capacity(ASYNC_MAX_IN_FLIGHT),
+        };
+
+        // 1. Win32 手动重置事件：驱动在帧编码完成时置位，本模块 ResetEvent 后按短切片等待。
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|err| WinVideoError::Nvenc(format!("CreateEventW 失败: {err}")))?;
+        res.event = event;
+
+        // 2. 向 NVENC 注册异步完成事件（`NV_ENC_EVENT_PARAMS.completionEvent` = Win32 HANDLE）。
+        let register = api
+            .fns
+            .nvEncRegisterAsyncEvent
+            .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncRegisterAsyncEvent".to_owned()))?;
+        // SAFETY: POD；`completionEvent` 是刚创建且存活的 Win32 事件句柄。
+        let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+        params.version = sys::NV_ENC_EVENT_PARAMS_VER;
+        params.completionEvent = event.0;
+        // SAFETY: 会话句柄有效；params 指向本栈帧。
+        let status = unsafe { register(session.handle(), &raw mut params) };
+        check(status, "nvEncRegisterAsyncEvent")?;
+        res.event_registered = true;
+
+        // 3. CPU 输入槽：每槽独立纹理 + 注册 + 映射（映射句柄在整个会话期保持有效）。
+        for _ in 0..ASYNC_MAX_IN_FLIGHT {
+            let texture = create_texture(
+                device,
+                config.source_width,
+                config.source_height,
+                config.input_format,
+            )?;
+            let registered = register_input(
+                session,
+                &texture,
+                config.source_width,
+                config.source_height,
+                config.input_format,
+            )?;
+            let (mapped, mapped_format) = match map_input(session, registered) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    unregister_input(session, registered);
+                    return Err(err);
+                }
+            };
+            res.slots.push(AsyncInputSlot {
+                texture,
+                registered,
+                mapped,
+                mapped_format,
+            });
+        }
+
+        // 4. 输出 bitstream 池：同一 bitstream 不能给两帧并发在飞帧复用。
+        for _ in 0..ASYNC_MAX_IN_FLIGHT {
+            let bitstream = create_bitstream(session)?;
+            res.bitstreams.push(bitstream);
+        }
+        Ok(res)
+    }
+
+    /// 注销事件、关闭句柄、销毁 bitstream 池、解映射/注销输入槽（幂等）。
+    fn shutdown(&mut self) {
+        if self.event_registered {
+            if let Some(unregister) = self.api.fns.nvEncUnregisterAsyncEvent {
+                let mut params: sys::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+                params.version = sys::NV_ENC_EVENT_PARAMS_VER;
+                params.completionEvent = self.event.0;
+                // SAFETY: 事件仍有效且已注册；会话在本对象之后才销毁。
+                unsafe { unregister(self.session_handle, &raw mut params) };
+            }
+            self.event_registered = false;
+        }
+        if !self.event.0.is_null() {
+            // SAFETY: 事件句柄由本对象独占创建，且只在这里关闭一次。
+            let _ = unsafe { CloseHandle(self.event) };
+            self.event = HANDLE(ptr::null_mut());
+        }
+        for bitstream in self.bitstreams.drain(..) {
+            destroy_bitstream_raw(self.api, self.session_handle, bitstream);
+        }
+        for slot in self.slots.drain(..) {
+            unmap_input_raw(self.api, self.session_handle, slot.mapped);
+            unregister_input_raw(self.api, self.session_handle, slot.registered);
+            // slot.texture 在注销之后才释放（随 slot 析构）。
+        }
+    }
+}
+
+impl Drop for AsyncResources<'_> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// 一帧在飞异步编码占用的输入资源。
+enum PendingInput {
+    /// CPU 像素输入槽下标（该帧 collect 前槽位不会被复用/改写）。
+    Slot(usize),
+    /// GPU 纹理直通：注册从 `direct` 缓存借出，collect 锁出后才解映射并归还缓存。
+    Direct {
+        texture: ID3D11Texture2D,
+        registered: sys::NV_ENC_REGISTERED_PTR,
+        mapped: sys::NV_ENC_INPUT_PTR,
+    },
+}
+
+/// 已提交、尚未被 `collect_*` 取走的帧。
+enum PendingFrame {
+    /// 已完成编码、只等取出的包（同步回退 / 重配置前排空 / 满队自动收集）。
+    Ready {
+        seq: u64,
+        data: Vec<u8>,
+        keyframe: bool,
+    },
+    /// 已提交给硬件、输出尚未锁出的在飞帧（仍占用输入槽或纹理注册 + bitstream）。
+    InFlight {
+        seq: u64,
+        bitstream_idx: usize,
+        input: PendingInput,
+    },
+}
+
+/// 从驱动锁出的一帧在飞结果（尚未判定 QP / 返回给调用方）。
+struct CollectedFrame {
+    seq: u64,
+    keyframe: bool,
+    feedback: FrameFeedback,
 }
 
 /// 从驱动取指定标准的 preset 默认配置，再覆盖成本模块要求的固定参数。
@@ -1032,8 +1680,35 @@ pub struct NvencEncoder<'a> {
     frame_idx: u32,
     /// 自适应 QP 上限状态（按实测帧大小相对目标码率在线放宽/回落，见 [`AdaptiveQp`]）。
     adaptive_qp: AdaptiveQp,
+    /// 复用的 `NV_ENC_PIC_PARAMS`：`new()` 里一次清零+设常量字段，逐帧只改可变字段。
+    ///
+    /// 旧实现每帧在栈上 `MaybeUninit::zeroed()` 约 1.8 KB 的 `NV_ENC_PIC_PARAMS`；
+    /// 驱动把它当只读输入，同步调用返回后可安全复用。
+    pic_params: sys::NV_ENC_PIC_PARAMS,
+    /// 复用的 `NV_ENC_LOCK_BITSTREAM`：同上（旧实现每帧清零约 1.5 KB）。
+    lock_params: sys::NV_ENC_LOCK_BITSTREAM,
     /// 本会话的编码标准（决定 `encodeGUID` 与码流语法）。
     codec: CodecKind,
+    /// 异步流水资源（完成事件 + 输入槽池 + 输出 bitstream 池）；同步模式下为 `None`。
+    async_res: Option<AsyncResources<'a>>,
+    /// 硬件异步当前是否生效（运行期粘性回退后置 `false`，资源保留到 `Drop` 注销）。
+    async_enabled: bool,
+    /// 待取输出队列（FIFO）：`Ready` 前缀 + `InFlight` 后缀，顺序 = 提交顺序。
+    pending: VecDeque<PendingFrame>,
+    /// 下一个提交顺序号。
+    next_seq: u64,
+    /// 自适应 QP 的挂起重配置（在飞帧排空后才对会话生效）。
+    deferred_qp: Option<QpUpdate>,
+    /// 累计 `submit_*_async` 成功次数。
+    async_submitted: u64,
+    /// 累计 `collect_*` 取出帧数。
+    async_collected: u64,
+    /// 是否发生过回退（初始化失败转同步或运行期粘性回退）。
+    fell_back: bool,
+    /// 最近一次 submit 耗时（微秒）。
+    last_submit_us: u64,
+    /// 最近一次 collect 耗时（微秒）。
+    last_collect_us: u64,
 }
 
 // SAFETY: `NvencEncoder` 独占持有以下资源，且**不实现 `Sync`**，因此同一时刻只有
@@ -1056,6 +1731,8 @@ impl std::fmt::Debug for NvencEncoder<'_> {
             .field("fps", &self.fps)
             .field("bitrate_bps", &self.bitrate_bps)
             .field("frame_idx", &self.frame_idx)
+            .field("async_enabled", &self.async_enabled)
+            .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -1066,20 +1743,59 @@ impl<'a> NvencEncoder<'a> {
     /// `d3d` 按值传入（`Arc`）：调用方可以复用采集源的设备，避免多建一块
     /// NVIDIA 设备。
     ///
+    /// 缺省尝试启用 NVENC 异步编码（`enableEncodeAsync = 1` + 完成事件 + 3 输入槽/
+    /// 3 bitstream 池，见模块文档）；环境变量 `RUST_TUNNEL_NVENC_ASYNC=0` 或异步初始化
+    /// 任一步失败时**粘性回退同步路径**（只 warn 一次，不返回错误）。同步 API
+    /// （[`Self::encode`] / [`Self::encode_into`] / [`Self::encode_texture`] 等）行为不变。
+    ///
     /// # Errors
     /// 参数越界、驱动拒绝会话/初始化、D3D11 纹理创建或资源注册失败时返回
     /// [`WinVideoError`]。
-    #[expect(
-        clippy::too_many_lines,
-        reason = "编码器构造是一条有顺序约束的初始化链（会话 → 配置 → 纹理 → 初始化 → 注册/映射 → 码流缓冲），拆开反而看不清顺序"
-    )]
     pub fn new(
         api: &'a NvencApi,
         d3d: Arc<D3d11>,
         config: EncoderConfig,
     ) -> Result<Self, WinVideoError> {
-        config.validate()?;
+        Self::new_with_async_preference(api, d3d, config, async_preference())
+    }
 
+    /// 按显式异步偏好创建（`want_async = false` 等价于 `RUST_TUNNEL_NVENC_ASYNC=0`；
+    /// 单测用它覆盖同步回退路径而不改进程环境变量）。
+    fn new_with_async_preference(
+        api: &'a NvencApi,
+        d3d: Arc<D3d11>,
+        config: EncoderConfig,
+        want_async: bool,
+    ) -> Result<Self, WinVideoError> {
+        config.validate()?;
+        if want_async {
+            match Self::create(api, Arc::clone(&d3d), config, true) {
+                Ok(encoder) => return Ok(encoder),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "NVENC 异步编码初始化失败，粘性回退同步路径（重建同步会话）"
+                    );
+                    return Self::create(api, d3d, config, false).map(|mut encoder| {
+                        encoder.fell_back = true;
+                        encoder
+                    });
+                }
+            }
+        }
+        Self::create(api, d3d, config, false)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "同一套有顺序约束的初始化链同时服务异步/同步两种模式"
+    )]
+    fn create(
+        api: &'a NvencApi,
+        d3d: Arc<D3d11>,
+        config: EncoderConfig,
+        enable_async: bool,
+    ) -> Result<Self, WinVideoError> {
         let session = api.open_session(&d3d)?;
         let bitrate_bps = kbps_to_bps(config.bitrate_kbps);
         let encode_config = build_encode_config(
@@ -1113,7 +1829,9 @@ impl<'a> NvencEncoder<'a> {
         init.darHeight = config.height;
         init.frameRateNum = config.fps;
         init.frameRateDen = 1;
-        init.enableEncodeAsync = 0;
+        // 异步偏好只影响这里：驱动不支持/拒绝时 initialize 失败或后续注册失败，外层
+        // `new_with_async_preference` 会重建同步会话（enableEncodeAsync = 0）。
+        init.enableEncodeAsync = u32::from(enable_async);
         init.enablePTD = 1;
         init.encodeConfig = &raw mut stored_config;
         init.maxEncodeWidth = config.width;
@@ -1155,6 +1873,35 @@ impl<'a> NvencEncoder<'a> {
         // 每次重配置都会重新绑定到 `self.config`。
         init.encodeConfig = ptr::null_mut();
 
+        // 异步流水资源：能力查询通过、事件注册成功、槽位与 bitstream 池全部建好才启用；
+        // 任一步失败直接返回错误，由外层回退同步会话（半成品资源在这里的局部 Drop 清理，
+        // 早于 `session` 销毁）。
+        let async_res = if enable_async {
+            let supported = session
+                .api()
+                .cap(
+                    &session,
+                    codec_guid(config.codec),
+                    sys::_NV_ENC_CAPS::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT,
+                )
+                .unwrap_or(0);
+            if supported <= 0 {
+                return Err(WinVideoError::Nvenc(
+                    "驱动未声明支持异步编码（NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT=0）".to_owned(),
+                ));
+            }
+            let res = AsyncResources::create(api, &session, &d3d.device, config)?;
+            tracing::info!(
+                codec = config.codec.label(),
+                slots = ASYNC_MAX_IN_FLIGHT,
+                "NVENC 异步编码流水已启用（enableEncodeAsync + 完成事件 + 输入槽/bitstream 池）"
+            );
+            Some(res)
+        } else {
+            None
+        };
+        let async_enabled = async_res.is_some();
+
         let registered = register_input(
             &session,
             &texture,
@@ -1177,6 +1924,39 @@ impl<'a> NvencEncoder<'a> {
                 return Err(err);
             }
         };
+
+        // 复用的驱动参数结构体：**只在这里构造一次**（清零 + 写入唯一零值非法的枚举字段
+        // `pictureStruct`，该枚举从 1 起；其余枚举/位域的零值均合法，与旧实现逐帧
+        // `MaybeUninit::zeroed()` 后再补该字段的做法完全相同）。逐帧只刷新可变字段，
+        // 消掉每帧两个合计约 3.3 KB 的结构体清零。
+        let mut pic_params = MaybeUninit::<sys::NV_ENC_PIC_PARAMS>::zeroed();
+        let pic_ptr = pic_params.as_mut_ptr();
+        // SAFETY: 只通过裸指针写字段，不读取未初始化值；`pictureStruct` 在 `assume_init`
+        // 前已写成合法值。
+        unsafe {
+            (*pic_ptr).version = sys::NV_ENC_PIC_PARAMS_VER;
+            // 输入尺寸可以大于编码尺寸（NVENC 只裁剪不缩放，见模块文档）。
+            (*pic_ptr).inputWidth = config.source_width;
+            (*pic_ptr).inputHeight = config.source_height;
+            (*pic_ptr).inputPitch = 0;
+            (*pic_ptr).inputDuration = 1;
+            (*pic_ptr).outputBitstream = bitstream;
+            (*pic_ptr).pictureStruct = sys::_NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
+        }
+        // SAFETY: 见上：全部字节已初始化且枚举合法；结构体之后按值移入 `Self`，地址
+        // 变化不影响（驱动只在每次调用的同步期间读取它）。
+        let pic_params = unsafe { pic_params.assume_init() };
+
+        let mut lock_params = MaybeUninit::<sys::NV_ENC_LOCK_BITSTREAM>::zeroed();
+        let lock_ptr = lock_params.as_mut_ptr();
+        // SAFETY: 同上；锁成功时驱动会填充其余输出字段。
+        unsafe {
+            (*lock_ptr).version = sys::NV_ENC_LOCK_BITSTREAM_VER;
+            (*lock_ptr).outputBitstream = bitstream;
+            (*lock_ptr).pictureStruct = sys::_NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
+        }
+        // SAFETY: 见上。
+        let lock_params = unsafe { lock_params.assume_init() };
 
         Ok(Self {
             session,
@@ -1215,8 +1995,21 @@ impl<'a> NvencEncoder<'a> {
                     ADAPTIVE_QP_CAP,
                     initial_qp,
                 )
+                .with_content_adapt(content_adapt_enabled())
             },
+            pic_params,
+            lock_params,
             codec: config.codec,
+            async_res,
+            async_enabled,
+            pending: VecDeque::new(),
+            next_seq: 0,
+            deferred_qp: None,
+            async_submitted: 0,
+            async_collected: 0,
+            fell_back: false,
+            last_submit_us: 0,
+            last_collect_us: 0,
         })
     }
 
@@ -1282,14 +2075,8 @@ impl<'a> NvencEncoder<'a> {
         }
     }
 
-    /// 把一帧 **自顶向下像素** 上传到输入纹理。
-    ///
-    /// 字节顺序必须与 [`EncoderConfig::input_format`] 一致（`Bgra` 或 `Rgba`）。
-    /// `pixels.len()` 必须至少为 `source_width * source_height * 4`。
-    ///
-    /// # Errors
-    /// 数据长度不足或 D3D11 上传失败时返回 [`WinVideoError`]。
-    pub fn upload_pixels(&self, pixels: &[u8]) -> Result<(), WinVideoError> {
+    /// 校验像素缓冲长度足够一帧并返回行字节数（`source_width × bytes_per_pixel`）。
+    fn validate_pixels(&self, pixels: &[u8]) -> Result<u32, WinVideoError> {
         let row_pitch = self
             .source_width
             .checked_mul(self.input_format.bytes_per_pixel())
@@ -1307,11 +2094,16 @@ impl<'a> NvencEncoder<'a> {
                 pixels.len()
             )));
         }
-        // SAFETY: 源缓冲区由调用方保证至少 needed 字节；目标纹理是本结构体持有
-        // 的同设备 DEFAULT 纹理。`D3D11` 的立即上下文保证上一条命令完成后才读源。
+        Ok(row_pitch)
+    }
+
+    /// 把一帧自顶向下像素上传到指定输入纹理（`row_pitch` 来自 [`Self::validate_pixels`]）。
+    fn upload_pixels_to(&self, texture: &ID3D11Texture2D, pixels: &[u8], row_pitch: u32) {
+        // SAFETY: 源缓冲区由调用方保证至少 `row_pitch × source_height` 字节；目标纹理是
+        // 本结构体持有的同设备 DEFAULT 纹理。D3D11 立即上下文保证上一条命令完成后才读源。
         unsafe {
             self.context.UpdateSubresource(
-                &self.texture,
+                texture,
                 0,
                 None,
                 pixels.as_ptr().cast::<c_void>(),
@@ -1319,6 +2111,18 @@ impl<'a> NvencEncoder<'a> {
                 0,
             );
         }
+    }
+
+    /// 把一帧 **自顶向下像素** 上传到输入纹理。
+    ///
+    /// 字节顺序必须与 [`EncoderConfig::input_format`] 一致（`Bgra` 或 `Rgba`）。
+    /// `pixels.len()` 必须至少为 `source_width * source_height * 4`。
+    ///
+    /// # Errors
+    /// 数据长度不足或 D3D11 上传失败时返回 [`WinVideoError`]。
+    pub fn upload_pixels(&self, pixels: &[u8]) -> Result<(), WinVideoError> {
+        let row_pitch = self.validate_pixels(pixels)?;
+        self.upload_pixels_to(&self.texture, pixels, row_pitch);
         Ok(())
     }
 
@@ -1340,15 +2144,41 @@ impl<'a> NvencEncoder<'a> {
         self.upload_pixels(rgba)
     }
 
-    /// 编码当前输入纹理中的一帧。
+    /// 编码当前输入纹理中的一帧，把「4 字节大端长度 + Annex B」写入调用方缓冲 `dst`
+    /// （先 `clear()`、复用其容量），返回本帧是否关键帧。
+    ///
+    /// 与 [`Self::encode`] 的唯一区别是不新分配整帧 `Vec`：适配器/发送侧可长期持有
+    /// 一块 `Vec<u8>` 反复调用，省掉每帧一次堆分配（关键帧可达数百 KB～2 MB）。
+    /// 逐帧仍有一次从驱动锁定缓冲到 `dst` 的拷贝（解锁后该内存即失效，不可避免）。
+    ///
+    /// 失败时 `dst` 内容未定义（可能已清空），调用方不应使用。
+    ///
+    /// 在启用了异步的会话上调用本同步 API 时，会先把在飞异步帧排空成 `Ready`
+    /// （保序、不丢帧，限时 [`ASYNC_RECONFIG_DRAIN_TIMEOUT`]），再走原来的阻塞编码
+    /// 路径；两种范式混用时输出仍按提交顺序由 `collect_*` / 本 API 各自取回。
+    ///
+    /// # Errors
+    /// NVENC 编码/锁码流失败（或排空在飞帧超时）时返回 [`WinVideoError`]。
+    pub fn encode_into(
+        &mut self,
+        force_idr: bool,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, WinVideoError> {
+        self.settle_async_for_sync()?;
+        self.encode_mapped_into(self.mapped, self.mapped_format, force_idr, dst)
+    }
+
+    /// 编码当前输入纹理中的一帧（返回新分配的 [`EncodedPacket`]）。
     ///
     /// `force_idr == true` 时请求一个 IDR（并带 SPS/PPS）；否则由编码器按
-    /// 无限 GOP 继续出 P 帧。
+    /// 无限 GOP 继续出 P 帧。需要复用输出缓冲时用 [`Self::encode_into`]。
     ///
     /// # Errors
     /// NVENC 编码/锁码流失败时返回 [`WinVideoError`]。
     pub fn encode(&mut self, force_idr: bool) -> Result<EncodedPacket, WinVideoError> {
-        self.encode_mapped(self.mapped, self.mapped_format, force_idr)
+        let mut data = Vec::new();
+        let keyframe = self.encode_into(force_idr, &mut data)?;
+        Ok(EncodedPacket { data, keyframe })
     }
 
     /// 编码一帧**调用方的 GPU 纹理**（零拷贝直通，`nvEncRegisterResource`）。
@@ -1376,6 +2206,25 @@ impl<'a> NvencEncoder<'a> {
         texture: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<EncodedPacket, WinVideoError> {
+        let mut data = Vec::new();
+        let keyframe = self.encode_texture_into(texture, force_idr, &mut data)?;
+        Ok(EncodedPacket { data, keyframe })
+    }
+
+    /// 编码一帧调用方的 GPU 纹理并把码流写入 `dst`（复用缓冲，见 [`Self::encode_into`]）。
+    ///
+    /// 注册/映射/解映射与失败语义同 [`Self::encode_texture`]；返回本帧是否关键帧。
+    ///
+    /// # Errors
+    /// 与 [`Self::encode_texture`] 相同。
+    pub fn encode_texture_into(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        force_idr: bool,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, WinVideoError> {
+        // 与 `encode_into` 相同：先排空在飞异步帧（包括可能还持有本纹理注册的在飞直通帧）。
+        self.settle_async_for_sync()?;
         let key = DirectInputCache::key(texture);
         let registered = self.direct_input(key, texture)?;
         let (mapped, mapped_format) = match map_input(&self.session, registered) {
@@ -1389,21 +2238,14 @@ impl<'a> NvencEncoder<'a> {
                 return Err(err);
             }
         };
-        let result = self.encode_mapped(mapped, mapped_format, force_idr);
+        let result = self.encode_mapped_into(mapped, mapped_format, force_idr, dst);
         // 无论编码成功与否都必须解映射，否则下一帧无法再映射这张纹理。
         unmap_input(&self.session, mapped);
         result
     }
 
-    /// 取（必要时注册）外部纹理对应的 NVENC 注册句柄。
-    fn direct_input(
-        &mut self,
-        key: usize,
-        texture: &ID3D11Texture2D,
-    ) -> Result<sys::NV_ENC_REGISTERED_PTR, WinVideoError> {
-        if let Some(registered) = self.direct.get(key) {
-            return Ok(registered);
-        }
+    /// 校验直通纹理的格式/尺寸与本编码器输入一致（同步/异步直通共用）。
+    fn validate_direct_texture(&self, texture: &ID3D11Texture2D) -> Result<(), WinVideoError> {
         // 首次见到这张纹理才校验：同一对象的描述不会变，缓存命中时无需重复查询。
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `texture` 是调用方保证有效的纹理；`desc` 指向本栈帧。
@@ -1424,6 +2266,19 @@ impl<'a> NvencEncoder<'a> {
                 desc.Width, desc.Height, self.source_width, self.source_height
             )));
         }
+        Ok(())
+    }
+
+    /// 取（必要时注册）外部纹理对应的 NVENC 注册句柄。
+    fn direct_input(
+        &mut self,
+        key: usize,
+        texture: &ID3D11Texture2D,
+    ) -> Result<sys::NV_ENC_REGISTERED_PTR, WinVideoError> {
+        if let Some(registered) = self.direct.get(key) {
+            return Ok(registered);
+        }
+        self.validate_direct_texture(texture)?;
         let registered = register_input(
             &self.session,
             texture,
@@ -1438,64 +2293,97 @@ impl<'a> NvencEncoder<'a> {
         Ok(registered)
     }
 
-    /// 用**已映射**的输入资源编码一帧；CPU 上传与纹理直通两条路径共用。
-    fn encode_mapped(
+    /// 为异步纹理直通取注册句柄：缓存命中则**借出**（所有权移入在飞帧，避免缓存淘汰
+    /// 注销在飞资源）；未命中则校验并新注册，同样由在飞帧直接持有。
+    fn take_or_register_direct(
+        &mut self,
+        key: usize,
+        texture: &ID3D11Texture2D,
+    ) -> Result<(ID3D11Texture2D, sys::NV_ENC_REGISTERED_PTR), WinVideoError> {
+        if let Some(pair) = self.direct.take(key) {
+            return Ok(pair);
+        }
+        self.validate_direct_texture(texture)?;
+        let registered = register_input(
+            &self.session,
+            texture,
+            self.source_width,
+            self.source_height,
+            self.input_format,
+        )?;
+        Ok((texture.clone(), registered))
+    }
+
+    /// 异步会话使用的完成事件原始句柄；未启用异步（`async_res == None`）时为空指针。
+    fn completion_event_raw(&self) -> *mut c_void {
+        self.async_res
+            .as_ref()
+            .map_or(ptr::null_mut(), |res| res.event.0)
+    }
+
+    /// 用**已映射**的输入资源编码一帧并把码流写入 `dst`；CPU 上传与纹理直通共用。
+    ///
+    /// 这是**同步**接口的实现：`nvEncEncodePicture` 后立即
+    /// `nvEncLockBitstream(doNotWait = 0)`，由驱动内阻塞等输出（无用户态自旋，不烧 CPU）。
+    /// 异步会话（`enableEncodeAsync = 1`）下同时带上已注册的 `completionEvent`（阻塞
+    /// lock 仍会等本帧输出），所以同一份同步路径在异步会话上照常工作；真正的两段式
+    /// 流水见 [`Self::submit_pixels_async`] / [`Self::submit_texture_async`] +
+    /// [`Self::collect_one`] / [`Self::try_collect`]。
+    fn encode_mapped_into(
         &mut self,
         mapped: sys::NV_ENC_INPUT_PTR,
         mapped_format: sys::NV_ENC_BUFFER_FORMAT,
         force_idr: bool,
-    ) -> Result<EncodedPacket, WinVideoError> {
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, WinVideoError> {
         let encode_picture = self
             .session
             .api()
             .fns
             .nvEncEncodePicture
             .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncEncodePicture".to_owned()))?;
+        let bitstream = self.bitstream;
+        let completion_event = self.completion_event_raw();
 
-        // `NV_ENC_PIC_PARAMS.pictureStruct` 的枚举从 1 开始（0 非法），故不能
-        // 直接 `zeroed()`；留在 `MaybeUninit` 里用裸指针逐字段写入，并在 FFI
-        // 调用前把 `pictureStruct` 设成合法值。编码后不再读该结构体。
-        let mut pic = MaybeUninit::<sys::NV_ENC_PIC_PARAMS>::zeroed();
-        let pic_ptr = pic.as_mut_ptr();
-        let flags = if force_idr {
+        // **不重建参数结构体**：`self.pic_params` 在 `new()` 里已完整初始化（版本、
+        // 输入尺寸、`inputDuration`、`pictureStruct` 等常量字段），这里只刷新每帧变化的
+        // 字段。旧实现每帧 `MaybeUninit::zeroed()` 约 1.8 KB。
+        let pic = &mut self.pic_params;
+        pic.encodePicFlags = if force_idr {
             pic_flag(sys::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR)
                 | pic_flag(sys::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS)
         } else {
             0
         };
-        // SAFETY: pic_ptr 指向本栈帧内已清零且大小正确的存储；逐字段写入不会
-        // 读取未初始化值，`pictureStruct` 在调用前已是合法判别值。
-        unsafe {
-            (*pic_ptr).version = sys::NV_ENC_PIC_PARAMS_VER;
-            // 输入尺寸可以大于编码尺寸：NVENC 会尝试自行缩放（是否支持见探针）。
-            (*pic_ptr).inputWidth = self.source_width;
-            (*pic_ptr).inputHeight = self.source_height;
-            (*pic_ptr).inputPitch = 0;
-            (*pic_ptr).encodePicFlags = flags;
-            (*pic_ptr).frameIdx = self.frame_idx;
-            (*pic_ptr).inputTimeStamp = u64::from(self.frame_idx);
-            (*pic_ptr).inputDuration = 1;
-            (*pic_ptr).inputBuffer = mapped;
-            (*pic_ptr).outputBitstream = self.bitstream;
-            (*pic_ptr).bufferFmt = mapped_format;
-            (*pic_ptr).pictureStruct = sys::_NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
-        }
+        pic.frameIdx = self.frame_idx;
+        pic.inputTimeStamp = u64::from(self.frame_idx);
+        pic.inputBuffer = mapped;
+        pic.bufferFmt = mapped_format;
+        pic.outputBitstream = bitstream;
+        pic.completionEvent = completion_event;
 
-        // SAFETY: 会话句柄有效；输入缓冲来自本编码器映射的资源，输出缓冲由本
-        // 编码器创建；参数指向本栈帧且字段已完整初始化。
-        let status = unsafe { encode_picture(self.session.handle(), pic_ptr) };
+        let handle = self.session.handle();
+        // SAFETY: `handle` 有效；`pic` 指向结构体内部、已完整初始化且只在本次同步
+        // 调用期间被驱动只读；输入缓冲来自本编码器映射的资源，输出缓冲由本编码器
+        // 创建且在 `Drop` 前一直存活。
+        let status = unsafe { encode_picture(handle, &raw mut *pic) };
         check(status, "nvEncEncodePicture")?;
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
-        let packet = self.lock_bitstream()?;
+        let (keyframe, feedback) = self.lock_bitstream_into(dst)?;
         // 只有真正编出来的帧计入闭环：编码预算跳过的帧不会走到这里。
-        if let Some(qp) = self.adaptive_qp.on_frame(packet.data.len()) {
-            if let Err(err) = self.apply_max_qp(qp) {
+        if let Some(update) = self.adaptive_qp.on_frame_feedback(feedback) {
+            if let Err(err) = self.apply_max_qp(update.qp) {
                 // 驱动拒绝重配置（少见）：回滚配置并继续用旧上限，下一个窗口再试。
-                tracing::debug!(qp, error = %err, "自适应 QP 重配置失败，保留旧上限");
+                tracing::debug!(
+                    qp = update.qp,
+                    class = ?update.class,
+                    error = %err,
+                    "自适应 QP 重配置失败，保留旧上限"
+                );
             }
         }
-        Ok(packet)
+        Ok(keyframe)
     }
 
     /// 在线调整 QP 上限（不重建编码器、不插 IDR）。
@@ -1522,6 +2410,20 @@ impl<'a> NvencEncoder<'a> {
         }
     }
 
+    /// 上传像素并编码一帧，输出写入 `dst`（复用缓冲，见 [`Self::encode_into`]）。
+    ///
+    /// # Errors
+    /// 上传或编码失败时返回 [`WinVideoError`]。
+    pub fn encode_pixels_into(
+        &mut self,
+        pixels: &[u8],
+        force_idr: bool,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, WinVideoError> {
+        self.upload_pixels(pixels)?;
+        self.encode_into(force_idr, dst)
+    }
+
     /// 上传像素并编码一帧（便捷组合，字节顺序由 `input_format` 决定）。
     ///
     /// # Errors
@@ -1531,8 +2433,9 @@ impl<'a> NvencEncoder<'a> {
         pixels: &[u8],
         force_idr: bool,
     ) -> Result<EncodedPacket, WinVideoError> {
-        self.upload_pixels(pixels)?;
-        self.encode(force_idr)
+        let mut data = Vec::new();
+        let keyframe = self.encode_pixels_into(pixels, force_idr, &mut data)?;
+        Ok(EncodedPacket { data, keyframe })
     }
 
     /// 上传 BGRA 并编码一帧（便捷组合）。
@@ -1561,44 +2464,71 @@ impl<'a> NvencEncoder<'a> {
         self.encode_pixels(rgba, force_idr)
     }
 
-    fn lock_bitstream(&self) -> Result<EncodedPacket, WinVideoError> {
-        let lock = self
-            .session
-            .api()
+    /// 锁定当前帧的码流，写入 `dst`，返回 `(是否关键帧, 帧反馈)`。
+    ///
+    /// - **无每帧分配/清零**：复用 `self.lock_params`（旧实现每帧清零约 1.5 KB 的
+    ///   `NV_ENC_LOCK_BITSTREAM`），只重置驱动要回填的 7 个标量；码流由
+    ///   [`write_packet`] 写入调用方缓冲；
+    /// - **零额外驱动调用**：内容统计直接读锁结果里的 `intraMBCount/interMBCount/
+    ///   averageMVX/Y`（不需要 `nvEncGetEncodeStats`）；
+    /// - **阻塞等待在驱动内**：`doNotWait = 0`，不在用户态自旋（不烧 CPU）。
+    fn lock_bitstream_into(
+        &mut self,
+        dst: &mut Vec<u8>,
+    ) -> Result<(bool, FrameFeedback), WinVideoError> {
+        let api = self.session.api();
+        let lock = api
             .fns
             .nvEncLockBitstream
             .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncLockBitstream".to_owned()))?;
-        let unlock =
-            self.session.api().fns.nvEncUnlockBitstream.ok_or_else(|| {
-                WinVideoError::Nvenc("驱动未导出 nvEncUnlockBitstream".to_owned())
-            })?;
+        let unlock = api
+            .fns
+            .nvEncUnlockBitstream
+            .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncUnlockBitstream".to_owned()))?;
+        let handle = self.session.handle();
 
-        // 同 `NV_ENC_PIC_PARAMS`：`pictureStruct` 零值非法，先在 `MaybeUninit`
-        // 里清零并修正该字段；驱动随后会覆盖它。
-        let mut params = MaybeUninit::<sys::NV_ENC_LOCK_BITSTREAM>::zeroed();
-        let params_ptr = params.as_mut_ptr();
-        // SAFETY: 只通过裸指针写字段；`pictureStruct` 在调用前写成合法值。
-        unsafe {
-            (*params_ptr).version = sys::NV_ENC_LOCK_BITSTREAM_VER;
-            (*params_ptr).outputBitstream = self.bitstream;
-            (*params_ptr).pictureStruct = sys::_NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
-        }
+        // 复用参数：版本/输出缓冲/`pictureStruct` 在 `new()` 里设好；这里只把
+        // 本帧由驱动回填的字段清零（`doNotWait` 保持 0 = 阻塞等待）。清零也保证驱动
+        // 若没填统计字段不会读到上一帧的陈旧值。
+        self.reset_lock_params(0);
+        // 异步池的锁出会改写 `outputBitstream`，同步路径每次显式绑回自有 bitstream。
+        self.lock_params.outputBitstream = self.bitstream;
 
-        // SAFETY: 会话句柄有效；params 指向本栈帧，字段已完整初始化。
-        let status = unsafe { lock(self.session.handle(), params_ptr) };
+        // SAFETY: `handle` 有效；`lock_params` 指向结构体内部、已完整初始化（含合法
+        // 版本/输出缓冲/`pictureStruct`），只在本次调用期间被驱动读写。
+        let status = unsafe { lock(handle, &raw mut self.lock_params) };
         check(status, "nvEncLockBitstream")?;
 
-        // SAFETY: 锁成功意味着驱动已填充结构体；`zeroed()` 也保证了所有字节
-        // 在构造时就已初始化。
-        let params = unsafe { params.assume_init() };
-        let result = Self::copy_locked(&params);
-        // 无论拷贝是否成功都必须解锁，否则下一帧无法锁码流。
-        // SAFETY: 刚刚成功锁定的同一 bitstream，且 params 未再被使用。
-        unsafe { unlock(self.session.handle(), self.bitstream) };
+        // 先把结果算出来再解锁：无论成功/失败都必须解锁，否则下一帧无法锁码流。
+        let result = Self::packet_from_locked(&self.lock_params, dst);
+        // SAFETY: 刚刚成功锁定的同一 bitstream，且 `lock_params` 不再使用。
+        unsafe { unlock(handle, self.bitstream) };
         result
     }
 
-    fn copy_locked(params: &sys::NV_ENC_LOCK_BITSTREAM) -> Result<EncodedPacket, WinVideoError> {
+    /// 刷新复用 `lock_params` 的逐帧可变字段：`doNotWait`（0 = 驱动内阻塞 / 1 = 非阻塞）
+    /// 与驱动回填的标量（清零后驱动未填也不会误读上一帧的旧值）。
+    fn reset_lock_params(&mut self, do_not_wait: u32) {
+        let lock_params = &mut self.lock_params;
+        lock_params.set_doNotWait(do_not_wait);
+        lock_params.bitstreamSizeInBytes = 0;
+        lock_params.bitstreamBufferPtr = ptr::null_mut();
+        lock_params.pictureType = sys::_NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_UNKNOWN;
+        lock_params.intraMBCount = 0;
+        lock_params.interMBCount = 0;
+        lock_params.averageMVX = 0;
+        lock_params.averageMVY = 0;
+    }
+
+    /// 从已锁定的码流参数拼出包（写入 `dst`）并提取内容统计。
+    ///
+    /// 旧实现（`copy_locked`）每帧 `Vec::with_capacity(4 + len)` 新分配 + 两次
+    /// `extend_from_slice`；这里分配只发生在 `dst` 首次增长/扩容时，逐帧只剩
+    /// 「驱动锁定缓冲 → `dst`」这一次不可避免的拷贝（解锁后源内存即失效）。
+    fn packet_from_locked(
+        params: &sys::NV_ENC_LOCK_BITSTREAM,
+        dst: &mut Vec<u8>,
+    ) -> Result<(bool, FrameFeedback), WinVideoError> {
         let size = params.bitstreamSizeInBytes;
         if size == 0 {
             return Err(WinVideoError::Nvenc("NVENC 返回空码流".to_owned()));
@@ -1618,22 +2548,31 @@ impl<'a> NvencEncoder<'a> {
                 | sys::_NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_I
                 | sys::_NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_INTRA_REFRESH
         );
-        let mut data = Vec::with_capacity(4 + len);
-        data.extend_from_slice(&size.to_be_bytes());
-        data.extend_from_slice(bytes);
-        Ok(EncodedPacket { data, keyframe })
+        write_packet(dst, size, bytes)?;
+        let stats = frame_stats_from_counts(
+            params.intraMBCount,
+            params.interMBCount,
+            params.averageMVX,
+            params.averageMVY,
+        );
+        Ok((keyframe, FrameFeedback { bytes: len, stats }))
     }
 
     /// 在线修改目标码率，**不重建编码器、不插 IDR**。
     ///
     /// `kbps` 是**峰值**；均值按 [`vbr_average`] 取峰值的 70%（峰值受限 VBR）。
     ///
+    /// 异步模式下若还有在飞帧，会先把它们锁出转成 `Ready`（保序、不丢帧，等待上限
+    /// [`ASYNC_RECONFIG_DRAIN_TIMEOUT`]），确认没有在飞帧后才调用
+    /// `nvEncReconfigureEncoder`——驱动未明确承诺在飞期间重配置安全，这里不赌。
+    ///
     /// # Errors
-    /// `kbps == 0` 或驱动拒绝重配置时返回 [`WinVideoError`]。
+    /// `kbps == 0`、驱动拒绝重配置、或在飞帧未能在限时内排空时返回 [`WinVideoError`]。
     pub fn set_bitrate(&mut self, kbps: u32) -> Result<(), WinVideoError> {
         if kbps == 0 {
             return Err(WinVideoError::Config("码率不能为 0".to_owned()));
         }
+        self.drain_async_for_reconfigure()?;
         let bps = kbps_to_bps(kbps);
         self.config.rcParams.averageBitRate = vbr_average(bps);
         self.config.rcParams.maxBitRate = bps;
@@ -1647,12 +2586,15 @@ impl<'a> NvencEncoder<'a> {
 
     /// 在线修改目标帧率，**不重建编码器、不插 IDR**。
     ///
+    /// 与 [`Self::set_bitrate`] 相同：异步模式下先排空在飞帧再重配置。
+    ///
     /// # Errors
-    /// `fps == 0` 或驱动拒绝重配置时返回 [`WinVideoError`]。
+    /// `fps == 0`、驱动拒绝重配置、或在飞帧未能在限时内排空时返回 [`WinVideoError`]。
     pub fn set_fps(&mut self, fps: u32) -> Result<(), WinVideoError> {
         if fps == 0 {
             return Err(WinVideoError::Config("帧率不能为 0".to_owned()));
         }
+        self.drain_async_for_reconfigure()?;
         self.init.frameRateNum = fps;
         // VBV 额度按帧数计算，帧率一变额度也跟着变，故必须重算后一起重配置
         // （NVENC 的 `nvEncReconfigureEncoder` 同时接受帧率与 VBV，仍不重建/不插 IDR）。
@@ -1663,6 +2605,788 @@ impl<'a> NvencEncoder<'a> {
         self.fps = fps;
         self.adaptive_qp.set_fps(fps);
         Ok(())
+    }
+
+    // ───────────────────────────── 异步编码流水（W2-4） ─────────────────────────────
+
+    /// 硬件异步编码当前是否生效（`false` = 同步回退路径：环境关闭、初始化失败或运行期回退）。
+    #[must_use]
+    pub fn is_async_enabled(&self) -> bool {
+        self.async_enabled
+    }
+
+    /// 尚未被 `collect_*` 取走的帧数（在飞 + 已就绪，即待取包队列长度）。
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 异步编码运行状态快照（在飞深度、提交/收集计数与最近耗时、是否回退）。
+    #[must_use]
+    pub fn async_stats(&self) -> AsyncEncodeStats {
+        AsyncEncodeStats {
+            async_enabled: self.async_enabled,
+            pending: self.pending.len(),
+            in_flight: self.hardware_in_flight(),
+            max_in_flight: ASYNC_MAX_IN_FLIGHT,
+            submitted: self.async_submitted,
+            collected: self.async_collected,
+            fell_back: self.fell_back,
+            last_submit_us: self.last_submit_us,
+            last_collect_us: self.last_collect_us,
+        }
+    }
+
+    /// 异步提交一帧 **自顶向下像素**（字节顺序由 [`EncoderConfig::input_format`] 决定）。
+    ///
+    /// - **异步启用**：把像素 `UpdateSubresource` 到一个空闲输入槽（在飞期间不重用、
+    ///   不改写），`nvEncEncodePicture`（带完成事件与独占输出 bitstream）后立即返回
+    ///   [`EncodeTicket`]；调用方可立刻准备下一帧，再用 [`Self::collect_one`] /
+    ///   [`Self::try_collect`] 按提交顺序取包。在飞已满（[`ASYNC_MAX_IN_FLIGHT`]）时
+    ///   先把最老一帧收成 `Ready` 再提交（保序、不丢帧，等待上限
+    ///   [`ASYNC_SUBMIT_DRAIN_TIMEOUT`]）。
+    /// - **同步回退**（[`Self::is_async_enabled`] 为 `false`）：直接同步编码并放入
+    ///   `Ready` 队列，票据语义不变，`collect_*` 立即可取。
+    ///
+    /// # Errors
+    /// 数据长度不足（[`WinVideoError::Config`]）、未取输出已达 `ASYNC_MAX_PENDING`、
+    /// 在飞已满且自动收集超时、或驱动拒绝提交时返回错误（不丢帧、不破坏队列）。
+    pub fn submit_pixels_async(
+        &mut self,
+        pixels: &[u8],
+        force_idr: bool,
+    ) -> Result<EncodeTicket, WinVideoError> {
+        let started = Instant::now();
+        // 先校验长度：无论走哪条路径都不能把半帧数据交给驱动。
+        let row_pitch = self.validate_pixels(pixels)?;
+        if !self.async_enabled {
+            return self.submit_sync_ready(started, |this, dst| {
+                this.encode_pixels_into(pixels, force_idr, dst)
+            });
+        }
+        // 空闲且存在挂起的自适应 QP 更新：先应用，让本帧用上新上限。
+        self.flush_deferred_qp(false);
+        self.ensure_pending_room()?;
+        if self.hardware_in_flight() >= ASYNC_MAX_IN_FLIGHT {
+            self.collect_oldest_to_ready(ASYNC_SUBMIT_DRAIN_TIMEOUT)?;
+        }
+        let Some(bitstream_idx) = self.free_bitstream_index() else {
+            return Err(WinVideoError::Nvenc(
+                "没有空闲的异步输出 bitstream".to_owned(),
+            ));
+        };
+        let Some(slot_idx) = self.free_cpu_slot_index() else {
+            return Err(WinVideoError::Nvenc("没有空闲的异步输入槽".to_owned()));
+        };
+        let (mapped, mapped_format) = {
+            let res = self
+                .async_res
+                .as_ref()
+                .ok_or_else(|| WinVideoError::Nvenc("异步资源未初始化".to_owned()))?;
+            let slot = res
+                .slots
+                .get(slot_idx)
+                .ok_or_else(|| WinVideoError::Nvenc("异步输入槽下标越界".to_owned()))?;
+            self.upload_pixels_to(&slot.texture, pixels, row_pitch);
+            (slot.mapped, slot.mapped_format)
+        };
+        match self.submit_hardware(
+            mapped,
+            mapped_format,
+            bitstream_idx,
+            force_idr,
+            PendingInput::Slot(slot_idx),
+        ) {
+            Ok(ticket) => {
+                self.last_submit_us = elapsed_us(started);
+                tracing::debug!(
+                    seq = ticket.seq,
+                    in_flight = self.hardware_in_flight(),
+                    pending = self.pending.len(),
+                    submit_us = self.last_submit_us,
+                    "NVENC 异步提交（CPU 像素）"
+                );
+                Ok(ticket)
+            }
+            Err(err) => {
+                // 没有在飞帧时才能安全改道：本帧落到同步路径（不丢帧），并粘性关闭异步。
+                if self.hardware_in_flight() == 0 {
+                    tracing::warn!(
+                        error = %err,
+                        "NVENC 异步提交失败，粘性回退同步路径"
+                    );
+                    self.disable_async();
+                    self.submit_sync_ready(started, |this, dst| {
+                        this.encode_pixels_into(pixels, force_idr, dst)
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// 异步提交一帧 **自顶向下 BGRA**（要求编码器配置为 [`InputFormat::Bgra`]）。
+    ///
+    /// # Errors
+    /// 输入格式不匹配（[`WinVideoError::Config`]）或同 [`Self::submit_pixels_async`]。
+    pub fn submit_bgra_async(
+        &mut self,
+        bgra: &[u8],
+        force_idr: bool,
+    ) -> Result<EncodeTicket, WinVideoError> {
+        self.check_input_format(InputFormat::Bgra)?;
+        self.submit_pixels_async(bgra, force_idr)
+    }
+
+    /// 异步提交一帧 **自顶向下 RGBA**（要求编码器配置为 [`InputFormat::Rgba`]）。
+    ///
+    /// # Errors
+    /// 输入格式不匹配（[`WinVideoError::Config`]）或同 [`Self::submit_pixels_async`]。
+    pub fn submit_rgba_async(
+        &mut self,
+        rgba: &[u8],
+        force_idr: bool,
+    ) -> Result<EncodeTicket, WinVideoError> {
+        self.check_input_format(InputFormat::Rgba)?;
+        self.submit_pixels_async(rgba, force_idr)
+    }
+
+    /// 异步提交一帧**调用方的 GPU 纹理**（零拷贝直通，`nvEncRegisterResource`）。
+    ///
+    /// 约束与 [`Self::encode_texture`] 相同（同设备、尺寸/格式一致）。注册句柄从
+    /// `direct` 缓存**借出**并随在飞帧独占持有，`collect_*` 锁出输出后才
+    /// `nvEncUnmapInputResource` 并归还缓存——在飞期间调用方**不得**改写这张纹理
+    /// （重复提交同一张仍在飞的纹理返回错误）；采集侧应使用纹理池轮转（≥2 张）。
+    /// 其余（在飞上限、满队自动收集、同步回退）同 [`Self::submit_pixels_async`]。
+    ///
+    /// # Errors
+    /// 纹理格式/尺寸不符（[`WinVideoError::Config`]）、同一纹理仍在飞、队列已满、
+    /// 注册/映射/驱动提交失败（[`WinVideoError::Nvenc`]）。
+    pub fn submit_texture_async(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<EncodeTicket, WinVideoError> {
+        let started = Instant::now();
+        if !self.async_enabled {
+            return self.submit_sync_ready(started, |this, dst| {
+                this.encode_texture_into(texture, force_idr, dst)
+            });
+        }
+        self.flush_deferred_qp(false);
+        self.ensure_pending_room()?;
+        if self.hardware_in_flight() >= ASYNC_MAX_IN_FLIGHT {
+            self.collect_oldest_to_ready(ASYNC_SUBMIT_DRAIN_TIMEOUT)?;
+        }
+        let key = DirectInputCache::key(texture);
+        if self.texture_in_flight(key) {
+            return Err(WinVideoError::Nvenc(
+                "该纹理仍被在飞异步帧使用：先 collect 该帧后再提交/改写这张纹理".to_owned(),
+            ));
+        }
+        let Some(bitstream_idx) = self.free_bitstream_index() else {
+            return Err(WinVideoError::Nvenc(
+                "没有空闲的异步输出 bitstream".to_owned(),
+            ));
+        };
+        let (texture_owned, registered) = self.take_or_register_direct(key, texture)?;
+        let (mapped, mapped_format) = match map_input(&self.session, registered) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // 注册不可用：注销掉，不把坏句柄塞回缓存（与同步路径一致）。
+                unregister_input(&self.session, registered);
+                return Err(err);
+            }
+        };
+        let input = PendingInput::Direct {
+            texture: texture_owned,
+            registered,
+            mapped,
+        };
+        match self.submit_hardware(mapped, mapped_format, bitstream_idx, force_idr, input) {
+            Ok(ticket) => {
+                self.last_submit_us = elapsed_us(started);
+                tracing::debug!(
+                    seq = ticket.seq,
+                    in_flight = self.hardware_in_flight(),
+                    pending = self.pending.len(),
+                    submit_us = self.last_submit_us,
+                    "NVENC 异步提交（GPU 纹理直通）"
+                );
+                Ok(ticket)
+            }
+            Err(err) => {
+                if self.hardware_in_flight() == 0 {
+                    // `submit_hardware` 失败时已释放输入：解映射并归还 `direct` 缓存。
+                    tracing::warn!(
+                        error = %err,
+                        "NVENC 异步纹理提交失败，粘性回退同步路径"
+                    );
+                    self.disable_async();
+                    self.submit_sync_ready(started, |this, dst| {
+                        this.encode_texture_into(texture, force_idr, dst)
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// 非阻塞取队首一帧：`Ok(None)` = 暂无可取输出（队列为空或队首在飞帧尚未完成）。
+    ///
+    /// 输出按提交顺序返回；`EncodedPacket::data` 是「4 字节大端长度 + Annex B」。
+    ///
+    /// # Errors
+    /// 锁码流/拷出失败时返回 [`WinVideoError`]（该帧仍在队列里，可稍后重试）。
+    pub fn try_collect(&mut self) -> Result<Option<EncodedPacket>, WinVideoError> {
+        let mut data = Vec::new();
+        match self.collect_internal(Duration::ZERO, false, &mut data)? {
+            Some(keyframe) => Ok(Some(EncodedPacket { data, keyframe })),
+            None => Ok(None),
+        }
+    }
+
+    /// 非阻塞取队首一帧并写入复用缓冲 `dst`：`Ok(Some(keyframe))` 或 `Ok(None)`。
+    ///
+    /// 失败时 `dst` 内容未定义（与 [`Self::encode_into`] 一致）。
+    ///
+    /// # Errors
+    /// 同 [`Self::try_collect`]。
+    pub fn try_collect_into(&mut self, dst: &mut Vec<u8>) -> Result<Option<bool>, WinVideoError> {
+        self.collect_internal(Duration::ZERO, false, dst)
+    }
+
+    /// 等待并取队首一帧（最多等 `timeout`）。
+    ///
+    /// - 队列为空：`Ok(None)`；
+    /// - 输出在 `timeout` 内就绪：`Ok(Some(packet))`；
+    /// - 队首在飞帧超时：`Err(WinVideoError::Nvenc)`，**帧仍留在队列里**（可再次
+    ///   `collect_one` 重试），不会永久阻塞。
+    ///
+    /// 等待方式是「完成事件短切片阻塞（`WaitForSingleObject`）+ `nvEncLockBitstream`
+    /// (`doNotWait = 1`) 重试」，切片上限 [`ASYNC_WAIT_SLICE`]（2 ms），总上限由
+    /// `timeout` 决定（推荐 [`DEFAULT_ASYNC_COLLECT_TIMEOUT`]）。
+    ///
+    /// # Errors
+    /// 超时或锁码流/拷出失败时返回 [`WinVideoError`]。
+    pub fn collect_one(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<EncodedPacket>, WinVideoError> {
+        let mut data = Vec::new();
+        match self.collect_internal(timeout, true, &mut data)? {
+            Some(keyframe) => Ok(Some(EncodedPacket { data, keyframe })),
+            None => Ok(None),
+        }
+    }
+
+    /// 等待并取队首一帧并写入复用缓冲 `dst`（语义同 [`Self::collect_one`]）。
+    ///
+    /// # Errors
+    /// 同 [`Self::collect_one`]。
+    pub fn collect_one_into(
+        &mut self,
+        timeout: Duration,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<bool>, WinVideoError> {
+        self.collect_internal(timeout, true, dst)
+    }
+
+    /// 真正在硬件里编码、尚未锁出码流的帧数（`Ready` 帧不计）。
+    fn hardware_in_flight(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|frame| matches!(frame, PendingFrame::InFlight { .. }))
+            .count()
+    }
+
+    /// 队首第一个在飞帧的下标（`Ready` 前缀之后）。
+    fn first_in_flight_index(&self) -> Option<usize> {
+        first_true(
+            self.pending
+                .iter()
+                .map(|frame| matches!(frame, PendingFrame::InFlight { .. })),
+        )
+    }
+
+    /// 未取输出达到上限时返回错误（不丢帧、不自动清队列）。
+    fn ensure_pending_room(&self) -> Result<(), WinVideoError> {
+        if self.pending.len() >= ASYNC_MAX_PENDING {
+            Err(WinVideoError::Nvenc(format!(
+                "未取出的编码输出已达上限 {ASYNC_MAX_PENDING} 帧，请先 collect_*"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 释放一帧在飞帧占用的输入资源：
+    /// - CPU 槽位：无需操作（是否被占由队列里不再有 `Slot(i)` 自然推导）；
+    /// - 纹理直通：解映射后把（纹理引用, 注册句柄）归还 `direct` 缓存（容量淘汰旧项并注销）。
+    fn release_input(&mut self, input: PendingInput) {
+        if let PendingInput::Direct {
+            texture,
+            registered,
+            mapped,
+        } = input
+        {
+            unmap_input(&self.session, mapped);
+            let key = DirectInputCache::key(&texture);
+            if let Some(old) = self.direct.insert(key, texture, registered) {
+                unregister_input(&self.session, old);
+            }
+        }
+    }
+
+    /// 找空闲 CPU 输入槽（被在飞 `Slot` 引用的槽不可复用）。
+    fn free_cpu_slot_index(&self) -> Option<usize> {
+        let mut used = [false; ASYNC_MAX_IN_FLIGHT];
+        for frame in &self.pending {
+            if let PendingFrame::InFlight {
+                input: PendingInput::Slot(idx),
+                ..
+            } = frame
+            {
+                if let Some(flag) = used.get_mut(*idx) {
+                    *flag = true;
+                }
+            }
+        }
+        first_free(used)
+    }
+
+    /// 找空闲输出 bitstream（被在飞帧引用的不可复用）。
+    fn free_bitstream_index(&self) -> Option<usize> {
+        let mut used = [false; ASYNC_MAX_IN_FLIGHT];
+        for frame in &self.pending {
+            if let PendingFrame::InFlight { bitstream_idx, .. } = frame {
+                if let Some(flag) = used.get_mut(*bitstream_idx) {
+                    *flag = true;
+                }
+            }
+        }
+        first_free(used)
+    }
+
+    /// 该纹理地址是否仍被某个在飞直通帧占用（驱动还在读它，不能重复提交/改写）。
+    fn texture_in_flight(&self, key: usize) -> bool {
+        self.pending.iter().any(|frame| {
+            matches!(
+                frame,
+                PendingFrame::InFlight {
+                    input: PendingInput::Direct { texture, .. },
+                    ..
+                } if DirectInputCache::key(texture) == key
+            )
+        })
+    }
+
+    /// 同步回退路径的提交：立刻同步编码并把包放进 `Ready` 队列（保序、不丢帧）。
+    fn submit_sync_ready<F>(
+        &mut self,
+        started: Instant,
+        encode: F,
+    ) -> Result<EncodeTicket, WinVideoError>
+    where
+        F: FnOnce(&mut Self, &mut Vec<u8>) -> Result<bool, WinVideoError>,
+    {
+        self.ensure_pending_room()?;
+        // 队列里若还有在飞异步帧（运行期回退后残留）先排空，保证同步编码插在队尾。
+        self.settle_async_for_sync()?;
+        let mut data = Vec::new();
+        let keyframe = encode(self, &mut data)?;
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        self.pending.push_back(PendingFrame::Ready {
+            seq,
+            data,
+            keyframe,
+        });
+        self.async_submitted = self.async_submitted.saturating_add(1);
+        self.last_submit_us = elapsed_us(started);
+        Ok(EncodeTicket { seq })
+    }
+
+    /// 把一帧交给驱动异步编码：设置 `NV_ENC_PIC_PARAMS`（完成事件 + 独占输出
+    /// bitstream + 输入映射），`nvEncEncodePicture` 成功后压入队列尾部成为 `InFlight`。
+    ///
+    /// 失败时不压队列、不改 `frame_idx`，并先释放 `input` 占用的资源。
+    fn submit_hardware(
+        &mut self,
+        mapped: sys::NV_ENC_INPUT_PTR,
+        mapped_format: sys::NV_ENC_BUFFER_FORMAT,
+        bitstream_idx: usize,
+        force_idr: bool,
+        input: PendingInput,
+    ) -> Result<EncodeTicket, WinVideoError> {
+        let Some(encode_picture) = self.session.api().fns.nvEncEncodePicture else {
+            self.release_input(input);
+            return Err(WinVideoError::Nvenc(
+                "驱动未导出 nvEncEncodePicture".to_owned(),
+            ));
+        };
+        let Some(bitstream) = self
+            .async_res
+            .as_ref()
+            .and_then(|res| res.bitstreams.get(bitstream_idx))
+            .copied()
+        else {
+            self.release_input(input);
+            return Err(WinVideoError::Nvenc(format!(
+                "异步输出 bitstream #{bitstream_idx} 不存在"
+            )));
+        };
+        let event_raw = self.completion_event_raw();
+        let frame_idx = self.frame_idx;
+        let pic = &mut self.pic_params;
+        pic.encodePicFlags = if force_idr {
+            pic_flag(sys::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR)
+                | pic_flag(sys::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS)
+        } else {
+            0
+        };
+        pic.frameIdx = frame_idx;
+        pic.inputTimeStamp = u64::from(frame_idx);
+        pic.inputBuffer = mapped;
+        pic.bufferFmt = mapped_format;
+        pic.outputBitstream = bitstream;
+        pic.completionEvent = event_raw;
+
+        let handle = self.session.handle();
+        // SAFETY: `handle` 有效；`pic` 已完整初始化且只在本次调用期间被驱动读取；
+        // 输入映射/输出 bitstream/完成事件都来自本编码器且生命周期覆盖整个在飞期。
+        let status = unsafe { encode_picture(handle, &raw mut *pic) };
+        if !status_ok(status) {
+            self.release_input(input);
+            return Err(status_err("nvEncEncodePicture(async)", status));
+        }
+        self.frame_idx = frame_idx.wrapping_add(1);
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        self.pending.push_back(PendingFrame::InFlight {
+            seq,
+            bitstream_idx,
+            input,
+        });
+        self.async_submitted = self.async_submitted.saturating_add(1);
+        Ok(EncodeTicket { seq })
+    }
+
+    /// `collect_one` / `try_collect` 共用实现（`allow_wait = false` 时只做一次非阻塞尝试）。
+    fn collect_internal(
+        &mut self,
+        timeout: Duration,
+        allow_wait: bool,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<bool>, WinVideoError> {
+        let started = Instant::now();
+        match self.pending.front() {
+            Some(PendingFrame::Ready { .. }) => {
+                let Some(PendingFrame::Ready {
+                    seq,
+                    data,
+                    keyframe,
+                }) = self.pending.pop_front()
+                else {
+                    return Ok(None);
+                };
+                dst.clear();
+                dst.extend_from_slice(&data);
+                self.last_collect_us = elapsed_us(started);
+                self.async_collected = self.async_collected.saturating_add(1);
+                tracing::debug!(
+                    seq,
+                    keyframe,
+                    pending = self.pending.len(),
+                    collect_us = self.last_collect_us,
+                    "NVENC 异步取出已就绪输出"
+                );
+                // Ready 帧不产生新反馈；若此前有挂起的 QP 更新且现在在飞为空，顺手应用。
+                self.flush_deferred_qp(false);
+                Ok(Some(keyframe))
+            }
+            Some(PendingFrame::InFlight { .. }) => {
+                // 队首是在飞帧时它一定是 `first_in_flight_index()`。
+                let collected = if allow_wait {
+                    self.wait_lock_in_flight_at(0, timeout, dst)?
+                } else {
+                    match self.try_lock_in_flight_at(0, dst)? {
+                        Some(collected) => collected,
+                        None => return Ok(None),
+                    }
+                };
+                self.last_collect_us = elapsed_us(started);
+                self.async_collected = self.async_collected.saturating_add(1);
+                self.absorb_feedback(collected.feedback);
+                // 应用/挂起自适应 QP 更新：必要时先把其余在飞帧排空成 Ready（保序、
+                // 不丢帧）再重配置，确保 reconfigure 时没有在飞帧。
+                self.flush_deferred_qp(true);
+                tracing::debug!(
+                    seq = collected.seq,
+                    in_flight = self.hardware_in_flight(),
+                    pending = self.pending.len(),
+                    collect_us = self.last_collect_us,
+                    keyframe = collected.keyframe,
+                    "NVENC 异步收集输出"
+                );
+                Ok(Some(collected.keyframe))
+            }
+            None => {
+                // 队列为空：若有挂起的自适应 QP 更新（此时没有在飞帧）直接应用。
+                self.flush_deferred_qp(false);
+                Ok(None)
+            }
+        }
+    }
+
+    /// 等待并锁出 `pending[idx]` 的在飞帧（`idx` 必须指向 `InFlight`）；超时返回错误。
+    ///
+    /// 循环：`nvEncLockBitstream(doNotWait = 1)` 试锁 → 未就绪则 `ResetEvent` +
+    /// `WaitForSingleObject(事件, ≤ ASYNC_WAIT_SLICE)` → 重试，直到 `timeout` 用尽。
+    fn wait_lock_in_flight_at(
+        &mut self,
+        idx: usize,
+        timeout: Duration,
+        dst: &mut Vec<u8>,
+    ) -> Result<CollectedFrame, WinVideoError> {
+        let started = Instant::now();
+        loop {
+            if let Some(collected) = self.try_lock_in_flight_at(idx, dst)? {
+                return Ok(collected);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Err(WinVideoError::Nvenc(format!(
+                    "异步编码等待输出超时（上限 {:?}，仍在飞 {} 帧）",
+                    timeout,
+                    self.hardware_in_flight()
+                )));
+            }
+            let slice = timeout.saturating_sub(elapsed).min(ASYNC_WAIT_SLICE);
+            self.wait_event_slice(slice);
+        }
+    }
+
+    /// 在完成事件上阻塞最多 `slice`（先 `ResetEvent` 清掉旧置位；切片很短，丢唤醒
+    /// 最多多等一个切片，下一轮非阻塞锁仍会拿到已完成的输出）。
+    fn wait_event_slice(&self, slice: Duration) {
+        let slice_ms = wait_slice_ms(slice);
+        if let Some(event) = self.async_res.as_ref().map(|res| res.event) {
+            if !event.0.is_null() {
+                // SAFETY: 事件句柄存活且属于本编码器；Reset/Wait 失败只影响等待时长，
+                // 不影响正确性（循环会重试非阻塞 lock）。
+                unsafe {
+                    let _ = ResetEvent(event);
+                    WaitForSingleObject(event, slice_ms);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(slice);
+    }
+
+    /// 非阻塞尝试锁出 `pending[idx]` 的在飞帧（`doNotWait = 1`）：
+    /// - `Ok(None)`：驱动尚未产出（`LOCK_BUSY`/`ENCODER_BUSY` 或成功但空码流），
+    ///   队列与资源不变；
+    /// - `Ok(Some(..))`：锁出成功，已弹出该条并释放输入占用；
+    /// - `Err`：其他驱动错误（队列不变，帧仍在队列里可重试）。
+    fn try_lock_in_flight_at(
+        &mut self,
+        idx: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<CollectedFrame>, WinVideoError> {
+        let (seq, bitstream_idx) = match self.pending.get(idx) {
+            Some(PendingFrame::InFlight {
+                seq, bitstream_idx, ..
+            }) => (*seq, *bitstream_idx),
+            _ => {
+                return Err(WinVideoError::Nvenc(format!(
+                    "异步队列下标 {idx} 不是在飞帧"
+                )));
+            }
+        };
+        let Some(bitstream) = self
+            .async_res
+            .as_ref()
+            .and_then(|res| res.bitstreams.get(bitstream_idx))
+            .copied()
+        else {
+            return Err(WinVideoError::Nvenc(format!(
+                "异步输出 bitstream #{bitstream_idx} 不存在"
+            )));
+        };
+        let api = self.session.api();
+        let lock = api
+            .fns
+            .nvEncLockBitstream
+            .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncLockBitstream".to_owned()))?;
+        let unlock = api
+            .fns
+            .nvEncUnlockBitstream
+            .ok_or_else(|| WinVideoError::Nvenc("驱动未导出 nvEncUnlockBitstream".to_owned()))?;
+        let handle = self.session.handle();
+        self.reset_lock_params(1);
+        // `NV_ENC_LOCK_BITSTREAM.outputBitstream` 指定本次锁哪个输出缓冲（池里的哪一个）。
+        self.lock_params.outputBitstream = bitstream;
+        // SAFETY: `handle` 有效；`lock_params` 已完整初始化（合法版本/输出缓冲/
+        // `pictureStruct`），只在本次调用期间被驱动读写；`doNotWait = 1` 时未就绪立即返回。
+        let status = unsafe { lock(handle, &raw mut self.lock_params) };
+        if is_lock_busy(status) {
+            return Ok(None);
+        }
+        check(status, "nvEncLockBitstream(async)")?;
+        if self.lock_params.bitstreamSizeInBytes == 0
+            || self.lock_params.bitstreamBufferPtr.is_null()
+        {
+            // 有的驱动在未就绪时返回成功 + 空码流：视为未就绪，立即解锁后再试。
+            // SAFETY: 刚刚成功锁定同一 bitstream，立即释放避免占锁。
+            unsafe { unlock(handle, bitstream) };
+            return Ok(None);
+        }
+        // 先把结果拷出来再解锁：无论成功/失败都必须解锁，否则该 bitstream 无法再次锁定。
+        let result = Self::packet_from_locked(&self.lock_params, dst);
+        // SAFETY: 刚刚成功锁定的同一 bitstream，且 `lock_params` 不再使用。
+        unsafe { unlock(handle, bitstream) };
+        let (keyframe, feedback) = result?;
+        // 弹出该条并释放输入占用（直通帧在此解映射并归还 `direct` 缓存）。
+        let Some(PendingFrame::InFlight { input, .. }) = self.pending.remove(idx) else {
+            return Err(WinVideoError::Nvenc("异步队列在锁出期间被破坏".to_owned()));
+        };
+        self.release_input(input);
+        Ok(Some(CollectedFrame {
+            seq,
+            keyframe,
+            feedback,
+        }))
+    }
+
+    /// 把队首第一个在飞帧收成 `Ready`（满队自动收集用；保持队列顺序）。
+    fn collect_oldest_to_ready(&mut self, timeout: Duration) -> Result<(), WinVideoError> {
+        let Some(idx) = self.first_in_flight_index() else {
+            return Ok(());
+        };
+        let mut data = Vec::new();
+        let collected = self.wait_lock_in_flight_at(idx, timeout, &mut data)?;
+        self.absorb_feedback(collected.feedback);
+        self.pending.insert(
+            idx,
+            PendingFrame::Ready {
+                seq: collected.seq,
+                data,
+                keyframe: collected.keyframe,
+            },
+        );
+        Ok(())
+    }
+
+    /// 把所有在飞帧锁出并**原地**转成 `Ready`（保持队列顺序、不丢帧）。
+    ///
+    /// 用于重配置前（`set_bitrate`/`set_fps`/自适应 QP/同步 API）确保会话没有在飞帧。
+    /// 超时返回错误：已转成 `Ready` 的帧保留，剩余在飞帧留在队列里，可稍后重试。
+    fn drain_in_flight_to_ready(&mut self, timeout: Duration) -> Result<(), WinVideoError> {
+        if self.hardware_in_flight() == 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        loop {
+            let Some(idx) = self.first_in_flight_index() else {
+                return Ok(());
+            };
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Err(WinVideoError::Nvenc(format!(
+                    "异步编码排空在飞帧超时（上限 {:?}，仍有 {} 帧在飞）",
+                    timeout,
+                    self.hardware_in_flight()
+                )));
+            }
+            let mut data = Vec::new();
+            let collected =
+                self.wait_lock_in_flight_at(idx, timeout.saturating_sub(elapsed), &mut data)?;
+            self.absorb_feedback(collected.feedback);
+            self.pending.insert(
+                idx,
+                PendingFrame::Ready {
+                    seq: collected.seq,
+                    data,
+                    keyframe: collected.keyframe,
+                },
+            );
+        }
+    }
+
+    /// 把一帧已锁出的驱动反馈喂给自适应 QP；窗口结算出更新时记为挂起（由
+    /// [`Self::flush_deferred_qp`] 在无在飞帧时应用）。
+    fn absorb_feedback(&mut self, feedback: FrameFeedback) {
+        if let Some(update) = self.adaptive_qp.on_frame_feedback(feedback) {
+            self.deferred_qp = Some(update);
+        }
+    }
+
+    /// 应用挂起的自适应 QP 更新（`nvEncReconfigureEncoder`，不重建、不插 IDR）。
+    ///
+    /// - 在飞为空：立即应用；
+    /// - 还有在飞帧且 `allow_drain == false`：保持挂起（下一次 collect 尾部再应用）；
+    /// - 还有在飞帧且 `allow_drain == true`：先把在飞帧排空成 `Ready`（保序、不丢帧，
+    ///   等待上限 [`ASYNC_RECONFIG_DRAIN_TIMEOUT`]）再应用；排空超时则保持挂起。
+    fn flush_deferred_qp(&mut self, allow_drain: bool) {
+        if self.deferred_qp.is_none() {
+            return;
+        }
+        if self.hardware_in_flight() > 0 {
+            if !allow_drain {
+                return;
+            }
+            if let Err(err) = self.drain_in_flight_to_ready(ASYNC_RECONFIG_DRAIN_TIMEOUT) {
+                tracing::debug!(
+                    error = %err,
+                    "自适应 QP 重配置前在飞帧未排空，更新保持挂起"
+                );
+                return;
+            }
+        }
+        let Some(update) = self.deferred_qp.take() else {
+            return;
+        };
+        if let Err(err) = self.apply_max_qp(update.qp) {
+            // 驱动拒绝重配置（少见）：保留旧上限，下一个窗口再试（与同步路径一致）。
+            tracing::debug!(
+                qp = update.qp,
+                class = ?update.class,
+                error = %err,
+                "异步自适应 QP 重配置失败，保留旧上限"
+            );
+        }
+    }
+
+    /// 重配置前清场：排空在飞异步帧（保序转 `Ready`）并丢弃基于旧参数的挂起 QP 更新。
+    fn drain_async_for_reconfigure(&mut self) -> Result<(), WinVideoError> {
+        self.drain_in_flight_to_ready(ASYNC_RECONFIG_DRAIN_TIMEOUT)?;
+        // 新码率/帧率会重置 AdaptiveQp 窗口；旧参数下算出的挂起 QP 不再适用。
+        self.deferred_qp = None;
+        Ok(())
+    }
+
+    /// 同步 API 入口：先把在飞异步帧收成 `Ready`（保序、不丢帧），再应用挂起 QP。
+    fn settle_async_for_sync(&mut self) -> Result<(), WinVideoError> {
+        if self.hardware_in_flight() > 0 {
+            self.drain_in_flight_to_ready(ASYNC_RECONFIG_DRAIN_TIMEOUT)?;
+        }
+        self.flush_deferred_qp(false);
+        Ok(())
+    }
+
+    /// 运行期粘性回退：关闭异步（不再尝试），记录一次 warn；资源保留到 `Drop` 注销。
+    fn disable_async(&mut self) {
+        if self.async_enabled {
+            self.async_enabled = false;
+            self.fell_back = true;
+            tracing::warn!(
+                "NVENC 异步编码运行期失败：粘性回退同步路径（事件与缓冲池保留到 Drop 注销；重建编码器后才会再试异步）"
+            );
+        }
     }
 
     fn reconfigure(&mut self) -> Result<(), WinVideoError> {
@@ -1690,19 +3414,37 @@ impl<'a> NvencEncoder<'a> {
 
 impl Drop for NvencEncoder<'_> {
     fn drop(&mut self) {
+        // 异步在飞帧必须先收尾（锁出 + 解锁），再解映射/注销输入与销毁 bitstream；
+        // 限时等待，超时只记录 warn 并继续清理（编码器随后由会话销毁兜底）。
+        if self.hardware_in_flight() > 0 {
+            if let Err(err) = self.drain_in_flight_to_ready(ASYNC_DROP_DRAIN_TIMEOUT) {
+                tracing::warn!(
+                    error = %err,
+                    in_flight = self.hardware_in_flight(),
+                    "NVENC Drop 时在飞帧未在限时内完成，继续清理异步资源"
+                );
+            }
+        }
+        self.pending.clear();
+        // 异步资源：注销完成事件 → 关事件句柄 → 销毁 bitstream 池 → 解映射/注销输入槽。
+        // `shutdown` 幂等（`AsyncResources::drop` 再调用时无操作），且早于会话销毁。
+        if let Some(mut res) = self.async_res.take() {
+            res.shutdown();
+        }
         unmap_input(&self.session, self.mapped);
         self.mapped = ptr::null_mut();
         unregister_input(&self.session, self.registered);
         self.registered = ptr::null_mut();
         // 直通缓存：**先注销再放掉纹理引用**。顺序不能反——纹理一旦先释放，
-        // 注销的就不再是一块有效资源。每帧的映射都在编码后立即解除，这里不会
-        // 有仍处于映射状态的注册。
+        // 注销的就不再是一块有效资源。异步直通帧的注册在 `collect` 后已归还缓存
+        // （或在 `Drop` 的排空里归还），这里统一注销剩余项。
         for (_, registered) in self.direct.drain() {
             unregister_input(&self.session, registered);
         }
         destroy_bitstream(&self.session, self.bitstream);
         self.bitstream = ptr::null_mut();
-        // 纹理 / 设备 / 上下文随字段析构；编码器句柄由 `NvencSession::drop` 销毁。
+        // 纹理 / 设备 / 上下文随字段析构；编码器句柄由 `NvencSession::drop` 销毁，
+        // 它在 `Drop::drop` 返回后才真正销毁——所以上面所有 NVENC 调用都在会话存活时完成。
     }
 }
 
@@ -1718,9 +3460,17 @@ fn pic_flag(flag: sys::_NV_ENC_PIC_FLAGS) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        estimate_initial_qp, intra_refresh_frames, vbr_average, vbv_size, AdaptiveQp, LruCache,
-        ADAPTIVE_QP_CAP, INTRA_REFRESH_SECONDS, VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
+        classify_content, estimate_initial_qp, first_free, first_true, frame_stats_from_counts,
+        intra_refresh_frames, is_lock_busy, next_qp_for_class, parse_async_switch,
+        parse_content_adapt, sys, vbr_average, vbv_size, wait_slice_ms, window_ratio, write_packet,
+        AdaptiveQp, ContentClass, FrameFeedback, FrameStats, LruCache, MotionSummary, QpUpdate,
+        ADAPTIVE_QP_CAP, ASYNC_MAX_IN_FLIGHT, ASYNC_MAX_PENDING, ASYNC_WAIT_SLICE,
+        CONTENT_STATIC_MV_MAX, CONTENT_TEXT_MV_MAX, CONTENT_TEXT_RATIO_MAX_PERMILLE,
+        DEFAULT_ASYNC_COLLECT_TIMEOUT, INTRA_REFRESH_SECONDS, RATIO_OVER_PERMILLE,
+        RATIO_UNDER_PERMILLE, RATIO_VERY_UNDER_PERMILLE, TEXT_QP_CAP_ABOVE_FLOOR,
+        VBV_BITS_PER_PIXEL, VBV_BURST_PERMILLE, VBV_FRAMES,
     };
+    use crate::WinVideoError;
 
     /// Intra refresh 的周期按「秒 × fps」算；刷新跨度的帧数必须 ≥1 且不除零。
     #[test]
@@ -1948,5 +3698,1072 @@ mod tests {
         for _ in 0..14 {
             assert_eq!(aqp.on_frame(10), None);
         }
+    }
+
+    fn stats_feedback(bytes: usize, mv_abs: u64) -> FrameFeedback {
+        FrameFeedback {
+            bytes,
+            stats: Some(FrameStats { mv_abs }),
+        }
+    }
+
+    /// 内容自适应开关解析：缺省/空/非法一律启用；0/off/false 关闭（容忍空白与大小写）。
+    #[test]
+    fn content_adapt_switch_parsing() {
+        assert!(parse_content_adapt(None));
+        assert!(parse_content_adapt(Some("")));
+        assert!(parse_content_adapt(Some("1")));
+        assert!(parse_content_adapt(Some("on")));
+        assert!(parse_content_adapt(Some("maybe")));
+        assert!(!parse_content_adapt(Some("0")));
+        assert!(!parse_content_adapt(Some(" 0 ")));
+        assert!(!parse_content_adapt(Some("off")));
+        assert!(!parse_content_adapt(Some("OFF")));
+        assert!(!parse_content_adapt(Some("false")));
+        assert!(!parse_content_adapt(Some("False")));
+    }
+
+    /// 窗口比值取整边界与旧交叉相乘判定完全等价：`>` 用 ceil、`<` 用 floor。
+    #[test]
+    fn window_ratio_matches_legacy_cross_multiplication_at_boundaries() {
+        // avg = 10M × 0.7 = 7_000_000，fps = 10，frames = 1：
+        // 比值(千分比) = bytes × 8 × fps × 1000 / avg = bytes × 80_000 / 7_000_000。
+        let (avg, fps, frames) = (7_000_000_u32, 10_u32, 1_u32);
+        let old_over = |bytes: u64| -> bool {
+            u128::from(bytes) * 8 * u128::from(fps) * 4 > u128::from(avg) * u128::from(frames) * 5
+        };
+        // 恰好 1.25×：109_375 字节。旧判定不算超，ceil 也是 1250 → 不超。
+        let exact_over = 109_375;
+        assert_eq!(window_ratio(exact_over, frames, fps, avg), (1250, 1250));
+        assert!(!old_over(exact_over));
+        assert!(window_ratio(exact_over, frames, fps, avg).1 <= RATIO_OVER_PERMILLE);
+        // 多 1 字节：比值 1250.01‰ → floor 1250、ceil 1251；旧判定算超。
+        assert_eq!(window_ratio(exact_over + 1, frames, fps, avg), (1250, 1251));
+        assert!(old_over(exact_over + 1));
+        assert!(window_ratio(exact_over + 1, frames, fps, avg).1 > RATIO_OVER_PERMILLE);
+        // 恰好 0.5×（43_750 字节）：floor 500 → 不算欠；少 1 字节 floor 499 → 欠。
+        assert_eq!(window_ratio(43_750, frames, fps, avg).0, 500);
+        assert!(window_ratio(43_750, frames, fps, avg).0 >= RATIO_UNDER_PERMILLE);
+        assert_eq!(window_ratio(43_749, frames, fps, avg).0, 499);
+        assert!(window_ratio(43_749, frames, fps, avg).0 < RATIO_UNDER_PERMILLE);
+        // 恰好 0.25×（21_875 字节）：floor 250；少 1 字节 floor 249 → 远低于预算。
+        assert_eq!(window_ratio(21_875, frames, fps, avg).0, 250);
+        assert!(window_ratio(21_875, frames, fps, avg).0 >= RATIO_VERY_UNDER_PERMILLE);
+        assert_eq!(window_ratio(21_874, frames, fps, avg).0, 249);
+        assert!(window_ratio(21_874, frames, fps, avg).0 < RATIO_VERY_UNDER_PERMILLE);
+        // 除零保护：fps=0 → 分子为 0；avg=0/frames=0 → 分母抬到 1，不 panic。
+        assert_eq!(window_ratio(1_000, 0, 0, 0), (0, 0));
+        assert_eq!(window_ratio(1_000, 1, 60, 0), (480_000_000, 480_000_000));
+    }
+
+    /// 三类内容的分类边界（纯函数）：静止、文本/UI、高熵，以及无统计时的退化。
+    #[test]
+    fn content_classification_covers_three_classes() {
+        // 远低于预算（< 0.25×）：不管有没有统计都是静止。
+        assert_eq!(
+            classify_content((249, 250), MotionSummary::default()),
+            ContentClass::Static
+        );
+        // 无统计：非静止一律高熵（与旧逻辑等价）。
+        assert_eq!(
+            classify_content((250, 250), MotionSummary::default()),
+            ContentClass::HighEntropy
+        );
+        assert_eq!(
+            classify_content((1300, 1301), MotionSummary::default()),
+            ContentClass::HighEntropy
+        );
+        // 欠预算（0.25–0.5×）+ 平均运动 ≤ 1（1/4 像素单位）：准静止。
+        let still = MotionSummary {
+            samples: 4,
+            mv_abs_sum: 4,
+        };
+        assert_eq!(still.avg_mv_abs(), CONTENT_STATIC_MV_MAX);
+        assert_eq!(classify_content((400, 400), still), ContentClass::Static);
+        // 同一比值但平均运动 = 2：不再算静止，落进取稳的文本/UI 类。
+        let tiny_motion = MotionSummary {
+            samples: 4,
+            mv_abs_sum: 8,
+        };
+        assert_eq!(tiny_motion.avg_mv_abs(), 2);
+        assert_eq!(
+            classify_content((400, 400), tiny_motion),
+            ContentClass::TextUi
+        );
+        // 文本/UI 上界：比值 ≤ 1.5× 且平均运动 ≤ 4。
+        let text = MotionSummary {
+            samples: 3,
+            mv_abs_sum: 12,
+        };
+        assert_eq!(text.avg_mv_abs(), CONTENT_TEXT_MV_MAX);
+        assert_eq!(classify_content((1400, 1401), text), ContentClass::TextUi);
+        assert_eq!(classify_content((1500, 1500), text), ContentClass::TextUi);
+        assert_eq!(
+            CONTENT_TEXT_RATIO_MAX_PERMILLE, 1500,
+            "文本/UI 的比值上界是 1.5×"
+        );
+        // 超过 1.5× 或平均运动 > 4：高熵。
+        assert_eq!(
+            classify_content((1501, 1502), text),
+            ContentClass::HighEntropy
+        );
+        let moving = MotionSummary {
+            samples: 3,
+            mv_abs_sum: 15,
+        };
+        assert_eq!(moving.avg_mv_abs(), 5);
+        assert_eq!(
+            classify_content((1400, 1401), moving),
+            ContentClass::HighEntropy
+        );
+    }
+
+    /// 各类别的 QP 策略表：静止回地板；文本 +1/窗、封顶 base+12、欠预算直接回地板；
+    /// 高熵 +3/-4/地板；任何输入都不越出 `[base, hard_cap]`。
+    #[test]
+    fn next_qp_policy_per_content_class() {
+        let (base, hard) = (20, 46);
+        // 静止：任何比值/当前值都直接回地板。
+        assert_eq!(
+            next_qp_for_class(ContentClass::Static, (400, 400), 44, base, hard),
+            base
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::Static, (900, 900), 44, base, hard),
+            base
+        );
+        // 文本：超预算 +1；封顶 base + 12 = 32；中间带不动；欠预算直接回地板。
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (1300, 1301), 20, base, hard),
+            21
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (1300, 1301), 31, base, hard),
+            32
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (1300, 1301), 32, base, hard),
+            32
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (1000, 1000), 27, base, hard),
+            27
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (499, 500), 32, base, hard),
+            20
+        );
+        // 高熵：+3 封顶 46；欠预算 -4 不破地板；中间带不动；远低于预算回地板。
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1300, 1301), 20, base, hard),
+            23
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1300, 1301), 44, base, hard),
+            46
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1300, 1301), 46, base, hard),
+            46
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (300, 300), 20, base, hard),
+            20
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (300, 300), 40, base, hard),
+            36
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1000, 1000), 30, base, hard),
+            30
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (100, 100), 46, base, hard),
+            20
+        );
+        // 比值恰在 1.25×（ceil = 1250）不算超预算。
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1250, 1250), 20, base, hard),
+            20
+        );
+        // 归位夹紧：current 越界也被拉回 [base, hard]。
+        assert_eq!(
+            next_qp_for_class(ContentClass::HighEntropy, (1000, 1000), 99, base, hard),
+            hard
+        );
+        assert_eq!(
+            next_qp_for_class(ContentClass::TextUi, (1000, 1000), 5, base, hard),
+            base
+        );
+    }
+
+    /// 高熵（运动画面）轨迹：4K60 高码率超预算 → 每 60 ms 快窗 +3，1 秒内 20→29，
+    /// 继续升到硬上限 46 后不再变化。
+    #[test]
+    fn content_adapt_high_entropy_climbs_fast_and_caps_at_hard_limit() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
+        // 35 KB/帧预算下 162 KB/帧（4.6× 超）+ 平均运动 60 → 高熵。
+        let mut raises = Vec::new();
+        let mut frames_used = 0_u32;
+        for _ in 0..(10 * 60) {
+            frames_used += 1;
+            if let Some(update) = aqp.on_frame_feedback(stats_feedback(162_000, 60)) {
+                assert_eq!(update.class, ContentClass::HighEntropy);
+                raises.push((frames_used, update.qp));
+            }
+        }
+        let first_three: Vec<u32> = raises.iter().take(3).map(|&(_, qp)| qp).collect();
+        assert_eq!(first_three, [23, 26, 29]);
+        assert!(
+            raises[2].0 <= 60,
+            "60 fps 下 1 秒内必须到 29，实际用了 {} 帧",
+            raises[2].0
+        );
+        assert_eq!(
+            raises.last().copied().map(|(_, qp)| qp),
+            Some(ADAPTIVE_QP_CAP)
+        );
+        assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
+        // 到达上限后继续超预算 3 秒（180 帧）不再产生更新。
+        for _ in 0..180 {
+            assert_eq!(aqp.on_frame_feedback(stats_feedback(162_000, 60)), None);
+        }
+        assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
+    }
+
+    /// 文本/UI 轨迹：低运动 + 超预算 1.37× → 每窗只 +1，封顶收紧到 base+12 = 32；
+    /// 一旦欠预算（< 0.5×）一个窗口直接回地板 20。
+    #[test]
+    fn content_adapt_text_ui_raises_slowly_is_capped_and_recovers_fast() {
+        let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
+        // 48 KB/帧 ÷ 35 KB/帧预算 = 1.37×（≤1.5×）且运动 0 → 文本/UI；快窗 3 帧。
+        let mut raises = Vec::new();
+        for _ in 0..(20 * 3) {
+            if let Some(update) = aqp.on_frame_feedback(stats_feedback(48_000, 0)) {
+                assert_eq!(update.class, ContentClass::TextUi);
+                raises.push(update.qp);
+            }
+        }
+        assert_eq!(&raises[..3], &[21, 22, 23], "文本类每窗只升 1 档");
+        let expected_cap = 20 + TEXT_QP_CAP_ABOVE_FLOOR;
+        assert_eq!(raises.last().copied(), Some(expected_cap));
+        assert_eq!(aqp.current_qp(), expected_cap);
+        assert!(
+            expected_cap < ADAPTIVE_QP_CAP,
+            "文本类的 QP 上限应低于高熵硬上限"
+        );
+        assert_eq!(
+            raises.len(),
+            (expected_cap - 20) as usize,
+            "到达收紧上限后不再升"
+        );
+        // 欠预算（10 KB/帧 ÷ 35 KB = 0.29×，运动 2 → TextUi）：快窗 3 帧后直接回地板。
+        let mut recovered = None;
+        for _ in 0..3 {
+            recovered = aqp
+                .on_frame_feedback(stats_feedback(10_000, 2))
+                .or(recovered);
+        }
+        assert_eq!(
+            recovered,
+            Some(QpUpdate {
+                qp: 20,
+                class: ContentClass::TextUi
+            })
+        );
+        assert_eq!(aqp.current_qp(), 20);
+        // 已在地板后继续低码率文本帧不再产生更新（不越界到地板以下）。
+        for _ in 0..(4 * 15) {
+            assert_eq!(aqp.on_frame_feedback(stats_feedback(10_000, 2)), None);
+        }
+        assert_eq!(aqp.current_qp(), 20);
+    }
+
+    /// 准静止（欠预算 + 平均运动 ≈0）：内容自适应一个窗口直接回地板；
+    /// 关闭开关（`RUST_TUNNEL_NVENC_CONTENT_ADAPT=0` 等价）时退回旧 -4 阶梯。
+    #[test]
+    fn content_adapt_static_recovers_in_one_window_legacy_steps_by_four() {
+        let start = |enabled: bool| {
+            AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 40).with_content_adapt(enabled)
+        };
+        // 15 KB/帧 ÷ 35 KB = 0.43×（落在 0.25–0.5× 的「欠预算」带）。
+        let mut adapt = start(true);
+        let mut legacy = start(false);
+        let mut adapt_updates = Vec::new();
+        let mut legacy_updates = Vec::new();
+        for _ in 0..3 {
+            adapt_updates.push(
+                adapt
+                    .on_frame_feedback(stats_feedback(15_000, 0))
+                    .map(|u| u.qp),
+            );
+            legacy_updates.push(
+                legacy
+                    .on_frame_feedback(stats_feedback(15_000, 0))
+                    .map(|u| u.qp),
+            );
+        }
+        assert_eq!(
+            adapt_updates.last().copied(),
+            Some(Some(20)),
+            "静止：一个快窗直接回地板"
+        );
+        assert_eq!(
+            legacy_updates.last().copied(),
+            Some(Some(36)),
+            "旧逻辑：欠预算 -4 阶梯"
+        );
+        assert_eq!(adapt.current_qp(), 20);
+        assert_eq!(legacy.current_qp(), 36);
+        // 同样是欠预算但平均运动 30（有运动）：不当作静止，走 -4。
+        let mut moving = start(true);
+        let mut updates = Vec::new();
+        for _ in 0..3 {
+            updates.push(
+                moving
+                    .on_frame_feedback(stats_feedback(15_000, 30))
+                    .map(|u| u.qp),
+            );
+        }
+        assert_eq!(updates.last().copied(), Some(Some(36)));
+        assert_eq!(moving.current_qp(), 36);
+        // `set_peak_bps` 重置窗口时必须一并清掉运动累加，陈旧统计不得把静止判成运动。
+        let mut reset = start(true);
+        for _ in 0..2 {
+            assert_eq!(reset.on_frame_feedback(stats_feedback(15_000, 60)), None);
+        }
+        reset.set_peak_bps(24_000_000);
+        let mut qp = None;
+        for _ in 0..3 {
+            qp = reset
+                .on_frame_feedback(stats_feedback(15_000, 0))
+                .map(|u| u.qp)
+                .or(qp);
+        }
+        assert_eq!(qp, Some(20), "重置窗口后旧运动统计不得残留");
+    }
+
+    /// 无统计（或开关关闭）时内容自适应路径与旧逻辑逐帧逐位一致；旧逻辑不因新增
+    /// 统计字段改变任何一步。
+    #[test]
+    fn content_adapt_without_stats_equals_legacy_on_every_frame() {
+        let script: &[usize] = &[
+            162_000, 162_000, 162_000, 48_000, 48_000, 48_000, 15_000, 15_000, 15_000, 2_000,
+            2_000, 2_000, 35_000, 35_000, 35_000, 120_000, 120_000, 120_000, 60_000, 60_000,
+            60_000, 10_000, 10_000, 10_000, 90_000, 90_000, 90_000, 35_000, 35_000, 35_000, 35_000,
+            35_000, 35_000, 200_000, 200_000, 200_000, 200_000, 200_000, 200_000, 200_000, 200_000,
+            200_000, 200_000, 200_000, 200_000, 20_000, 20_000, 20_000,
+        ];
+        let mut enabled = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
+        let mut disabled =
+            AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20).with_content_adapt(false);
+        for bytes in script {
+            let a = enabled
+                .on_frame_feedback(FrameFeedback {
+                    bytes: *bytes,
+                    stats: None,
+                })
+                .map(|u| u.qp);
+            let b = disabled
+                .on_frame_feedback(FrameFeedback {
+                    bytes: *bytes,
+                    stats: None,
+                })
+                .map(|u| u.qp);
+            assert_eq!(a, b, "bytes={bytes}");
+            assert_eq!(enabled.current_qp(), disabled.current_qp());
+        }
+        assert!(disabled.current_qp() >= 20 && disabled.current_qp() <= ADAPTIVE_QP_CAP);
+    }
+
+    /// `write_packet`：长度前缀大端、复用调用方缓冲容量、清掉旧内容、长度校验。
+    #[test]
+    fn write_packet_reuses_buffer_and_prefixes_big_endian_length() {
+        let mut dst = Vec::new();
+        assert!(write_packet(&mut dst, 3, &[0xAB, 0xCD, 0xEF]).is_ok());
+        assert_eq!(dst, [0, 0, 0, 3, 0xAB, 0xCD, 0xEF]);
+        // 复用一块已有大容量且带旧数据的缓冲：容量不缩、旧内容清掉、逐字节正确。
+        let mut dst = Vec::with_capacity(64);
+        dst.extend_from_slice(&[0xFF; 4096]);
+        let cap = dst.capacity();
+        assert!(cap >= 4096);
+        let payload = vec![0x5A_u8; 300];
+        assert!(write_packet(&mut dst, 300, &payload).is_ok());
+        assert_eq!(dst.len(), 304);
+        assert_eq!(dst.capacity(), cap, "复用容量，不应重新分配");
+        assert_eq!(&dst[..4], &300_u32.to_be_bytes());
+        assert_eq!(&dst[4..], payload.as_slice());
+        // 写比上次小的包不留尾巴，容量继续复用。
+        assert!(write_packet(&mut dst, 2, &[1, 2]).is_ok());
+        assert_eq!(dst, [0, 0, 0, 2, 1, 2]);
+        assert_eq!(dst.capacity(), cap, "小包继续复用原容量");
+        // 错误：空码流 / 长度不一致，返回 Nvenc 错误且不 panic。
+        assert!(matches!(
+            write_packet(&mut dst, 0, &[]),
+            Err(WinVideoError::Nvenc(_))
+        ));
+        assert!(matches!(
+            write_packet(&mut dst, 4, &[1, 2, 3]),
+            Err(WinVideoError::Nvenc(_))
+        ));
+        assert!(matches!(
+            write_packet(&mut dst, 2, &[1, 2, 3]),
+            Err(WinVideoError::Nvenc(_))
+        ));
+    }
+
+    /// 单帧统计提取：宏块计数全零视为驱动未填（拒绝误判静止），MV 取绝对值防负数。
+    #[test]
+    fn frame_stats_requires_populated_mb_counts_and_uses_abs_motion() {
+        assert_eq!(frame_stats_from_counts(0, 0, 0, 0), None);
+        assert_eq!(
+            frame_stats_from_counts(0, 0, -7, 9),
+            None,
+            "无宏块计数 → 视为驱动未填统计"
+        );
+        assert_eq!(
+            frame_stats_from_counts(12, 34, -3, 4),
+            Some(FrameStats { mv_abs: 7 })
+        );
+        assert_eq!(
+            frame_stats_from_counts(1, 0, i32::MIN, 0),
+            Some(FrameStats { mv_abs: 1 << 31 }),
+            "i32::MIN 取绝对值不溢出"
+        );
+    }
+
+    /// 异步开关解析：缺省/空/非法值一律启用；0/off/false 关闭（容忍空白与大小写）。
+    #[test]
+    fn async_switch_parsing() {
+        assert!(parse_async_switch(None));
+        assert!(parse_async_switch(Some("")));
+        assert!(parse_async_switch(Some("1")));
+        assert!(parse_async_switch(Some("on")));
+        assert!(parse_async_switch(Some("maybe")));
+        assert!(!parse_async_switch(Some("0")));
+        assert!(!parse_async_switch(Some(" 0 ")));
+        assert!(!parse_async_switch(Some("off")));
+        assert!(!parse_async_switch(Some("OFF")));
+        assert!(!parse_async_switch(Some("false")));
+        assert!(!parse_async_switch(Some("False")));
+    }
+
+    /// 槽位/bitstream 分配（`used[i] == true` 表示占用）：取第一个空闲下标；
+    /// 全占或无容量返回 None；队列定位 `first_true` 取第一个在飞帧。
+    #[test]
+    fn async_slot_allocation_picks_first_free() {
+        assert_eq!(first_free([false, false, false]), Some(0));
+        assert_eq!(first_free([true, false, false]), Some(1));
+        assert_eq!(first_free([true, true, false]), Some(2));
+        assert_eq!(first_free([true, true, true]), None);
+        assert_eq!(first_free([]), None);
+        // 空槽池（容量 0）等价于全占。
+        assert_eq!(first_free([false; 0]), None);
+        // 队列定位：跳过 Ready 前缀找第一个在飞帧。
+        assert_eq!(first_true([false, false, true, true]), Some(2));
+        assert_eq!(first_true([true, false, true]), Some(0));
+        assert_eq!(first_true([false, false]), None);
+        assert_eq!(first_true([]), None);
+        // 分配上限常量与建议区间一致。
+        assert!((2..=3).contains(&ASYNC_MAX_IN_FLIGHT));
+        assert!(ASYNC_MAX_PENDING > ASYNC_MAX_IN_FLIGHT);
+        assert!(DEFAULT_ASYNC_COLLECT_TIMEOUT <= std::time::Duration::from_secs(5));
+    }
+
+    /// 等待切片毫秒换算：至少 1 ms（0 会被 WaitForSingleObject 解释成「只查一次」）、
+    /// 超大时长饱和到 u32::MAX，不 panic/不回绕。
+    #[test]
+    fn async_wait_slice_clamps_milliseconds() {
+        assert_eq!(wait_slice_ms(std::time::Duration::ZERO), 1);
+        assert_eq!(wait_slice_ms(std::time::Duration::from_micros(1)), 1);
+        assert_eq!(wait_slice_ms(ASYNC_WAIT_SLICE), 2);
+        assert_eq!(wait_slice_ms(std::time::Duration::from_millis(7)), 7);
+        assert_eq!(
+            wait_slice_ms(std::time::Duration::from_secs(u64::from(u32::MAX))),
+            u32::MAX
+        );
+        assert_eq!(wait_slice_ms(std::time::Duration::MAX), u32::MAX);
+    }
+
+    /// 只有 LOCK_BUSY / ENCODER_BUSY 视为「输出未就绪」；成功与其他错误码不算。
+    #[test]
+    fn async_busy_status_detection() {
+        use sys::_NVENCSTATUS;
+        assert!(is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY));
+        assert!(is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY));
+        assert!(!is_lock_busy(_NVENCSTATUS::NV_ENC_SUCCESS));
+        assert!(!is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_GENERIC));
+        assert!(!is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM));
+        assert!(!is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST));
+        assert!(!is_lock_busy(_NVENCSTATUS::NV_ENC_ERR_RESOURCE_NOT_MAPPED));
+    }
+
+    /// 异步所需 FFI 绑定布局断言（对照官方 nvEncodeAPI.h / API 12.1）：
+    /// 字段名/偏移/结构尺寸必须与驱动 ABI 一致，否则事件注册/完成事件/非阻塞锁会读错内存。
+    #[test]
+    fn async_ffi_layout_matches_official_headers() {
+        use std::mem::{align_of, offset_of, size_of, MaybeUninit};
+
+        // `NV_ENC_EVENT_PARAMS`：version(0) reserved(4) completionEvent(8) ...
+        assert_eq!(size_of::<sys::NV_ENC_EVENT_PARAMS>(), 1544);
+        assert_eq!(align_of::<sys::NV_ENC_EVENT_PARAMS>(), 8);
+        assert_eq!(offset_of!(sys::NV_ENC_EVENT_PARAMS, version), 0);
+        assert_eq!(offset_of!(sys::NV_ENC_EVENT_PARAMS, completionEvent), 8);
+
+        // `NV_ENC_PIC_PARAMS`：completionEvent 紧跟 outputBitstream（偏移 56）。
+        assert_eq!(size_of::<sys::NV_ENC_PIC_PARAMS>(), 3360);
+        assert_eq!(offset_of!(sys::NV_ENC_PIC_PARAMS, inputBuffer), 40);
+        assert_eq!(offset_of!(sys::NV_ENC_PIC_PARAMS, outputBitstream), 48);
+        assert_eq!(offset_of!(sys::NV_ENC_PIC_PARAMS, completionEvent), 56);
+
+        // `NV_ENC_LOCK_BITSTREAM`：version(0) + doNotWait 位域(u32 @ 4) + 指针 @ 8。
+        assert_eq!(size_of::<sys::NV_ENC_LOCK_BITSTREAM>(), 1552);
+        assert_eq!(offset_of!(sys::NV_ENC_LOCK_BITSTREAM, outputBitstream), 8);
+        let mut lock = MaybeUninit::<sys::NV_ENC_LOCK_BITSTREAM>::zeroed();
+        // SAFETY: 只读写位域所在的 4 字节（零初始化已是合法位模式），不读取未初始化值。
+        unsafe {
+            (*lock.as_mut_ptr()).set_doNotWait(1);
+            assert_eq!((*lock.as_ptr()).doNotWait(), 1);
+            assert_eq!(
+                *lock.as_ptr().cast::<u8>().add(4),
+                1,
+                "doNotWait 是偏移 4 的最低位"
+            );
+            (*lock.as_mut_ptr()).set_doNotWait(0);
+            assert_eq!((*lock.as_ptr()).doNotWait(), 0);
+            assert_eq!(*lock.as_ptr().cast::<u8>().add(4), 0);
+        }
+
+        // 能力枚举值：NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT = 30。
+        assert_eq!(
+            sys::_NV_ENC_CAPS::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT as i32,
+            30
+        );
+        // 错误码：LOCK_BUSY=13 / ENCODER_BUSY=18（与 is_lock_busy 判定一致）。
+        assert_eq!(sys::_NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY as i32, 13);
+        assert_eq!(sys::_NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY as i32, 18);
+
+        // 函数表字段确实存在（编译期绑定检查）：注册/注销事件、编码、非阻塞锁入口。
+        let _ = |fns: &sys::NV_ENCODE_API_FUNCTION_LIST| {
+            (
+                fns.nvEncRegisterAsyncEvent,
+                fns.nvEncUnregisterAsyncEvent,
+                fns.nvEncEncodePicture,
+                fns.nvEncLockBitstream,
+                fns.nvEncUnlockBitstream,
+            )
+        };
+    }
+}
+
+/// 真机异步编码运行时测试（`#[cfg(windows)]`）：在真实 NVIDIA 驱动上验证
+/// `enableEncodeAsync + 完成事件 + submit/collect` 全流程与同步回退路径。
+///
+/// 机器没有 NVENC 驱动/设备/会话时打印原因后直接返回（不失败）；有 NVIDIA 卡时
+/// 必须真正启用异步并跑完整流程。
+#[cfg(all(test, windows))]
+mod async_runtime_tests {
+    use super::{
+        parse_async_switch, AsyncEncodeStats, EncodeTicket, InputFormat, NvencEncoder,
+        ASYNC_MAX_IN_FLIGHT,
+    };
+    use crate::codec::CodecKind;
+    use crate::d3d11;
+    use crate::decode::MfVideoDecoder;
+    use crate::nvenc::{EncoderConfig, NvencApi};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 360;
+    const FPS: u32 = 30;
+    const KBPS: u32 = 4000;
+    const FRAMES: usize = 6;
+    /// 全部等待 ≤5 s（超时即失败，不永久挂起）。
+    const COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// 打开真实 NVENC H.264 会话；驱动/设备/会话不可用时打印原因并返回 `None`。
+    fn open_encoder(want_async: bool) -> Option<NvencEncoder<'static>> {
+        let api: &'static NvencApi = match NvencApi::load() {
+            Ok(api) => Box::leak(Box::new(api)),
+            Err(err) => {
+                eprintln!("跳过真机 NVENC 测试：驱动不可用（{err}）");
+                return None;
+            }
+        };
+        let d3d = match d3d11::create_nvidia() {
+            Ok(d3d) => Arc::new(d3d),
+            Err(err) => {
+                eprintln!("跳过真机 NVENC 测试：无可用 NVIDIA 适配器（{err}）");
+                return None;
+            }
+        };
+        let config = EncoderConfig::new(WIDTH, HEIGHT, FPS, KBPS)
+            .expect("测试配置参数合法")
+            .with_input_format(InputFormat::Bgra)
+            .with_codec(CodecKind::H264);
+        match NvencEncoder::new_with_async_preference(api, d3d, config, want_async) {
+            Ok(encoder) => Some(encoder),
+            Err(err) => {
+                eprintln!("跳过真机 NVENC 测试：无法创建 NVENC H.264 会话（{err}）");
+                None
+            }
+        }
+    }
+
+    /// 6 帧互不相同的亮色图案（自顶向下 BGRA）：解码首帧必须非全黑。
+    fn pattern_frame(index: usize) -> Vec<u8> {
+        let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let off = ((y * WIDTH + x) * 4) as usize;
+                let (b, g, r) = match index {
+                    // 纯亮蓝底
+                    0 => (0xD0, 0x90, 0x40),
+                    // 水平渐变
+                    1 => ((x * 255 / WIDTH) as u8, 0x60, 0xE0),
+                    // 垂直渐变
+                    2 => (0x30, (y * 255 / HEIGHT) as u8, 0xF0),
+                    // 32px 棋盘
+                    3 => {
+                        if ((x / 32) + (y / 32)) % 2 == 0 {
+                            (0xFF, 0xFF, 0xFF)
+                        } else {
+                            (0x20, 0x20, 0x20)
+                        }
+                    }
+                    // 斜条纹
+                    4 => {
+                        if ((x + y) / 24) % 2 == 0 {
+                            (0x10, 0xE0, 0x10)
+                        } else {
+                            (0xE0, 0x10, 0x10)
+                        }
+                    }
+                    // 移动的亮块 + 暗底
+                    _ => {
+                        if (140..260).contains(&x) && (80..200).contains(&y) {
+                            (0xFF, 0xC0, 0x60)
+                        } else {
+                            (0x18, 0x18, 0x18)
+                        }
+                    }
+                };
+                pixels[off] = b;
+                pixels[off + 1] = g;
+                pixels[off + 2] = r;
+                pixels[off + 3] = 0xFF;
+            }
+        }
+        pixels
+    }
+
+    /// 在编码器所属 D3D11 设备上建一张 BGRA 纹理并整帧上传像素（纹理直通测试用）。
+    fn upload_texture(
+        encoder: &NvencEncoder<'_>,
+        pixels: &[u8],
+    ) -> (
+        ID3D11Texture2D,
+        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    ) {
+        let device = &encoder.device().device;
+        let mut texture: Option<ID3D11Texture2D> = None;
+        let desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
+            Width: WIDTH,
+            Height: HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        unsafe {
+            device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))
+                .expect("CreateTexture2D 应成功");
+        }
+        let texture = texture.expect("CreateTexture2D 返回纹理");
+        let context = encoder.device().context.clone();
+        unsafe {
+            context.UpdateSubresource(
+                &texture,
+                0,
+                None,
+                pixels.as_ptr().cast::<core::ffi::c_void>(),
+                WIDTH * 4,
+                0,
+            );
+        }
+        (texture, context)
+    }
+
+    /// 真机主流程：异步 H.264 会话 → 连投 6 帧 → 依序 collect → 码流/关键帧/解码校验
+    /// → 在飞时在线改码率（排空保序）。
+    #[test]
+    fn nvenc_async_pipeline_encodes_six_frames_on_real_hardware() {
+        if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            return;
+        }
+        let Some(mut encoder) = open_encoder(true) else {
+            return;
+        };
+        assert!(
+            encoder.is_async_enabled(),
+            "真实 NVIDIA 机器上异步编码应启用（能力查询 + 事件注册 + 槽位池全部成功）"
+        );
+        let initial: AsyncEncodeStats = encoder.async_stats();
+        assert!(initial.async_enabled);
+        assert_eq!(initial.max_in_flight, ASYNC_MAX_IN_FLIGHT);
+        assert_eq!(initial.in_flight, 0);
+        assert_eq!(encoder.in_flight(), 0);
+        assert!(!initial.fell_back);
+
+        // ── 连投 6 帧 ──
+        let frames: Vec<Vec<u8>> = (0..FRAMES).map(pattern_frame).collect();
+        let mut tickets: Vec<EncodeTicket> = Vec::with_capacity(FRAMES);
+        let mut submit_us: Vec<u128> = Vec::with_capacity(FRAMES);
+        let submit_started = Instant::now();
+        for (i, frame) in frames.iter().enumerate() {
+            let force_keyframe = i == 0 || i == 3;
+            let started = Instant::now();
+            let ticket = encoder
+                .submit_bgra_async(frame, force_keyframe)
+                .unwrap_or_else(|err| panic!("第 {i} 帧异步提交失败: {err}"));
+            submit_us.push(started.elapsed().as_micros());
+            assert_eq!(ticket.seq(), i as u64, "票据顺序号应单调递增");
+            tickets.push(ticket);
+        }
+        let submit_total = submit_started.elapsed();
+        assert_eq!(encoder.in_flight(), FRAMES, "6 帧提交后应全部待取");
+        let mid = encoder.async_stats();
+        assert_eq!(mid.submitted, FRAMES as u64);
+        assert_eq!(mid.collected, 0);
+        assert!(
+            mid.in_flight <= ASYNC_MAX_IN_FLIGHT && mid.in_flight >= 1,
+            "在飞深度应落在 1..={ASYNC_MAX_IN_FLIGHT}，实际 {}",
+            mid.in_flight
+        );
+
+        // ── 依序 collect 6 帧（每帧 ≤5 s 超时）──
+        let mut packets = Vec::with_capacity(FRAMES);
+        let mut collect_us: Vec<u128> = Vec::with_capacity(FRAMES);
+        for i in 0..FRAMES {
+            let started = Instant::now();
+            let packet = encoder
+                .collect_one(COLLECT_TIMEOUT)
+                .unwrap_or_else(|err| panic!("第 {i} 帧收集失败/超时: {err}"))
+                .unwrap_or_else(|| panic!("第 {i} 帧应有输出"));
+            collect_us.push(started.elapsed().as_micros());
+            packets.push(packet);
+        }
+        assert_eq!(encoder.in_flight(), 0, "收集完 6 帧后队列应清空");
+        assert!(encoder.try_collect().expect("空队 try_collect").is_none());
+        assert!(encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("空队 collect_one")
+            .is_none());
+        let end = encoder.async_stats();
+        assert!(end.async_enabled);
+        assert!(!end.fell_back, "真机异步不应回退同步");
+        assert_eq!(end.submitted, FRAMES as u64);
+        assert_eq!(end.collected, FRAMES as u64);
+        assert_eq!(tickets.len(), FRAMES);
+
+        // ── 码流断言 ──
+        for (i, packet) in packets.iter().enumerate() {
+            assert!(packet.data.len() > 4, "第 {i} 帧码流不应为空");
+            assert!(packet.payload_len() > 0);
+            let declared = u32::from_be_bytes([
+                packet.data[0],
+                packet.data[1],
+                packet.data[2],
+                packet.data[3],
+            ]) as usize;
+            assert_eq!(
+                declared + 4,
+                packet.data.len(),
+                "第 {i} 帧长度前缀应与负载一致"
+            );
+        }
+        assert!(packets[0].keyframe, "第 0 帧（起始 IDR）必须是关键帧");
+        assert!(packets[3].keyframe, "force_keyframe 的第 3 帧必须是关键帧");
+        for i in 1..FRAMES {
+            assert_ne!(
+                packets[i].data,
+                packets[i - 1].data,
+                "第 {i} 帧与前一帧图案不同，码流不应相同"
+            );
+        }
+
+        // ── 真解码首关键帧（软件 MFT）──
+        let mut decoder = MfVideoDecoder::new_software(WIDTH, HEIGHT)
+            .expect("系统 H.264 软件解码器（MSH264DecoderMFT）应可用");
+        let decoded = decoder
+            .decode(&packets[0].data)
+            .unwrap_or_else(|err| panic!("解码首关键帧失败: {err}"));
+        let frame = decoded.unwrap_or_else(|| panic!("软件解码首关键帧未产出画面"));
+        assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
+        assert_eq!(frame.rgba.len(), (WIDTH * HEIGHT * 4) as usize);
+        let max_channel = frame
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .max()
+            .unwrap_or(0);
+        assert!(max_channel > 32, "解码画面不应全黑（max={max_channel}）");
+        let bright_pixels = frame
+            .rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 16 || px[1] > 16 || px[2] > 16)
+            .count();
+        assert!(
+            bright_pixels > frame.rgba.len() / 4 / 2,
+            "解码画面应至少一半像素非黑（实际 {bright_pixels}）"
+        );
+
+        // ── 在飞时在线改码率：先排空在飞帧（转 Ready、保序不丢帧）再重配置 ──
+        let t1 = encoder
+            .submit_bgra_async(&frames[1], false)
+            .expect("重配置前提交第 1 帧");
+        let t2 = encoder
+            .submit_bgra_async(&frames[2], false)
+            .expect("重配置前提交第 2 帧");
+        assert_eq!(t2.seq(), t1.seq() + 1);
+        assert!(encoder.async_stats().in_flight >= 1);
+        encoder
+            .set_bitrate(3000)
+            .expect("在飞时 set_bitrate 应排空后重配置成功");
+        assert_eq!(
+            encoder.in_flight(),
+            2,
+            "排空成 Ready 后两帧仍待取（不丢帧）"
+        );
+        assert_eq!(encoder.async_stats().in_flight, 0);
+        let a = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("取排空帧 1")
+            .expect("排空帧 1 应有输出");
+        let b = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("取排空帧 2")
+            .expect("排空帧 2 应有输出");
+        assert!(!a.data.is_empty() && !b.data.is_empty());
+        encoder.set_fps(60).expect("空闲时 set_fps 应成功");
+        assert_eq!(encoder.fps(), 60);
+        assert_eq!(encoder.in_flight(), 0);
+
+        eprintln!(
+            "NVENC 真机异步测试通过：{FRAMES} 帧全部返回；submit 合计 {submit_total:?}（逐帧 µs {submit_us:?}）；collect µs {collect_us:?}；payload 字节 {:?}；首帧软解 {}x{} max={max_channel} bright={bright_pixels}",
+            packets.iter().map(|p| p.payload_len()).collect::<Vec<_>>(),
+            frame.width,
+            frame.height,
+        );
+    }
+
+    /// 真机纹理直通异步：注册借出 → 在飞期间重复提交被拒 → collect 后解映射归还缓存可复用。
+    #[test]
+    fn nvenc_async_texture_passthrough_defers_unmap_until_collected() {
+        if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            return;
+        }
+        let Some(mut encoder) = open_encoder(true) else {
+            return;
+        };
+        assert!(encoder.is_async_enabled(), "真机异步应启用");
+
+        let f0 = pattern_frame(0);
+        let f1 = pattern_frame(2);
+        let f2 = pattern_frame(4);
+        let (tex0, ctx) = upload_texture(&encoder, &f0);
+        let (tex1, _) = upload_texture(&encoder, &f1);
+        let (tex2, _) = upload_texture(&encoder, &f2);
+
+        // 同帧在飞期间再次提交同一张纹理必须被拒绝（驱动仍在读它，禁止改写/重复映射）。
+        let t0 = encoder
+            .submit_texture_async(&tex0, true)
+            .expect("纹理直通提交 1");
+        let dup = encoder.submit_texture_async(&tex0, false);
+        assert!(
+            matches!(dup, Err(crate::WinVideoError::Nvenc(_))),
+            "在飞纹理重复提交应返回错误，实际 {dup:?}"
+        );
+        let t1 = encoder
+            .submit_texture_async(&tex1, false)
+            .expect("纹理直通提交 2");
+        let t2 = encoder
+            .submit_texture_async(&tex2, false)
+            .expect("纹理直通提交 3");
+        assert_eq!((t0.seq(), t1.seq(), t2.seq()), (0, 1, 2));
+        assert!(encoder.in_flight() >= 1);
+
+        let mut out = Vec::new();
+        let mut packets = Vec::new();
+        for i in 0..3 {
+            let kf = encoder
+                .collect_one_into(COLLECT_TIMEOUT, &mut out)
+                .unwrap_or_else(|err| panic!("纹理直通第 {i} 帧收集失败: {err}"))
+                .unwrap_or_else(|| panic!("纹理直通第 {i} 帧应有输出"));
+            if i == 0 {
+                assert!(kf, "首帧应为关键帧");
+            }
+            assert!(out.len() > 4);
+            packets.push(out.clone());
+        }
+        assert_eq!(encoder.in_flight(), 0);
+        assert_ne!(packets[0], packets[1]);
+        assert_ne!(packets[1], packets[2]);
+
+        // collect 后纹理已解映射归还 direct 缓存：同一张纹理可再次提交（复用注册）。
+        let _ = ctx;
+        let t3 = encoder
+            .submit_texture_async(&tex0, false)
+            .expect("collect 后同一纹理应可复用（注册归还缓存）");
+        assert_eq!(t3.seq(), 3);
+        let pkt = encoder
+            .collect_one(COLLECT_TIMEOUT)
+            .expect("复用提交收集")
+            .expect("复用提交应有输出");
+        assert!(pkt.payload_len() > 0);
+        assert_eq!(encoder.in_flight(), 0);
+
+        eprintln!(
+            "NVENC 真机异步纹理直通测试通过：3 帧 + 复用提交 1 帧；payload 字节 {:?} + {}",
+            packets.iter().map(|p| p.len() - 4).collect::<Vec<_>>(),
+            pkt.payload_len()
+        );
+    }
+
+    /// 异步启用的会话上，老同步 API（`encode_bgra`/`encode_pixels_into`/`encode_texture*`）
+    /// 行为保持不变；与异步提交混用时先排空在飞帧（保序、不丢帧）。
+    #[test]
+    fn nvenc_sync_api_still_works_on_async_session() {
+        if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭异步");
+            return;
+        }
+        let Some(mut encoder) = open_encoder(true) else {
+            return;
+        };
+        assert!(encoder.is_async_enabled(), "真机异步应启用");
+        let f0 = pattern_frame(0);
+        let f1 = pattern_frame(1);
+        let f2 = pattern_frame(2);
+
+        // 1) 纯同步：异步会话上 encoding 仍返回完整关键帧。
+        let p0 = encoder
+            .encode_bgra(&f0, true)
+            .expect("异步会话上的同步 encode_bgra");
+        assert!(p0.keyframe && p0.payload_len() > 0);
+        assert_eq!(encoder.in_flight(), 0, "同步 API 不进异步待取队列");
+
+        // 2) 同步复用缓冲。
+        let mut dst = Vec::with_capacity(64 * 1024);
+        let keyframe = encoder
+            .encode_pixels_into(&f1, false, &mut dst)
+            .expect("异步会话上的同步 encode_pixels_into");
+        let _ = keyframe;
+        assert!(dst.len() > 4);
+
+        // 3) 混用：异步提交后在飞时调用同步编码 → 先排空在飞帧到 Ready，不丢帧。
+        let ticket = encoder
+            .submit_bgra_async(&f1, false)
+            .expect("混用前异步提交");
+        assert!(encoder.async_stats().in_flight >= 1);
+        let sync_packet = encoder
+            .encode_pixels(&f2, true)
+            .expect("在飞时同步编码（应先排空在飞异步帧）");
+        assert!(sync_packet.keyframe && sync_packet.payload_len() > 0);
+        assert_eq!(encoder.in_flight(), 1, "排空的异步帧仍待 collect（不丢帧）");
+        assert_eq!(encoder.async_stats().in_flight, 0);
+        let async_packet = encoder
+            .try_collect()
+            .expect("取排空异步帧")
+            .expect("排空成 Ready 的异步帧应立即可取");
+        assert!(async_packet.payload_len() > 0);
+        assert_eq!(ticket.seq(), 0);
+        assert_eq!(encoder.in_flight(), 0);
+
+        // 4) 同步纹理直通在异步会话上也正常。
+        let (tex, _ctx) = upload_texture(&encoder, &f0);
+        let tex_packet = encoder
+            .encode_texture(&tex, true)
+            .expect("异步会话上的同步 encode_texture");
+        assert!(tex_packet.keyframe && tex_packet.payload_len() > 0);
+        assert_eq!(encoder.in_flight(), 0);
+
+        eprintln!(
+            "NVENC 真机测试通过：异步会话上同步 API（encode_bgra / encode_pixels_into / encode_texture）正常，混用保序不丢帧；payload 字节 {} / {} / {}",
+            p0.payload_len(),
+            sync_packet.payload_len(),
+            tex_packet.payload_len()
+        );
+    }
+
+    /// `want_async = false`（等价 `RUST_TUNNEL_NVENC_ASYNC=0`）走同步回退路径：
+    /// 状态标志正确、旧同步 API 正常、两段式 API 退化为同步编码进 Ready 队列。
+    #[test]
+    fn nvenc_sync_fallback_path_works_on_real_hardware() {
+        let Some(mut encoder) = open_encoder(false) else {
+            return;
+        };
+        assert!(
+            !encoder.is_async_enabled(),
+            "显式关闭异步时不得启用硬件异步"
+        );
+        let stats = encoder.async_stats();
+        assert!(!stats.async_enabled);
+        assert_eq!(stats.in_flight, 0);
+        assert_eq!(stats.max_in_flight, ASYNC_MAX_IN_FLIGHT);
+
+        // 老同步 API 照常工作。
+        let frame0 = pattern_frame(0);
+        let frame1 = pattern_frame(1);
+        let pkt0 = encoder.encode_bgra(&frame0, true).expect("同步编码第 0 帧");
+        assert!(pkt0.keyframe);
+        assert!(pkt0.payload_len() > 0);
+        let mut reused = Vec::with_capacity(64 * 1024);
+        let keyframe = encoder
+            .encode_pixels_into(&frame1, false, &mut reused)
+            .expect("同步编码第 1 帧（复用缓冲）");
+        assert!(!reused.is_empty());
+        let _ = keyframe;
+
+        // 回退模式下 submit_*/collect_* 仍可用：submit 同步编码 → Ready → collect 立即可取。
+        let ticket = encoder
+            .submit_bgra_async(&frame0, true)
+            .expect("回退模式 submit_bgra_async");
+        assert_eq!(ticket.seq(), 0);
+        assert_eq!(encoder.in_flight(), 1);
+        let collected = encoder
+            .try_collect()
+            .expect("回退模式 try_collect")
+            .expect("Ready 帧应立即可取");
+        assert!(collected.keyframe);
+        assert!(collected.payload_len() > 0);
+        assert_eq!(encoder.in_flight(), 0);
+        assert!(encoder.try_collect().expect("空队").is_none());
+
+        // 回退模式下重新配置也正常。
+        encoder.set_bitrate(3000).expect("回退模式 set_bitrate");
+        encoder.set_fps(60).expect("回退模式 set_fps");
+        assert_eq!(encoder.fps(), 60);
+        let pkt = encoder
+            .encode_bgra(&frame1, false)
+            .expect("重配置后同步编码");
+        assert!(pkt.payload_len() > 0);
+
+        eprintln!(
+            "NVENC 真机同步回退路径测试通过（is_async_enabled=false，同步/两段式 API 均可用）"
+        );
     }
 }

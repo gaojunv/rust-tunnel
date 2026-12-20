@@ -32,8 +32,8 @@
 //! 可失败构造调用。
 
 use crate::error::{RemoteError, RemoteResult};
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use rand::RngCore as _;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -46,6 +46,9 @@ const NONCE_LEN: usize = 12;
 
 /// 对称密钥长度。
 const KEY_LEN: usize = 32;
+
+/// AEAD 认证标签（Poly1305 tag）长度；密文载荷末尾恒为这 16 字节。
+pub const AEAD_TAG_LEN: usize = 16;
 
 /// 一对 X25519 临时密钥。
 pub struct EphemeralKeyPair {
@@ -251,6 +254,83 @@ impl Cipher {
         let nonce = self.next_nonce();
         self.aead
             .decrypt(Nonce::from_slice(&nonce), ciphertext)
+            .map_err(|err| RemoteError::Auth(format!("AEAD 解密/认证失败: {err}")))
+    }
+
+    /// 原地加密一段明文：`buf` 原为明文，返回时变为「密文 ‖ 16 字节 tag」。
+    ///
+    /// nonce 语义与 [`Cipher::seal`] **完全一致**：共用同一个 `counter`，对同一密钥实例按相同
+    /// 顺序调用产出逐字节相同的密文，并同样在加密前推进计数器（即使 AEAD 报错）。区别只在
+    /// 于不分配新 `Vec`、不拷贝明文——密文直接覆写进 `buf`，仅当容量不足时追加 16 字节
+    /// （跨帧复用的缓冲通常不再分配）。
+    ///
+    /// # Errors
+    /// AEAD 加密失败时返回 [`RemoteError::Codec`]，并把 `buf` 截回原明文长度。
+    pub fn seal_in_place(&mut self, buf: &mut Vec<u8>) -> RemoteResult<()> {
+        // 与 `seal` 相同的计数规则：先取 nonce（推进计数器），再加密。
+        let nonce = self.next_nonce();
+        let plain_len = buf.len();
+        buf.resize(plain_len + AEAD_TAG_LEN, 0);
+        let result = {
+            let (data, tag_slot) = buf.split_at_mut(plain_len);
+            self.aead
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", data)
+                .map_err(|err| RemoteError::Codec(format!("AEAD 加密失败: {err}")))
+                .map(|tag| tag_slot.copy_from_slice(tag.as_slice()))
+        };
+        if result.is_err() {
+            // 恢复明文长度（内容已被就地改写，但长度语义保持为原明文）。
+            buf.truncate(plain_len);
+        }
+        result
+    }
+
+    /// 原地解密一段「密文 ‖ 16 字节 tag」：成功后 `buf` 变为明文并截掉末尾 16 字节 tag。
+    ///
+    /// nonce 语义与 [`Cipher::open`] 一致：共用同一个 `counter`，每次调用都推进计数器（包括
+    /// 认证失败）。认证失败时**不截断** `buf`，且其内容可能已被改写成垃圾（ChaCha20 流在
+    /// 验 tag 之前就已就地异或）——调用方应直接丢弃该缓冲。
+    ///
+    /// # Errors
+    /// 认证失败（密文被篡改、总长不足 16 字节 tag、或密钥/方向不对）时返回 [`RemoteError::Auth`]。
+    pub fn open_in_place(&mut self, buf: &mut Vec<u8>) -> RemoteResult<()> {
+        let len = buf.len();
+        if len < AEAD_TAG_LEN {
+            // 与 `open` 一致：长度非法也算一次失败的 open，先推进计数器再报错。
+            let _ = self.next_nonce();
+            return Err(RemoteError::Auth(format!(
+                "AEAD 解密/认证失败: 密文长度 {len} 不足 {AEAD_TAG_LEN} 字节 tag"
+            )));
+        }
+        let plain_len = len - AEAD_TAG_LEN;
+        let mut tag = [0u8; AEAD_TAG_LEN];
+        tag.copy_from_slice(&buf[plain_len..]);
+        self.open_in_place_slice(&mut buf[..plain_len], &tag)?;
+        buf.truncate(plain_len);
+        Ok(())
+    }
+
+    /// 原地解密分离给出的「密文 `data` + 认证标签 `tag`」：成功后 `data` 原地变为明文，长度不变。
+    ///
+    /// 这是零拷贝解码路径的底层入口：调用方（如 `session::SessionCodec`）直接从帧缓冲切出密文区
+    /// 与末尾 16 字节 tag 传进来，省掉「先拷一份密文、`open` 再返回一个新 `Vec`」的两份拷贝。
+    /// nonce 语义与 [`Cipher::open`] **完全一致**：共用同一 `counter`，每次调用都先推进计数器
+    /// （包括 `tag` 长度非法与认证失败）。`tag.len()` 不为 [`AEAD_TAG_LEN`] 时直接判认证失败。
+    ///
+    /// # Errors
+    /// 认证失败（`tag` 长度不为 16 字节、密文被篡改、或密钥/方向不对）时返回 [`RemoteError::Auth`]；
+    /// 失败时 `data` 内容不可信（可能已被就地改写）。
+    pub fn open_in_place_slice(&mut self, data: &mut [u8], tag: &[u8]) -> RemoteResult<()> {
+        let nonce = self.next_nonce();
+        if tag.len() != AEAD_TAG_LEN {
+            return Err(RemoteError::Auth(format!(
+                "AEAD 解密/认证失败: tag 长度应为 {AEAD_TAG_LEN} 字节，实得 {}",
+                tag.len()
+            )));
+        }
+        let tag = Tag::from_slice(tag);
+        self.aead
+            .decrypt_in_place_detached(Nonce::from_slice(&nonce), b"", data, tag)
             .map_err(|err| RemoteError::Auth(format!("AEAD 解密/认证失败: {err}")))
     }
 }
@@ -470,6 +550,130 @@ mod tests {
         }
         assert_eq!(sealer.counter(), 8);
         assert_eq!(opener.counter(), 8);
+    }
+
+    /// 原地加密 `seal_in_place` 必须与 `seal` **逐字节一致**，且 nonce 推进完全同步。
+    #[test]
+    fn seal_in_place_matches_seal_byte_for_byte() {
+        let mut legacy = Cipher::new([0x5Au8; 32]).unwrap();
+        let mut in_place = Cipher::new([0x5Au8; 32]).unwrap();
+        let payloads: [&[u8]; 4] = [b"", b"hello screen", &[0u8; 4096], &[0xFFu8; 17]];
+        for (i, payload) in payloads.iter().enumerate() {
+            let want = legacy.seal(payload).unwrap();
+            let mut buf = payload.to_vec();
+            in_place.seal_in_place(&mut buf).unwrap();
+            assert_eq!(buf, want, "第 {i} 帧：原地密文应与 seal 逐字节一致");
+            assert_eq!(buf.len(), payload.len() + AEAD_TAG_LEN);
+            assert_eq!(in_place.counter(), legacy.counter(), "计数器应同步推进");
+        }
+        // 交叉验证：原地加密的密文旧接口可解，旧接口的密文原地可解（从同一 nonce 0 出发）。
+        let mut sealer_a = Cipher::new([0x11u8; 32]).unwrap();
+        let mut sealer_b = Cipher::new([0x11u8; 32]).unwrap();
+        let mut legacy_opener = Cipher::new([0x11u8; 32]).unwrap();
+        let mut inplace_opener = Cipher::new([0x11u8; 32]).unwrap();
+        let ct = sealer_a.seal(b"cross check").unwrap();
+        let mut buf = ct.clone();
+        inplace_opener.open_in_place(&mut buf).unwrap();
+        assert_eq!(buf, b"cross check");
+        let mut buf2 = b"cross check".to_vec();
+        sealer_b.seal_in_place(&mut buf2).unwrap();
+        assert_eq!(buf2, ct, "两种加密接口的密文应逐字节一致");
+        assert_eq!(legacy_opener.open(&ct).unwrap(), b"cross check");
+        assert_eq!(legacy_opener.counter(), inplace_opener.counter());
+    }
+
+    /// 原地解密 `open_in_place` 与 `open` 输出一致；篡改密文/tag 同样报 `Auth`，计数器推进语义一致。
+    #[test]
+    fn open_in_place_matches_open_and_detects_tampering() {
+        let mut sealer = Cipher::new([7u8; 32]).unwrap();
+        let ct1 = sealer.seal(b"frame one").unwrap();
+        let ct2 = sealer.seal(b"frame two").unwrap();
+
+        // 正常路径：密文 ‖ tag → 原地还原明文并截掉 16 字节 tag。
+        let mut legacy_opener = Cipher::new([7u8; 32]).unwrap();
+        let mut inplace_opener = Cipher::new([7u8; 32]).unwrap();
+        let mut buf = ct1.clone();
+        inplace_opener.open_in_place(&mut buf).unwrap();
+        assert_eq!(buf, legacy_opener.open(&ct1).unwrap());
+        assert_eq!(buf, b"frame one");
+        assert_eq!(inplace_opener.counter(), legacy_opener.counter());
+
+        // 篡改密文：两者都返回 Auth，且都同样推进了计数器（旧语义：先推进再验签）。
+        let mut bad_ct = ct2.clone();
+        bad_ct[0] ^= 0xFF;
+        assert!(legacy_opener.open(&bad_ct).is_err());
+        let mut buf = bad_ct;
+        let err = inplace_opener.open_in_place(&mut buf).unwrap_err();
+        assert!(matches!(err, RemoteError::Auth(_)));
+        assert_eq!(
+            inplace_opener.counter(),
+            legacy_opener.counter(),
+            "认证失败后的计数器语义应与旧版一致"
+        );
+
+        // 篡改 tag：同样 Auth。
+        let mut bad_tag = sealer.seal(b"frame three").unwrap();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x01;
+        assert!(matches!(
+            legacy_opener.open(&bad_tag),
+            Err(RemoteError::Auth(_))
+        ));
+        let mut buf = bad_tag;
+        assert!(matches!(
+            inplace_opener.open_in_place(&mut buf),
+            Err(RemoteError::Auth(_))
+        ));
+        assert_eq!(inplace_opener.counter(), legacy_opener.counter());
+
+        // 短于 tag 长度：旧版 `open` 也是 Auth 失败并推进计数器，原地版保持一致。
+        let mut short = vec![0u8; AEAD_TAG_LEN - 1];
+        assert!(matches!(
+            legacy_opener.open(&short),
+            Err(RemoteError::Auth(_))
+        ));
+        assert!(matches!(
+            inplace_opener.open_in_place(&mut short),
+            Err(RemoteError::Auth(_))
+        ));
+        assert_eq!(inplace_opener.counter(), legacy_opener.counter());
+    }
+
+    /// `open_in_place_slice`（密文区 + 分离 tag，零拷贝解码路径）与 `open` 等价。
+    #[test]
+    fn open_in_place_slice_matches_open() {
+        let mut sealer = Cipher::new([0x33u8; 32]).unwrap();
+        let mut legacy_opener = Cipher::new([0x33u8; 32]).unwrap();
+        let mut slice_opener = Cipher::new([0x33u8; 32]).unwrap();
+        for i in 0..4u8 {
+            let plain = vec![i; usize::from(i) * 100];
+            let ct = sealer.seal(&plain).unwrap();
+            let (data, tag) = ct.split_at(ct.len() - AEAD_TAG_LEN);
+            let mut data = data.to_vec();
+            slice_opener.open_in_place_slice(&mut data, tag).unwrap();
+            assert_eq!(data, legacy_opener.open(&ct).unwrap());
+            assert_eq!(data, plain);
+            assert_eq!(slice_opener.counter(), legacy_opener.counter());
+        }
+
+        // 篡改 tag：Auth 失败，计数器仍同步推进。
+        let ct = sealer.seal(b"payload").unwrap();
+        let mut data = ct[..ct.len() - AEAD_TAG_LEN].to_vec();
+        let mut bad_tag = ct[ct.len() - AEAD_TAG_LEN..].to_vec();
+        bad_tag[0] ^= 0x80;
+        assert!(matches!(
+            slice_opener.open_in_place_slice(&mut data, &bad_tag),
+            Err(RemoteError::Auth(_))
+        ));
+        assert_eq!(slice_opener.counter(), legacy_opener.counter() + 1);
+
+        // tag 长度非法：Auth 失败且推进计数器（与 open 对短输入的行为一致）。
+        let mut data = vec![1u8; 8];
+        assert!(matches!(
+            slice_opener.open_in_place_slice(&mut data, &[0u8; AEAD_TAG_LEN - 1]),
+            Err(RemoteError::Auth(_))
+        ));
+        assert_eq!(slice_opener.counter(), legacy_opener.counter() + 2);
     }
 
     #[test]

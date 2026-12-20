@@ -11,7 +11,7 @@
 
 use crate::error::AudioResult;
 use crate::format::{CHANNELS, FRAME_FLOATS, OPUS_BITRATE_BPS, SAMPLE_RATE};
-use crate::opus::{Encoder, MAX_PACKET_BYTES};
+use crate::opus::{EncodeOptions, Encoder, MAX_PACKET_BYTES};
 use crate::wasapi::Capture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -43,11 +43,21 @@ pub struct LoopbackEncoder {
 impl LoopbackEncoder {
     /// 创建编码器（不打开设备）。
     ///
+    /// 使用默认抗丢包配置：in-band FEC 开、丢包率估计 10%、DTX 关。
+    ///
     /// # Errors
     /// libopus 不可用或参数非法时返回错误。
     pub fn new() -> AudioResult<Self> {
+        Self::with_options(EncodeOptions::default())
+    }
+
+    /// 创建编码器并指定抗丢包配置（in-band FEC / 丢包率估计 / DTX）。
+    ///
+    /// # Errors
+    /// libopus 不可用或参数非法时返回错误。
+    pub fn with_options(options: EncodeOptions) -> AudioResult<Self> {
         Ok(Self {
-            encoder: Encoder::new(SAMPLE_RATE, CHANNELS, OPUS_BITRATE_BPS)?,
+            encoder: Encoder::with_options(SAMPLE_RATE, CHANNELS, OPUS_BITRATE_BPS, options)?,
             capture: None,
             pcm: vec![0.0; FRAME_FLOATS],
             packet: vec![0_u8; MAX_PACKET_BYTES],

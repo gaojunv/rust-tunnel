@@ -22,6 +22,24 @@
 //! 编码器/解码器**独占使用**：引擎把编码器移进 `spawn_blocking`，解码器由一个任务持有。
 //! 因此类型只要求 `Send`，不要求 `Sync`（与 `remote::codec` 的约定一致）。
 
+// 测试代码沿用 `mac-capture` 的口径：生产代码仍受 unwrap/expect/panic deny 约束，
+// 测试里的 unwrap/expect/panic 与整数截断断言豁免，避免 `--all-targets` 的 lint 门禁
+// 被测试样板误伤。
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp,
+        clippy::assert_is_empty,
+        clippy::bool_assert_comparison
+    )
+)]
+
 pub mod annexb;
 pub mod change;
 pub mod codec;

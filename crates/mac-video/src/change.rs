@@ -104,11 +104,32 @@ pub struct ChangeOutcome {
     pub grid: Option<DirtyGrid>,
 }
 
+impl ChangeOutcome {
+    /// 平台权威判定「本帧与上一帧逐像素相同」时的结果：无变化、**不携带网格**。
+    ///
+    /// 供采集层在 ScreenCaptureKit 附件报零脏矩形时走快路径：不必做降采样、像素比较，
+    /// 也不必每帧分配/拷贝 57.6 KB 的零网格。调用方只在 `report.changed == true` 时
+    /// 才读取网格（无变化时补丁路径直接回保活），因此 `grid: None` 不会与「检测失败」
+    /// 混淆——后者的报告必为 [`ChangeReport::changed_all`]。
+    #[must_use]
+    pub const fn platform_unchanged() -> Self {
+        Self {
+            report: ChangeReport::unchanged(),
+            grid: None,
+        }
+    }
+}
+
 /// CPU 变化检测器（每个采集源一个，跨帧保存上一帧网格）。
+///
+/// 内部缓冲（上一帧亮度网格、当前帧暂存、脏格点网格）全部跨帧复用：高频观测路径
+/// （`observe_report` / `observe_in_place`）**稳态零分配**。
 #[derive(Debug, Clone)]
 pub struct ChangeDetector {
     /// 上一帧的亮度网格（行优先），空表示还没有基准。
     previous: Vec<u8>,
+    /// 当前帧亮度网格的暂存（观测后与 `previous` 交换，两块缓冲交替复用）。
+    current: Vec<u8>,
     /// 复用的脏网格缓冲。
     grid: DirtyGrid,
 }
@@ -125,6 +146,7 @@ impl ChangeDetector {
     pub fn new() -> Self {
         Self {
             previous: Vec::new(),
+            current: Vec::new(),
             grid: DirtyGrid {
                 width: GRID_WIDTH,
                 height: GRID_HEIGHT,
@@ -148,6 +170,16 @@ impl ChangeDetector {
         !self.previous.is_empty()
     }
 
+    /// 最近一次 `observe*` 产出的脏格点网格（只读）。
+    ///
+    /// 只有 `observe_in_place` 返回「网格可用」或 `observe` 返回 `grid: Some` 时才有意义；
+    /// 平台快路径（[`ChangeOutcome::platform_unchanged`]）不刷新它，调用方必须先看
+    /// `report.changed`。
+    #[must_use]
+    pub fn grid(&self) -> &DirtyGrid {
+        &self.grid
+    }
+
     /// 观测一帧 BGRA，返回变化报告与脏网格。
     ///
     /// 首帧、输入长度不符或尺寸为零时返回 [`ChangeReport::changed_all`] 且网格为
@@ -155,24 +187,46 @@ impl ChangeDetector {
     /// 去压制码率。
     #[must_use]
     pub fn observe(&mut self, bgra: &[u8], width: u32, height: u32) -> ChangeOutcome {
-        let Some(current) = downsample_luma(bgra, width, height) else {
+        let (report, has_grid) = self.observe_core(bgra, width, height);
+        ChangeOutcome {
+            report,
+            grid: has_grid.then(|| self.grid.clone()),
+        }
+    }
+
+    /// 只返回变化报告的观测路径（`capture_gpu` 用）：**不克隆脏网格**，省 57.6 KB/帧。
+    pub fn observe_report(&mut self, bgra: &[u8], width: u32, height: u32) -> ChangeReport {
+        self.observe_core(bgra, width, height).0
+    }
+
+    /// 观测一帧并**原地**刷新内部脏网格（`capture_patches` 用）：返回 `(报告, 网格是否可用)`。
+    ///
+    /// 网格可用时通过 [`Self::grid`] 只读借用（无变化时全 0）；不可用（首帧/输入非法）时
+    /// 报告为 [`ChangeReport::changed_all`]，调用方不得拿旧网格做补丁。全程零分配。
+    pub fn observe_in_place(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+    ) -> (ChangeReport, bool) {
+        self.observe_core(bgra, width, height)
+    }
+
+    /// 观测核心：降采样到 [`GRID_WIDTH`]×[`GRID_HEIGHT`] 亮度网格、与上一帧比较并刷新
+    /// [`Self::grid`]。返回 `(报告, 网格是否可用)`。
+    fn observe_core(&mut self, bgra: &[u8], width: u32, height: u32) -> (ChangeReport, bool) {
+        if !downsample_luma_into(bgra, width, height, &mut self.current) {
             self.previous.clear();
-            return ChangeOutcome {
-                report: ChangeReport::changed_all(),
-                grid: None,
-            };
-        };
-        if self.previous.len() != current.len() {
+            return (ChangeReport::changed_all(), false);
+        }
+        if self.previous.len() != self.current.len() {
             // 首帧（或长度变化）：没有基准，按满面积处理，不提供网格。
-            self.previous = current;
-            return ChangeOutcome {
-                report: ChangeReport::changed_all(),
-                grid: None,
-            };
+            std::mem::swap(&mut self.previous, &mut self.current);
+            return (ChangeReport::changed_all(), false);
         }
         self.grid.cells.fill(0);
         let mut differing = 0usize;
-        for (index, (before, now)) in self.previous.iter().zip(current.iter()).enumerate() {
+        for (index, (before, now)) in self.previous.iter().zip(self.current.iter()).enumerate() {
             if before.abs_diff(*now) > PIXEL_DELTA {
                 differing = differing.saturating_add(1);
                 if let Some(cell) = self.grid.cells.get_mut(index) {
@@ -183,7 +237,7 @@ impl ChangeDetector {
         let report = if differing == 0 {
             ChangeReport::unchanged()
         } else {
-            let total = current.len().max(1);
+            let total = self.current.len().max(1);
             // 千分比；有变化就至少记 1（绝不报「变了但 0‰」）。
             let permille = differing
                 .saturating_mul(1000)
@@ -195,12 +249,9 @@ impl ChangeDetector {
                 changed_permille: u16::try_from(permille).unwrap_or(1000),
             }
         };
-        let grid = self.grid.clone();
-        self.previous = current;
-        ChangeOutcome {
-            report,
-            grid: Some(grid),
-        }
+        // 当前帧成为下一帧的基准；旧的基准缓冲留给下次降采样复用（两块缓冲交替）。
+        std::mem::swap(&mut self.previous, &mut self.current);
+        (report, true)
     }
 }
 
@@ -211,53 +262,58 @@ fn grid_len() -> usize {
         .saturating_mul(usize::try_from(GRID_HEIGHT).unwrap_or(0))
 }
 
-/// 把 BGRA 画面按块盒式降采样成 [`GRID_WIDTH`]×[`GRID_HEIGHT`] 的亮度网格。
+/// 把 BGRA 画面按块盒式降采样成 [`GRID_WIDTH`]×[`GRID_HEIGHT`] 的亮度网格，写进 `out`。
 ///
-/// 输入不合法（尺寸为零、长度不符）时返回 `None`。
-fn downsample_luma(bgra: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let (sw, sh) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+/// `out` 的容量跨帧复用（稳态不分配）。输入不合法（尺寸为零、长度不符或尺寸溢出）时
+/// 返回 `false` 且不改动 `out` 的内容约定（下次合法调用会整块覆盖）。
+fn downsample_luma_into(bgra: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    let (Ok(sw), Ok(sh)) = (usize::try_from(width), usize::try_from(height)) else {
+        return false;
+    };
     if sw == 0 || sh == 0 {
-        return None;
+        return false;
     }
-    let expected = sw.checked_mul(sh)?.checked_mul(4)?;
+    let Some(expected) = sw.checked_mul(sh).and_then(|pixels| pixels.checked_mul(4)) else {
+        return false;
+    };
     if bgra.len() != expected {
-        return None;
+        return false;
     }
-    let gw = usize::try_from(GRID_WIDTH).ok()?;
-    let gh = usize::try_from(GRID_HEIGHT).ok()?;
-    let mut out = vec![0u8; gw.checked_mul(gh)?];
+    let (gw, gh) = (GRID_WIDTH as usize, GRID_HEIGHT as usize);
+    let Some(len) = gw.checked_mul(gh) else {
+        return false;
+    };
+    if out.len() != len {
+        out.clear();
+        out.resize(len, 0);
+    }
+    let src_row = sw * 4;
+    // 列的源覆盖区间只与列号有关：预计算一次（320 项，栈上固定大小数组即可）。
+    let mut col_spans = [(0_usize, 0_usize); GRID_WIDTH as usize];
+    for (gx, span) in col_spans.iter_mut().enumerate() {
+        let sx0 = gx.saturating_mul(sw) / gw;
+        let sx1 = ((gx + 1).saturating_mul(sw) / gw).max(sx0 + 1).min(sw);
+        *span = (sx0, sx1);
+    }
     for gy in 0..gh {
         let sy0 = gy.saturating_mul(sh) / gh;
-        let sy1 = ((gy.saturating_add(1)).saturating_mul(sh) / gh)
-            .max(sy0.saturating_add(1))
-            .min(sh);
-        for gx in 0..gw {
-            let sx0 = gx.saturating_mul(sw) / gw;
-            let sx1 = ((gx.saturating_add(1)).saturating_mul(sw) / gw)
-                .max(sx0.saturating_add(1))
-                .min(sw);
-            let mut sum = 0u64;
-            let mut count = 0u64;
+        let sy1 = ((gy + 1).saturating_mul(sh) / gh).max(sy0 + 1).min(sh);
+        let out_row = gy * gw;
+        for (gx, &(sx0, sx1)) in col_spans.iter().enumerate() {
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
             for sy in sy0..sy1 {
-                let row_start = sy.saturating_mul(sw).saturating_mul(4);
-                for sx in sx0..sx1 {
-                    let offset = row_start.saturating_add(sx.saturating_mul(4));
-                    let (Some(&b), Some(&g), Some(&r)) = (
-                        bgra.get(offset),
-                        bgra.get(offset.saturating_add(1)),
-                        bgra.get(offset.saturating_add(2)),
-                    ) else {
-                        return None;
-                    };
-                    sum = sum.saturating_add(u64::from(bgra_luma(b, g, r)));
-                    count = count.saturating_add(1);
+                let row_start = sy * src_row;
+                let block = &bgra[row_start + sx0 * 4..row_start + sx1 * 4];
+                for pixel in block.as_chunks::<4>().0 {
+                    sum = sum.saturating_add(u64::from(bgra_luma(pixel[0], pixel[1], pixel[2])));
                 }
+                count = count.saturating_add(u64::try_from(sx1 - sx0).unwrap_or(0));
             }
-            out[gy.saturating_mul(gw).saturating_add(gx)] =
-                u8::try_from(sum / count.max(1)).unwrap_or(0);
+            out[out_row + gx] = u8::try_from(sum / count.max(1)).unwrap_or(0);
         }
     }
-    Some(out)
+    true
 }
 
 /// 目标（编码尺寸）坐标系里的一个矩形，全部为**偶数**且非零。
@@ -799,5 +855,152 @@ mod tests {
             cells: vec![1; 5],
         };
         assert!(extract_rects(&grid, (1920, 1080), &RectParams::default()).is_none());
+    }
+
+    /// 平台快路径：无变化、不携带网格（不分配 57.6 KB 零网格），且与 `unchanged` 报告一致。
+    #[test]
+    fn platform_unchanged_carries_no_grid() {
+        let outcome = ChangeOutcome::platform_unchanged();
+        assert_eq!(outcome.report, ChangeReport::unchanged());
+        assert!(outcome.grid.is_none());
+    }
+
+    /// `observe_report` / `observe_in_place` 与 `observe` 的报告、网格逐帧一致（省掉克隆但语义不变）。
+    #[test]
+    fn report_and_in_place_match_observe() {
+        let frames: [Vec<u8>; 4] = [
+            solid(320, 180, 0),
+            solid(320, 180, 0),
+            {
+                let mut frame = solid(320, 180, 0);
+                let offset = (90 * 320 + 160) * 4;
+                frame[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+                frame
+            },
+            solid(320, 180, 0),
+        ];
+        let mut reference = ChangeDetector::new();
+        let mut report_only = ChangeDetector::new();
+        let mut in_place = ChangeDetector::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let expected = reference.observe(frame, 320, 180);
+            assert_eq!(
+                report_only.observe_report(frame, 320, 180),
+                expected.report,
+                "第 {index} 帧 observe_report 报告不一致"
+            );
+            let (report, has_grid) = in_place.observe_in_place(frame, 320, 180);
+            assert_eq!(
+                report, expected.report,
+                "第 {index} 帧 observe_in_place 报告不一致"
+            );
+            assert_eq!(
+                has_grid,
+                expected.grid.is_some(),
+                "第 {index} 帧网格可用性不一致"
+            );
+            if let Some(grid) = expected.grid {
+                assert_eq!(in_place.grid(), &grid, "第 {index} 帧脏网格不一致");
+            }
+        }
+        // 最后一帧回到全黑：与上一帧（单点变白）相比只有那一格有变化。
+        let dirty: Vec<usize> = in_place
+            .grid()
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &cell)| (cell != 0).then_some(index))
+            .collect();
+        assert_eq!(dirty, vec![90 * GRID_WIDTH as usize + 160]);
+    }
+
+    /// 高频观测稳态不再每帧分配：两块亮度网格缓冲交替复用，地址稳定。
+    #[test]
+    fn detector_reuses_luma_buffers_across_frames() {
+        let mut detector = ChangeDetector::new();
+        let black = solid(320, 180, 0);
+        let white = solid(320, 180, 255);
+        let _ = detector.observe_report(&black, 320, 180);
+        let first = detector.previous.as_ptr();
+        let _ = detector.observe_report(&white, 320, 180);
+        // 第二帧后 `previous` 换成另一块缓冲，`current` 回到首帧那块。
+        let second = detector.previous.as_ptr();
+        assert_ne!(first, second, "两块缓冲应交替使用");
+        assert_eq!(detector.current.as_ptr(), first);
+        for _ in 0..4 {
+            let _ = detector.observe_report(&black, 320, 180);
+            let _ = detector.observe_report(&white, 320, 180);
+        }
+        // 多轮之后地址仍在同一对缓冲上（没有重新分配）。
+        assert_eq!(detector.previous.as_ptr(), second);
+        assert_eq!(detector.current.as_ptr(), first);
+        assert_eq!(
+            detector.grid().cells.len(),
+            (GRID_WIDTH * GRID_HEIGHT) as usize
+        );
+    }
+
+    /// 判据边界：格点亮度差恰为 3 不算变化，4 才算（`PIXEL_DELTA = 3`）。
+    #[test]
+    fn luma_delta_threshold_boundary() {
+        // 320×180 输入下每个格点恰好 1 像素：灰 4 的亮度 19（+3），灰 5 的亮度 20（+4）。
+        assert_eq!(bgra_luma(4, 4, 4), 19);
+        assert_eq!(bgra_luma(5, 5, 5), 20);
+        let mut baseline = ChangeDetector::new();
+        let _ = baseline.observe(&solid(320, 180, 0), 320, 180);
+        let mut within = solid(320, 180, 0);
+        let offset = (10 * 320 + 20) * 4;
+        within[offset..offset + 4].copy_from_slice(&[4, 4, 4, 255]);
+        let mut within_detector = baseline.clone();
+        assert_eq!(
+            within_detector.observe(&within, 320, 180).report,
+            ChangeReport::unchanged(),
+            "|Δ|=3 不应判为变化"
+        );
+        let mut beyond = solid(320, 180, 0);
+        beyond[offset..offset + 4].copy_from_slice(&[5, 5, 5, 255]);
+        let (report, has_grid) = baseline.observe_in_place(&beyond, 320, 180);
+        assert!(report.changed, "|Δ|=4 必须判为变化");
+        assert!(has_grid);
+        assert_eq!(report.changed_permille, 1, "单个格点变化至少记 1‰");
+        let dirty: Vec<usize> = baseline
+            .grid()
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &cell)| (cell != 0).then_some(index))
+            .collect();
+        assert_eq!(dirty, vec![10 * GRID_WIDTH as usize + 20]);
+    }
+
+    /// 降采样按块盒式取均值；缓冲区跨次复用；非法输入返回 `false` 且不破坏已有输出。
+    #[test]
+    fn downsample_averages_blocks_and_rejects_invalid() {
+        // 640×360：每个 2×2 源块对角两白两黑，网格每格覆盖一个 2×2 块 →
+        // 均值 (235 + 235 + 16 + 16) / 4 = 125。
+        let (width, height) = (640_usize, 360_usize);
+        let mut src = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let value = if x % 2 == y % 2 { 255 } else { 0 };
+                let offset = (y * width + x) * 4;
+                src[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let mut grid = Vec::new();
+        assert!(downsample_luma_into(&src, 640, 360, &mut grid));
+        assert_eq!(grid.len(), (GRID_WIDTH * GRID_HEIGHT) as usize);
+        assert!(grid.iter().all(|&value| value == 125), "盒式均值应为 125");
+
+        // 复用同一 `grid` 缓冲：再跑一次结果相同（不分配、不残留）。
+        assert!(downsample_luma_into(&src, 640, 360, &mut grid));
+        assert!(grid.iter().all(|&value| value == 125));
+
+        // 非法输入：返回 false 且不改动已有输出。
+        let before = grid.clone();
+        assert!(!downsample_luma_into(&[], 0, 0, &mut grid));
+        assert!(!downsample_luma_into(&src, 640, 359, &mut grid));
+        assert!(!downsample_luma_into(&src, 0, 360, &mut grid));
+        assert_eq!(grid, before);
     }
 }

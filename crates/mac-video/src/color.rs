@@ -84,28 +84,31 @@ pub fn bgra_to_nv12(src: &[u8], width: u32, height: u32) -> MacVideoResult<Vec<u
     }
     let mut out = vec![0u8; w * h + w * h / 2];
     let (y_plane, uv_plane) = out.split_at_mut(w * h);
-    for row in 0..h {
-        let row_start = row * w * BYTES_PER_PIXEL;
-        for col in 0..w {
-            let offset = row_start + col * BYTES_PER_PIXEL;
-            y_plane[row * w + col] = bgra_luma(src[offset], src[offset + 1], src[offset + 2]);
-        }
-    }
-    let uv_row_width = w; // 每行 UV 字节数 = w（每对像素 2 字节）
+    let src_row = w * BYTES_PER_PIXEL;
+    // 一趟同时算 Y 与 UV：每个 2×2 块只读一次源像素。Y 逐像素按 BT.709 limited 转，
+    // UV 先对块内 B/G/R 求均值再转色度（与逐像素转换后再平均相比量化误差更小）。
     for row in (0..h).step_by(2) {
+        let top_row = row * src_row;
+        let bottom_row = top_row + src_row;
+        let y_top = row * w;
+        let y_bottom = y_top + w;
         for col in (0..w).step_by(2) {
-            let mut sums = [0u64; 3];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let offset = (row + dy) * w * BYTES_PER_PIXEL + (col + dx) * BYTES_PER_PIXEL;
-                    sums[0] += u64::from(src[offset]); // B
-                    sums[1] += u64::from(src[offset + 1]); // G
-                    sums[2] += u64::from(src[offset + 2]); // R
-                }
-            }
-            let blue = i32::try_from(sums[0] / 4).unwrap_or(0);
-            let green = i32::try_from(sums[1] / 4).unwrap_or(0);
-            let red = i32::try_from(sums[2] / 4).unwrap_or(0);
+            let top = top_row + col * BYTES_PER_PIXEL;
+            let bottom = bottom_row + col * BYTES_PER_PIXEL;
+            let tl = &src[top..top + BYTES_PER_PIXEL];
+            let tr = &src[top + BYTES_PER_PIXEL..top + 2 * BYTES_PER_PIXEL];
+            let bl = &src[bottom..bottom + BYTES_PER_PIXEL];
+            let br = &src[bottom + BYTES_PER_PIXEL..bottom + 2 * BYTES_PER_PIXEL];
+            y_plane[y_top + col] = bgra_luma(tl[0], tl[1], tl[2]);
+            y_plane[y_top + col + 1] = bgra_luma(tr[0], tr[1], tr[2]);
+            y_plane[y_bottom + col] = bgra_luma(bl[0], bl[1], bl[2]);
+            y_plane[y_bottom + col + 1] = bgra_luma(br[0], br[1], br[2]);
+            let blue =
+                (i32::from(tl[0]) + i32::from(tr[0]) + i32::from(bl[0]) + i32::from(br[0])) / 4;
+            let green =
+                (i32::from(tl[1]) + i32::from(tr[1]) + i32::from(bl[1]) + i32::from(br[1])) / 4;
+            let red =
+                (i32::from(tl[2]) + i32::from(tr[2]) + i32::from(bl[2]) + i32::from(br[2])) / 4;
             // BT.709 **limited** 的 Q8 色度系数（libyuv `RGBToUVP709` 同款）：
             //   Cb = 128 + (112B - 26R - 87G) / 256
             //   Cr = 128 + (112R - 102G - 10B) / 256
@@ -114,12 +117,68 @@ pub fn bgra_to_nv12(src: &[u8], width: u32, height: u32) -> MacVideoResult<Vec<u
             // 解，补丁区域会比周围更饱和、边界可见。
             let cb = 128 + ((-26 * red - 87 * green + 112 * blue + 128) >> 8);
             let cr = 128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8);
-            let uv_offset = (row / 2) * uv_row_width + col;
+            let uv_offset = (row / 2) * w + col;
             uv_plane[uv_offset] = clamp_u8(cb);
             uv_plane[uv_offset + 1] = clamp_u8(cr);
         }
     }
     Ok(out)
+}
+
+/// 把带行填充（`pitch` 字节/行）的 `rows` 行 × `row_bytes` 字节紧包进 `out`（复用其容量）。
+///
+/// 采集/解码产出的 `CVPixelBuffer` 平面往往带行填充（`bytesPerRow > width`），而后续
+/// 编码/比较逻辑要求紧包布局。本函数把这类「按行抽紧」的拷贝集中到一处：
+///
+/// - `pitch == row_bytes` 时是一次整块拷贝，**不预先清零**（与 `vec![0; n]` + 逐行拷贝
+///   相比省一次整平面写入；4K NV12 一帧 12.4 MB）；
+/// - `pitch > row_bytes` 时逐行拷 `row_bytes` 字节，目标缓冲复用，不反复分配；
+/// - 输入非法（`rows == 0`、`row_bytes == 0`、`pitch < row_bytes`、尺寸溢出或 `src`
+///   长度不足 `pitch * (rows - 1) + row_bytes`）时返回 `false`，**不改动 `out`**。
+#[must_use]
+pub fn pack_rows_into(
+    src: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    pitch: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    if rows == 0 || row_bytes == 0 || pitch < row_bytes {
+        return false;
+    }
+    // 最后一行只需要 `row_bytes` 字节（行填充只在行尾，不延伸到最后一行的有效数据之后）。
+    let Some(required) = pitch
+        .checked_mul(rows - 1)
+        .and_then(|head| head.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    let Some(total) = row_bytes.checked_mul(rows) else {
+        return false;
+    };
+    let (Some(required_src), Some(tight_src)) = (src.get(..required), src.get(..total)) else {
+        return false;
+    };
+    out.clear();
+    out.reserve(total);
+    if pitch == row_bytes {
+        out.extend_from_slice(tight_src);
+        return true;
+    }
+    for row in 0..rows {
+        // `row <= rows - 1` 且 `pitch * (rows - 1) + row_bytes == required` 已校验不溢出，
+        // 因此 `start + row_bytes <= required <= required_src.len()`，切片不会越界。
+        let start = row * pitch;
+        out.extend_from_slice(&required_src[start..start + row_bytes]);
+    }
+    true
+}
+
+/// [`pack_rows_into`] 的分配版本：返回紧包后的新 `Vec`（输入非法时返回 `None`）。
+#[must_use]
+pub fn pack_rows(src: &[u8], row_bytes: usize, rows: usize, pitch: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    pack_rows_into(src, row_bytes, rows, pitch, &mut out).then_some(out)
 }
 
 /// 把紧包 NV12（BT.709 limited）转成 RGBA8。
@@ -220,37 +279,51 @@ pub fn scale_bgra_box(
     if (sw, sh) == (dw, dh) {
         return Ok(src.to_vec());
     }
-    let dst_len = dw
+    let src_row = sw
+        .checked_mul(BYTES_PER_PIXEL)
+        .ok_or_else(|| MacVideoError::Config("BGRA 源行宽溢出".to_owned()))?;
+    let dst_row = dw
+        .checked_mul(BYTES_PER_PIXEL)
+        .ok_or_else(|| MacVideoError::Config("BGRA 目标行宽溢出".to_owned()))?;
+    let dst_len = dst_row
         .checked_mul(dh)
-        .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
         .ok_or_else(|| MacVideoError::Config("BGRA 目标尺寸溢出".to_owned()))?;
     let mut out = vec![0u8; dst_len];
+    // 目标列的源覆盖区间只与列号有关：预计算一次（取整规则与逐像素重算完全一致）。
+    let mut columns: Vec<(usize, usize)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx0 = dx.saturating_mul(sw) / dw;
+        let sx1 = ((dx.saturating_add(1)).saturating_mul(sw) / dw)
+            .max(sx0.saturating_add(1))
+            .min(sw);
+        columns.push((sx0 * BYTES_PER_PIXEL, sx1 * BYTES_PER_PIXEL));
+    }
     for dy in 0..dh {
         let sy0 = dy.saturating_mul(sh) / dh;
         let sy1 = ((dy.saturating_add(1)).saturating_mul(sh) / dh)
             .max(sy0.saturating_add(1))
             .min(sh);
-        for dx in 0..dw {
-            let sx0 = dx.saturating_mul(sw) / dw;
-            let sx1 = ((dx.saturating_add(1)).saturating_mul(sw) / dw)
-                .max(sx0.saturating_add(1))
-                .min(sw);
-            let mut sums = [0u64; BYTES_PER_PIXEL];
-            let mut count = 0u64;
+        let out_row = &mut out[dy * dst_row..(dy + 1) * dst_row];
+        for (dx, &(col_start, col_end)) in columns.iter().enumerate() {
+            let mut sums = [0_u64; BYTES_PER_PIXEL];
+            let mut count = 0_u64;
             for sy in sy0..sy1 {
-                let row_start = sy * sw * BYTES_PER_PIXEL;
-                for sx in sx0..sx1 {
-                    let offset = row_start + sx * BYTES_PER_PIXEL;
-                    for (channel, sum) in sums.iter_mut().enumerate() {
-                        *sum += u64::from(src[offset + channel]);
-                    }
-                    count = count.saturating_add(1);
+                let row_start = sy * src_row;
+                let block = &src[row_start + col_start..row_start + col_end];
+                for pixel in block.as_chunks::<BYTES_PER_PIXEL>().0 {
+                    sums[0] = sums[0].saturating_add(u64::from(pixel[0]));
+                    sums[1] = sums[1].saturating_add(u64::from(pixel[1]));
+                    sums[2] = sums[2].saturating_add(u64::from(pixel[2]));
+                    sums[3] = sums[3].saturating_add(u64::from(pixel[3]));
                 }
+                count = count.saturating_add(
+                    u64::try_from((col_end - col_start) / BYTES_PER_PIXEL).unwrap_or(0),
+                );
             }
             let divisor = count.max(1);
-            let offset = (dy * dw + dx) * BYTES_PER_PIXEL;
+            let out_offset = dx * BYTES_PER_PIXEL;
             for (channel, sum) in sums.iter().enumerate() {
-                out[offset + channel] = u8::try_from(sum / divisor).unwrap_or(0);
+                out_row[out_offset + channel] = u8::try_from(sum / divisor).unwrap_or(0);
             }
         }
     }
@@ -396,5 +469,114 @@ mod tests {
         let src = solid(3, 3, 1, 2, 3, 4);
         let scaled = scale_bgra_box(&src, 3, 3, 3, 3).expect("同尺寸缩放");
         assert_eq!(scaled, src);
+    }
+
+    /// 2×2 块内四个像素的 Y **逐像素**独立转换，UV 取块内均值后转色度（与逐像素口径一致）。
+    #[test]
+    fn nv12_converts_each_pixel_luma_and_block_mean_chroma() {
+        let pixels: [[u8; 4]; 4] = [
+            [10, 20, 30, 255],
+            [200, 100, 50, 255],
+            [0, 255, 128, 255],
+            [60, 70, 80, 255],
+        ];
+        let src: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let nv12 = bgra_to_nv12(&src, 2, 2).expect("2x2 转 NV12");
+        for (index, pixel) in pixels.iter().enumerate() {
+            assert_eq!(
+                nv12[index],
+                bgra_luma(pixel[0], pixel[1], pixel[2]),
+                "像素 {index} 的 Y 应按单像素亮度计算"
+            );
+        }
+        let mean = |channel: usize| -> i32 {
+            pixels
+                .iter()
+                .map(|pixel| i32::from(pixel[channel]))
+                .sum::<i32>()
+                / 4
+        };
+        let (blue, green, red) = (mean(0), mean(1), mean(2));
+        let cb = 128 + ((-26 * red - 87 * green + 112 * blue + 128) >> 8);
+        let cr = 128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8);
+        assert_eq!(nv12[4], clamp_u8(cb), "Cb 取块内均值");
+        assert_eq!(nv12[5], clamp_u8(cr), "Cr 取块内均值");
+    }
+
+    /// 带行填充的平面抽紧：紧包（整块拷贝）、带填充、复用 `out`、非法输入不改动 `out`。
+    #[test]
+    fn pack_rows_tight_padded_and_reused() {
+        // 3 行 × 行宽 4 字节，行跨度 8（带 4 字节填充）。
+        let padded: Vec<u8> = (0..24_u8)
+            .map(|value| if value >= 20 { 0xEE } else { value })
+            .collect();
+        let mut out = vec![9_u8; 3];
+        assert!(pack_rows_into(&padded, 4, 3, 8, &mut out));
+        assert_eq!(out, vec![0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19]);
+        assert_eq!(pack_rows(&padded, 4, 3, 8).as_deref(), Some(out.as_slice()));
+
+        // 复用同一 `out`：紧包输入（pitch == row_bytes）整块拷贝。
+        let tight: Vec<u8> = (0..12_u8).collect();
+        assert!(pack_rows_into(&tight, 4, 3, 4, &mut out));
+        assert_eq!(out, tight);
+        // 再换回带填充输入，验证清掉旧内容而不是追加。
+        assert!(pack_rows_into(&padded, 4, 3, 8, &mut out));
+        assert_eq!(out.len(), 12);
+
+        // 非法输入：一律 false，且 `out` 保持原样。
+        let before = out.clone();
+        assert!(!pack_rows_into(&padded, 0, 3, 8, &mut out));
+        assert!(!pack_rows_into(&padded, 4, 0, 8, &mut out));
+        assert!(!pack_rows_into(&padded, 4, 3, 3, &mut out));
+        // 最后一行只需要 row_bytes：19 字节足够（pitch*(rows-1)+row_bytes = 20），19 不够。
+        assert!(!pack_rows_into(&padded[..19], 4, 3, 8, &mut out));
+        assert!(pack_rows(&padded[..20], 4, 3, 8).is_some());
+        assert_eq!(out, before);
+    }
+
+    /// 缩放结果与「逐目标像素重算覆盖区间的朴素实现」逐字节一致（多组非整除尺寸）。
+    #[test]
+    fn box_scale_matches_naive_reference() {
+        fn naive(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+            let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+            let mut out = vec![0_u8; dw * dh * 4];
+            for dy in 0..dh {
+                let sy0 = dy * sh / dh;
+                let sy1 = ((dy + 1) * sh / dh).max(sy0 + 1).min(sh);
+                for dx in 0..dw {
+                    let sx0 = dx * sw / dw;
+                    let sx1 = ((dx + 1) * sw / dw).max(sx0 + 1).min(sw);
+                    let mut sums = [0_u64; 4];
+                    let mut count = 0_u64;
+                    for sy in sy0..sy1 {
+                        for sx in sx0..sx1 {
+                            let offset = (sy * sw + sx) * 4;
+                            for (channel, sum) in sums.iter_mut().enumerate() {
+                                *sum += u64::from(src[offset + channel]);
+                            }
+                            count += 1;
+                        }
+                    }
+                    let offset = (dy * dw + dx) * 4;
+                    for (channel, sum) in sums.iter().enumerate() {
+                        out[offset + channel] = u8::try_from(sum / count.max(1)).unwrap_or(0);
+                    }
+                }
+            }
+            out
+        }
+        for (sw, sh, dw, dh) in [
+            (7u32, 5u32, 4u32, 3u32),
+            (64, 48, 32, 24),
+            (40, 12, 20, 6),
+            (5, 3, 9, 7),
+            (1920, 1080, 320, 180),
+        ] {
+            let src: Vec<u8> = (0..u64::from(sw) * u64::from(sh) * 4)
+                .map(|index| u8::try_from((index * 37 + index / 11) % 256).unwrap_or(0))
+                .collect();
+            let fast = scale_bgra_box(&src, sw, sh, dw, dh).expect("快速缩放");
+            assert_eq!(fast, naive(&src, sw, sh, dw, dh), "{sw}x{sh} → {dw}x{dh}");
+        }
     }
 }

@@ -34,11 +34,13 @@
 
 mod color;
 mod dxva;
+mod gpu_shared;
 
 pub use dxva::{
     MapMode, ReadbackBreakdown, ReadbackOptions, ReadbackPhase, WarmUp, DEFAULT_READBACK_BUDGET_US,
     READBACK_BUDGET_ENV,
 };
+pub use gpu_shared::GpuSharedFrame;
 
 use crate::codec::CodecKind;
 use crate::WinVideoError;
@@ -77,6 +79,12 @@ const MAX_OUTPUT_TYPES: u32 = 64;
 const OUTPUT_BUFFER_SLACK: u32 = 4096;
 /// `readback_budget_skip` 日志的限频间隔：每秒最多一条。
 const SKIP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// 软件解码路径请求 [`H264OutputMode::GpuShared`] 时的降级原因。
+const GPU_FALLBACK_SOFTWARE_REASON: &str =
+    "系统内存软件解码路径不支持 GPU 共享输出，已回退 CPU NV12 输出";
+/// DXVA 已配置但 MFT 输出系统内存样本（未真正硬件解码）时的降级原因。
+const GPU_FALLBACK_SYSTEM_MEMORY_REASON: &str =
+    "MFT 输出系统内存样本（DXVA 硬件解码未生效），无法走 GPU 共享输出，已回退 CPU NV12 输出";
 
 /// 解码器实际协商到的输出色度布局。
 ///
@@ -119,7 +127,9 @@ pub struct Nv12Frame {
 /// 解码器的输出模式。
 ///
 /// [`H264OutputMode::Nv12`] 把 MFT 的 4:2:0 输出原样（只做可见区域裁剪）交给调用方，
-/// 省掉解码线程上的 NV12→RGBA 转换；[`H264OutputMode::Rgba`] 保持旧行为。
+/// 省掉解码线程上的 NV12→RGBA 转换；[`H264OutputMode::Rgba`] 保持旧行为；
+/// [`H264OutputMode::GpuShared`] 把解码结果留在 GPU 上（D3D11 BGRA8 共享纹理 + 共享
+/// 栅栏，见 [`GpuSharedFrame`]），仅在 DXVA 硬件路径生效，其余情况自动退化为 NV12。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum H264OutputMode {
     /// 转换为自顶向下 RGBA8（旧行为）。
@@ -127,6 +137,12 @@ pub enum H264OutputMode {
     Rgba,
     /// 输出紧包 NV12（可见区域为奇数时自动回退 RGBA，见 [`DecodedH264Frame::nv12`]）。
     Nv12,
+    /// 输出留在 GPU 上的 BGRA8 共享帧（D3D11 产出、D3D12/wgpu 零拷贝消费）。
+    ///
+    /// 只有 DXVA 硬件路径可用；软件解码路径、VideoProcessor/共享纹理/共享栅栏初始化
+    /// 或运行期失败时，本帧及以后自动退化为 NV12 输出，原因见
+    /// [`MfVideoDecoder::gpu_fallback_reason`]。
+    GpuShared,
 }
 
 /// 解码后的一帧。
@@ -136,10 +152,14 @@ pub struct DecodedH264Frame {
     pub width: u32,
     /// 可见高度（1080p 的 1088 行编码高度会裁成 1080）。
     pub height: u32,
-    /// 自顶向下 RGBA8，长度恰为 `width * height * 4`；NV12 模式下为空。
+    /// 自顶向下 RGBA8，长度恰为 `width * height * 4`；NV12 / GpuShared 模式下为空。
     pub rgba: Vec<u8>,
-    /// NV12 模式下的紧包 4:2:0 画面；RGBA 模式（或可见区域为奇数而回退）时为 `None`。
+    /// NV12 模式下的紧包 4:2:0 画面；RGBA 模式（或可见区域为奇数而回退、GpuShared
+    /// 成功输出 GPU 帧）时为 `None`。GpuShared 降级到 CPU 时此处为 `Some`（NV12）。
     pub nv12: Option<Nv12Frame>,
+    /// GPU 共享帧：仅 [`H264OutputMode::GpuShared`] 且硬件 GPU 路径成功时为 `Some`；
+    /// 其它情况（RGBA/NV12 模式、软件路径、降级）为 `None`。
+    pub gpu: Option<GpuSharedFrame>,
 }
 
 /// 一次 `decode()` 内部四个子阶段的耗时（微秒）。
@@ -279,6 +299,19 @@ pub struct MfVideoDecoder {
     last_skip_log: Option<Instant>,
     /// 当前正在解码的访问单元是否含关键帧 slice（决定回读要不要强制阻塞）。
     current_access_unit_has_idr: bool,
+    /// 请求 [`H264OutputMode::GpuShared`] 却降级到 CPU NV12 路径的原因。
+    ///
+    /// 只在第一次降级时写入（`None` = 未请求或 GPU 路径健康）；一旦写入，之后永不
+    /// 再尝试 GPU 共享输出，直到 [`MfVideoDecoder::reconfigure`] 重建流水线。
+    gpu_fallback_reason: Option<String>,
+    /// 最近一次 [`MfVideoDecoder::decode`] 走 GPU 共享输出路径的 CPU 侧耗时（微秒）。
+    ///
+    /// 只计 [`dxva::HardwareContext::gpu_convert`]（选 slot、等待校验、VideoProcessorBlt
+    /// 提交、Signal、Flush）的壁钟耗时，不含消费方在 D3D12 上的等待/拷贝；与
+    /// [`Self::last_timings`] 同寿命、同清零时机，CPU 回读路径恒为 0。
+    last_gpu_us: u64,
+    /// 「GPU 共享输出首帧已生效」日志只打一次。
+    logged_gpu_frame: bool,
 }
 
 /// 旧名字：H.264 解码器（就是 [`MfVideoDecoder`]，`new` 默认建 H.264）。
@@ -302,6 +335,7 @@ impl std::fmt::Debug for MfVideoDecoder {
             .field("output_mode", &self.output_mode)
             .field("path", &self.path)
             .field("dxgi_seen", &self.dxgi_seen)
+            .field("gpu_fallback_reason", &self.gpu_fallback_reason)
             .finish_non_exhaustive()
     }
 }
@@ -449,6 +483,7 @@ impl MfVideoDecoder {
     ) -> Result<Self, WinVideoError> {
         let pipeline = create_pipeline(codec, width, height, DEFAULT_FPS, preference)?;
         let readback_options = ReadbackOptions::production();
+        let gpu_fallback_reason = initial_gpu_fallback_reason(output_mode, pipeline.path);
         let mut decoder = Self {
             transform: pipeline.transform,
             output: pipeline.output,
@@ -473,6 +508,9 @@ impl MfVideoDecoder {
             readback_skip_count: 0,
             last_skip_log: None,
             current_access_unit_has_idr: false,
+            gpu_fallback_reason,
+            last_gpu_us: 0,
+            logged_gpu_frame: false,
         };
         // 把（可能来自环境变量的）回读预算交给硬件上下文；软件路径下是空操作。
         if let Some(hardware) = decoder.hardware.as_mut() {
@@ -508,6 +546,47 @@ impl MfVideoDecoder {
         self.hardware
             .as_ref()
             .map(dxva::HardwareContext::adapter_name)
+    }
+
+    /// 解码 DXVA 设备所在适配器的 LUID；软件路径为 `None`。
+    ///
+    /// 消费方（D3D12/wgpu）必须用它挑选**同一块显卡**的适配器：GPU 共享纹理与共享
+    /// 栅栏只能在同适配器的设备之间打开（跨适配器需要额外支持且性能与兼容性都差）。
+    /// LUID 拼法与 `crate::d3d11::AdapterInfo::luid` 一致（`HighPart << 32 | LowPart`）。
+    #[must_use]
+    pub fn gpu_adapter_luid(&self) -> Option<u64> {
+        self.hardware
+            .as_ref()
+            .map(dxva::HardwareContext::adapter_luid)
+    }
+
+    /// 请求 [`H264OutputMode::GpuShared`] 却降级到 CPU NV12 路径的原因；未降级或
+    /// 未请求时为 `None`。
+    ///
+    /// 软件解码路径在构造时就给出原因；硬件路径下共享纹理/栅栏/VideoProcessor 初始化
+    /// 或运行期失败时在第一帧失败处写入，之后不再尝试 GPU 共享输出（直到 `reconfigure`）。
+    #[must_use]
+    pub fn gpu_fallback_reason(&self) -> Option<&str> {
+        self.gpu_fallback_reason.as_deref()
+    }
+
+    /// 最近一次 [`MfVideoDecoder::decode`] 走 GPU 共享输出路径的 CPU 侧耗时（微秒）。
+    ///
+    /// 覆盖 [`dxva::HardwareContext::gpu_convert`] 的整次调用（含首次惰性初始化、选
+    /// slot、VideoProcessorBlt 提交、栅栏 Signal 与 Flush），**不含**消费方在 D3D12
+    /// 队列上的等待/采样/拷贝。一次 `decode` 多帧时累加；未走 GPU 路径时为 0。
+    #[must_use]
+    pub fn last_gpu_us(&self) -> u64 {
+        self.last_gpu_us
+    }
+
+    /// 最近一次 [`MfVideoDecoder::decode`] 走 GPU 共享输出路径的 CPU 侧耗时（毫秒）。
+    ///
+    /// 只用于诊断；由 [`Self::last_gpu_us`] 向下取整派生（小于 1 ms 的路径显示为 0，
+    /// 需要精确值请用微秒读数）。
+    #[must_use]
+    pub fn last_gpu_ms(&self) -> u32 {
+        u32::try_from(self.last_gpu_us / 1000).unwrap_or(u32::MAX)
     }
 
     /// 解码过程中是否真的收到过 `IMFDXGIBuffer`（硬件解码生效的证据）。
@@ -651,6 +730,11 @@ impl MfVideoDecoder {
         self.last_readback = dxva::ReadbackBreakdown::default();
         self.last_readback_skipped = false;
         self.current_access_unit_has_idr = false;
+        // 重建后硬件上下文是全新的：GPU 共享输出（含上次的降级状态）一并复位，
+        // 新尺寸下重新惰性初始化；软件路径继续给出降级原因。
+        self.gpu_fallback_reason = initial_gpu_fallback_reason(self.output_mode, self.path);
+        self.last_gpu_us = 0;
+        self.logged_gpu_frame = false;
         if let Some(hardware) = self.hardware.as_mut() {
             hardware.set_options(self.readback_options);
         }
@@ -692,6 +776,7 @@ impl MfVideoDecoder {
         self.last_timings = DecodePhaseTimings::default();
         self.last_readback = dxva::ReadbackBreakdown::default();
         self.last_readback_skipped = false;
+        self.last_gpu_us = 0;
         self.current_access_unit_has_idr = false;
         if data.is_empty() {
             return Ok(None);
@@ -813,13 +898,15 @@ impl MfVideoDecoder {
         let started = Instant::now();
         let readback_before = self.last_timings.readback_us;
         let color_before = self.last_timings.color_us;
+        let gpu_before = self.last_gpu_us;
         let result = self.drain_output_inner();
         let total_us = elapsed_us(started);
         let measured_us = self
             .last_timings
             .readback_us
             .saturating_sub(readback_before)
-            .saturating_add(self.last_timings.color_us.saturating_sub(color_before));
+            .saturating_add(self.last_timings.color_us.saturating_sub(color_before))
+            .saturating_add(self.last_gpu_us.saturating_sub(gpu_before));
         // 饱和减法：时钟粒度较粗时子段之和可能略超总耗时，宁可记 0 也不回绕。
         self.last_timings.output_us = self
             .last_timings
@@ -896,23 +983,82 @@ impl MfVideoDecoder {
         Ok(())
     }
 
-    /// 把一个输出样本转成配置的输出模式（DXGI 纹理优先，其次系统内存）。
+    /// 尝试把本帧 DXGI 解码输出转成 GPU 共享帧（仅 `GpuShared` 模式且未降级时）。
     ///
-    /// 回读/转换两段在这里测、**累加**进 [`DecodePhaseTimings`]（一次 `decode()` 可能
-    /// 产出多帧）；清零由 [`MfVideoDecoder::decode`] 在开头统一做。
+    /// 返回 `Some(frame)` 表示本帧已产出 GPU 共享帧；`None` 表示未请求 GPU 共享输出
+    /// 或本次失败（失败原因已写入 [`Self::gpu_fallback_reason`] 并打一条 warn），调用方
+    /// 继续走原有 CPU NV12 回读路径。
+    fn try_gpu_shared_frame(&mut self, dxgi_buffer: &IMFDXGIBuffer) -> Option<DecodedH264Frame> {
+        if self.hardware.is_none()
+            || self.output_mode != H264OutputMode::GpuShared
+            || self.gpu_fallback_reason.is_some()
+        {
+            return None;
+        }
+        let output = self.output;
+        let gpu_started = Instant::now();
+        let attempt = self
+            .hardware
+            .as_mut()
+            .map(|hardware| hardware.gpu_convert(&output, dxgi_buffer));
+        let gpu_us = elapsed_us(gpu_started);
+        self.last_gpu_us = self.last_gpu_us.saturating_add(gpu_us);
+        match attempt? {
+            Ok(gpu) => {
+                self.dxgi_seen = true;
+                if !self.logged_gpu_frame {
+                    self.logged_gpu_frame = true;
+                    let adapter = self.adapter_name().unwrap_or("?").to_owned();
+                    tracing::debug!(
+                        "gpu_shared_frame 已启用 adapter={adapter} size={}x{} slot={} produce={} gpu_us={gpu_us}",
+                        gpu.width,
+                        gpu.height,
+                        gpu.slot,
+                        gpu.produce_value,
+                    );
+                }
+                Some(DecodedH264Frame {
+                    width: output.display.width,
+                    height: output.display.height,
+                    rgba: Vec::new(),
+                    nv12: None,
+                    gpu: Some(gpu),
+                })
+            }
+            Err(reason) => {
+                // 永久回退：记录原因，本帧及以后走 CPU NV12 回读。
+                tracing::warn!("GPU 共享输出不可用，回退 CPU NV12 回读：{reason}");
+                self.gpu_fallback_reason = Some(reason);
+                None
+            }
+        }
+    }
+
+    /// 把一个输出样本转成配置的输出模式（GPU 共享纹理优先，其次 DXGI/系统内存）。
+    ///
+    /// 回读/转换/GPU 三段在这里测、**累加**进 [`DecodePhaseTimings`] 与
+    /// [`Self::last_gpu_us`]（一次 `decode()` 可能产出多帧）；清零由
+    /// [`MfVideoDecoder::decode`] 在开头统一做。
     fn convert_sample(
         &mut self,
         sample: &IMFSample,
     ) -> Result<Option<DecodedH264Frame>, WinVideoError> {
         let mode = self.output_mode;
+        // CPU 回退/直接路径用的模式：GpuShared 的 CPU 降级就是紧包 NV12。
+        let cpu_mode = cpu_fallback_mode(mode);
 
         // SAFETY: `sample` 有效；返回的缓冲区在作用域内保持引用计数。
         let buffer: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }
             .map_err(|err| decode_err("IMFSample::GetBufferByIndex", &err))?;
 
-        // DXVA 路径：解码器输出 IMFDXGIBuffer（纹理 + subresource），必须拷到
-        // staging 纹理再 Map 读取；不能走 IMF2DBuffer（跨设备纹理没有 CPU 指针）。
+        // DXVA 路径：解码器输出 IMFDXGIBuffer（纹理 + subresource）。GPU 共享模式
+        // 在同一块设备上直接转成共享 BGRA8 纹理留在 GPU 上；其余模式（或 GPU 共享
+        // 路径降级后）拷到 staging 纹理再 Map 读取；不能走 IMF2DBuffer（跨设备纹理
+        // 没有 CPU 指针）。
         if let Ok(dxgi_buffer) = buffer.cast::<IMFDXGIBuffer>() {
+            if let Some(frame) = self.try_gpu_shared_frame(&dxgi_buffer) {
+                return Ok(Some(frame));
+            }
             if let Some(hardware) = self.hardware.as_mut() {
                 let output = self.output;
                 let mut color_us = 0u64;
@@ -929,7 +1075,7 @@ impl MfVideoDecoder {
                         // 闭包只做像素转换/打包：`with_mapped` 在调用它之前已完成
                         // staging 拷贝与 Map，故“总耗时 - 本段”就是回读耗时。
                         let color_started = Instant::now();
-                        let converted = convert_frame(&output, mode, scanline, pitch);
+                        let converted = convert_frame(&output, cpu_mode, scanline, pitch);
                         color_us = elapsed_us(color_started);
                         converted
                     },
@@ -956,6 +1102,15 @@ impl MfVideoDecoder {
                 "已配置 DXVA，但 MFT 输出的是系统内存样本；硬件解码未生效（CPU 解码中）"
             );
         }
+        // 请求了 GPU 共享输出，但 MFT 根本没输出 DXGI 纹理（DXVA 未生效）：记一次
+        // 降级原因，后续不再尝试；本帧按紧包 NV12 输出。
+        if mode == H264OutputMode::GpuShared
+            && self.hardware.is_some()
+            && self.gpu_fallback_reason.is_none()
+        {
+            tracing::warn!("{GPU_FALLBACK_SYSTEM_MEMORY_REASON}");
+            self.gpu_fallback_reason = Some(GPU_FALLBACK_SYSTEM_MEMORY_REASON.to_owned());
+        }
 
         // 系统内存路径。
         // SAFETY: `sample` 有效；`ConvertToContiguousBuffer` 失败时退回第一个缓冲区
@@ -972,7 +1127,7 @@ impl MfVideoDecoder {
             unsafe { buffer_2d.Lock2D(&raw mut scanline, &raw mut pitch) }
                 .map_err(|err| decode_err("IMF2DBuffer::Lock2D", &err))?;
             let color_started = Instant::now();
-            let converted = convert_system_memory(&self.output, mode, scanline, pitch);
+            let converted = convert_system_memory(&self.output, cpu_mode, scanline, pitch);
             self.last_timings.color_us = self
                 .last_timings
                 .color_us
@@ -987,7 +1142,7 @@ impl MfVideoDecoder {
                 .map_err(|err| decode_err("IMFMediaBuffer::Lock（输出）", &err))?;
             let pitch = i32::try_from(self.output.stride).unwrap_or(0);
             let color_started = Instant::now();
-            let converted = convert_system_memory(&self.output, mode, scanline, pitch);
+            let converted = convert_system_memory(&self.output, cpu_mode, scanline, pitch);
             self.last_timings.color_us = self
                 .last_timings
                 .color_us
@@ -996,6 +1151,33 @@ impl MfVideoDecoder {
             let unlocked = unsafe { contiguous.Unlock() };
             combine_unlock(converted, unlocked, "IMFMediaBuffer::Unlock（输出）").map(Some)
         }
+    }
+}
+
+/// 请求的输出模式在 GPU 共享路径不可用时的 CPU 等效模式。
+///
+/// 只有 [`H264OutputMode::GpuShared`] 会退化：它降级后的画面内容就是紧包 NV12
+/// （调用方用 `frame.nv12` 兜底）；RGBA/NV12 原样返回。
+fn cpu_fallback_mode(mode: H264OutputMode) -> H264OutputMode {
+    match mode {
+        H264OutputMode::GpuShared => H264OutputMode::Nv12,
+        other => other,
+    }
+}
+
+/// 流水线刚建好（构造/`reconfigure`）时的 GPU 降级原因。
+///
+/// 软件解码路径没有 D3D11 设备，请求 `GpuShared` 必然只能走 CPU NV12：构造时就把
+/// 原因写清楚，调用方不必等第一帧才知道。硬件路径为 `None`（惰性初始化，失败在
+/// 第一帧写入原因）。
+fn initial_gpu_fallback_reason(
+    output_mode: H264OutputMode,
+    path: H264DecodePath,
+) -> Option<String> {
+    if output_mode == H264OutputMode::GpuShared && path == H264DecodePath::Software {
+        Some(GPU_FALLBACK_SOFTWARE_REASON.to_owned())
+    } else {
+        None
     }
 }
 
@@ -1141,7 +1323,8 @@ fn convert_frame(
 ) -> Result<DecodedH264Frame, WinVideoError> {
     match mode {
         H264OutputMode::Rgba => convert_planes(output, scanline, pitch),
-        H264OutputMode::Nv12 => {
+        // GpuShared 走到 CPU 路径（软件解码/降级）时等同 NV12。
+        H264OutputMode::Nv12 | H264OutputMode::GpuShared => {
             // 4:2:0 的紧包布局要求可见区域全偶数；奇数光圈（理论上不该出现）
             // 直接回退 RGBA，而不是把整帧丢掉。
             if !nv12_crop_supported(output.display, output.coded_width, output.coded_height) {
@@ -1154,6 +1337,7 @@ fn convert_frame(
                 height: output.display.height,
                 rgba: Vec::new(),
                 nv12: Some(nv12),
+                gpu: None,
             })
         }
     }
@@ -1418,6 +1602,7 @@ fn convert_planes(
             height: display.height,
             rgba,
             nv12: None,
+            gpu: None,
         });
     }
     crop_to_display(output, rgba)
@@ -1989,6 +2174,7 @@ fn crop_to_display(
             height: display.height,
             rgba,
             nv12: None,
+            gpu: None,
         });
     }
 
@@ -2032,6 +2218,7 @@ fn crop_to_display(
         height: display.height,
         rgba: cropped,
         nv12: None,
+        gpu: None,
     })
 }
 
@@ -2595,6 +2782,65 @@ mod tests {
     #[test]
     fn unpack_size_rejects_zero() {
         assert_eq!(unpack_size(0), (0, 0));
+    }
+
+    /// GpuShared 的 CPU 退化映射与初始降级原因状态机。
+    #[test]
+    fn gpu_shared_falls_back_to_nv12_on_cpu_paths() {
+        assert_eq!(
+            H264OutputMode::default(),
+            H264OutputMode::Rgba,
+            "默认模式不得改变"
+        );
+        assert_eq!(
+            cpu_fallback_mode(H264OutputMode::Rgba),
+            H264OutputMode::Rgba
+        );
+        assert_eq!(
+            cpu_fallback_mode(H264OutputMode::Nv12),
+            H264OutputMode::Nv12
+        );
+        assert_eq!(
+            cpu_fallback_mode(H264OutputMode::GpuShared),
+            H264OutputMode::Nv12,
+            "GpuShared 在 CPU 路径上等同紧包 NV12"
+        );
+        assert_eq!(
+            initial_gpu_fallback_reason(H264OutputMode::GpuShared, H264DecodePath::Software)
+                .as_deref(),
+            Some(GPU_FALLBACK_SOFTWARE_REASON),
+            "软件解码请求 GpuShared 必须在构造时就给出降级原因"
+        );
+        assert!(
+            initial_gpu_fallback_reason(H264OutputMode::GpuShared, H264DecodePath::Dxva).is_none(),
+            "硬件路径应惰性初始化，构造时不算降级"
+        );
+        assert!(
+            initial_gpu_fallback_reason(H264OutputMode::Nv12, H264DecodePath::Software).is_none()
+        );
+        assert!(initial_gpu_fallback_reason(H264OutputMode::Rgba, H264DecodePath::Dxva).is_none());
+    }
+
+    /// 软件解码器请求 GpuShared：构造即记录降级原因、无适配器 LUID、GPU 耗时为 0。
+    #[test]
+    fn gpu_shared_request_on_software_decoder_reports_fallback_reason() {
+        let decoder = MfVideoDecoder::new_with_codec_preference_and_output(
+            640,
+            360,
+            CodecKind::H264,
+            H264HardwarePreference::Software,
+            H264OutputMode::GpuShared,
+        )
+        .expect("系统内存软件 H.264 解码器应能创建");
+        assert_eq!(decoder.output_mode(), H264OutputMode::GpuShared);
+        assert_eq!(decoder.path(), H264DecodePath::Software);
+        assert!(decoder.gpu_adapter_luid().is_none());
+        assert_eq!(
+            decoder.gpu_fallback_reason(),
+            Some(GPU_FALLBACK_SOFTWARE_REASON)
+        );
+        assert_eq!(decoder.last_gpu_us(), 0);
+        assert_eq!(decoder.last_gpu_ms(), 0);
     }
 
     /// `Auto` 在 DXVA 初始化失败时必须静默回退到系统内存软件解码。

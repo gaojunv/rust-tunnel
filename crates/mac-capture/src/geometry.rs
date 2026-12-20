@@ -165,7 +165,111 @@ pub fn scale_bgra_region(
     )
 }
 
-/// [`scale_bgra_region`] 的带行跨度版本：`src_stride` 是源图**每行字节数**。
+/// [`scale_bgra_region_strided`] 的**复用输出缓冲**版本：把结果写进 `out`（清空后重填）。
+///
+/// 补丁路径对每个脏矩形都要取一块区域：`out` 由调用方跨矩形/跨帧持有，避免每块补丁都
+/// 重新分配一块 `width × height × 4` 的临时 BGRA。列覆盖区间只与目标列号有关，这里预先
+/// 算一次（旧实现每个目标像素都重算 `sx0/sx1` 并逐像素做边界检查），逐行只算一次行区间；
+/// 像素累加改用切片 `chunks_exact(4)`，去掉逐通道边界检查。
+///
+/// 返回 `false` 表示输入不合法（尺寸/长度/矩形非法），此时 `out` 内容未定义（调用方丢弃）。
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "与 scale_bgra_region_strided 同参数集，只在尾部追加输出缓冲"
+)]
+pub fn scale_bgra_region_strided_into(
+    src: &[u8],
+    src_width: u32,
+    src_height: u32,
+    src_stride: usize,
+    rect: TargetRect,
+    dst_width: u32,
+    dst_height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if !is_valid_patch_rect(rect, dst_width, dst_height) || src_width == 0 || src_height == 0 {
+        return false;
+    }
+    let Ok(rows) = usize::try_from(src_height) else {
+        return false;
+    };
+    let Some(stride_min) = usize::try_from(src_width)
+        .ok()
+        .and_then(|width| width.checked_mul(BYTES_PER_PIXEL))
+    else {
+        return false;
+    };
+    if src_stride < stride_min {
+        return false;
+    }
+    // 最后一行只需要 `width * 4` 字节，所以要求的长度比 `stride * height` 略小。
+    let Some(required) = src_stride
+        .checked_mul(rows.saturating_sub(1))
+        .and_then(|head| head.checked_add(stride_min))
+    else {
+        return false;
+    };
+    if src.len() < required {
+        return false;
+    }
+    let (Ok(out_w), Ok(out_h)) = (usize::try_from(rect.width), usize::try_from(rect.height)) else {
+        return false;
+    };
+    let Some(out_len) = out_w
+        .checked_mul(out_h)
+        .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
+    else {
+        return false;
+    };
+    // 列覆盖区间（源字节偏移）只与列号有关：预计算一次。
+    let mut col_spans: Vec<(usize, usize)> = Vec::with_capacity(out_w);
+    for col in 0..rect.width {
+        let (sx0, sx1) = source_span(rect.x.saturating_add(col), src_width, dst_width);
+        let (Ok(sx0), Ok(sx1)) = (usize::try_from(sx0), usize::try_from(sx1)) else {
+            return false;
+        };
+        col_spans.push((sx0 * BYTES_PER_PIXEL, sx1 * BYTES_PER_PIXEL));
+    }
+    out.clear();
+    out.resize(out_len, 0);
+    for row in 0..rect.height {
+        let (sy0, sy1) = source_span(rect.y.saturating_add(row), src_height, dst_height);
+        let (Ok(sy0), Ok(sy1)) = (usize::try_from(sy0), usize::try_from(sy1)) else {
+            return false;
+        };
+        let Ok(row_index) = usize::try_from(row) else {
+            return false;
+        };
+        let out_row = row_index * out_w * BYTES_PER_PIXEL;
+        for (col, &(col_start, col_end)) in col_spans.iter().enumerate() {
+            let cols = (col_end - col_start) / BYTES_PER_PIXEL;
+            let mut sums = [0_u64; BYTES_PER_PIXEL];
+            let mut count = 0_u64;
+            for sy in sy0..sy1 {
+                // `sy < src_height`、`col_end <= src_width * 4`，且前面的 `required` 校验
+                // 保证 `sy * src_stride + col_end <= src.len()`，切片不会越界。
+                let row_start = sy * src_stride;
+                let block = &src[row_start + col_start..row_start + col_end];
+                for pixel in block.as_chunks::<BYTES_PER_PIXEL>().0 {
+                    sums[0] = sums[0].saturating_add(u64::from(pixel[0]));
+                    sums[1] = sums[1].saturating_add(u64::from(pixel[1]));
+                    sums[2] = sums[2].saturating_add(u64::from(pixel[2]));
+                    sums[3] = sums[3].saturating_add(u64::from(pixel[3]));
+                }
+                count = count.saturating_add(u64::try_from(cols).unwrap_or(0));
+            }
+            let divisor = count.max(1);
+            let out_offset = out_row + col * BYTES_PER_PIXEL;
+            for (channel, sum) in sums.iter().enumerate() {
+                out[out_offset + channel] = u8::try_from(sum / divisor).unwrap_or(0);
+            }
+        }
+    }
+    true
+}
+
+/// [`scale_bgra_region_strided`] 的带行跨度版本：`src_stride` 是源图**每行字节数**。
 ///
 /// 采集层的 `CVPixelBuffer` 常常带行填充（`bytesPerRow > width * 4`，IOSurface 对齐），
 /// 补丁路径按 `LockBaseAddress` 拿到的基址 + 真实行跨度读取，**只碰矩形覆盖的源区间**，
@@ -188,59 +292,11 @@ pub fn scale_bgra_region_strided(
     dst_width: u32,
     dst_height: u32,
 ) -> Option<Vec<u8>> {
-    if !is_valid_patch_rect(rect, dst_width, dst_height) || src_width == 0 || src_height == 0 {
-        return None;
-    }
-    let stride_min = usize::try_from(src_width)
-        .ok()?
-        .checked_mul(BYTES_PER_PIXEL)?;
-    let rows = usize::try_from(src_height).ok()?;
-    if src_stride < stride_min {
-        return None;
-    }
-    // 最后一行只需要 `width * 4` 字节，所以要求的长度比 `stride * height` 略小。
-    let required = src_stride
-        .checked_mul(rows.saturating_sub(1))?
-        .checked_add(stride_min)?;
-    if src.len() < required {
-        return None;
-    }
-    let out_len = usize::try_from(rect.width)
-        .ok()?
-        .checked_mul(usize::try_from(rect.height).ok()?)?
-        .checked_mul(BYTES_PER_PIXEL)?;
-    let mut out = vec![0_u8; out_len];
-    for row in 0..rect.height {
-        let (sy0, sy1) = source_span(rect.y.saturating_add(row), src_height, dst_height);
-        for col in 0..rect.width {
-            let (sx0, sx1) = source_span(rect.x.saturating_add(col), src_width, dst_width);
-            let mut sums = [0_u64; BYTES_PER_PIXEL];
-            let mut count = 0_u64;
-            for sy in sy0..sy1 {
-                let row_start = usize::try_from(sy).ok()?.checked_mul(src_stride)?;
-                for sx in sx0..sx1 {
-                    let offset = row_start
-                        .checked_add(usize::try_from(sx).ok()?.saturating_mul(BYTES_PER_PIXEL))?;
-                    let pixel = src.get(offset..offset.saturating_add(BYTES_PER_PIXEL))?;
-                    for (channel, sum) in sums.iter_mut().enumerate() {
-                        *sum = sum.saturating_add(u64::from(*pixel.get(channel)?));
-                    }
-                    count = count.saturating_add(1);
-                }
-            }
-            let divisor = count.max(1);
-            let out_offset = usize::try_from(row)
-                .ok()?
-                .saturating_mul(usize::try_from(rect.width).ok()?)
-                .saturating_add(usize::try_from(col).ok()?)
-                .saturating_mul(BYTES_PER_PIXEL);
-            for (channel, sum) in sums.iter().enumerate() {
-                *out.get_mut(out_offset.checked_add(channel)?)? =
-                    u8::try_from(sum / divisor).unwrap_or(0);
-            }
-        }
-    }
-    Some(out)
+    let mut out = Vec::new();
+    scale_bgra_region_strided_into(
+        src, src_width, src_height, src_stride, rect, dst_width, dst_height, &mut out,
+    )
+    .then_some(out)
 }
 
 #[cfg(test)]
@@ -530,5 +586,74 @@ mod tests {
             dh
         )
         .is_none());
+    }
+
+    /// 复用输出缓冲的版本与分配版本逐字节一致，且同一缓冲跨矩形复用（长度随矩形变化）。
+    #[test]
+    fn region_scale_into_reuses_buffer_like_alloc_version() {
+        let (sw, sh) = (64u32, 48u32);
+        let (dw, dh) = (32u32, 24u32);
+        let stride = (sw * 4) as usize;
+        let src: Vec<u8> = (0..stride * sh as usize)
+            .map(|index| u8::try_from((index * 13 + index / 7) % 256).unwrap_or(0))
+            .collect();
+        let rects = [
+            TargetRect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 24,
+            },
+            TargetRect {
+                x: 4,
+                y: 6,
+                width: 8,
+                height: 10,
+            },
+            TargetRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            TargetRect {
+                x: 20,
+                y: 0,
+                width: 12,
+                height: 24,
+            },
+        ];
+        let mut scratch = Vec::new();
+        for rect in rects {
+            let expected =
+                scale_bgra_region_strided(&src, sw, sh, stride, rect, dw, dh).expect("参考结果");
+            assert!(scale_bgra_region_strided_into(
+                &src,
+                sw,
+                sh,
+                stride,
+                rect,
+                dw,
+                dh,
+                &mut scratch,
+            ));
+            assert_eq!(scratch, expected, "矩形 {rect:?} 结果不一致");
+        }
+        // 非法矩形：返回 false（不 panic）。
+        assert!(!scale_bgra_region_strided_into(
+            &src,
+            sw,
+            sh,
+            stride,
+            TargetRect {
+                x: 1,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            dw,
+            dh,
+            &mut scratch,
+        ));
     }
 }

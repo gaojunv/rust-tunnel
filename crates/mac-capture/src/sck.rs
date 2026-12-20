@@ -70,10 +70,9 @@ use objc2_screen_capture_kit::{
     SCStreamDelegate, SCStreamFrameInfoDirtyRects, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use rust_tunnel_mac_video::change::{
-    extract_rects, ChangeDetector, ChangeOutcome, ChangeReport, DirtyGrid, RectParams, GRID_HEIGHT,
-    GRID_WIDTH,
+    extract_rects, ChangeDetector, ChangeReport, RectParams, GRID_HEIGHT, GRID_WIDTH,
 };
-use rust_tunnel_mac_video::color::{bgra_to_nv12, bgra_to_rgba, scale_bgra_box};
+use rust_tunnel_mac_video::color::{bgra_to_nv12, bgra_to_rgba, pack_rows_into, scale_bgra_box};
 use rust_tunnel_mac_video::pixel_transfer::{self, PixelTransfer};
 
 use crate::geometry::{self, TargetRect};
@@ -230,10 +229,13 @@ impl Shared {
     }
 
     fn store(&self, sample: Sample) {
-        {
+        // 旧样本（上一个 CVPixelBuffer 引用）在锁外释放：SCK 回调线程与消费线程争用
+        // 同一把槽锁时，不把 `CFRelease`（可能触发 IOSurface 回收）算进临界区。
+        let replaced = {
             let mut slot = lock(&self.slot);
-            *slot = Some(sample);
-        }
+            slot.replace(sample)
+        };
+        drop(replaced);
         self.ready.notify_all();
     }
 
@@ -393,12 +395,13 @@ struct PatchLast {
 /// 变化检测用的 GPU 降采样器：把任意尺寸的 `CVPixelBuffer` 缩成 320×180 BGRA。
 ///
 /// 只锁 320×180（约 225 KB）的暂存缓冲做像素比较，**绝不回读整帧 33 MB**。
-/// 转换会话与目标缓冲都只建一次、跨帧复用。
+/// 转换会话与目标缓冲都只建一次、跨帧复用；目标缓冲行跨度紧包时直接在锁定视图上比较
+/// （不拷贝），带行填充时才抽进同样复用的 `pixels` 暂存。
 struct ChangeScaler {
     transfer: PixelTransfer,
     /// 320×180 的 `32BGRA` 目标（IOSurface 背书）。
     target: CFRetained<CVPixelBuffer>,
-    /// 复用的紧包 BGRA 暂存（`GRID_WIDTH * GRID_HEIGHT * 4`）。
+    /// 目标缓冲带行填充时的紧包暂存（懒分配、跨帧复用；紧包路径不使用）。
     pixels: Vec<u8>,
 }
 
@@ -576,8 +579,8 @@ impl MacCapture {
         };
         let (width, height) =
             geometry::encode_dimensions(sample.width, sample.height, 1.0, self.max_encode_width);
-        let report = match self.observe_gpu_frame(&sample) {
-            Ok(outcome) => outcome.report,
+        let report = match self.observe_gpu_report(&sample) {
+            Ok(report) => report,
             Err(err) => {
                 // 检测失败绝不能丢帧：按满面积处理（保守地不压制码率/帧率）。
                 tracing::debug!(error = %err, "GPU 变化检测失败，本帧按满面积处理");
@@ -666,22 +669,28 @@ impl MacCapture {
             src_height: sample.height,
         });
         self.last_was_gpu = false;
-        let outcome = match self.observe_gpu_frame(&sample) {
-            Ok(outcome) => outcome,
+        let report = match self.observe_gpu_frame_in_place(&sample) {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                // 首帧/检测器不可用（无网格）：有变化就只能回退全帧。
+                tracing::debug!("变化网格缺失（首帧或检测器不可用），回退全帧");
+                return Ok(None);
+            }
             Err(err) => {
                 tracing::debug!(error = %err, "补丁变化检测失败，回退全帧");
                 return Ok(None);
             }
         };
-        if !outcome.report.changed {
+        if !report.changed {
             return Ok(Some(keepalive_patches(display, width, height)));
         }
-        let Some(grid) = outcome.grid else {
-            // 首帧/检测器不可用：有变化就只能回退全帧。
-            tracing::debug!("变化网格缺失（首帧或检测器不可用），回退全帧");
-            return Ok(None);
-        };
-        let Some(rects) = extract_rects(&grid, (width, height), &RectParams::default()) else {
+        // 网格刚由 `observe_gpu_frame_in_place` 原地刷新（复用缓冲、无克隆）；报告为
+        // 有变化时网格必然可用。
+        let Some(rects) = extract_rects(
+            self.gpu_detector.grid(),
+            (width, height),
+            &RectParams::default(),
+        ) else {
             tracing::debug!("脏矩形超限（数量/面积），回退全帧");
             return Ok(None);
         };
@@ -696,7 +705,7 @@ impl MacCapture {
             display,
             width,
             height,
-            changed_permille: outcome.report.changed_permille,
+            changed_permille: report.changed_permille,
             rects: patches,
         }))
     }
@@ -869,66 +878,50 @@ impl MacCapture {
         })
     }
 
-    /// 观测一帧 GPU 样本，返回变化报告与脏网格。
+    /// 观测一帧 GPU 样本（`capture_gpu` 用），返回变化报告；**不分配/克隆脏网格**。
     ///
     /// 快路径：SCK 样本附件报告**零个**脏矩形，且检测器已有基准 ⇒ 平台已经权威地
-    /// 告诉我们「这一帧与上一帧逐像素相同」，直接报未变化（网格给全 0），**不碰任何
-    /// 像素**。其余情况把帧缩到 320×180 后做一次逐像素比较（约 225 KB 的 CPU 侧读取）。
-    fn observe_gpu_frame(&mut self, sample: &Sample) -> MacCaptureResult<ChangeOutcome> {
+    /// 告诉我们「这一帧与上一帧逐像素相同」，直接报未变化（[`ChangeOutcome::platform_unchanged`]
+    /// 同口径：不碰任何像素、不分配 57.6 KB 零网格）。
+    /// 其余情况把帧缩到 320×180 后做一次逐像素比较（约 225 KB 的 CPU 侧读取；目标缓冲
+    /// 行跨度紧包时直接在锁定视图上比较，不拷进暂存）。
+    fn observe_gpu_report(&mut self, sample: &Sample) -> MacCaptureResult<ChangeReport> {
         if sample.dirty.is_some_and(|dirty| dirty.rects == 0) && self.gpu_detector.has_baseline() {
-            return Ok(ChangeOutcome {
-                report: ChangeReport::unchanged(),
-                grid: Some(DirtyGrid::empty()),
-            });
+            return Ok(ChangeReport::unchanged());
         }
-        self.downscale_for_change(sample)?;
-        let Some(scaler) = self.change_scaler.as_ref() else {
-            return Err(MacCaptureError::Platform(
-                "变化检测降采样器未就绪".to_owned(),
-            ));
-        };
-        // 与网格同尺寸（320×180）：`ChangeDetector` 内部再降采样时每个格点恰好 1 像素。
-        Ok(self
-            .gpu_detector
-            .observe(&scaler.pixels, GRID_WIDTH, GRID_HEIGHT))
+        let Self {
+            change_scaler,
+            gpu_detector,
+            ..
+        } = self;
+        let scaler = ensure_change_scaler(change_scaler)?;
+        scaler.transfer(&sample.buffer)?;
+        // 目标缓冲与网格同尺寸（320×180）：`ChangeDetector` 内部降采样时每格恰好 1 像素。
+        scaler.observe_report(gpu_detector)
     }
 
-    /// 把样本帧在 GPU 上缩到 320×180 BGRA，锁目标缓冲后拷进复用的暂存。
-    fn downscale_for_change(&mut self, sample: &Sample) -> MacCaptureResult<()> {
-        let scaler = self.change_scaler()?;
-        scaler.downscale(&sample.buffer)
-    }
-
-    /// 取（或懒建）变化检测降采样器。
-    fn change_scaler(&mut self) -> MacCaptureResult<&mut ChangeScaler> {
-        if self.change_scaler.is_none() {
-            let transfer = PixelTransfer::new()
-                .map_err(|err| MacCaptureError::Platform(format!("像素转换会话创建失败：{err}")))?;
-            let target = pixel_transfer::create_pixel_buffer(
-                GRID_WIDTH,
-                GRID_HEIGHT,
-                kCVPixelFormatType_32BGRA,
-                false,
-            )
-            .map_err(|err| MacCaptureError::Platform(format!("变化检测目标缓冲创建失败：{err}")))?;
-            let row_bytes = usize::try_from(GRID_WIDTH)
-                .ok()
-                .and_then(|width| width.checked_mul(4))
-                .and_then(|row| {
-                    usize::try_from(GRID_HEIGHT)
-                        .ok()
-                        .and_then(|height| row.checked_mul(height))
-                })
-                .ok_or_else(|| MacCaptureError::Platform("变化检测缓冲尺寸溢出".to_owned()))?;
-            self.change_scaler = Some(ChangeScaler {
-                transfer,
-                target,
-                pixels: vec![0; row_bytes],
-            });
+    /// 观测一帧 GPU 样本并把脏网格**原地**刷新进 `gpu_detector`（`capture_patches` 用）。
+    ///
+    /// 返回 `Ok(Some(report))`：比较完成（`report.changed == true` 时网格可用）；
+    /// `Ok(None)`：没有可用网格（首帧/输入非法，调用方不得进入补丁模式）。
+    /// 平台零脏矩形快路径返回 `Ok(Some(未变化))`，此时**不刷新网格**——调用方先看
+    /// `report.changed`，未变化直接回保活，不会读取旧网格。
+    fn observe_gpu_frame_in_place(
+        &mut self,
+        sample: &Sample,
+    ) -> MacCaptureResult<Option<ChangeReport>> {
+        if sample.dirty.is_some_and(|dirty| dirty.rects == 0) && self.gpu_detector.has_baseline() {
+            return Ok(Some(ChangeReport::unchanged()));
         }
-        self.change_scaler
-            .as_mut()
-            .ok_or_else(|| MacCaptureError::Platform("变化检测降采样器未就绪".to_owned()))
+        let Self {
+            change_scaler,
+            gpu_detector,
+            ..
+        } = self;
+        let scaler = ensure_change_scaler(change_scaler)?;
+        scaler.transfer(&sample.buffer)?;
+        let (report, has_grid) = scaler.observe_in_place(gpu_detector)?;
+        Ok(has_grid.then_some(report))
     }
 
     /// 确保当前显示器的采集线程在跑；需要时重建（带退避）。
@@ -1542,16 +1535,15 @@ fn copy_bgra(sample: &Sample) -> MacCaptureResult<Vec<u8>> {
         .ok_or_else(|| MacCaptureError::Platform("采集帧尺寸溢出".to_owned()))?;
     // SAFETY: 锁定后基址指向至少 `bytes_per_row * height` 字节（CVPixelBuffer 的行跨度语义）。
     let all = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), total) };
-    if bytes_per_row == row_len {
-        return Ok(all.to_vec());
+    // 逐行抽紧（行跨度紧包时是一次整块拷贝，且不预先清零 8/33 MB 再覆盖）。
+    let mut out = Vec::new();
+    if pack_rows_into(all, row_len, height, bytes_per_row, &mut out) {
+        Ok(out)
+    } else {
+        Err(MacCaptureError::Platform(
+            "采集帧行跨度与尺寸不符".to_owned(),
+        ))
     }
-    let mut out = vec![0_u8; row_len.saturating_mul(height)];
-    for row in 0..height {
-        let src_start = row.saturating_mul(bytes_per_row);
-        let dst_start = row.saturating_mul(row_len);
-        out[dst_start..dst_start + row_len].copy_from_slice(&all[src_start..src_start + row_len]);
-    }
-    Ok(out)
 }
 
 /// `CVPixelBuffer` 的 RAII 读锁（保证任何返回路径都会解锁）。
@@ -1564,12 +1556,43 @@ impl Drop for PixelLock<'_> {
     }
 }
 
+/// 取（或懒建）变化检测降采样器（字段级借用版本，便于同时可变借用 `gpu_detector`）。
+fn ensure_change_scaler(slot: &mut Option<ChangeScaler>) -> MacCaptureResult<&mut ChangeScaler> {
+    if slot.is_none() {
+        let transfer = PixelTransfer::new()
+            .map_err(|err| MacCaptureError::Platform(format!("像素转换会话创建失败：{err}")))?;
+        let target = pixel_transfer::create_pixel_buffer(
+            GRID_WIDTH,
+            GRID_HEIGHT,
+            kCVPixelFormatType_32BGRA,
+            false,
+        )
+        .map_err(|err| MacCaptureError::Platform(format!("变化检测目标缓冲创建失败：{err}")))?;
+        *slot = Some(ChangeScaler {
+            transfer,
+            target,
+            pixels: Vec::new(),
+        });
+    }
+    slot.as_mut()
+        .ok_or_else(|| MacCaptureError::Platform("变化检测降采样器未就绪".to_owned()))
+}
+
 impl ChangeScaler {
-    /// 把 `source` 缩到 320×180 并拷进复用的暂存（只锁 225 KB 的目标缓冲）。
-    fn downscale(&mut self, source: &CVPixelBuffer) -> MacCaptureResult<()> {
+    /// 在 GPU 上把 `source` 缩放到 320×180 的 `self.target`（只写目标缓冲，不落回读）。
+    fn transfer(&mut self, source: &CVPixelBuffer) -> MacCaptureResult<()> {
         self.transfer
             .transfer(source, &self.target)
-            .map_err(|err| MacCaptureError::Platform(format!("变化检测降采样失败：{err}")))?;
+            .map_err(|err| MacCaptureError::Platform(format!("变化检测降采样失败：{err}")))
+    }
+
+    /// 锁定 320×180 目标缓冲，把紧包 BGRA 视图交给 `f`。
+    ///
+    /// 行跨度紧包（`pitch == GRID_WIDTH * 4`，常见情况）时**直接借用**目标缓冲内存，
+    /// 不再每帧把 225 KB 拷进 `self.pixels`；带行填充时才经 [`pack_rows_into`] 抽进
+    /// 复用的 `self.pixels`。两种情况交给 `f` 的都是 `GRID_WIDTH × GRID_HEIGHT × 4`
+    /// 的紧包切片，与旧实现逐字节一致。
+    fn with_locked_pixels<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> MacCaptureResult<R> {
         let row_bytes = usize::try_from(GRID_WIDTH)
             .ok()
             .and_then(|width| width.checked_mul(crate::geometry::BYTES_PER_PIXEL))
@@ -1601,24 +1624,28 @@ impl ChangeScaler {
             .ok_or_else(|| MacCaptureError::Platform("变化检测缓冲尺寸溢出".to_owned()))?;
         // SAFETY: 锁定后基址指向至少 `pitch * height` 字节（CVPixelBuffer 的行跨度语义）。
         let all = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), total) };
-        let pixels = &mut self.pixels;
         if pitch == row_bytes {
-            if pixels.len() != total {
-                pixels.resize(total, 0);
-            }
-            pixels.copy_from_slice(all);
-        } else {
-            if pixels.len() != row_bytes.saturating_mul(height) {
-                pixels.resize(row_bytes.saturating_mul(height), 0);
-            }
-            for row in 0..height {
-                let src_start = row.saturating_mul(pitch);
-                let dst_start = row.saturating_mul(row_bytes);
-                pixels[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&all[src_start..src_start + row_bytes]);
-            }
+            return Ok(f(all));
         }
-        Ok(())
+        if !pack_rows_into(all, row_bytes, height, pitch, &mut self.pixels) {
+            return Err(MacCaptureError::Platform(
+                "变化检测缓冲抽紧失败（跨度/尺寸不符）".to_owned(),
+            ));
+        }
+        Ok(f(&self.pixels))
+    }
+
+    /// 在锁定的 320×180 视图上观测变化，只取报告（不分配/克隆网格）。
+    fn observe_report(&mut self, detector: &mut ChangeDetector) -> MacCaptureResult<ChangeReport> {
+        self.with_locked_pixels(|pixels| detector.observe_report(pixels, GRID_WIDTH, GRID_HEIGHT))
+    }
+
+    /// 在锁定的 320×180 视图上观测变化并原地刷新检测器网格。
+    fn observe_in_place(
+        &mut self,
+        detector: &mut ChangeDetector,
+    ) -> MacCaptureResult<(ChangeReport, bool)> {
+        self.with_locked_pixels(|pixels| detector.observe_in_place(pixels, GRID_WIDTH, GRID_HEIGHT))
     }
 }
 
@@ -1676,6 +1703,8 @@ fn extract_patches_from_sample(
     // SAFETY: 锁定后基址指向至少 `pitch * height` 字节。
     let all = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), total) };
     let mut patches = Vec::with_capacity(rects.len());
+    // 区域缩放用的临时 BGRA 跨矩形复用（每个矩形不再各分配一块，补丁多时省多次分配）。
+    let mut bgra = Vec::new();
     for rect in rects {
         let target = TargetRect {
             x: rect.x,
@@ -1683,7 +1712,7 @@ fn extract_patches_from_sample(
             width: rect.width,
             height: rect.height,
         };
-        let Some(bgra) = geometry::scale_bgra_region_strided(
+        if !geometry::scale_bgra_region_strided_into(
             all,
             sample.width,
             sample.height,
@@ -1691,10 +1720,11 @@ fn extract_patches_from_sample(
             target,
             dst.0,
             dst.1,
-        ) else {
+            &mut bgra,
+        ) {
             tracing::debug!(?target, "补丁矩形读源失败，回退全帧");
             return Ok(None);
-        };
+        }
         let Ok(nv12) = bgra_to_nv12(&bgra, target.width, target.height) else {
             tracing::debug!(?target, "补丁转 NV12 失败，回退全帧");
             return Ok(None);

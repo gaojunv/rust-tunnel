@@ -154,6 +154,22 @@ rust-tunnel-win-platform = { path = "../win-platform" }
 # GUI 用户会话直接用；无人值守实例在 Default 桌面上也复用它（零拷贝），
 # Winlogon / Screen-saver 等安全桌面仍回退 win-platform 的 GDI BitBlt。
 rust-tunnel-win-video = { path = "../win-video" }
+# 零拷贝直出上屏：wgpu 默认不开 DX12（`dx12` feature 关闭时 Windows 走 Vulkan），而
+# 导入 win-video 解码器的 D3D11 共享 BGRA 纹理必须走 DX12 HAL（`Device::as_hal::<Dx12>`
+# 拿 raw `ID3D12Device`/`ID3D12CommandQueue` + `ID3D12Device::OpenSharedHandle`）。
+# 与 egui-wgpu / eframe 共用同一份 wgpu 24 依赖图，这里只叠加 `dx12` feature。
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
+# 导入共享纹理/共享栅栏用的 D3D12 COM 类型。版本必须与 wgpu-hal 24.0.4 依赖的
+# windows 0.58 完全一致，`ID3D12Resource`/`ID3D12Device` 才能与 `wgpu::hal::dx12`
+# 的接口对上（win-video 自己用 windows 0.62，但两边只交换 isize 句柄，不共享 COM 类型）。
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
 # 远程音频数据面：WASAPI loopback 采集 / 播放 + Opus（vendored libopus）。
 # 与 win-video 一样只在 Windows 编译，`remote` 不依赖它（引擎只认平台 trait）。
 rust-tunnel-win-audio = { path = "../win-audio" }
