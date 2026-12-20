@@ -15,8 +15,10 @@
 //! → 协议任务写不动 → 停止确认 → 对端接收窗口填满 → 对端停发。**内存上界因此与对端行为
 //! 无关**（乱序缓冲硬上界 [`MAX_RECV_WINDOW`] 段、发送缓冲硬上界 [`SEND_BUFFER_LIMIT`] 字节）。
 //!
-//! 窗口取 256 段（≈307 KB 在途）：100 ms RTT 下的吞吐上限从「64 段/RTT ≈ 6 Mbps」抬到
-//! 「256 段/RTT ≈ 24 Mbps」，不再成为应用层码率闭环（[`crate::qos`]）的天花板。
+//! 窗口取 1024 段（≈1.23 MB 在途）：高 RTT 链路下旧 256 段窗口（≈307 KB）把吞吐天花板
+//! 卡在「200 ms ≈ 12.3 Mbps、400 ms ≈ 6.1 Mbps」；1024 段把同一 RTT 下的上限抬到
+//! 「200 ms ≈ 49 Mbps、400 ms ≈ 24.6 Mbps」，不再成为应用层码率闭环（[`crate::qos`]）的
+//! 天花板。窗口只是**允许**的在途量，实际发送节奏仍由 `cwnd`（保守地板）与应用层 QoS 决定。
 //!
 //! # 不与 `qos.rs` 抢方向盘（**重要**）
 //!
@@ -86,17 +88,42 @@ pub(crate) const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 接收窗口上限（段）：乱序缓冲 + 待交付缓冲的硬上界。
 ///
-/// 256 段 × 1200 B ≈ **307 KB** 在途上限。旧值 64 段在 100 ms RTT 下只能提供约 6 Mbps
-/// （`64 × 1200 × 8 / 0.1`），会把 QoS 闭环的更高档位硬卡在窗口上；256 段把同一 RTT 下的
-/// 上限抬到约 24 Mbps。窗口只是**允许**的在途量，实际发送节奏仍由 `cwnd`（保守地板）与
-/// 应用层 QoS 决定。
-const MAX_RECV_WINDOW: usize = 256;
+/// 1024 段 × 1200 B ≈ **1.23 MB** 在途上限（`recv_ooo` 与 `recv_deliver` 的条目数合计不得超过
+/// 它，因此每方向接收侧内存硬上界约 1.23 MB + 少量 `Bytes`/容器开销）。旧值 256 段（≈307 KB）
+/// 在 200 ms / 400 ms RTT 下把发送方吞吐硬卡在约 12.3 / 6.1 Mbps，与 QoS 高码率档位不匹配；
+/// 1024 段把同一 RTT 下的窗口天花板抬到约 49 / 24.6 Mbps（`1024 × 1200 × 8 / RTT`）。窗口
+/// 只是**允许**的在途量，实际发送节奏仍由 `cwnd`（保守地板）与应用层 QoS 决定。
+const MAX_RECV_WINDOW: usize = 1024;
 
 /// 拥塞窗口初值（段）。
 const INITIAL_CWND_SEGMENTS: usize = 10;
 
-/// 拥塞窗口下限（字节）——RTO 时退回到此值。
+/// 拥塞窗口激进地板（字节）——「连续超时 / 排队拥塞」时 RTO 退回的旧语义下限（2 段）。
+///
+/// 随机丢包（首次 RTO 且无 RTT 抬升证据）不用这个地板，见 [`MIN_CWND_FLOOR_BYTES`]；
+/// 这里同时继续充当 `grow_cwnd` 上限余量与快速重传的 `ssthresh` 下限。
 const MIN_CWND_BYTES: usize = 2 * MAX_PAYLOAD;
+
+/// 随机丢包下 RTO 保守减窗的地板（段）。
+///
+/// 旧实现每次 RTO 都把 `cwnd` 打到 2 段（≈2.4 KB），之后只能靠 ACK 时钟慢启动慢慢爬回，
+/// Wi-Fi 随机丢包下吞吐要好几秒才恢复。首次 RTO 且没有排队拥塞证据时改为只减半、且不低于
+/// 4 段，既给丢包让路又不把在途量打空。
+const MIN_CWND_FLOOR_SEGMENTS: usize = 4;
+
+/// 随机丢包下 RTO 保守减窗的地板（字节）。
+const MIN_CWND_FLOOR_BYTES: usize = MIN_CWND_FLOOR_SEGMENTS * MAX_PAYLOAD;
+
+/// 「RTT 明显抬升（排队拥塞）」的判定倍数：`SRTT > min_rtt × 1.5`。
+///
+/// 比值本身不足以判定：亚毫秒级 `min_rtt`（同机/局域网）上延迟确认（[`DELAYED_ACK`]）或
+/// 调度抖动就能让比值失真，故还要求绝对抬升超过 [`RTT_CONGESTION_MIN_RISE`]。
+const RTT_CONGESTION_RATIO: f32 = 1.5;
+
+/// 判定「RTT 明显抬升」所需的最小绝对抬升量（`SRTT - min_rtt`）。
+///
+/// 取 [`DELAYED_ACK`] 同量级（5 ms）：低于它只可能是延迟确认/抖动，不构成排队拥塞证据。
+const RTT_CONGESTION_MIN_RISE: Duration = Duration::from_millis(5);
 
 /// RTO 地板的上界，也是 SRTT 未知时的兜底下限。
 ///
@@ -552,6 +579,11 @@ struct Conn {
     // ── RTT/RTO ──
     /// 平滑 RTT（无样本时为 `None`）。
     srtt: Option<Duration>,
+    /// 观测到的最小 RTT（只用非重传样本，Karn 规则；无样本时为 `None`）。
+    ///
+    /// 用来区分「排队拥塞」与「随机丢包」：`srtt` 相对它明显抬升（见
+    /// [`Conn::rtt_indicates_congestion`]）才是拥塞证据，否则首次 RTO 按随机丢包保守减窗。
+    min_rtt: Option<Duration>,
     /// RTT 偏差。
     rttvar: Duration,
     /// 当前 RTO。
@@ -646,6 +678,7 @@ impl Conn {
             fast_retx_base: None,
             fast_retx_count: 0,
             srtt: None,
+            min_rtt: None,
             rttvar: RTO_MIN / 2,
             rto: RTO_MIN,
             recv_next: 1,
@@ -1057,8 +1090,12 @@ impl Conn {
         }
     }
 
-    /// 用一次 RTT 样本更新 SRTT/RTTVAR/RTO（Jacobson/Karels）。
+    /// 用一次 RTT 样本更新 SRTT/RTTVAR/RTO（Jacobson/Karels），并跟踪最小 RTT。
+    ///
+    /// 只有非重传段会产生样本（Karn 规则，见 [`Conn::process_ack`]），因此 `min_rtt` 同样
+    /// 不受重传歧义污染。
     fn update_rtt(&mut self, sample: Duration) {
+        self.min_rtt = Some(self.min_rtt.map_or(sample, |min| min.min(sample)));
         match self.srtt {
             None => {
                 self.srtt = Some(sample);
@@ -1210,7 +1247,7 @@ impl Conn {
     /// 同一个 `send_base` 至多真正重传一次（`fast_retx_base` 闸门）：SACK 空洞可能在第 1 个
     /// 重复 ACK / 部分确认时就触发，之后第 3 个重复 ACK 不得对同一段再发一遍，也不得再收
     /// 一次拥塞窗口。`send_base` 前进后闸门自动解除。拥塞语义与普通快速重传一致（减半
-    /// `ssthresh`、窗口膨胀），不会按 RTO 那样把 `cwnd` 打回 2 段。
+    /// `ssthresh`、窗口膨胀），不会像 RTO 那样把 `cwnd` 打到地板。
     fn fast_retransmit(&mut self, now: Instant) {
         if self.unacked.is_empty() {
             return;
@@ -1255,7 +1292,22 @@ impl Conn {
         self.arm_rto();
     }
 
-    /// RTO 超时：重传最老未确认段（以及丢包簇里的后续未确认段）、退避 RTO、退回拥塞窗口。
+    /// RTO 时是否有「排队拥塞」证据：`SRTT` 相对 `min_rtt` 明显抬升。
+    ///
+    /// 判据：`srtt > min_rtt × 1.5` **且** `srtt - min_rtt > 5 ms`（后者挡掉亚毫秒级链路
+    /// 上延迟确认/调度抖动造成的比值失真）。任一 RTT 样本缺失（刚建连/被动方）时没有证据，
+    /// 按随机丢包处理——冷启动第一次丢包不该把窗口打到地板。
+    fn rtt_indicates_congestion(&self) -> bool {
+        match (self.srtt, self.min_rtt) {
+            (Some(srtt), Some(min_rtt)) => {
+                srtt > min_rtt.mul_f32(RTT_CONGESTION_RATIO)
+                    && srtt.saturating_sub(min_rtt) > RTT_CONGESTION_MIN_RISE
+            }
+            _ => false,
+        }
+    }
+
+    /// RTO 超时：重传最老未确认段（以及丢包簇里的后续未确认段）、退避 RTO、按拥塞证据分级降窗。
     ///
     /// **批量重传**：只重传 `send_base` 一段时，一次突发丢包丢掉后续 N 段就要等 N 轮 RTO
     /// （退避后每轮最长 800 ms）。这里一次把前 [`MAX_RTO_RETX_SEGMENTS`] 个**未被 SACK
@@ -1263,6 +1315,14 @@ impl Conn {
     /// 从"每段一个 RTO"压到"一个 RTO"。SACK 位图只覆盖最近一次 ACK 的 16 段，超出部分
     /// 保守按丢失处理（重传浪费几 KB，远好于多等 800 ms）。`retransmitted` 标记与
     /// `last_sent` 一并更新，Karn 算法（不用重传段算 RTT）不受影响。
+    ///
+    /// **分级降窗**（指数退避、`MAX_RETRANSMITS` 致死判定与重传范围都不变）：
+    /// - **随机丢包**（首次 RTO 且无排队拥塞证据，见 [`Conn::rtt_indicates_congestion`]）：
+    ///   只把 `ssthresh`/`cwnd` 减半、且不低于 [`MIN_CWND_FLOOR_SEGMENTS`] 段地板（4 段）。
+    ///   Wi-Fi 随机丢包不是带宽耗尽，把 `cwnd` 打到 2 段会让吞吐塌陷、好几个 RTT 才爬回来。
+    /// - **连续超时**（本次是第 ≥2 次连续 RTO）或 **RTT 明显抬升（排队拥塞）**：保持旧的
+    ///   激进退让——`cwnd` 退回 [`MIN_CWND_BYTES`]（2 段）、`ssthresh = max(cwnd/2, 2 段)`，
+    ///   把链路真正让出来。
     fn retransmit_oldest(&mut self, now: Instant) {
         let ack_bits = self.ack_bits();
         let window = self.window();
@@ -1295,9 +1355,19 @@ impl Conn {
             self.stats.rto_timeouts += 1;
             self.stats.retransmitted_segments += sent as u64;
         }
-        // 拥塞：RTO 把窗口退回 2 段（保守地板，不与应用层 QoS 抢方向盘）。
-        self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
-        self.cwnd = MIN_CWND_BYTES;
+        // 拥塞：按「是否更像排队拥塞」分级退让（见本函数文档）。
+        // `consecutive_timeouts` 是本次之前的连续超时数：`>= 1` 即本次是第 2 次及以上。
+        let repeated = self.consecutive_timeouts >= 1;
+        if repeated || self.rtt_indicates_congestion() {
+            // 连续超时 / 排队拥塞：保持旧的激进退让，退回 2 段地板。
+            self.ssthresh = (self.cwnd / 2).max(MIN_CWND_BYTES);
+            self.cwnd = MIN_CWND_BYTES;
+        } else {
+            // 随机丢包：保守减半，但不低于 4 段地板（不把在途量打空）。
+            let reduced = (self.cwnd / 2).max(MIN_CWND_FLOOR_BYTES);
+            self.ssthresh = reduced;
+            self.cwnd = reduced;
+        }
         // 指数退避（封顶 RTO_MAX）。
         self.rto = (self.rto * 2).min(RTO_MAX);
         self.consecutive_timeouts += 1;
@@ -2268,15 +2338,20 @@ mod tests {
         assert_eq!(conn.stats.out_of_window_drops, 1);
         assert!(conn.recv_ooo.is_empty());
 
-        // 灌入大量窗口内乱序段：乱序缓冲必须有硬上界。
-        for i in 0..400u32 {
+        // 灌入超过整窗上限的窗口内乱序段：乱序缓冲必须有硬上界（掉出窗口的部分计入丢弃）。
+        for i in 0..u32::try_from(MAX_RECV_WINDOW + 200).unwrap() {
             let seq = 2 + i;
             conn.on_segment(peer_seg(9, seq, 0, 1), &[9], now);
         }
+        assert_eq!(
+            conn.recv_ooo.len(),
+            MAX_RECV_WINDOW - 1,
+            "乱序缓冲硬上界应为 {MAX_RECV_WINDOW} 段（seq 1 未注入，窗口内只放得下 {} 个乱序段）",
+            MAX_RECV_WINDOW - 1
+        );
         assert!(
-            conn.recv_ooo.len() <= MAX_RECV_WINDOW,
-            "乱序缓冲硬上界应为 {MAX_RECV_WINDOW} 段，实为 {}",
-            conn.recv_ooo.len()
+            conn.recv_deliver.len() + conn.recv_ooo.len() <= MAX_RECV_WINDOW,
+            "待交付 + 乱序缓冲合计不得超过窗口上限"
         );
         assert!(
             conn.stats.out_of_window_drops > 1,
@@ -2299,31 +2374,32 @@ mod tests {
         assert!(conn.window() > 0, "应用消费后窗口应恢复");
     }
 
-    /// 接收窗口上限从 64 段抬到 256 段：握手/常规 ACK 里通告的就是这个值。
+    /// 接收窗口上限抬到 1024 段（≈1.23 MB）：握手/常规 ACK 里通告的就是这个值。
     ///
-    /// 锁的是「窗口不再是 100 ms RTT 下 ~6 Mbps 的天花板」这一改动本身——把常量改回 64 会
-    /// 让这条断言失败。
+    /// 锁的是「窗口不再是 200/400 ms RTT 下 ~12.3/~6.1 Mbps 的天花板」这一改动本身——把常量
+    /// 改回 256 会让这条断言失败。
     #[tokio::test(start_paused = true)]
-    async fn advertised_receive_window_is_256_segments() {
-        assert_eq!(MAX_RECV_WINDOW, 256);
+    async fn advertised_receive_window_is_1024_segments() {
+        assert_eq!(MAX_RECV_WINDOW, 1024);
         let net = Net::new(22);
         let conn = bare_conn(&net, 23);
-        assert_eq!(conn.window(), 256, "空闲连接的窗口应通告满额 256 段");
-        assert_eq!(recv_window_max(), 256, "握手段通告的窗口同样应是 256");
+        assert_eq!(conn.window(), 1024, "空闲连接的窗口应通告满额 1024 段");
+        assert_eq!(recv_window_max(), 1024, "握手段通告的窗口同样应是 1024");
+        assert!(recv_window_max() >= 1024, "u16 窗口字段足以表达 1024 段");
     }
 
-    /// 对端窗口允许时，单次 `pump` 可以发出**超过 64 段**在途——旧上限不参与发送侧判定。
+    /// 对端窗口允许时，在途段数可远超旧 256 段窗口——接收窗口常量不参与发送侧的额外截断。
     ///
-    /// 发送侧只看 `min(cwnd, peer_window_bytes)`；把两者都放到 256 段后灌满数据，未确认队列
-    /// 应超过 64 段。这证明簇射能力确实随窗口抬升，而不是仅在段头里写了个更大的数字。
+    /// 发送侧只看 `min(cwnd, peer_window_bytes)`；把两者都放到 1024 段后灌满数据，未确认队列
+    /// 应超过 256 段。这证明簇射能力确实随窗口抬升，而不是仅在段头里写了个更大的数字。
     #[tokio::test(start_paused = true)]
-    async fn sender_may_have_more_than_64_segments_in_flight() {
+    async fn sender_may_have_more_than_256_segments_in_flight() {
         let net = Net::new(24);
         let mut conn = bare_conn(&net, 25);
-        // 直接摆上「窗口与拥塞窗口都是 256 段」的条件（`pump` 的判定只读这两个字段）。
-        conn.peer_window = 256;
-        conn.cwnd = 256 * MAX_PAYLOAD;
-        conn.push_app_data(&vec![0x5Au8; 200 * MAX_PAYLOAD]);
+        // 直接摆上「窗口与拥塞窗口都是 1024 段」的条件（`pump` 的判定只读这两个字段）。
+        conn.peer_window = recv_window_max();
+        conn.cwnd = MAX_RECV_WINDOW * MAX_PAYLOAD;
+        conn.push_app_data(&vec![0x5Au8; MAX_RECV_WINDOW * MAX_PAYLOAD]);
         let t0 = Instant::now();
         conn.pump(t0);
         assert_eq!(
@@ -2331,20 +2407,21 @@ mod tests {
             MAX_BURST_SEGMENTS,
             "无 SRTT 时单次 pump 受突发上限约束（16 段），不得一次把整窗灌进链路"
         );
-        // 每 1 ms 放行一批（BURST_STEP），窗口允许时在途可以远超 64 段。
-        for step in 1..=32u32 {
+        // 每 1 ms 放行一批（BURST_STEP），窗口允许时在途可以远超旧 256 段窗口。
+        for step in 1..=80u32 {
             conn.pump(t0 + Duration::from_millis(u64::from(step)));
         }
         assert!(
-            conn.unacked.len() > 64,
-            "对端窗口允许时应能发出超过 64 段在途，实为 {}",
+            conn.unacked.len() > 256,
+            "对端窗口允许时应能发出超过旧上限 256 段在途，实为 {}",
             conn.unacked.len()
         );
-        assert!(
-            conn.unacked.len() <= 256,
-            "仍未确认段数不得超过接收窗口上限 256，实为 {}",
-            conn.unacked.len()
+        assert_eq!(
+            conn.unacked.len(),
+            MAX_RECV_WINDOW,
+            "仍在途段数应以接收窗口上限 1024 段封顶"
         );
+        assert!(conn.send_buf.is_empty(), "整窗数据都应已发出");
     }
 
     // ───────────────────────── 端到端（内存链路） ─────────────────────────
@@ -2658,8 +2735,8 @@ mod tests {
         }
         assert!(written > 0, "应先能写进去一些");
         assert!(
-            written < 1024 * 1024,
-            "接收方不读时发送方必须有界阻塞（内存与对端行为无关），实写 {written} 字节"
+            written < 2 * 1024 * 1024,
+            "接收方不读时发送方必须有界阻塞（上界 ≈ 接收窗口 1024 段 ≈1.23 MB + 桥接/发送缓冲余量），实写 {written} 字节"
         );
     }
 
@@ -3147,7 +3224,7 @@ mod tests {
         let net = Net::new(48);
         let mut conn = bare_conn(&net, 0x9AC0_0001);
         conn.update_rtt(Duration::from_millis(40));
-        conn.peer_window = 256;
+        conn.peer_window = recv_window_max();
         let cwnd_segs = conn.cwnd / MAX_PAYLOAD;
         assert_eq!(cwnd_segs, INITIAL_CWND_SEGMENTS, "初始 cwnd 应为 10 段");
         let segs_u32 = u32::try_from(cwnd_segs).unwrap();
@@ -3311,7 +3388,7 @@ mod tests {
         let net = Net::new(0x5EED_0013);
         let mut conn = bare_conn(&net, 0x5ACC_0103);
         conn.update_rtt(Duration::from_millis(1)); // gap = 1ms / cwnd 段数 ≪ 1ms
-        conn.peer_window = 256;
+        conn.peer_window = recv_window_max();
         conn.cwnd = 64 * MAX_PAYLOAD;
         conn.push_app_data(&vec![0xABu8; 40 * MAX_PAYLOAD]);
         let t0 = Instant::now();
@@ -3406,5 +3483,261 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(got, expect, "恶劣链路下必须逐字节相同");
         assert_within_mtu(&net);
+    }
+
+    // ───────────────── 分级降窗与高 BDP 接收窗口（P0-1 / P0-3） ─────────────────
+
+    /// 稳定 RTT 样本驱动的裸连接（`samples` 次 `rtt` 样本，min_rtt == SRTT == rtt）。
+    fn conn_with_steady_rtt(net: &Arc<Net>, conn_id: u64, rtt: Duration, samples: usize) -> Conn {
+        let mut conn = bare_conn(net, conn_id);
+        for _ in 0..samples {
+            conn.update_rtt(rtt);
+        }
+        conn
+    }
+
+    /// 首次 RTO 且无排队拥塞证据（SRTT 未相对 min_rtt 抬升）：只减半、不低于 4 段地板，
+    /// 不得像旧实现那样塌到 2 段。指数退避、批量重传语义不变。
+    #[tokio::test(start_paused = true)]
+    async fn first_rto_without_rtt_inflation_halves_cwnd_above_floor() {
+        let net = Net::new(50);
+        let mut conn = conn_with_steady_rtt(&net, 0x5ACC_0201, Duration::from_millis(40), 4);
+        assert_eq!(conn.min_rtt, Some(Duration::from_millis(40)));
+        assert_eq!(conn.srtt, Some(Duration::from_millis(40)));
+        assert!(!conn.rtt_indicates_congestion(), "稳定 RTT 不是拥塞证据");
+        let before = conn.cwnd;
+        assert_eq!(before, INITIAL_CWND_SEGMENTS * MAX_PAYLOAD, "初始 10 段");
+        let t0 = Instant::now();
+        conn.push_app_data(&vec![0x11u8; before]);
+        // pacing：gap = 40ms / 10 段 = 4ms，一整个 cwnd 在一个 RTT 内发完。
+        for step in 0..u64::try_from(INITIAL_CWND_SEGMENTS).unwrap() {
+            conn.pump(t0 + Duration::from_millis(4 * step));
+        }
+        assert_eq!(conn.unacked.len(), INITIAL_CWND_SEGMENTS, "10 段应全部在途");
+        conn.outgoing.clear();
+        let rto_before = conn.rto;
+        let d = conn.rto_deadline.expect("应有 RTO 定时器");
+        conn.on_timeout(d);
+        assert_eq!(conn.stats.rto_timeouts, 1);
+        assert_eq!(conn.consecutive_timeouts, 1);
+        assert_eq!(
+            conn.cwnd,
+            before / 2,
+            "首次无拥塞证据的 RTO 只减半：10 段 → 5 段"
+        );
+        assert_eq!(conn.ssthresh, conn.cwnd, "ssthresh 与 cwnd 同步减半");
+        assert!(conn.cwnd >= MIN_CWND_FLOOR_BYTES, "不得低于 4 段地板");
+        assert!(conn.cwnd > MIN_CWND_BYTES, "不得塌回旧 2 段地板");
+        assert_eq!(conn.rto, (rto_before * 2).min(RTO_MAX), "指数退避语义不变");
+        assert_eq!(
+            conn.outgoing.len(),
+            INITIAL_CWND_SEGMENTS,
+            "批量重传语义不变：无 SACK 时一次超时补发整簇 10 段"
+        );
+
+        // cwnd 已经在地板（4 段）时，保守减窗不得把窗口压到地板以下。
+        let mut small = conn_with_steady_rtt(&net, 0x5ACC_0202, Duration::from_millis(40), 4);
+        small.cwnd = MIN_CWND_FLOOR_BYTES;
+        let t0 = Instant::now();
+        small.push_app_data(&vec![0x22u8; MIN_CWND_FLOOR_BYTES]);
+        // gap = 40ms / 4 段 = 10ms。
+        for step in 0..u64::try_from(MIN_CWND_FLOOR_SEGMENTS).unwrap() {
+            small.pump(t0 + Duration::from_millis(10 * step));
+        }
+        assert_eq!(
+            small.unacked.len(),
+            MIN_CWND_FLOOR_SEGMENTS,
+            "4 段应全部在途"
+        );
+        let d = small.rto_deadline.expect("应有 RTO 定时器");
+        small.on_timeout(d);
+        assert_eq!(
+            small.cwnd, MIN_CWND_FLOOR_BYTES,
+            "cwnd 已在地板时首次 RTO 不得跌破 4 段"
+        );
+    }
+
+    /// 连续超时（`consecutive_timeouts >= 2`）或 SRTT 明显大于 min_rtt（排队拥塞）时，
+    /// 仍保持旧的激进退让：cwnd 退回 2 段地板 + RTO 指数退避。
+    #[tokio::test(start_paused = true)]
+    async fn repeated_or_congested_rto_still_falls_back_to_floor() {
+        let net = Net::new(51);
+
+        // ① 连续第二次超时：第一次保守减半，第二次必须退回 2 段地板。
+        let mut conn = conn_with_steady_rtt(&net, 0x5ACC_0211, Duration::from_millis(40), 4);
+        let t0 = Instant::now();
+        conn.push_app_data(&vec![0x33u8; INITIAL_CWND_SEGMENTS * MAX_PAYLOAD]);
+        for step in 0..u64::try_from(INITIAL_CWND_SEGMENTS).unwrap() {
+            conn.pump(t0 + Duration::from_millis(4 * step));
+        }
+        assert_eq!(conn.unacked.len(), INITIAL_CWND_SEGMENTS);
+        let d1 = conn.rto_deadline.expect("应有 RTO 定时器");
+        conn.on_timeout(d1);
+        assert_eq!(conn.consecutive_timeouts, 1);
+        assert!(conn.cwnd > MIN_CWND_BYTES, "首次无拥塞证据应保守减窗");
+        let before_second = conn.cwnd;
+        let d2 = conn.rto_deadline.expect("超时后应重新 arm RTO");
+        assert!(d2 > d1);
+        conn.on_timeout(d2);
+        assert_eq!(conn.consecutive_timeouts, 2);
+        assert_eq!(conn.cwnd, MIN_CWND_BYTES, "连续第二次超时必须退回 2 段地板");
+        assert_eq!(
+            conn.ssthresh,
+            (before_second / 2).max(MIN_CWND_BYTES),
+            "ssthresh 保持旧的 max(cwnd/2, 2 段)"
+        );
+
+        // ② 首次超时但 SRTT 已明显抬升（SRTT > 1.5 × min_rtt 且绝对抬升 > 5 ms）：
+        //    排队拥塞证据成立 → 同样退回 2 段地板。
+        let mut congested = bare_conn(&net, 0x5ACC_0212);
+        congested.update_rtt(Duration::from_millis(20)); // min_rtt = 20ms
+        for _ in 0..12 {
+            congested.update_rtt(Duration::from_millis(60));
+        }
+        let srtt = congested.srtt.expect("应有 SRTT 样本");
+        assert_eq!(congested.min_rtt, Some(Duration::from_millis(20)));
+        assert!(
+            srtt > Duration::from_millis(30),
+            "12 个 60ms 样本后 SRTT 应超过 1.5 × 20ms，实为 {srtt:?}"
+        );
+        assert!(
+            congested.rtt_indicates_congestion(),
+            "RTT 抬升应判为拥塞证据"
+        );
+        let before = congested.cwnd;
+        let t0 = Instant::now();
+        congested.push_app_data(&vec![0x44u8; before]);
+        // gap = SRTT / 10 段，约 6ms；每 6ms 放行一段，整窗尽快在途。
+        for step in 0..u64::try_from(INITIAL_CWND_SEGMENTS).unwrap() {
+            congested.pump(t0 + Duration::from_millis(6 * step));
+        }
+        assert_eq!(congested.unacked.len(), INITIAL_CWND_SEGMENTS);
+        let d = congested.rto_deadline.expect("应有 RTO 定时器");
+        let rto_before = congested.rto;
+        congested.on_timeout(d);
+        assert_eq!(congested.consecutive_timeouts, 1);
+        assert_eq!(
+            congested.cwnd, MIN_CWND_BYTES,
+            "有排队拥塞证据时首次 RTO 仍退回 2 段地板"
+        );
+        assert_eq!(congested.ssthresh, before / 2, "ssthresh = 原 cwnd 的一半");
+        assert_eq!(
+            congested.rto,
+            (rto_before * 2).min(RTO_MAX),
+            "拥塞路径同样指数退避"
+        );
+    }
+
+    /// 保守减窗后的恢复速度：ACK 时钟（拥塞避免每 RTT +1 段左右）下，cwnd 在 4 个 RTT 内
+    /// 回到原值的 90% 以上、5 个 RTT 内回到原值（10 段）；旧实现塌到 2 段后 3 个 RTT 才到
+    /// 8 段出头，且每 RTT 都落后于保守减窗。
+    #[tokio::test(start_paused = true)]
+    async fn conservative_rto_recovers_cwnd_within_a_few_rtts() {
+        let net = Net::new(52);
+        let conn_id = 0x5ACC_0221;
+        let rtt = Duration::from_millis(40);
+        let mut conn = conn_with_steady_rtt(&net, conn_id, rtt, 4);
+        let original = conn.cwnd;
+        assert_eq!(original, INITIAL_CWND_SEGMENTS * MAX_PAYLOAD);
+        let t0 = Instant::now();
+        conn.push_app_data(&vec![0x55u8; 64 * MAX_PAYLOAD]);
+        for step in 0..u64::try_from(INITIAL_CWND_SEGMENTS).unwrap() {
+            conn.pump(t0 + Duration::from_millis(4 * step));
+        }
+        assert_eq!(conn.unacked.len(), INITIAL_CWND_SEGMENTS);
+        let d = conn.rto_deadline.expect("应有 RTO 定时器");
+        conn.on_timeout(d);
+        assert_eq!(conn.cwnd, original / 2, "首次 RTO 后 cwnd = 5 段");
+        assert_eq!(conn.ssthresh, conn.cwnd, "ssthresh = cwnd → 进入拥塞避免");
+
+        // 模拟 ACK 时钟：每个 RTT 内按 pacing 放行 cwnd 允许的新段，RTT 末把在途全部累计确认。
+        let mut now = d;
+        let mut after_rounds = Vec::new();
+        for _round in 0..5 {
+            let round_end = now + rtt;
+            let mut cursor = now;
+            while cursor < round_end {
+                conn.pump(cursor);
+                cursor += Duration::from_millis(1);
+            }
+            let Some(front) = conn.unacked.front() else {
+                break;
+            };
+            let ack = conn
+                .unacked
+                .back()
+                .map_or(front.seq, |u| u.seq.wrapping_add(1));
+            conn.on_segment(peer_seg(conn_id, 0, ack, 0), &[], round_end);
+            after_rounds.push(conn.cwnd);
+            now = round_end;
+        }
+        assert_eq!(after_rounds.len(), 5, "每轮都应有在途段可确认");
+        let segs: Vec<usize> = after_rounds.iter().map(|c| c / MAX_PAYLOAD).collect();
+        assert!(
+            after_rounds.windows(2).all(|pair| pair[1] > pair[0]),
+            "ACK 时钟推进下 cwnd 必须每 RTT 增长：{segs:?}"
+        );
+        assert!(
+            after_rounds[1] >= 7 * MAX_PAYLOAD,
+            "2 个 RTT 后 cwnd 应回到 ≥7 段，实为 {segs:?}"
+        );
+        assert!(
+            after_rounds[3] >= 9 * MAX_PAYLOAD,
+            "4 个 RTT 后 cwnd 应回到原值的 90% 以上（≥9 段），实为 {segs:?}"
+        );
+        assert!(
+            after_rounds[4] >= original,
+            "5 个 RTT 后 cwnd 应回到原值（≥10 段），实为 {segs:?}"
+        );
+    }
+
+    /// 高 RTT 链路的窗口上限：RTT 200 ms / 400 ms 下，1024 段接收窗口允许发送方在 1 个 RTT
+    /// 内把整窗发满——吞吐上限 `1024 × 1200 × 8 / RTT` ≈ 49.2 / 24.6 Mbps，不再被旧 256 段
+    /// 窗口卡在 12.3 / 6.1 Mbps。
+    #[tokio::test(start_paused = true)]
+    async fn receive_window_1024_lifts_high_rtt_throughput_ceiling() {
+        let net = Net::new(53);
+        for (index, (rtt_ms, min_kbps)) in [(200u64, 48_000u64), (400u64, 24_000u64)]
+            .into_iter()
+            .enumerate()
+        {
+            let rtt = Duration::from_millis(rtt_ms);
+            let conn_id = 0x5ACC_0230 + u64::try_from(index).unwrap();
+            let mut conn = conn_with_steady_rtt(&net, conn_id, rtt, 4);
+            // 握手/ACK 通告满额窗口；发送侧以满窗 cwnd 模拟稳定态（窗口受限而非慢启动）。
+            conn.peer_window = recv_window_max();
+            assert_eq!(conn.peer_window, 1024, "对端通告窗口应为 1024 段");
+            conn.cwnd = MAX_RECV_WINDOW * MAX_PAYLOAD;
+            conn.push_app_data(&vec![0x66u8; MAX_RECV_WINDOW * MAX_PAYLOAD]);
+            let t0 = Instant::now();
+            let mut t = t0;
+            while conn.unacked.len() < MAX_RECV_WINDOW && t < t0 + rtt {
+                conn.pump(t);
+                t += Duration::from_millis(1);
+            }
+            let elapsed = t.saturating_duration_since(t0);
+            assert_eq!(
+                conn.unacked.len(),
+                MAX_RECV_WINDOW,
+                "RTT {rtt_ms} ms 下应在 1 个 RTT 内把整窗 1024 段发满（实发 {} 段，耗时 {elapsed:?}）",
+                conn.unacked.len()
+            );
+            assert!(conn.send_buf.is_empty(), "整窗数据应全部发出");
+            assert!(
+                conn.unacked.len() > 256,
+                "发送方在途量必须能超过旧 256 段窗口"
+            );
+            assert!(
+                elapsed < rtt,
+                "整窗应在一个 RTT 内放行：elapsed={elapsed:?} rtt={rtt:?}"
+            );
+            // 窗口 / RTT 吞吐上限（kbps = 8 × 字节 / 毫秒）。
+            let window_bits_per_ms =
+                (u64::try_from(MAX_RECV_WINDOW * MAX_PAYLOAD * 8).unwrap()) / rtt_ms;
+            assert!(
+                window_bits_per_ms >= min_kbps,
+                "RTT {rtt_ms} ms 下窗口吞吐上限应 ≥ {min_kbps} kbps（≈ 48/24 Mbps 量级），实为 {window_bits_per_ms} kbps"
+            );
+        }
     }
 }

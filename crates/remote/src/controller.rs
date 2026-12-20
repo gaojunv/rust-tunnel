@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
@@ -1300,8 +1300,8 @@ pub(crate) async fn run_controller_inner(
     // 解码任务：解码是 CPU 密集的**同步**调用，放在会话 `select!` 的分支里执行会让输入转发
     // 被它占住。故把解码挪到独立任务，循环只把原始载荷投进有界队列，输入/心跳照常得到轮询。
     //
-    // 解码任务会占住运行时的**一个** worker 线程（解码期间不同让）。这是 CPU 密集工作的必然代价，
-    // 且比原先占住会话循环本身好得多。
+    // 真正的 `decode` 在会话级常驻 OS 线程 `rt-decode` 上执行（见 [`DecodeWorker`]）：
+    // 解码任务本身只做状态机与调度，不再每帧 `spawn_blocking` 占用运行时阻塞池线程。
     let decode_queue = Arc::new(DecodeQueue::new());
     // 解码任务 → 循环的通知通道（无界：只承载低频控制/状态变化，**不上线**）。
     // 循环自己保留 `notice_tx`，故 `recv()` 永不返回 `None`（否则会 100% 空转）。
@@ -2706,12 +2706,12 @@ pub(crate) async fn run_controller_inner(
 ///   期间到达的 P 帧全被丢 → 再断链 → 再请你一张 IDR。
 /// - **不因丢包销毁解码器**：H.264 / VP9 解码器都能直接吃下一张 IDR 重新同步，重建实例只会
 ///   让恢复更慢（还要重新 configure）。只有**解码器自己坏了**（`decode` 返回错误、
-///   `configure` 失败、`spawn_blocking` panic）才重建。
+///   `configure` 失败、`rt-decode` 线程里 `decode` panic）才重建。
 /// - **序号**只在「本任务实际看到的包」之间比较：主循环有意丢掉的包根本到不了这里，
 ///   因此丢弃不会再表现成断层（见 [`seq_is_gap`]）。
 /// - **不在这里发请求**：本任务只把「链断了 / IDR 解出来了」经 [`DecodeNotice`] 告诉主循环，
 ///   由主循环的 [`KeyframeGate`] 统一去重、限频、重试。旧实现把限频状态放在这里，而本任务
-///   正卡在几百毫秒的 `spawn_blocking` 里，重试 tick 也被一起挡住。
+///   正卡在几百毫秒的同步 `decode` 里（`rt-decode` 线程），重试 tick 也被一起挡住。
 ///
 /// 被控端会周期性发关键帧作兜底，但**不能只靠它**——请求关键帧是断链后唯一的快速恢复路径。
 ///
@@ -2825,9 +2825,10 @@ impl ChainGate {
 /// 不变量：**只要还在等 IDR，就一定有请求在路上**。
 ///
 /// 旧实现把限频状态放在解码任务里（`last_kf_request` + 单个 `kf_pending` + `kf_tick`），而
-/// 解码任务正卡在几百毫秒的 `spawn_blocking` 里，tick 被一起挡住；主循环侧另有三个互不
-/// 相干的限频器（无帧看门狗 3 s、老化 400 ms、解码任务 400 ms），请求被其中任何一个吞掉都
-/// 没有人补发——真机日志里 63 帧连续 `reason=awaiting`（4.8 s 无画面）就是这么来的。
+/// 解码任务正卡在几百毫秒的同步解码调用（现为 `rt-decode` 线程）里，tick 被一起挡住；
+/// 主循环侧另有三个互不相干的限频器（无帧看门狗 3 s、老化 400 ms、解码任务 400 ms），
+/// 请求被其中任何一个吞掉都没有人补发——真机日志里 63 帧连续 `reason=awaiting`（4.8 s 无画面）
+/// 就是这么来的。
 ///
 /// 新模型只有一处状态：
 /// - 每个「断链」事件只更新 `desired`（**按显示器/原因去重**），并且只在距上次发送已满
@@ -3067,6 +3068,187 @@ async fn dispatch_keyframe_request(
     Ok(())
 }
 
+/// 投递给常驻 `rt-decode` 线程的一次 `decode` 工作。
+struct DecodeWork {
+    /// 解码器实例（线程独占执行；正常返回时随回执原样交还）。
+    decoder: Box<dyn VideoDecoderApi>,
+    /// 待解码的压缩帧载荷。
+    data: Vec<u8>,
+    /// 回执端：把结果/panic/解码器交回 [`decode_loop`]。
+    reply: oneshot::Sender<DecodeReply>,
+}
+
+/// 常驻 `rt-decode` 线程的回执。
+enum DecodeReply {
+    /// `decode` 正常返回（`Ok`/`Err` 原样带回，附本次墙钟耗时）。
+    Done {
+        /// 原解码器实例（供后续 `configure` / `decode`）。
+        decoder: Box<dyn VideoDecoderApi>,
+        /// `decode` 的返回值。
+        result: RemoteResult<Option<crate::video::DecodedVideoFrame>>,
+        /// `decode` 调用耗时（与旧 `spawn_blocking` 里 `started.elapsed()` 同口径）。
+        elapsed: Duration,
+    },
+    /// 本次调用无法完成：`decode` panic（解码器已随栈展开丢弃）或线程不可用/已退出。
+    Failed(RemoteError),
+}
+
+/// 每会话常驻解码线程（`rt-decode`）的句柄。
+///
+/// 旧实现每帧一次 `tokio::task::spawn_blocking`：既要进阻塞线程池排队派发，解码器对象还会
+/// 随闭包在池线程间迁移（COM 是线程局部的，MFT 每帧都要重新 `CoInitializeEx`）。这里改为
+/// 会话级常驻 OS 线程（首次 `submit` 时按需创建，纯音频/无视频会话不为此多开线程）：
+/// `decode_loop` 把解码器与压缩载荷经无界通道送入、用 `oneshot` 等回执——**只替换 `decode`
+/// 执行的线程归属**，`decode_loop` 的状态机（codec 切换 / `configure` / `Reset` / 帧率 /
+/// 补丁批 / 慢解码看门狗 / 呈现节流 / 统计 / 通知）原样留在异步任务上。
+///
+/// 线程用 `catch_unwind` 兜住 `decode` panic：panic 时解码器已随栈展开丢弃，线程回传
+/// [`DecodeReply::Failed`] 后继续存活接下一单；`decode_loop` 按既有「解码失败」路径重建。
+/// 会话结束/取消时调用 [`DecodeWorker::shutdown`]（`Drop` 兜底）：丢弃发送端关闭通道，空闲
+/// 线程随即退出并 join；若线程卡在阻塞的 `decode` 调用里，短时间等待后分离（与旧
+/// `spawn_blocking` 丢弃 join 句柄同语义），不拖死收尾。
+struct DecodeWorker {
+    /// 工作投递端；`None` = 线程尚未启动或已失效（下次投递时重建）。
+    tx: Option<mpsc::UnboundedSender<DecodeWork>>,
+    /// 常驻线程句柄（`shutdown` 时回收或分离）。
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DecodeWorker {
+    /// 空句柄：首次 `submit` 时按需起线程。
+    fn new() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+        }
+    }
+
+    /// 确保常驻线程在跑；通道已关闭（线程意外退出）时回收并重建。返回是否可用。
+    fn ensure_thread(&mut self) -> bool {
+        if self.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return true;
+        }
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<DecodeWork>();
+        match std::thread::Builder::new()
+            .name("rt-decode".into())
+            .spawn(move || decode_worker_loop(rx))
+        {
+            Ok(handle) => {
+                self.tx = Some(tx);
+                self.handle = Some(handle);
+                true
+            }
+            Err(err) => {
+                warn!(error = %err, "解码线程创建失败");
+                false
+            }
+        }
+    }
+
+    /// 把一次 `decode` 投给 `rt-decode` 线程并返回回执接收端。
+    ///
+    /// 失败时解码器随 [`DecodeWork`] 一起被丢弃（调用方走「解码失败重建」路径）。
+    ///
+    /// # Errors
+    /// 线程创建失败或投递时通道已断开（线程已退出）时返回 [`RemoteError::Platform`]。
+    fn submit(
+        &mut self,
+        decoder: Box<dyn VideoDecoderApi>,
+        data: Vec<u8>,
+    ) -> RemoteResult<oneshot::Receiver<DecodeReply>> {
+        if !self.ensure_thread() {
+            return Err(RemoteError::Platform("解码线程创建失败".to_owned()));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let work = DecodeWork {
+            decoder,
+            data,
+            reply: reply_tx,
+        };
+        let send_failed = match self.tx.as_ref() {
+            Some(tx) => tx.send(work).is_err(),
+            None => return Err(RemoteError::Platform("解码线程不可用".to_owned())),
+        };
+        if send_failed {
+            // 线程在投递前退出（不应发生）：标记失效，下一帧重建。
+            self.tx = None;
+            return Err(RemoteError::Platform("解码线程已退出".to_owned()));
+        }
+        Ok(reply_rx)
+    }
+
+    /// 会话收尾：关闭投递通道并尽量回收常驻线程；返回是否已 join 回收。
+    ///
+    /// 空闲线程收到通道关闭后立即退出；若线程正卡在阻塞的 `decode` 里（平台解码器挂死），
+    /// 短暂等待（先让出调度、再短睡眠，上限约 24 ms）后放弃句柄 = 分离——它返回后见通道
+    /// 关闭自行退出，不会为收尾拖死会话，也不会每会话堆积多条线程。
+    fn shutdown(&mut self) -> bool {
+        self.tx = None;
+        let Some(handle) = self.handle.take() else {
+            return true;
+        };
+        for attempt in 0..32u32 {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return true;
+            }
+            if attempt < 8 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        false
+    }
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// `rt-decode` 线程主体：串行执行投递来的 `decode`，每次经 `oneshot` 回执。
+///
+/// `decode` 可能 panic（平台解码器 bug）：用 `catch_unwind` 吞掉并回传
+/// [`DecodeReply::Failed`]，线程保持存活继续接下一单（解码器已在栈展开中丢弃）。
+fn decode_worker_loop(mut rx: mpsc::UnboundedReceiver<DecodeWork>) {
+    while let Some(DecodeWork {
+        mut decoder,
+        data,
+        reply,
+    }) = rx.blocking_recv()
+    {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = Instant::now();
+            let result = decoder.decode(&data);
+            let elapsed = started.elapsed();
+            (decoder, result, elapsed)
+        }));
+        let message = if let Ok((decoder, result, elapsed)) = outcome {
+            DecodeReply::Done {
+                decoder,
+                result,
+                elapsed,
+            }
+        } else {
+            warn!("rt-decode 线程捕获到解码 panic（解码器已丢弃，线程继续接单）");
+            DecodeReply::Failed(RemoteError::Codec("解码线程 panic".to_owned()))
+        };
+        // 回执端已丢弃（`decode_loop` 被取消/退出）时消息随 `send` 失败就地 drop——
+        // 解码器仍在它所属的 `rt-decode` 线程上释放。
+        if reply.send(message).is_err() {
+            debug!("解码回执端已关闭（解码任务已退出）");
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -3105,8 +3287,11 @@ async fn decode_loop(
     let mut slow_decode = SlowDecodeWatch::default();
     // 目标帧率（解码器 operating-rate/PTS 节奏提示；由 `DecodeJob::SetFrameRate` 更新）。
     let mut target_fps: u32 = 60;
+    // 会话级常驻解码线程（`rt-decode`，见 [`DecodeWorker`]）：`decode` 调用都投给它执行，
+    // 不再每帧 `spawn_blocking`、解码器也不再在阻塞池线程间迁移。
+    let mut worker = DecodeWorker::new();
     // 本任务只发「断链 / IDR 解出」通知；请求的去重、限频与重试全部在主循环的
-    // [`KeyframeGate`] 里（本任务会卡在 `spawn_blocking` 中，放这里的 tick 会被一起挡住）。
+    // [`KeyframeGate`] 里（本任务会卡在同步解码里，放这里的 tick 会被一起挡住）。
     loop {
         let job = tokio::select! {
             biased;
@@ -3318,7 +3503,7 @@ async fn decode_loop(
         } else {
             0
         };
-        // 诊断：载荷字节数（`data` 稍后会被 move 进 `spawn_blocking`）。
+        // 诊断：载荷字节数（`data` 稍后会被移进 `rt-decode` 线程）。
         let packet_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         // 兜底：正常情况下 `SelectCodec` 一定先到；万一对端漏发，用视频包自带的 codec。
         // 换解码器 ⇒ 旧参考帧作废，必须等关键帧。
@@ -3429,194 +3614,198 @@ async fn decode_loop(
             }
         }
         // 解码是同步的重活（1080p 单帧十几毫秒，4K 更久）：直接跑在 async worker 上会与
-        // 网络读循环/心跳抢线程。只把**这一次** `decode` 调用移进 `spawn_blocking`；
-        // 上面的状态机（序号断层/等 IDR/重建解码器）仍然原样跑在 runtime 上。
+        // 网络读循环/心跳抢线程。只把**这一次** `decode` 调用投进会话级常驻 `rt-decode`
+        // 线程（见 [`DecodeWorker`]）；上面的状态机（序号断层/等 IDR/重建解码器）以及下面
+        // 的呈现/统计/恢复逻辑仍原样跑在 runtime 上。
         //
         // 安全性：`VideoDecoderApi: Send`，且解码器是**独占**的（`Box<dyn ...>` 只有这里
-        // 持有），所以 `take()` 进闭包、拿回来再放回 `decoder` 是安全的。MFT 的 COM 初始化
-        // 是线程局部的（每次 `decode` 自己 `CoInitializeEx`），VP9 没有线程亲和——两者都能
-        // 在任何阻塞线程上跑。
+        // 持有），所以移进工作项、由回执拿回来再放回 `decoder` 是安全的。MFT 的 COM 初始化
+        // 是线程局部的（每次 `decode` 自己 `CoInitializeEx`），现在始终落在同一条常驻 OS
+        // 线程上（不再随阻塞池线程迁移）；VP9 没有线程亲和。
         //
         // `decoder == None` 的分支保持原样（本包之前已决定丢弃/等关键帧）。
-        let Some(mut dec) = decoder.take() else {
+        let Some(dec) = decoder.take() else {
             continue;
         };
         // 本次解码开始前的空闲间隔：上一帧解码完成 → 现在。`0` = 本次会话首个可解码帧。
         let idle = idle_ms(now_us(), last_decode_done_us);
-        let blocking_result = tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let result = dec.decode(&data);
-            (dec, result, started.elapsed())
-        })
-        .await;
+        let reply = match worker.submit(dec, data) {
+            Ok(reply_rx) => reply_rx.await.unwrap_or_else(|_| {
+                DecodeReply::Failed(RemoteError::Platform(
+                    "解码线程已退出（回执通道断开）".to_owned(),
+                ))
+            }),
+            Err(err) => DecodeReply::Failed(err),
+        };
         let decode_done_us = now_us();
-        match blocking_result {
-            Ok((dec, Ok(Some(frame)), elapsed)) => {
-                // 子阶段读数要在把解码器放回 `decoder` 之前读（`decoder` 另行持有它）。
-                let phase = dec.last_decode_timings();
-                // 喂给 QoS 的 `decode_ms` **剔除渲染背压等待**（安卓 Surface 输出专用；
-                // 其余平台 `credit_wait_us == 0`）：等渲染线程取走上一帧是上屏节奏问题，
-                // 不是解码算力，混进来会让 QoS 把"渲染慢"误判成"解码器饱和"而乘性降帧。
-                // 日志里的 `dec_us` / `submit_us..color_us` 仍报完整墙钟耗时，便于对账。
-                let credit_us = phase.credit_wait_us;
-                let pure = elapsed.saturating_sub(Duration::from_micros(credit_us));
-                let decode_ms = u32::try_from(pure.as_millis()).unwrap_or(u32::MAX);
-                decode_shared.decode_ms.store(decode_ms, Ordering::Relaxed);
-                // W4-3 慢解码兜底：纯解码耗时（同 `decode_ms` 口径）连续超过 `2 × 帧间隔`
-                // 或单帧 >500 ms 时，稍后丢弃当前实例并走既有「重建 + 请求关键帧」路径。
-                let pure_us = u64::try_from(pure.as_micros()).unwrap_or(u64::MAX);
-                let rebuild_decoder =
-                    slow_decode.observe(pure_us, capture_ts_us, keyframe, decode_done_us);
-                awaiting_keyframe = false;
-                // IDR 已**解出**：本次等待事件结束，主循环清空重试状态（下一次断链会立刻重发）。
-                // 注意主循环的入队闸门比这里早一步打开（IDR 入队即打开），两者语义不同：
-                // 这里管「还要不要发请求」，那边管「还要不要丢 P 帧」。
-                if keyframe {
-                    let _ = notice_tx.send(DecodeNotice::Satisfied);
-                }
-                // 端到端（D2）：采集完成 → 本端解码完成。偏差未知/时间戳缺失时给 0
-                // （见 [`crate::clock::elapsed_ms`]）。
-                let offset = decode_shared.clock_offset_us.load(Ordering::Relaxed);
-                let e2e_ms = elapsed_ms(now_us(), offset, capture_ts_us);
-                decode_shared.e2e_ms.store(e2e_ms, Ordering::Relaxed);
-                if latency::enabled() {
-                    let decode_micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-                    let e2e_micros = u64::from(e2e_ms).saturating_mul(1000);
-                    latency::record(&decode_shared.latency, Stage::Decode, decode_micros);
-                    latency::record(&decode_shared.latency, Stage::CaptureToDecode, e2e_micros);
-                    if latency::frame_logs() || e2e_micros > latency::slow_threshold_us() {
-                        info!(
-                            target: "latency",
-                            "controller seq={} idr={} bytes={} recv_q_us={} idle_ms={} dec_us={} capture_to_recv_ms={} e2e_ms={} backlog={}",
-                            seq,
-                            flags & VIDEO_FLAG_KEYFRAME != 0,
-                            packet_bytes,
-                            recv_q_us,
-                            idle,
-                            decode_micros,
-                            elapsed_ms(recv_us, offset, capture_ts_us),
-                            e2e_ms,
-                            queue.backlog()
-                        );
+        match reply {
+            DecodeReply::Done {
+                decoder: dec,
+                result,
+                elapsed,
+            } => match result {
+                Ok(Some(frame)) => {
+                    // 子阶段读数要在把解码器放回 `decoder` 之前读（`decoder` 另行持有它）。
+                    let phase = dec.last_decode_timings();
+                    // 喂给 QoS 的 `decode_ms` **剔除渲染背压等待**（安卓 Surface 输出专用；
+                    // 其余平台 `credit_wait_us == 0`）：等渲染线程取走上一帧是上屏节奏问题，
+                    // 不是解码算力，混进来会让 QoS 把"渲染慢"误判成"解码器饱和"而乘性降帧。
+                    // 日志里的 `dec_us` / `submit_us..color_us` 仍报完整墙钟耗时，便于对账。
+                    let credit_us = phase.credit_wait_us;
+                    let pure = elapsed.saturating_sub(Duration::from_micros(credit_us));
+                    let decode_ms = u32::try_from(pure.as_millis()).unwrap_or(u32::MAX);
+                    decode_shared.decode_ms.store(decode_ms, Ordering::Relaxed);
+                    // W4-3 慢解码兜底：纯解码耗时（同 `decode_ms` 口径）连续超过 `2 × 帧间隔`
+                    // 或单帧 >500 ms 时，稍后丢弃当前实例并走既有「重建 + 请求关键帧」路径。
+                    let pure_us = u64::try_from(pure.as_micros()).unwrap_or(u64::MAX);
+                    let rebuild_decoder =
+                        slow_decode.observe(pure_us, capture_ts_us, keyframe, decode_done_us);
+                    awaiting_keyframe = false;
+                    // IDR 已**解出**：本次等待事件结束，主循环清空重试状态（下一次断链会立刻重发）。
+                    // 注意主循环的入队闸门比这里早一步打开（IDR 入队即打开），两者语义不同：
+                    // 这里管「还要不要发请求」，那边管「还要不要丢 P 帧」。
+                    if keyframe {
+                        let _ = notice_tx.send(DecodeNotice::Satisfied);
                     }
-                    // 慢帧才打四段细分：空闲后的第一帧到底卡在 MFT 出帧、GPU 回读，
-                    // 还是 CPU 转换，全在这一行里。默认实现（VP9）四项全 0。
-                    if decode_micros > slow_decode_threshold_us() {
-                        info!(
-                            target: "latency",
-                            "controller_decode_slow seq={} idle_ms={} dec_us={} submit_us={} output_us={} readback_us={} color_us={}",
-                            seq,
-                            idle,
-                            decode_micros,
-                            phase.submit_us,
-                            phase.output_us,
-                            phase.readback_us,
-                            phase.color_us
-                        );
-                    }
-                }
-                let out_frame = DecodedFrame {
-                    display: monitor,
-                    width: frame.width,
-                    height: frame.height,
-                    seq,
-                    rgba: frame.rgba,
-                    nv12: frame.nv12,
-                    capture_ts_us,
-                };
-                // 呈现节流（W4-2）：**解码全部、呈现最新**（见 [`DECODE_QUEUE`] /
-                // [`STALE_BACKLOG_MIN`] / [`STALE_PRESENT_EVERY`]）。解码已照常完成（参考链
-                // 不断），这一步只决定是否调用 `FrameSink::on_frame`：无积压/IDR/补丁基底/
-                // 队列排空后的最新帧立即呈现；积压时陈旧帧每 4 帧强制呈现一次、其余跳过。
-                // 积压阈值按当前帧间隔折算成「≈80 ms 的待解队列」：60 fps 下约 5 帧，
-                // 120 fps 下约 10 帧。旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把
-                // 正常的 30–60 ms 抖动尾巴误判成陈旧，导致解码正常却每 3–4 帧才上屏一次
-                // （实测 4K120 上屏只有 22–52 fps，而收包/解码有 80–94 fps）；真正的长
-                // 停顿（>120 ms）仍由 `STALE_AGE_US` 与积压阈值兜住。
-                // 高刷新率（>60）单独折算：阈值 = ≈80 ms 的待解队列（120 fps 下约 10 帧）。
-                // 旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把正常的 30–60 ms 抖动
-                // 尾巴误判成陈旧，解码正常却每 3–4 帧才上屏一次（实测 4K120 上屏只有
-                // 22–52 fps，而收包/解码有 80–94 fps）；60 fps 及以下保持旧口径不变。
-                // 必须用**目标帧率**折算，不能用相邻采集时间戳差：后者是逐帧瞬时值，被控端
-                // QoS 换档/暂停时会出现 30–50 ms 的大间隔，折算阈值掉到 2–3 帧，正常流水线
-                // 也会被误判陈旧（实测上屏 fps 秒级掉到 23–29）。
-                let threshold = if target_fps > 60 {
-                    let interval_us = 1_000_000 / u64::from(target_fps);
-                    usize::try_from(
-                        (80_000_u64.saturating_add(interval_us.saturating_sub(1))
-                            / interval_us.max(1))
-                        .clamp(2, 16),
-                    )
-                    .unwrap_or(8)
-                } else {
-                    STALE_BACKLOG_MIN
-                };
-                let view = queue.pending_view(threshold);
-                let ctx = PresentContext::for_frame(keyframe, capture_ts_us, view);
-                match present_throttle.decide(ctx) {
-                    PresentOutcome::Skipped => {
-                        decode_shared.stale_skipped.fetch_add(1, Ordering::Relaxed);
-                        // 零拷贝占位帧（安卓 Surface）：解码输出要交还渲染侧消费并归还渲染
-                        // 信用，但**不上屏**（`FrameSink::on_frame_stale` 的约定语义）；普通
-                        // CPU 帧被跳过时直接丢弃即可（结果不上屏）。
-                        if out_frame.is_surface_frame() {
-                            sink.on_frame_stale(out_frame);
+                    // 端到端（D2）：采集完成 → 本端解码完成。偏差未知/时间戳缺失时给 0
+                    // （见 [`crate::clock::elapsed_ms`]）。
+                    let offset = decode_shared.clock_offset_us.load(Ordering::Relaxed);
+                    let e2e_ms = elapsed_ms(now_us(), offset, capture_ts_us);
+                    decode_shared.e2e_ms.store(e2e_ms, Ordering::Relaxed);
+                    if latency::enabled() {
+                        let decode_micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                        let e2e_micros = u64::from(e2e_ms).saturating_mul(1000);
+                        latency::record(&decode_shared.latency, Stage::Decode, decode_micros);
+                        latency::record(&decode_shared.latency, Stage::CaptureToDecode, e2e_micros);
+                        if latency::frame_logs() || e2e_micros > latency::slow_threshold_us() {
+                            info!(
+                                target: "latency",
+                                "controller seq={} idr={} bytes={} recv_q_us={} idle_ms={} dec_us={} capture_to_recv_ms={} e2e_ms={} backlog={}",
+                                seq,
+                                flags & VIDEO_FLAG_KEYFRAME != 0,
+                                packet_bytes,
+                                recv_q_us,
+                                idle,
+                                decode_micros,
+                                elapsed_ms(recv_us, offset, capture_ts_us),
+                                e2e_ms,
+                                queue.backlog()
+                            );
+                        }
+                        // 慢帧才打四段细分：空闲后的第一帧到底卡在 MFT 出帧、GPU 回读，
+                        // 还是 CPU 转换，全在这一行里。默认实现（VP9）四项全 0。
+                        if decode_micros > slow_decode_threshold_us() {
+                            info!(
+                                target: "latency",
+                                "controller_decode_slow seq={} idle_ms={} dec_us={} submit_us={} output_us={} readback_us={} color_us={}",
+                                seq,
+                                idle,
+                                decode_micros,
+                                phase.submit_us,
+                                phase.output_us,
+                                phase.readback_us,
+                                phase.color_us
+                            );
                         }
                     }
-                    outcome => {
-                        if matches!(outcome, PresentOutcome::ForcedStale) || ctx.stale {
-                            decode_shared
-                                .stale_presented
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        decode_shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
-                        sink.on_frame(out_frame);
-                    }
-                }
-                if rebuild_decoder {
-                    // 慢解码兜底（W4-3）：实例不可信/不适配，丢弃它并走与「解码失败」相同的
-                    // 恢复路径——等下一张关键帧重建，经 `report_break` 由主循环统一请求 IDR。
-                    drop(dec);
-                    warn!(
+                    let out_frame = DecodedFrame {
+                        display: monitor,
+                        width: frame.width,
+                        height: frame.height,
                         seq,
-                        pure_us,
-                        interval_us = slow_decode.interval_us(),
-                        "连续慢解码，重建解码器并请求关键帧"
-                    );
+                        rgba: frame.rgba,
+                        nv12: frame.nv12,
+                        capture_ts_us,
+                    };
+                    // 呈现节流（W4-2）：**解码全部、呈现最新**（见 [`DECODE_QUEUE`] /
+                    // [`STALE_BACKLOG_MIN`] / [`STALE_PRESENT_EVERY`]）。解码已照常完成（参考链
+                    // 不断），这一步只决定是否调用 `FrameSink::on_frame`：无积压/IDR/补丁基底/
+                    // 队列排空后的最新帧立即呈现；积压时陈旧帧每 4 帧强制呈现一次、其余跳过。
+                    // 积压阈值按当前帧间隔折算成「≈80 ms 的待解队列」：60 fps 下约 5 帧，
+                    // 120 fps 下约 10 帧。旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把
+                    // 正常的 30–60 ms 抖动尾巴误判成陈旧，导致解码正常却每 3–4 帧才上屏一次
+                    // （实测 4K120 上屏只有 22–52 fps，而收包/解码有 80–94 fps）；真正的长
+                    // 停顿（>120 ms）仍由 `STALE_AGE_US` 与积压阈值兜住。
+                    // 高刷新率（>60）单独折算：阈值 = ≈80 ms 的待解队列（120 fps 下约 10 帧）。
+                    // 旧口径固定 2 帧（60 fps 的 33 ms）在 120 档位会把正常的 30–60 ms 抖动
+                    // 尾巴误判成陈旧，解码正常却每 3–4 帧才上屏一次（实测 4K120 上屏只有
+                    // 22–52 fps，而收包/解码有 80–94 fps）；60 fps 及以下保持旧口径不变。
+                    // 必须用**目标帧率**折算，不能用相邻采集时间戳差：后者是逐帧瞬时值，被控端
+                    // QoS 换档/暂停时会出现 30–50 ms 的大间隔，折算阈值掉到 2–3 帧，正常流水线
+                    // 也会被误判陈旧（实测上屏 fps 秒级掉到 23–29）。
+                    let threshold = if target_fps > 60 {
+                        let interval_us = 1_000_000 / u64::from(target_fps);
+                        usize::try_from(
+                            (80_000_u64.saturating_add(interval_us.saturating_sub(1))
+                                / interval_us.max(1))
+                            .clamp(2, 16),
+                        )
+                        .unwrap_or(8)
+                    } else {
+                        STALE_BACKLOG_MIN
+                    };
+                    let view = queue.pending_view(threshold);
+                    let ctx = PresentContext::for_frame(keyframe, capture_ts_us, view);
+                    match present_throttle.decide(ctx) {
+                        PresentOutcome::Skipped => {
+                            decode_shared.stale_skipped.fetch_add(1, Ordering::Relaxed);
+                            // 零拷贝占位帧（安卓 Surface）：解码输出要交还渲染侧消费并归还渲染
+                            // 信用，但**不上屏**（`FrameSink::on_frame_stale` 的约定语义）；普通
+                            // CPU 帧被跳过时直接丢弃即可（结果不上屏）。
+                            if out_frame.is_surface_frame() {
+                                sink.on_frame_stale(out_frame);
+                            }
+                        }
+                        outcome => {
+                            if matches!(outcome, PresentOutcome::ForcedStale) || ctx.stale {
+                                decode_shared
+                                    .stale_presented
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            decode_shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                            sink.on_frame(out_frame);
+                        }
+                    }
+                    if rebuild_decoder {
+                        // 慢解码兜底（W4-3）：实例不可信/不适配，丢弃它并走与「解码失败」相同的
+                        // 恢复路径——等下一张关键帧重建，经 `report_break` 由主循环统一请求 IDR。
+                        drop(dec);
+                        warn!(
+                            seq,
+                            pure_us,
+                            interval_us = slow_decode.interval_us(),
+                            "连续慢解码，重建解码器并请求关键帧"
+                        );
+                        decoder = None;
+                        configured_dims = None;
+                        awaiting_keyframe = true;
+                        awaiting_reason = KeyframeReason::DecodeError;
+                        present_throttle.reset();
+                        report_break(&queue, &notice_tx, monitor, awaiting_reason);
+                    } else {
+                        decoder = Some(dec);
+                    }
+                }
+                // 本批无输出（理论路径；`lag_in_frames = 1` 下每次都有）。
+                Ok(None) => {
+                    decoder = Some(dec);
+                    awaiting_keyframe = false;
+                }
+                Err(err) => {
+                    // **解码器自己坏了**（不是「参考链断了」）：这个实例不可信，重建并等下一个
+                    // 关键帧。这是唯一需要重建解码器的路径——丢包/断层只需喂一张 IDR。
+                    drop(dec);
+                    warn!(error = %err, "画面解码失败，重置解码器并请求关键帧");
                     decoder = None;
                     configured_dims = None;
                     awaiting_keyframe = true;
                     awaiting_reason = KeyframeReason::DecodeError;
-                    present_throttle.reset();
                     report_break(&queue, &notice_tx, monitor, awaiting_reason);
-                } else {
-                    decoder = Some(dec);
                 }
-            }
-            // 本批无输出（理论路径；`lag_in_frames = 1` 下每次都有）。
-            Ok((dec, Ok(None), _elapsed)) => {
-                decoder = Some(dec);
-                awaiting_keyframe = false;
-            }
-            Ok((dec, Err(err), _elapsed)) => {
-                // **解码器自己坏了**（不是「参考链断了」）：这个实例不可信，重建并等下一个
-                // 关键帧。这是唯一需要重建解码器的路径——丢包/断层只需喂一张 IDR。
-                drop(dec);
-                warn!(error = %err, "画面解码失败，重置解码器并请求关键帧");
-                decoder = None;
-                configured_dims = None;
-                awaiting_keyframe = true;
-                awaiting_reason = KeyframeReason::DecodeError;
-                report_break(&queue, &notice_tx, monitor, awaiting_reason);
-            }
-            Err(join_err) => {
-                // `spawn_blocking` 里 panic：解码器已随闭包一起 drop，只能重建实例并等
-                // 下一个关键帧。与解码失败同款恢复路径，但错误类型明确写进日志。
-                let err = if join_err.is_panic() {
-                    RemoteError::Codec("解码阻塞任务 panic".to_owned())
-                } else {
-                    RemoteError::Platform("解码阻塞任务被取消".to_owned())
-                };
+            },
+            DecodeReply::Failed(err) => {
+                // 解码线程 panic（解码器已随栈展开丢弃）或线程不可用/已退出：只能重建实例并
+                // 等下一个关键帧。与解码失败同款恢复路径，错误类型写进日志。
                 warn!(error = %err, "画面解码失败，重置解码器并请求关键帧");
                 decoder = None;
                 configured_dims = None;
@@ -3629,6 +3818,8 @@ async fn decode_loop(
         // 「解码器闲着」的状态，不计的话下一次正常解码会被报成超长空闲。
         last_decode_done_us = decode_done_us;
     }
+    // 会话结束（队列排空/取消/任务被 abort）：收起常驻解码线程（`Drop` 兜底）。
+    let _ = worker.shutdown();
     // 会话结束汇总本次呈现节流（W4-2）：只在真的发生过节流时打一条 debug，避免正常会话刷屏。
     let stale_skipped = decode_shared.stale_skipped.load(Ordering::Relaxed);
     let stale_presented = decode_shared.stale_presented.load(Ordering::Relaxed);
@@ -6834,5 +7025,254 @@ mod tests {
             loss_permille: 0,
         });
         assert_eq!(clamp_lo.1, -1_000);
+    }
+
+    // ───────────────── 常驻解码线程 rt-decode（P1-4） ─────────────────
+
+    /// 记录每次 `decode` 所在线程（`ThreadId` + 线程名）的假解码器工厂。
+    ///
+    /// `panic_at` 为 `Some(n)` 时第 n 次（全局计数、0 起算）`decode` 调用 panic，模拟平台解码器。
+    #[derive(Debug)]
+    struct DecodeThreadProbeFactory {
+        records: Arc<Mutex<Vec<(std::thread::ThreadId, Option<String>)>>>,
+        decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+        panic_at: Option<usize>,
+        created: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoDecoderFactory for DecodeThreadProbeFactory {
+        fn codec(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
+            self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(DecodeThreadProbeDecoder {
+                records: Arc::clone(&self.records),
+                decode_calls: Arc::clone(&self.decode_calls),
+                panic_at: self.panic_at,
+            }))
+        }
+    }
+
+    /// 记录调用线程、可按需 panic 的假解码器。
+    struct DecodeThreadProbeDecoder {
+        records: Arc<Mutex<Vec<(std::thread::ThreadId, Option<String>)>>>,
+        decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+        panic_at: Option<usize>,
+    }
+
+    impl VideoDecoderApi for DecodeThreadProbeDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+        ) -> RemoteResult<Option<crate::video::DecodedVideoFrame>> {
+            let call = self.decode_calls.fetch_add(1, Ordering::SeqCst);
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((
+                    std::thread::current().id(),
+                    std::thread::current().name().map(str::to_owned),
+                ));
+            assert!(
+                self.panic_at != Some(call),
+                "模拟平台解码器在 rt-decode 线程内 panic（第 {call} 次 decode）"
+            );
+            Ok(Some(crate::video::DecodedVideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0_u8; 2 * 2 * 4],
+                nv12: None,
+            }))
+        }
+    }
+
+    /// 多帧解码始终落在同一条具名 `rt-decode` 常驻 OS 线程上，绝不在 tokio/测试线程执行。
+    #[tokio::test]
+    async fn decode_runs_on_one_dedicated_rt_decode_thread_across_frames() {
+        let sink = Arc::new(SeqSink::default());
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DecodeThreadProbeFactory {
+            records: Arc::clone(&records),
+            decode_calls: Arc::clone(&decode_calls),
+            panic_at: None,
+            created: Arc::clone(&created),
+        });
+        let (queue, _notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+        let caller_thread = std::thread::current().id();
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        for seq in 2..=5_u64 {
+            queue.push(packet(seq, false));
+        }
+        // 关闭队列：解码任务把 5 帧全部解完后自行退出（确定性等待，无需轮询呈现节流）。
+        queue.close();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("解码任务应及时排空并退出")
+            .expect("解码任务不应 panic");
+        cancel.cancel();
+
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "多帧复用同一个解码器实例（不因线程归属变化而重建）"
+        );
+        let records = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(records.len(), 5, "每次 decode 都应记录到调用线程");
+        let decode_thread = records[0].0;
+        for (id, name) in &records {
+            assert_eq!(*id, decode_thread, "多帧 decode 必须在同一条常驻线程上");
+            assert_eq!(name.as_deref(), Some("rt-decode"));
+            assert_ne!(*id, caller_thread, "解码不得在 tokio/测试线程上执行");
+        }
+    }
+
+    /// `decode` 在线程内 panic：`catch_unwind` 兜住并回传失败，走既有「解码失败重建」路径
+    /// （解码器丢弃、上报断链等下一张关键帧）；线程保持存活，重建后仍在这条 `rt-decode` 线程解码。
+    #[tokio::test]
+    async fn decode_panic_rebuilds_decoder_and_keeps_rt_decode_thread() {
+        let sink = Arc::new(SeqSink::default());
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory: Arc<dyn VideoDecoderFactory> = Arc::new(DecodeThreadProbeFactory {
+            records: Arc::clone(&records),
+            decode_calls: Arc::clone(&decode_calls),
+            panic_at: Some(0),
+            created: Arc::clone(&created),
+        });
+        let (queue, mut notices, _shared, cancel, task) =
+            spawn_decode_loop(Arc::clone(&sink), factory);
+
+        queue.push(DecodeJob::SelectCodec(CodecId::H264));
+        queue.push(packet(1, true));
+        let broken = tokio::time::timeout(WAIT, async {
+            loop {
+                match notices.recv().await {
+                    Some(DecodeNotice::Broken { display, reason }) => return (display, reason),
+                    Some(DecodeNotice::Satisfied) => {}
+                    None => panic!("通知通道不应关闭"),
+                }
+            }
+        })
+        .await
+        .expect("panic 应经解码失败路径上报断链");
+        assert_eq!(broken, (0, KeyframeReason::DecodeError));
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "panic 后不立刻重建实例，等下一张关键帧"
+        );
+        assert!(sink.presented().is_empty(), "panic 的帧不得上屏");
+
+        // 下一张关键帧：重建解码器并正常解码（线程仍是 panic 前那一条）。
+        queue.push(packet(2, true));
+        let ok = tokio::time::timeout(WAIT, async {
+            loop {
+                if !sink.presented().is_empty() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("关键帧应重建解码器并出帧");
+        assert!(ok);
+        assert_eq!(sink.presented(), vec![2], "恢复后只呈现新关键帧");
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            2,
+            "关键帧到达后才重建解码器实例"
+        );
+        let records = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(records.len(), 2, "一次 panic 调用 + 一次成功调用");
+        assert_eq!(
+            records[0].0, records[1].0,
+            "panic 后 rt-decode 线程必须存活并继续接单"
+        );
+        assert_eq!(records[0].1.as_deref(), Some("rt-decode"));
+        assert_eq!(records[1].1.as_deref(), Some("rt-decode"));
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(WAIT, task).await;
+    }
+
+    /// 常驻解码线程的收尾与通道断开恢复：`shutdown` 能 join 回收空闲的 `rt-decode` 线程；
+    /// 投递端断开后再次 `submit` 会自动重建新线程并成功解码（不会卡在已死的通道上）。
+    #[tokio::test]
+    async fn decode_worker_shutdown_joins_idle_thread_and_resubmits_after_disconnect() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory = DecodeThreadProbeFactory {
+            records: Arc::clone(&records),
+            decode_calls: Arc::clone(&decode_calls),
+            panic_at: None,
+            created: Arc::clone(&created),
+        };
+
+        // ① 首次投递按需起线程；单次调用成功后 shutdown 应能 join 回收（空闲线程立即退出）。
+        let mut worker = DecodeWorker::new();
+        let rx = worker
+            .submit(factory.create().expect("应能创建解码器"), vec![1, 2, 3])
+            .expect("应能投递到 rt-decode");
+        match rx.await.expect("应收到回执") {
+            DecodeReply::Done {
+                decoder, result, ..
+            } => {
+                assert!(result.is_ok(), "正常 decode 应成功");
+                drop(decoder);
+            }
+            DecodeReply::Failed(err) => panic!("不应失败：{err}"),
+        }
+        assert!(
+            worker.shutdown(),
+            "会话收尾应能 join 回收空闲的 rt-decode 线程"
+        );
+
+        // ② 模拟投递通道断开（线程随之退出）：再次投递必须自动重建新线程并成功解码。
+        let mut detached = DecodeWorker::new();
+        let rx = detached
+            .submit(factory.create().expect("应能创建解码器"), vec![4, 5, 6])
+            .expect("应能投递到 rt-decode");
+        match rx.await.expect("应收到回执") {
+            DecodeReply::Done { result, .. } => assert!(result.is_ok()),
+            DecodeReply::Failed(err) => panic!("不应失败：{err}"),
+        }
+        detached.tx = None; // 丢弃投递端 = 关闭通道，旧线程退出
+        let rx = detached
+            .submit(factory.create().expect("应能创建解码器"), vec![7, 8, 9])
+            .expect("通道断开后应自动重建线程");
+        match rx.await.expect("应收到回执") {
+            DecodeReply::Done { result, .. } => assert!(result.is_ok()),
+            DecodeReply::Failed(err) => panic!("重建后的线程不应失败：{err}"),
+        }
+        assert!(detached.shutdown(), "重建的线程同样应被 join 回收");
+
+        let records = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(records.len(), 3);
+        for (_, name) in &records {
+            assert_eq!(name.as_deref(), Some("rt-decode"));
+        }
+        assert_ne!(
+            records[1].0, records[2].0,
+            "通道断开重建后应是一条新的常驻线程（旧线程已退出）"
+        );
     }
 }
