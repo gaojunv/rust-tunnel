@@ -63,6 +63,11 @@ use tracing::{debug, info, warn};
 /// 会话命令队列容量。
 const COMMAND_CAPACITY: usize = 256;
 
+/// 待匹配连接请求（`request_connect`）队列的上限。
+///
+/// 只为防止服务端长期不回应（目标离线且未回拒绝）时队列无限增长；正常多开远达不到。
+const MAX_PENDING_CONNECTS: usize = 64;
+
 /// 建立数据面的整体超时兜底。
 ///
 /// 覆盖最慢的合法路径：被控端要等中继推送 `RELAY_WAIT`（25s，见 [`crate::signaling`]），
@@ -120,6 +125,188 @@ pub struct ActiveSessionInfo {
     pub started_at_ms: u64,
 }
 
+/// 一个活动会话的摘要（会话切换条 / 标签栏用）。
+///
+/// 只含展示所需的轻量字段；完整读数（编码/解码遥测、文件浏览等）用
+/// [`RemoteManager::snapshot_for`] 按会话现取。列表由 [`RemoteUiState::sessions`] 按
+/// `started_at_ms` 升序给出，`focused` 标记当前焦点会话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// 会话 ID。
+    pub session_id: String,
+    /// 本端角色。
+    pub role: SessionRole,
+    /// 对端展示名。
+    pub peer_name: String,
+    /// 控制端会话：目标客户端名（`RemoteConnectGrant.target_client`）；被控端会话：空串。
+    pub peer_client: String,
+    /// 对端平台标识（被控端会话为空串，见 [`ActiveSessionInfo::peer_platform`]）。
+    pub peer_platform: String,
+    /// 会话模式。
+    pub mode: RemoteMode,
+    /// 生命周期状态。
+    pub state: SessionState,
+    /// 建立时间（毫秒，自 epoch）。
+    pub started_at_ms: u64,
+    /// 最近实测延迟（毫秒，EMA 平滑）；无样本时为 `None`。
+    pub latency_ms: Option<u32>,
+    /// 数据面路径（P2P 直连 / 中继）；未建立时为 `None`。
+    pub transport: Option<TransportPath>,
+    /// 是否为当前焦点会话。
+    pub focused: bool,
+}
+
+/// 单个会话的**会话级读数**集合。
+///
+/// 多开后每个会话槽位各持有一份：统计/传输事件按 `session_id` 落入对应槽位，UI 只投影
+/// **焦点会话**的那一份（见 [`SessionReadings::apply_to`]）。`snapshot_for` 则不依赖投影，
+/// 直接从目标槽位现取。
+///
+/// 字段集合 = [`RemoteUiState::clear_session_readings`] 覆盖的会话级字段 + 显示器选择 /
+/// 剪贴板 / 文件浏览 / 传输进度这些同样随会话走、不能跨会话混用的读数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionReadings {
+    /// 最近实测延迟（毫秒，EMA 平滑）。
+    pub(crate) latency_ms: Option<u32>,
+    /// 数据面路径（P2P 直连 / 中继 / 打洞）。
+    pub(crate) transport: Option<TransportPath>,
+    /// 被控端编码耗时（毫秒）。
+    pub(crate) encode_ms: Option<u32>,
+    /// 被控端采集耗时（微秒）。
+    pub(crate) encode_capture_us: Option<u32>,
+    /// 被控端每秒跳过帧数。
+    pub(crate) encode_skipped: Option<u32>,
+    /// 被控端实测编码帧率。
+    pub(crate) encode_fps: Option<u32>,
+    /// 被控端当前生效码率（kbps）。
+    pub(crate) encode_kbps: Option<u32>,
+    /// 被控端窗口内关键帧数。
+    pub(crate) encode_keyframes: Option<u32>,
+    /// 被控端关键帧出码码率（kbps）。
+    pub(crate) encode_idr_kbps: Option<u32>,
+    /// 被控端关键帧累计出码字节数。
+    pub(crate) encode_idr_bytes: Option<u64>,
+    /// 被控端普通帧出码码率（kbps）。
+    pub(crate) encode_p_kbps: Option<u32>,
+    /// 被控端平均变化面积（千分比）。
+    pub(crate) encode_changed_permille: Option<u32>,
+    /// 控制器累计关键帧请求数（按原因分桶）。
+    pub(crate) keyframe_requests: [u32; 7],
+    /// 控制器最近一帧解码耗时（毫秒）。
+    pub(crate) decode_ms: Option<u32>,
+    /// 控制器接收码率（kbps）。
+    pub(crate) recv_kbps: Option<u32>,
+    /// 控制器每秒解码并上屏的整帧数。
+    pub(crate) decode_frames: Option<u32>,
+    /// 控制器每秒收到的视频包数。
+    pub(crate) decode_packets: Option<u32>,
+    /// 控制器每秒丢弃的视频包数。
+    pub(crate) decode_dropped: Option<u32>,
+    /// 控制器每秒应用的补丁批数。
+    pub(crate) decode_patches: Option<u32>,
+    /// 会话协商出的 codec。
+    pub(crate) codec: Option<CodecId>,
+    /// 当前编码尺寸。
+    pub(crate) encode_dims: Option<(u32, u32)>,
+    /// 本端解码后端名。
+    pub(crate) decode_backend: Option<String>,
+    /// 本端解码适配器名。
+    pub(crate) decode_adapter: Option<String>,
+    /// 本端是否硬件解码。
+    pub(crate) decode_hardware: Option<bool>,
+    /// 被控端上报的整机遥测。
+    pub(crate) host: Option<HostStats>,
+    /// 可靠层每秒增量。
+    pub(crate) transport_stats: Option<TransportStats>,
+    /// 端到端延迟（毫秒）。
+    pub(crate) e2e_ms: Option<u32>,
+    /// 帧到达抖动（毫秒）。
+    pub(crate) jitter_ms: Option<u32>,
+    /// 解码队列积压（帧）。
+    pub(crate) decode_backlog: Option<u32>,
+    /// 对端音频采集能力。
+    pub(crate) audio_available: bool,
+    /// 对端是否正在转发声音。
+    pub(crate) audio_enabled: bool,
+    /// 对端给出的音频不可用原因。
+    pub(crate) audio_reason: Option<String>,
+    /// 本端播放累计收到的编码包数。
+    pub(crate) audio_received: u64,
+    /// 本端播放队列满丢弃的包数。
+    pub(crate) audio_dropped: u64,
+    /// 本端播放抖动缓冲欠载次数。
+    pub(crate) audio_underruns: u64,
+    /// 本端播放当前目标缓冲（毫秒）。
+    pub(crate) audio_buffer_ms: u32,
+    /// 对端时钟偏差估计（微秒）。
+    pub(crate) clock_offset_us: Option<i64>,
+    /// 控制器当前观看的显示器编号。
+    pub(crate) selected_display: u32,
+    /// 最近一次收到的对端剪贴板文本。
+    pub(crate) clipboard_in: Option<String>,
+    /// 文件浏览器当前虚拟路径。
+    pub(crate) remote_dir: String,
+    /// 文件浏览器当前目录项。
+    pub(crate) remote_entries: Vec<FileEntry>,
+    /// 在途/刚结束的传输。
+    pub(crate) transfers: Vec<TransferProgress>,
+    /// 最近一次传输结果提示。
+    pub(crate) transfer_note: Option<String>,
+}
+
+impl SessionReadings {
+    /// 把本份读数写进 UI 状态（**覆盖全部**会话级字段）。
+    ///
+    /// 这是「会话级读数 → UI」的唯一映射入口：新增会话级读数时把它加到这里与
+    /// [`SessionReadings`] 字段即可，投影、清空（[`RemoteUiState::clear_session_readings`]）
+    /// 都会自动带上，不会像早期那样在几个调用点各抄一遍而漏改。
+    pub(crate) fn apply_to(&self, s: &mut RemoteUiState) {
+        s.latency_ms = self.latency_ms;
+        s.transport = self.transport;
+        s.encode_ms = self.encode_ms;
+        s.encode_capture_us = self.encode_capture_us;
+        s.encode_skipped = self.encode_skipped;
+        s.encode_fps = self.encode_fps;
+        s.encode_kbps = self.encode_kbps;
+        s.encode_keyframes = self.encode_keyframes;
+        s.encode_idr_kbps = self.encode_idr_kbps;
+        s.encode_idr_bytes = self.encode_idr_bytes;
+        s.encode_p_kbps = self.encode_p_kbps;
+        s.encode_changed_permille = self.encode_changed_permille;
+        s.keyframe_requests = self.keyframe_requests;
+        s.decode_ms = self.decode_ms;
+        s.recv_kbps = self.recv_kbps;
+        s.decode_frames = self.decode_frames;
+        s.decode_packets = self.decode_packets;
+        s.decode_dropped = self.decode_dropped;
+        s.decode_patches = self.decode_patches;
+        s.codec = self.codec;
+        s.encode_dims = self.encode_dims;
+        s.decode_backend.clone_from(&self.decode_backend);
+        s.decode_adapter.clone_from(&self.decode_adapter);
+        s.decode_hardware = self.decode_hardware;
+        s.host.clone_from(&self.host);
+        s.transport_stats = self.transport_stats;
+        s.e2e_ms = self.e2e_ms;
+        s.jitter_ms = self.jitter_ms;
+        s.decode_backlog = self.decode_backlog;
+        s.audio_available = self.audio_available;
+        s.audio_enabled = self.audio_enabled;
+        s.audio_reason.clone_from(&self.audio_reason);
+        s.audio_received = self.audio_received;
+        s.audio_dropped = self.audio_dropped;
+        s.audio_underruns = self.audio_underruns;
+        s.audio_buffer_ms = self.audio_buffer_ms;
+        s.clock_offset_us = self.clock_offset_us;
+        s.selected_display = self.selected_display;
+        s.clipboard_in.clone_from(&self.clipboard_in);
+        s.remote_dir.clone_from(&self.remote_dir);
+        s.remote_entries.clone_from(&self.remote_entries);
+        s.transfers.clone_from(&self.transfers);
+        s.transfer_note.clone_from(&self.transfer_note);
+    }
+}
+
 /// 控制端帧率上限的默认值（30 fps）。
 pub const DEFAULT_FRAME_RATE: u8 = 30;
 
@@ -142,8 +329,14 @@ pub struct RemoteUiState {
     pub self_platform: String,
     /// 可被远程控制的在线客户端列表。
     pub peers: Vec<RemotePeerInfo>,
-    /// 当前会话（无则为 `None`）。
+    /// **焦点会话**的只读快照（无会话时为 `None`）。
+    ///
+    /// 多开语义：它等于 [`RemoteManager::focused_session`] 指向的那一条；
+    /// 其余会话的摘要见 [`Self::sessions`]，指定会话的完整快照用
+    /// [`RemoteManager::snapshot_for`]。
     pub active: Option<ActiveSessionInfo>,
+    /// 所有活动会话（含唯一可能的被控会话），按 `started_at_ms` 升序；供多开切换条使用。
+    pub sessions: Vec<SessionSummary>,
     /// 最近一次错误（UI 提示用）。
     pub last_error: Option<String>,
     /// 控制器当前选中的画质档位（下发后由被控端生效）。
@@ -298,46 +491,14 @@ impl RemoteUiState {
     /// 断开、新会话开始时都必须清掉，否则 UI 会把上一次会话的数字当成当前会话的显示出来
     /// （新会话起来后要等约 1s 才收到第一份读数，这段时间窗口里旧值就是纯粹的假象）。
     ///
-    /// **新增会话级读数时把它加到这里**，不要在几个调用点各抄一遍——`latency_ms` 当初就是那样
-    /// 抄了五处，阶段 3 加编解码读数时漏掉了四处，于是旧值跨会话残留。
+    /// **新增会话级读数时把它加进 [`SessionReadings`] 与 [`SessionReadings::apply_to`]**，
+    /// 不要在几个调用点各抄一遍——`latency_ms` 当初就是那样抄了五处，阶段 3 加编解码读数时
+    /// 漏掉了四处，于是旧值跨会话残留。
+    ///
+    /// 多开后它等价于「把默认（空）读数投影进来」，即 [`SessionReadings::apply_to`] 的统一
+    /// 映射，避免两处字段清单漂移。
     fn clear_session_readings(&mut self) {
-        self.latency_ms = None;
-        self.transport = None;
-        self.encode_ms = None;
-        self.encode_capture_us = None;
-        self.encode_skipped = None;
-        self.encode_fps = None;
-        self.encode_kbps = None;
-        self.encode_keyframes = None;
-        self.encode_idr_kbps = None;
-        self.encode_idr_bytes = None;
-        self.encode_p_kbps = None;
-        self.encode_changed_permille = None;
-        self.keyframe_requests = [0; 7];
-        self.decode_ms = None;
-        self.recv_kbps = None;
-        self.decode_frames = None;
-        self.decode_packets = None;
-        self.decode_dropped = None;
-        self.decode_patches = None;
-        self.codec = None;
-        self.encode_dims = None;
-        self.decode_backend = None;
-        self.decode_adapter = None;
-        self.decode_hardware = None;
-        self.host = None;
-        self.transport_stats = None;
-        self.e2e_ms = None;
-        self.jitter_ms = None;
-        self.decode_backlog = None;
-        self.clock_offset_us = None;
-        self.audio_available = false;
-        self.audio_enabled = false;
-        self.audio_reason = None;
-        self.audio_received = 0;
-        self.audio_dropped = 0;
-        self.audio_underruns = 0;
-        self.audio_buffer_ms = 0;
+        SessionReadings::default().apply_to(self);
     }
 }
 
@@ -422,9 +583,9 @@ pub struct RemoteManagerConfig {
 
 /// 正在进行的会话句柄。
 struct ActiveHandle {
-    /// 会话 ID。
-    session_id: String,
     /// 本端角色（关闭被控开关时据此判断是否该中断）。
+    ///
+    /// 会话 ID 不在这里重复存：槽位的 `info.session_id` 是唯一真源（避免两份 id 漂移）。
     role: SessionRole,
     /// 中断信号。
     cancel: CancellationToken,
@@ -433,6 +594,46 @@ struct ActiveHandle {
     /// 用来区分「已跑起来的会话」与「刚受理、还在协商的占位会话」：针对**未签发**会话的空
     /// `session_id` 拒绝只该清掉后者，不该顺手掐断前者（见 `deny_unissued_request`）。
     established: bool,
+}
+
+/// 一个活动会话槽位（控制端 / 被控端共用）。
+///
+/// # 为什么需要槽位
+///
+/// 单会话时代，命令通道、输入缓冲、画面上报目标、UI 读数都挂在 `RemoteManager` 的单例字段
+/// 上，于是「同一时刻只能有一个会话」被写死在结构里。多开要求每个控制器会话各自独立持有一套
+/// 资源：集中到槽位后，中断 / 收尾 / 投影 / 命令投递全部按 `session_id` 落到具体槽位，
+/// 互不干扰。
+struct SessionSlot {
+    /// 基础句柄（取消令牌、是否已建立、角色）。
+    handle: ActiveHandle,
+    /// UI 展示用的会话信息（含生命周期状态）。
+    info: ActiveSessionInfo,
+    /// 控制端命令投递端；被控端没有 `ControllerCommand` 通道，为 `None`。
+    cmd_tx: Option<mpsc::Sender<ControllerCommand>>,
+    /// 控制端输入缓冲（**每会话独立**）；被控端为 `None`。
+    ///
+    /// 输入不走 `cmd_tx`：那条通道满即静默丢，而按键抬起丢了会让远端永久卡键。
+    /// 见 [`InputBuffer`]。
+    input: Option<Arc<InputBuffer>>,
+    /// 控制端画面上报目标（来自 frame-sink factory / 全局 sink / 空实现）；被控端为 `None`。
+    frame_sink: Option<Arc<dyn FrameSink>>,
+    /// 控制端目标客户端名（`RemoteConnectGrant.target_client`）；被控端为空串。
+    peer_client: String,
+    /// 本会话的会话级读数（统计 / 传输事件按 `session_id` 写进这里）。
+    readings: SessionReadings,
+}
+
+/// 一次已发出、尚未匹配到授权的连接请求。
+///
+/// `RemoteConnectGrant` 不携带会话模式，控制器只能按目标客户端名回查自己当初请求的模式。
+/// 多开后同一目标可能被连续请求多次（例如「仅观看」后再「完全控制」），故用 FIFO 队列保留
+/// 全部请求、授权到达时取**最早一条**匹配项。
+struct PendingConnectRequest {
+    /// 目标客户端名。
+    target_client: String,
+    /// 请求的会话模式。
+    mode: RemoteMode,
 }
 
 /// 被控端当前待用户确认的接入请求（内部）。
@@ -474,18 +675,22 @@ struct PendingGrant {
 struct Inner {
     /// 服务端下发的会合/中继参数（已补齐 host）。
     params: Option<RemoteParams>,
-    /// 当前会话句柄。
-    active: Option<ActiveHandle>,
+    /// 活动会话槽位表（按建立顺序追加）。
+    sessions: Vec<SessionSlot>,
+    /// **焦点会话** ID（`None` = 无会话；有会话时恒指向某个槽位，见 [`Inner::reassign_focus`]）。
+    ///
+    /// UI 的 `active` 与全部会话级读数投影的就是这一个槽位；`focus_session` 切换它。
+    focus: Option<String>,
     /// 被控端挂起会话表。
     pending: Arc<PendingSessions>,
-    /// 最近一次请求的会话模式（`RemoteConnectGrant` 不携带模式）。
-    last_requested_mode: Option<RemoteMode>,
+    /// 待匹配的连接请求（`RemoteConnectGrant` 不携带模式，授权到达时按 `target_client` 回查）。
+    pending_connects: VecDeque<PendingConnectRequest>,
     /// 被控端待用户确认的接入请求。
     pending_request: Option<PendingRequest>,
-    /// 控制器已受理、等待被控端确认的授权。
-    pending_grant: Option<PendingGrant>,
-    /// 乱序防御：被控端 `accepted` 先于授权到达时暂存的 `session_id`。
-    early_accept: Option<String>,
+    /// 控制器已受理、等待被控端确认的授权（多会话并发时按 sid 各存一条）。
+    pending_grants: Vec<PendingGrant>,
+    /// 乱序防御：被控端 `accepted` 先于授权到达时暂存的 `session_id` 集合（按 sid）。
+    early_accepts: Vec<String>,
     /// 被控端等待确认的时限（默认 [`APPROVAL_TIMEOUT`]，测试可注入）。
     approval_timeout: Duration,
     /// 控制器等待确认的时限（默认 [`APPROVAL_WAIT_TIMEOUT`]，测试可注入）。
@@ -498,6 +703,107 @@ struct Inner {
     /// 可用的注入通道，也绝不能回传文件；与其让控制器以为拿到了完全控制，不如在
     /// `RemoteSessionIncoming` 阶段就明确拒绝。
     read_only: bool,
+}
+
+impl Inner {
+    /// 按 `session_id` 查槽位。
+    fn session(&self, session_id: &str) -> Option<&SessionSlot> {
+        self.sessions
+            .iter()
+            .find(|slot| slot.info.session_id == session_id)
+    }
+
+    /// 按 `session_id` 查可变槽位。
+    fn session_mut(&mut self, session_id: &str) -> Option<&mut SessionSlot> {
+        self.sessions
+            .iter_mut()
+            .find(|slot| slot.info.session_id == session_id)
+    }
+
+    /// 移除并返回指定会话槽位（焦点移交由调用方按需处理，见 [`Self::reassign_focus`]）。
+    fn remove_session(&mut self, session_id: &str) -> Option<SessionSlot> {
+        let pos = self
+            .sessions
+            .iter()
+            .position(|slot| slot.info.session_id == session_id)?;
+        Some(self.sessions.remove(pos))
+    }
+
+    /// 当前是否已有被控端会话（被控端同一时刻最多一个，见 [`RemoteManager::handle_incoming`]）。
+    fn has_controlled_session(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|slot| slot.handle.role == SessionRole::Controlled)
+    }
+
+    /// 焦点会话被移除后，把焦点移交给剩余会话中 `started_at_ms` 最大的一个（否则清空）。
+    ///
+    /// 选最新建立的一条：多开时用户刚开的会话最可能是他还在看的那条；全部结束则回到 `None`。
+    fn reassign_focus(&mut self) {
+        self.focus = self
+            .sessions
+            .iter()
+            .max_by_key(|slot| slot.info.started_at_ms)
+            .map(|slot| slot.info.session_id.clone());
+    }
+
+    /// 当前全部活动会话的摘要（按 `started_at_ms` 升序，同刻保持插入顺序）。
+    fn summaries(&self) -> Vec<SessionSummary> {
+        let focus = self.focus.as_deref();
+        let mut list: Vec<SessionSummary> = self
+            .sessions
+            .iter()
+            .map(|slot| SessionSummary {
+                session_id: slot.info.session_id.clone(),
+                role: slot.info.role,
+                peer_name: slot.info.peer_name.clone(),
+                peer_client: slot.peer_client.clone(),
+                peer_platform: slot.info.peer_platform.clone(),
+                mode: slot.info.mode,
+                state: slot.info.state,
+                started_at_ms: slot.info.started_at_ms,
+                latency_ms: slot.readings.latency_ms,
+                transport: slot.readings.transport,
+                focused: focus == Some(slot.info.session_id.as_str()),
+            })
+            .collect();
+        // 稳定排序：同一毫秒内建立的两个会话保持插入顺序，不会每帧抖动。
+        list.sort_by_key(|summary| summary.started_at_ms);
+        list
+    }
+}
+
+/// 从 [`Inner`] 提取的会话级 UI 投影。
+///
+/// 把「焦点会话的 `ActiveSessionInfo` + 读数」和「全部会话摘要」打包成一份，供
+/// [`RemoteManager::refresh_ui_locked`] 一次写入 `ui_tx`。这样「UI 里的 `active` 与读数恒等于
+/// 焦点槽位」是结构性保证，而不是靠每个调用点记得同步。
+struct Projection {
+    /// 焦点会话信息。
+    active: Option<ActiveSessionInfo>,
+    /// 焦点会话读数（无焦点时为默认值 = 空读数）。
+    readings: SessionReadings,
+    /// 全部会话摘要。
+    sessions: Vec<SessionSummary>,
+}
+
+impl Projection {
+    /// 按当前 `Inner` 计算投影。
+    fn from_inner(inner: &Inner) -> Self {
+        let focused = inner.focus.as_deref().and_then(|sid| inner.session(sid));
+        Self {
+            active: focused.map(|slot| slot.info.clone()),
+            readings: focused.map_or_else(SessionReadings::default, |slot| slot.readings.clone()),
+            sessions: inner.summaries(),
+        }
+    }
+
+    /// 写进 UI 状态（只覆写会话级字段，不碰全局字段）。
+    fn apply(self, s: &mut RemoteUiState) {
+        s.sessions = self.sessions;
+        s.active = self.active;
+        self.readings.apply_to(s);
+    }
 }
 
 /// 已安装的平台实现。
@@ -520,6 +826,9 @@ impl Drop for ReleaseCaptureOnDrop {
         self.0.release_capture();
     }
 }
+
+/// 按会话 ID 生成专属 [`FrameSink`] 的工厂类型（见 [`RemoteManager::install_frame_sink_factory`]）。
+type FrameSinkFactory = dyn Fn(&str) -> Arc<dyn FrameSink> + Send + Sync;
 
 /// 被控端共享目录（构造一次，会话间复用）。
 struct ShareDir {
@@ -549,15 +858,13 @@ pub struct RemoteManager {
     inner: Mutex<Inner>,
     /// 已安装的平台实现。
     platform: RwLock<Option<PlatformHandles>>,
-    /// 控制器侧画面上报目标。
-    frame_sink: RwLock<Option<Arc<dyn FrameSink>>>,
-    /// 当前控制器会话的命令投递端（输入 / 切档位 / 剪贴板 / 文件）。
-    cmd_tx: Mutex<Option<mpsc::Sender<ControllerCommand>>>,
-    /// 控制器侧输入缓冲（**跨会话复用同一个实例**，会话收尾时清空）。
+    /// 控制器侧画面上报目标（**兼容/兜底路径的全局 sink**）。
     ///
-    /// 输入不走 [`Self::cmd_tx`]：那条通道满即静默丢，而按键抬起丢了会让远端永久卡键。
-    /// 见 [`InputBuffer`]。
-    input: Arc<InputBuffer>,
+    /// 多开时由 [`Self::install_frame_sink_factory`] 按会话 ID 造专属 sink 并固定给该会话；
+    /// 未安装 factory 时回退到这一份全局 sink，再回退 [`NullFrameSink`]。
+    frame_sink: RwLock<Option<Arc<dyn FrameSink>>>,
+    /// 按会话 ID 生成专属 [`FrameSink`] 的工厂（控制器会话槽位创建时调用一次并固定下来）。
+    frame_sink_factory: RwLock<Option<Arc<FrameSinkFactory>>>,
     /// 被控端剪贴板实现。
     clipboard: RwLock<Option<Arc<dyn Clipboard>>>,
     /// 被控端共享目录（`share_dir` 为 `None` 时此处也是 `None`）。
@@ -622,6 +929,162 @@ impl std::fmt::Debug for RemoteManager {
     }
 }
 
+/// 绑定到某一个会话的轻量句柄（`Arc<RemoteManager>` + 会话 ID）。
+///
+/// 多开时为每个会话发一份（见 [`RemoteManager::session_handle`]）：调用方（UI 侧栏 / 标签栏 /
+/// 每会话窗口）只凭句柄即可对该会话发命令、切焦点、取该会话快照或中断它；也可以经
+/// [`Self::request_connect`] 再开一个新会话（例如原会话断开后的重连）。
+#[derive(Clone)]
+pub struct SessionHandle {
+    /// 所属管理器。
+    mgr: Arc<RemoteManager>,
+    /// 绑定的会话 ID。
+    session_id: String,
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("session_id", &self.session_id)
+            .field("alive", &self.is_alive())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionHandle {
+    /// 会话 ID。
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 该会话是否仍在管理器的活动会话表里。
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.mgr.lock_inner().session(&self.session_id).is_some()
+    }
+
+    /// 把该会话设为焦点（会话已结束时无操作）。
+    pub fn focus(&self) {
+        let _ = self.mgr.focus_session(&self.session_id);
+    }
+
+    /// 该会话的完整状态快照（全局字段 + 该会话读数与 `active` 信息）。
+    ///
+    /// 会话已结束时回退为当前全局快照——这**不代表**该会话还活着，配合 [`Self::is_alive`]
+    /// 判断。
+    #[must_use]
+    pub fn snapshot(&self) -> RemoteUiState {
+        self.mgr
+            .snapshot_for(&self.session_id)
+            .unwrap_or_else(|| self.mgr.snapshot())
+    }
+
+    /// 管理器引用（需要访问全局能力时用，例如偏好开关 / 会话列表）。
+    #[must_use]
+    pub fn manager(&self) -> &Arc<RemoteManager> {
+        &self.mgr
+    }
+
+    /// 投递输入事件到该会话（见 [`RemoteManager::send_input_for`]）。
+    pub fn send_input(&self, event: InputEvent) {
+        self.mgr.send_input_for(&self.session_id, event);
+    }
+
+    /// 请求该会话对端切换到某台显示器。
+    pub fn select_display(&self, display: u32) {
+        self.mgr.select_display_for(&self.session_id, display);
+    }
+
+    /// 向该会话下发画质档位（全局偏好 `quality` 同步更新）。
+    pub fn set_quality(&self, preset: QualityPreset) {
+        self.mgr.set_quality_for(&self.session_id, preset);
+    }
+
+    /// 向该会话下发帧率上限（全局偏好 `frame_rate` 同步更新）。
+    pub fn set_frame_rate(&self, fps: u8) {
+        self.mgr.set_frame_rate_for(&self.session_id, fps);
+    }
+
+    /// 把本机剪贴板文本发给该会话对端。
+    pub fn send_clipboard(&self, text: String) {
+        self.mgr.send_clipboard_for(&self.session_id, text);
+    }
+
+    /// 请求该会话对端把它的剪贴板发过来。
+    pub fn request_clipboard(&self) {
+        self.mgr.request_clipboard_for(&self.session_id);
+    }
+
+    /// 立刻对该会话探测一次延迟。
+    pub fn ping(&self) {
+        self.mgr.ping_for(&self.session_id);
+    }
+
+    /// 列出该会话对端共享目录下的内容。
+    pub fn list_remote_dir(&self, path: &str) {
+        self.mgr.list_remote_dir_for(&self.session_id, path);
+    }
+
+    /// 下载该会话对端的某个文件到本机 `download_dir`。
+    pub fn download_remote_file(&self, path: &str) {
+        self.mgr.download_remote_file_for(&self.session_id, path);
+    }
+
+    /// 上传本机文件到该会话对端的共享目录。
+    pub fn upload_local_file(&self, local: PathBuf, remote: &str) {
+        self.mgr
+            .upload_local_file_for(&self.session_id, local, remote);
+    }
+
+    /// 取消该会话里的一次在途传输。
+    pub fn cancel_transfer(&self, id: u64) {
+        self.mgr.cancel_transfer_for(&self.session_id, id);
+    }
+
+    /// 请求该会话的被控端锁定屏幕。
+    pub fn lock_screen(&self) {
+        self.mgr.lock_screen_for(&self.session_id);
+    }
+
+    /// 请求该会话对端启停音频采集（全局偏好原子位同步更新）。
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.mgr.set_audio_enabled_for(&self.session_id, enabled);
+    }
+
+    /// 请求该会话立即尝试路径迁移（中继 → P2P 打洞）。
+    pub fn trigger_migration(&self) {
+        self.mgr.trigger_migration_for(&self.session_id);
+    }
+
+    /// 中断该会话（只影响它，不影响其它会话）。
+    pub fn abort(&self) {
+        self.mgr.abort_session(&self.session_id);
+    }
+
+    /// 再发起一个新会话（**全局**操作：不改动本句柄对应的会话，供重连/多开用）。
+    pub fn request_connect(&self, target_client: &str, mode: RemoteMode) {
+        self.mgr.request_connect(target_client, mode);
+    }
+
+    /// 取控制端播放读数（无播放能力时为 `None`）。
+    #[must_use]
+    pub fn audio_playback_stats(&self) -> Option<AudioPlaybackStats> {
+        self.mgr.audio_playback_stats()
+    }
+
+    /// 设置控制端**本地播放音量**（百分比，0–200；全局设备无关）。
+    pub fn set_audio_volume(&self, percent: u32) {
+        self.mgr.set_audio_volume(percent);
+    }
+
+    /// 本端共享目录路径（未配置时 `None`）。
+    #[must_use]
+    pub fn share_dir(&self) -> Option<&std::path::Path> {
+        self.mgr.share_dir()
+    }
+}
+
 impl RemoteManager {
     /// 构造管理器（返回 `Arc`，内部自引用用于同步方法派生任务）。
     #[must_use]
@@ -667,8 +1130,7 @@ impl RemoteManager {
             }),
             platform: RwLock::new(None),
             frame_sink: RwLock::new(None),
-            cmd_tx: Mutex::new(None),
-            input: Arc::new(InputBuffer::new()),
+            frame_sink_factory: RwLock::new(None),
             clipboard: RwLock::new(None),
             share,
             self_weak: weak.clone(),
@@ -708,10 +1170,72 @@ impl RemoteManager {
         self.ui_tx.subscribe()
     }
 
-    /// 当前状态快照。
+    /// 当前状态快照（**焦点投影**）。
+    ///
+    /// 全局字段 + 焦点会话的 `active` / 会话级读数 + 全部会话摘要；无焦点会话时是
+    /// 「全局字段 + 空读数 + `active: None`」。要取非焦点会话的读数用 [`Self::snapshot_for`]。
     #[must_use]
     pub fn snapshot(&self) -> RemoteUiState {
         self.ui_tx.borrow().clone()
+    }
+
+    /// 取「当前全局字段 + 指定会话的读数与 `active` 信息」的完整快照（不依赖 UI 投影）。
+    ///
+    /// - 会话不存在（已结束 / 从未存在）返回 `None`；
+    /// - `sessions[].focused` 保留**真实**焦点标记（不会因为传入的是非焦点会话而改写）；
+    /// - 全局字段（`connected` / `enabled` / `quality` / `frame_rate` / `peers` …）直接取当前值。
+    #[must_use]
+    pub fn snapshot_for(&self, session_id: &str) -> Option<RemoteUiState> {
+        let inner = self.lock_inner();
+        let slot = inner.session(session_id)?;
+        let info = slot.info.clone();
+        let readings = slot.readings.clone();
+        let sessions = inner.summaries();
+        drop(inner);
+        let mut snap = self.ui_tx.borrow().clone();
+        snap.sessions = sessions;
+        snap.active = Some(info);
+        readings.apply_to(&mut snap);
+        Some(snap)
+    }
+
+    /// 当前焦点会话 ID（无会话时为 `None`）。
+    #[must_use]
+    pub fn focused_session(&self) -> Option<String> {
+        let inner = self.lock_inner();
+        inner
+            .focus
+            .clone()
+            .filter(|sid| inner.session(sid).is_some())
+    }
+
+    /// 切换焦点会话；指定会话不存在时返回 `false`（焦点不变）。
+    ///
+    /// 切换后 `RemoteUiState.active` 与全部会话级读数投影到新焦点，`sessions[].focused` 同步，
+    /// 并发一次 `ui_tx` 更新。已在焦点上时仍返回 `true`（幂等，不重复广播）。
+    pub fn focus_session(&self, session_id: &str) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.session(session_id).is_none() {
+            return false;
+        }
+        if inner.focus.as_deref() == Some(session_id) {
+            return true;
+        }
+        inner.focus = Some(session_id.to_owned());
+        self.refresh_ui_locked(&inner);
+        true
+    }
+
+    /// 为指定会话造一个会话句柄（`Arc<RemoteManager>` + `session_id`）。
+    ///
+    /// 句柄不会检查会话是否存在——可以先拿句柄再等会话建立；用 [`SessionHandle::is_alive`]
+    /// 判断会话是否仍在活动表里。
+    #[must_use]
+    pub fn session_handle(self: &Arc<Self>, session_id: &str) -> SessionHandle {
+        SessionHandle {
+            mgr: Arc::clone(self),
+            session_id: session_id.to_owned(),
+        }
     }
 
     /// 截图评审 / 演示专用：把一份合成状态写入 UI 快照（不触发任何网络或会话逻辑）。
@@ -724,12 +1248,27 @@ impl RemoteManager {
     }
 
     /// 请求连接某个客户端（控制器）。
+    ///
+    /// 多开语义：**不再中止已有控制器会话**，可连续对多台发起。内部按 FIFO 记下
+    /// `(target_client, mode)`，等 `RemoteConnectGrant` 到达时按 `target_client` 取最早一条
+    /// 匹配项还原模式（无匹配回退 [`RemoteMode::Control`]）。
     pub fn request_connect(&self, target_client: &str, mode: RemoteMode) {
         if !self.ui_tx.borrow().capability {
             self.update_ui(|s| s.last_error = Some("服务端未启用远程控制".to_owned()));
             return;
         }
-        self.lock_inner().last_requested_mode = Some(mode);
+        {
+            let mut inner = self.lock_inner();
+            // 上限保护：服务端长期不授权（离线/被拒）时不能让队列无限增长；丢最旧的一条
+            // （它对应的请求早就该被服务端拒绝或已过期）。
+            if inner.pending_connects.len() >= MAX_PENDING_CONNECTS {
+                inner.pending_connects.pop_front();
+            }
+            inner.pending_connects.push_back(PendingConnectRequest {
+                target_client: target_client.to_owned(),
+                mode,
+            });
+        }
         self.update_ui(|s| s.last_error = None);
         self.send(ControlMessage::RemoteConnectRequest {
             target_client: target_client.to_owned(),
@@ -776,9 +1315,11 @@ impl RemoteManager {
                 *name = format!("{}#controller", self.cfg.self_client_name);
             }
             self.update_ui(|s| s.enabled = false);
-            // 控制通道本身也会因身份切换而重建：顺手收掉当前会话（含本机被控会话），
-            // 避免残留一个还拿着旧身份的数据面会话。
-            self.abort_active();
+            // 控制通道本身也会因身份切换而重建：收掉**全部**会话（含本机被控会话与所有出站
+            // 控制器会话）并清 pending 状态，避免残留拿着旧身份的数据面会话。单会话时与旧
+            // `abort_active` 行为等价；多开后身份切换意味着整个控制通道换了一条，旧身份下的
+            // 每一条会话都不再成立。
+            self.abort_all();
             self.announce();
             // 旧名字（`<name>`）的传输登记仍会被服务实例共用：必须释放，否则它的 15 秒
             // 心跳会与服务实例交替覆盖会合服务器上的同一 peer 条目（打洞/中继随机打到
@@ -794,7 +1335,8 @@ impl RemoteManager {
             }
             let want = self.pref_enabled.load(Ordering::Relaxed);
             self.update_ui(|s| s.enabled = want);
-            self.abort_active();
+            // 与进入仅控制端对称：身份切回同样伴随控制通道重建，收掉全部会话并清 pending。
+            self.abort_all();
             self.announce();
             // 释放 `<name>#controller` 的登记，再按恢复后的名字重新预登记（两步串行，
             // 避免「先预登记、后释放」把刚建好的新传输释放掉）。
@@ -834,26 +1376,81 @@ impl RemoteManager {
         self.controller_only.load(Ordering::Relaxed)
     }
 
-    /// 一键中断当前会话（UI 中断按钮，**不分角色**）。若正有接入请求待确认，也一并拒绝。
+    /// 一键中断**焦点会话**（UI 中断按钮，**不分角色**）。若正有接入请求待确认，也一并拒绝。
+    ///
+    /// 单会话时与旧行为完全一致（唯一会话就是焦点）；多开后只中止焦点会话，其余会话不受
+    /// 影响——要全停用 [`Self::abort_all`]，要停指定会话用 [`Self::abort_session`]。
+    /// 同时清理该会话相关的 `pending_grant` / `early_accept`。
     pub fn abort_active(&self) {
         // 待确认的接入请求随之中止：不该在用户已关闭/中断后还留着弹窗等点击。
         self.reject_pending_request("被控端中止了接入");
         // 注意：先取 id 到块外，别在 `if let` 的 scrutinee 里持锁（临时 MutexGuard 会活到
         // 块尾，之后再次 `lock_inner()` 会死锁——std::sync::Mutex 不可重入）。
-        let sid = {
-            let inner = self.lock_inner();
-            inner.active.as_ref().map(|a| a.session_id.clone())
-        };
+        let sid = self.focused_session();
         if let Some(sid) = sid {
-            // 被控端：控制器还没拨进来时挂起记录仍在表里，一并撤掉，不必等下一个 TTL 窗口。
-            self.lock_inner().pending.remove(&sid);
-            self.send(ControlMessage::RemoteSessionEnd {
-                session_id: sid,
-                reason: "用户中断".to_owned(),
-            });
+            self.abort_session(&sid);
+        } else {
+            // 无焦点会话：仍清掉可能残留的乱序暂存（与旧的 `conclude_session(None, _)` 等价）。
+            self.lock_inner().early_accepts.clear();
         }
-        // 清 active / pending_grant / early_accept / cmd_tx：统一走收尾路径（见 `conclude_session`）。
-        self.conclude_session(None, None);
+    }
+
+    /// 结束指定会话：发 `RemoteSessionEnd{reason:"用户中断"}`、取消令牌、清该会话槽位，并
+    /// 清掉同 sid 的 pending 授权 / 乱序暂存（若是被控会话同时清 pending 记录）。
+    ///
+    /// **不影响其它会话**；会话不存在时静默返回（仍清同 sid 的残留授权/暂存，保持幂等）。
+    pub fn abort_session(&self, session_id: &str) {
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.remove_session(session_id) else {
+            inner.pending_grants.retain(|g| g.session_id != session_id);
+            inner.early_accepts.retain(|sid| sid != session_id);
+            return;
+        };
+        slot.handle.cancel.cancel();
+        if let Some(input) = slot.input.as_ref() {
+            // 清掉残留输入：没来得及发出的按键/移动不能带到下一场对端。
+            input.clear();
+        }
+        if slot.handle.role == SessionRole::Controlled {
+            // 被控端：控制器还没拨进来时挂起记录仍在表里，一并撤掉，不必等下一个 TTL 窗口。
+            inner.pending.remove(session_id);
+        }
+        inner.pending_grants.retain(|g| g.session_id != session_id);
+        inner.early_accepts.retain(|sid| sid != session_id);
+        if inner.focus.as_deref() == Some(session_id) {
+            inner.reassign_focus();
+        }
+        let proj = Projection::from_inner(&inner);
+        self.update_ui(move |s| proj.apply(s));
+        drop(inner);
+        self.send(ControlMessage::RemoteSessionEnd {
+            session_id: session_id.to_owned(),
+            reason: "用户中断".to_owned(),
+        });
+    }
+
+    /// 结束全部会话并拒绝待确认请求（同时清 pending 授权 / 乱序暂存 / 待匹配连接请求）。
+    ///
+    /// 用于身份切换（[`Self::set_controller_only`]）：控制通道会随之重建，旧通道下建立的每条
+    /// 会话都不再成立。每条会话按 [`Self::abort_session`] 的语义各发一次 `RemoteSessionEnd`。
+    pub fn abort_all(&self) {
+        self.reject_pending_request("被控端中止了接入");
+        let sids: Vec<String> = {
+            let inner = self.lock_inner();
+            inner
+                .sessions
+                .iter()
+                .map(|slot| slot.info.session_id.clone())
+                .collect()
+        };
+        for sid in sids {
+            self.abort_session(&sid);
+        }
+        // 清掉没有槽位对应的残留状态（乱序暂存 / 待匹配连接请求）。
+        let mut inner = self.lock_inner();
+        inner.pending_grants.clear();
+        inner.early_accepts.clear();
+        inner.pending_connects.clear();
     }
 
     /// 关闭「允许被远程控制」时的清理：拒绝待确认请求，并中断**本机作为被控端**的会话。
@@ -867,10 +1464,10 @@ impl RemoteManager {
         let sid = {
             let inner = self.lock_inner();
             inner
-                .active
-                .as_ref()
-                .filter(|a| a.role == SessionRole::Controlled)
-                .map(|a| a.session_id.clone())
+                .sessions
+                .iter()
+                .find(|slot| slot.handle.role == SessionRole::Controlled)
+                .map(|slot| slot.info.session_id.clone())
         };
         let Some(sid) = sid else {
             return;
@@ -893,10 +1490,38 @@ impl RemoteManager {
         }
     }
 
-    /// 安装控制器侧画面上报目标（UI 实现）。
+    /// 安装控制器侧画面上报目标（UI 实现；**兼容单会话的全局兜底 sink**）。
+    ///
+    /// 多开时请改用 [`Self::install_frame_sink_factory`]：全局 sink 会被所有未安装 factory 的
+    /// 控制器会话共用，多路画面会混在一起。
     pub fn install_frame_sink(&self, sink: Arc<dyn FrameSink>) {
         if let Ok(mut guard) = self.frame_sink.write() {
             *guard = Some(sink);
+        }
+    }
+
+    /// 安装按会话 ID 生成专属画面上报目标的工厂（多开用）。
+    ///
+    /// # 时序
+    ///
+    /// 控制器会话在**创建槽位时**（`start_controller`，即收到 `RemoteConnectGrant` 时）调用
+    /// `factory(session_id)` 一次，生成该会话专属 `FrameSink` 并固定进槽位、交给它的
+    /// `run_controller_inner`；其后再次 install 不影响已建立的会话。未安装 factory 时回退
+    /// [`Self::install_frame_sink`] 的全局 sink，再回退 [`NullFrameSink`]。
+    ///
+    /// 被控端不使用 frame sink（被控端只发送画面），保持既有行为。
+    // 回调签名由公开契约固定（两端按此适配）；这里不为了 lint 改签名，也不额外暴露一个
+    // `FrameSinkFactory` 公开别名。
+    #[expect(
+        clippy::type_complexity,
+        reason = "多开工厂的公开契约签名；拆公开别名只会让适配方多认一个名字"
+    )]
+    pub fn install_frame_sink_factory(
+        &self,
+        factory: Arc<dyn Fn(&str) -> Arc<dyn FrameSink> + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.frame_sink_factory.write() {
+            *guard = Some(factory);
         }
     }
 
@@ -907,37 +1532,74 @@ impl RemoteManager {
         }
     }
 
-    /// 投递一条输入事件到当前控制器会话（无会话时静默丢弃）。
+    /// 投递一条输入事件到**焦点**控制器会话（无焦点会话时静默丢弃）。
     ///
     /// 走 [`InputBuffer`] 而不是命令通道：鼠标移动会合并（last-wins）、队列满时只挤掉最旧的
     /// 移动，**按键/鼠标键的按下与抬起永不丢弃**——抬起丢了会让远端永久卡键。
     pub fn send_input(&self, event: InputEvent) {
-        // 无活动控制器会话时直接丢弃（与旧 `send_command` 的静默丢弃语义一致）。会话一建立
-        // `cmd_tx` 就已存在（`Connecting` 期间的输入也会被缓冲，和旧行为一致）。
-        if self.lock_cmd().is_some() {
-            self.input.push(event);
+        if let Some(sid) = self.focused_session() {
+            self.send_input_for(&sid, event);
         }
     }
 
-    /// 请求被控端切换到某台显示器。
-    pub fn select_display(&self, display: u32) {
-        self.update_ui(|s| s.selected_display = display);
-        self.send_command(ControllerCommand::SelectDisplay(display));
+    /// 投递一条输入事件到**指定**控制器会话（每会话独立 `InputBuffer`）。
+    ///
+    /// 会话不存在或不是控制端（没有输入缓冲）时静默丢弃。槽位在 `start_controller` 创建时
+    /// 就已带输入缓冲，`Connecting` 期间的输入也会被缓冲，与旧行为一致。
+    pub fn send_input_for(&self, session_id: &str, event: InputEvent) {
+        let inner = self.lock_inner();
+        if let Some(input) = inner
+            .session(session_id)
+            .and_then(|slot| slot.input.as_ref())
+        {
+            input.push(event);
+        }
     }
 
-    /// 下发画质档位（由被控端生效）。
+    /// 请求被控端切换到某台显示器（作用于焦点会话）。
+    pub fn select_display(&self, display: u32) {
+        match self.focused_session() {
+            Some(sid) => self.select_display_for(&sid, display),
+            // 无焦点会话：保留旧行为——UI 上的选择先记下，下个会话仍能看到。
+            None => self.update_ui(|s| s.selected_display = display),
+        }
+    }
+
+    /// 请求**指定**会话的对端切换到某台显示器（更新该会话的 `selected_display` 读数并发命令）。
+    pub fn select_display_for(&self, session_id: &str, display: u32) {
+        self.apply_readings(session_id, |r| r.selected_display = display);
+        self.send_command_for(session_id, ControllerCommand::SelectDisplay(display));
+    }
+
+    /// 下发画质档位（作用于焦点会话；由被控端生效）。`quality` 是全局偏好，始终更新。
     pub fn set_quality(&self, preset: QualityPreset) {
         self.update_ui(|s| s.quality = preset);
-        self.send_command(ControllerCommand::SetQuality(preset));
+        if let Some(sid) = self.focused_session() {
+            self.send_command_for(&sid, ControllerCommand::SetQuality(preset));
+        }
     }
 
-    /// 下发帧率上限（30 / 60；由被控端生效）。
+    /// 向**指定**会话下发画质档位（全局偏好 `quality` 仍更新，仅命令定向到该会话）。
+    pub fn set_quality_for(&self, session_id: &str, preset: QualityPreset) {
+        self.update_ui(|s| s.quality = preset);
+        self.send_command_for(session_id, ControllerCommand::SetQuality(preset));
+    }
+
+    /// 下发帧率上限（30 / 60；作用于焦点会话，由被控端生效）。
     ///
-    /// 无活动会话时只更新 UI 偏好，不报错——与 [`Self::set_quality`] 一致：命令经
-    /// [`Self::send_command`] 静默丢弃，界面上的选择仍应保留到下一次会话。
+    /// 无焦点会话时只更新 UI 偏好，不报错——与 [`Self::set_quality`] 一致：命令静默丢弃，
+    /// 界面上的选择仍应保留到下一次会话。
     pub fn set_frame_rate(&self, fps: u8) {
         self.update_ui(|s| s.frame_rate = fps);
-        self.send_command(ControllerCommand::SetFrameRate(fps));
+        if let Some(sid) = self.focused_session() {
+            self.send_command_for(&sid, ControllerCommand::SetFrameRate(fps));
+        }
+    }
+
+    /// 向**指定**会话下发帧率上限（全局偏好 `frame_rate` 仍更新）。
+    pub fn set_frame_rate_for(&self, session_id: &str, fps: u8) {
+        self.update_ui(|s| s.frame_rate = fps);
+        self.send_command_for(session_id, ControllerCommand::SetFrameRate(fps));
     }
 
     /// 设置被控端是否允许**原生分辨率（4K）**编码（默认开启）。
@@ -996,25 +1658,40 @@ impl RemoteManager {
         self.punch_migration.load(Ordering::Relaxed)
     }
 
-    /// 立即尝试一次会话内路径迁移（中继 → P2P 打洞）。
+    /// 立即尝试一次会话内路径迁移（中继 → P2P 打洞；作用于焦点会话）。
     ///
-    /// 供 UI 的「立即尝试 P2P」按钮使用。只在**当前有控制器会话、会话仍在中继上、且本会话
+    /// 供 UI 的「立即尝试 P2P」按钮使用。只在**焦点是控制器会话、会话仍在中继上、且本会话
     /// 构造了迁移运行时**时生效；其余情况静默无操作（见 [`ControllerCommand::MigrateNow`]）。
     pub fn trigger_migration(&self) {
         self.send_command(ControllerCommand::MigrateNow);
     }
 
-    /// 把本机剪贴板文本发给被控端。
+    /// 向**指定**会话发送「立即尝试路径迁移」。
+    pub fn trigger_migration_for(&self, session_id: &str) {
+        self.send_command_for(session_id, ControllerCommand::MigrateNow);
+    }
+
+    /// 把本机剪贴板文本发给被控端（焦点会话）。
     pub fn send_clipboard(&self, text: String) {
         self.send_command(ControllerCommand::Clipboard(text));
     }
 
-    /// 请求被控端把它的剪贴板发过来（结果经 [`FrameSink::on_clipboard`] 回给 UI）。
+    /// 把本机剪贴板文本发给**指定**会话的对端。
+    pub fn send_clipboard_for(&self, session_id: &str, text: String) {
+        self.send_command_for(session_id, ControllerCommand::Clipboard(text));
+    }
+
+    /// 请求被控端把它的剪贴板发过来（焦点会话；结果经 [`FrameSink::on_clipboard`] 回给 UI）。
     pub fn request_clipboard(&self) {
         self.send_command(ControllerCommand::ClipboardRequest);
     }
 
-    /// 立刻探测一次延迟（结果异步进 [`RemoteUiState::latency_ms`]，非阻塞）。
+    /// 请求**指定**会话的对端把它的剪贴板发过来。
+    pub fn request_clipboard_for(&self, session_id: &str) {
+        self.send_command_for(session_id, ControllerCommand::ClipboardRequest);
+    }
+
+    /// 立刻探测一次延迟（作用于焦点会话；结果异步进该会话的 `latency_ms`，非阻塞）。
     ///
     /// 供 UI 的「测延迟」按钮与切到会话窗口时刷新读数用。会话循环**仅在当前无在途心跳样本时**
     /// 才真的发一次心跳；周期读数仍由 1s 的心跳给出（见 [`crate::session::HEARTBEAT_INTERVAL`]）。
@@ -1022,25 +1699,54 @@ impl RemoteManager {
         self.send_command(ControllerCommand::Ping);
     }
 
-    /// 列出被控端共享目录下的内容（结果进 [`RemoteUiState::remote_entries`]）。
-    pub fn list_remote_dir(&self, path: &str) {
-        self.update_ui(|s| {
-            path.clone_into(&mut s.remote_dir);
-            s.remote_entries.clear();
-        });
-        self.send_command(ControllerCommand::File(TransferCommand::List {
-            path: path.to_owned(),
-        }));
+    /// 立刻对**指定**会话探测一次延迟。
+    pub fn ping_for(&self, session_id: &str) {
+        self.send_command_for(session_id, ControllerCommand::Ping);
     }
 
-    /// 下载被控端的某个文件到本机 `download_dir`。
+    /// 列出被控端共享目录下的内容（焦点会话；结果进该会话的 `remote_entries` 读数）。
+    pub fn list_remote_dir(&self, path: &str) {
+        match self.focused_session() {
+            Some(sid) => self.list_remote_dir_for(&sid, path),
+            None => self.update_ui(|s| {
+                path.clone_into(&mut s.remote_dir);
+                s.remote_entries.clear();
+            }),
+        }
+    }
+
+    /// 列出**指定**会话对端的共享目录（更新该会话读数并发命令）。
+    pub fn list_remote_dir_for(&self, session_id: &str, path: &str) {
+        self.apply_readings(session_id, |r| {
+            path.clone_into(&mut r.remote_dir);
+            r.remote_entries.clear();
+        });
+        self.send_command_for(
+            session_id,
+            ControllerCommand::File(TransferCommand::List {
+                path: path.to_owned(),
+            }),
+        );
+    }
+
+    /// 下载被控端的某个文件到本机 `download_dir`（焦点会话）。
     pub fn download_remote_file(&self, path: &str) {
         self.send_command(ControllerCommand::File(TransferCommand::Download {
             path: path.to_owned(),
         }));
     }
 
-    /// 上传本机文件到被控端的共享目录。
+    /// 下载**指定**会话对端的某个文件到本机 `download_dir`。
+    pub fn download_remote_file_for(&self, session_id: &str, path: &str) {
+        self.send_command_for(
+            session_id,
+            ControllerCommand::File(TransferCommand::Download {
+                path: path.to_owned(),
+            }),
+        );
+    }
+
+    /// 上传本机文件到被控端的共享目录（焦点会话）。
     pub fn upload_local_file(&self, local: PathBuf, remote: &str) {
         self.send_command(ControllerCommand::File(TransferCommand::Upload {
             local,
@@ -1048,9 +1754,28 @@ impl RemoteManager {
         }));
     }
 
-    /// 取消一次在途传输。
+    /// 上传本机文件到**指定**会话对端的共享目录。
+    pub fn upload_local_file_for(&self, session_id: &str, local: PathBuf, remote: &str) {
+        self.send_command_for(
+            session_id,
+            ControllerCommand::File(TransferCommand::Upload {
+                local,
+                remote: remote.to_owned(),
+            }),
+        );
+    }
+
+    /// 取消一次在途传输（焦点会话）。
     pub fn cancel_transfer(&self, id: u64) {
         self.send_command(ControllerCommand::File(TransferCommand::Cancel { id }));
+    }
+
+    /// 取消**指定**会话里的一次在途传输。
+    pub fn cancel_transfer_for(&self, session_id: &str, id: u64) {
+        self.send_command_for(
+            session_id,
+            ControllerCommand::File(TransferCommand::Cancel { id }),
+        );
     }
 
     /// 设置被控端接入确认策略。
@@ -1089,18 +1814,30 @@ impl RemoteManager {
         self.auto_lock_on_disconnect.load(Ordering::Relaxed)
     }
 
-    /// 请求被控端锁定屏幕（控制器动作；被控端只在完全控制模式下执行）。
+    /// 请求被控端锁定屏幕（焦点会话；被控端只在完全控制模式下执行）。
     pub fn lock_screen(&self) {
         self.send_command(ControllerCommand::LockScreen);
     }
 
-    /// 请求被控端启停音频采集（控制器动作）。
+    /// 请求**指定**会话的被控端锁定屏幕。
+    pub fn lock_screen_for(&self, session_id: &str) {
+        self.send_command_for(session_id, ControllerCommand::LockScreen);
+    }
+
+    /// 请求被控端启停音频采集（焦点会话；控制器动作）。
     ///
     /// `false` 同时是控制端的「静音」：停止采集能省下 ~100 kbps，也少一份隐私暴露。
     /// 该开关**同时**写偏好原子位——本次会话立即生效，下一次会话也沿用。
     pub fn set_audio_enabled(&self, enabled: bool) {
         self.audio_enabled_pref.store(enabled, Ordering::Relaxed);
         self.send_command(ControllerCommand::SetAudioEnabled { enabled });
+    }
+
+    /// 只向**指定**会话发 `SetAudioEnabled`；全局偏好原子位 `audio_enabled_pref` 仍更新
+    /// （新会话开始时沿用该偏好）。
+    pub fn set_audio_enabled_for(&self, session_id: &str, enabled: bool) {
+        self.audio_enabled_pref.store(enabled, Ordering::Relaxed);
+        self.send_command_for(session_id, ControllerCommand::SetAudioEnabled { enabled });
     }
 
     /// 当前「会话开始时请求转发声音」偏好。
@@ -1208,6 +1945,54 @@ impl RemoteManager {
         Arc::clone(&self.lock_inner().pending)
     }
 
+    /// 测试专用：直接摆出一个会话槽位（可指定是否已建立）并设为焦点，返回其取消令牌。
+    ///
+    /// 真实路径里槽位由 `start_controller` / `accept_incoming` 建、`mark_active` 置位；这里
+    /// 跳过握手/数据面，只为状态机单测就位一个「活动会话」。
+    #[cfg(test)]
+    pub(crate) fn seed_session(
+        &self,
+        session_id: &str,
+        role: SessionRole,
+        established: bool,
+    ) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let state = if established {
+            SessionState::Active
+        } else {
+            SessionState::Connecting
+        };
+        let mut inner = self.lock_inner();
+        inner.sessions.push(SessionSlot {
+            handle: ActiveHandle {
+                role,
+                cancel: cancel.clone(),
+                established,
+            },
+            info: ActiveSessionInfo {
+                session_id: session_id.to_owned(),
+                role,
+                peer_name: "peer".to_owned(),
+                peer_platform: "windows".to_owned(),
+                mode: RemoteMode::Control,
+                state,
+                started_at_ms: now_ms(),
+            },
+            cmd_tx: None,
+            input: Some(Arc::new(InputBuffer::new())),
+            frame_sink: None,
+            peer_client: if role == SessionRole::Controller {
+                "peer-client".to_owned()
+            } else {
+                String::new()
+            },
+            readings: SessionReadings::default(),
+        });
+        inner.focus = Some(session_id.to_owned());
+        self.refresh_ui_locked(&inner);
+        cancel
+    }
+
     // ── 内部辅助 ───────────────────────────────────────────────────────
 
     /// 锁内部状态（容忍中毒）。
@@ -1231,21 +2016,59 @@ impl RemoteManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 锁会话命令发送端（容忍中毒）。
-    fn lock_cmd(&self) -> MutexGuard<'_, Option<mpsc::Sender<ControllerCommand>>> {
-        self.cmd_tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// 把会话槽位的焦点投影 + 会话摘要写进 `ui_tx`。
+    ///
+    /// **调用方必须持有 `Inner` 锁**：保证「改状态」与「投影」原子，不会出现后写的旧投影覆盖
+    /// 新状态的乱序。`update_ui` 只碰 `watch` 内部锁、不会回头再拿 `Inner` 锁（锁序恒为
+    /// inner → ui），故持锁调用安全。
+    fn refresh_ui_locked(&self, inner: &Inner) {
+        let projection = Projection::from_inner(inner);
+        self.update_ui(move |s| projection.apply(s));
     }
 
-    /// 投递一条会话命令（无会话或队列满时静默丢弃）。
+    /// 修改指定会话的读数，并按「是否焦点」决定投影方式。
+    ///
+    /// - 焦点会话：整份投影进 `ui_tx`（`active` + 全部读数 + 摘要）；
+    /// - 非焦点会话：只刷新 `sessions` 摘要里的 `latency_ms` / `transport` 等字段，完整读数
+    ///   留在槽位里，等 `snapshot_for` 现取或切焦点时再投影；
+    /// - 会话已结束（槽位不存在）：静默丢弃——这正是「旧会话的迟到事件不会污染新会话」的
+    ///   结构性保证（事件泵绑定 `session_id`，槽位按 `session_id` 查）。
+    fn apply_readings(&self, session_id: &str, update: impl FnOnce(&mut SessionReadings)) {
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.session_mut(session_id) else {
+            return;
+        };
+        update(&mut slot.readings);
+        if inner.focus.as_deref() == Some(session_id) {
+            self.refresh_ui_locked(&inner);
+        } else {
+            let sessions = inner.summaries();
+            self.update_ui(move |s| s.sessions = sessions);
+        }
+    }
+
+    /// 投递一条会话命令到**焦点**会话（无焦点会话或队列满时静默丢弃）。
     fn send_command(&self, cmd: ControllerCommand) {
-        if let Some(tx) = self.lock_cmd().as_ref() {
-            if tx.try_send(cmd).is_err() {
-                debug!("会话命令队列满或会话已结束，丢弃命令");
-            }
+        if let Some(sid) = self.focused_session() {
+            self.send_command_for(&sid, cmd);
         } else {
             debug!("当前无控制器会话，丢弃命令");
+        }
+    }
+
+    /// 投递一条会话命令到**指定**会话（无此会话/非控制端/队列满时静默丢弃）。
+    fn send_command_for(&self, session_id: &str, cmd: ControllerCommand) {
+        let inner = self.lock_inner();
+        let Some(slot) = inner.session(session_id) else {
+            debug!("会话不存在，丢弃命令");
+            return;
+        };
+        let Some(tx) = slot.cmd_tx.as_ref() else {
+            debug!("该会话不是控制端会话（无命令通道），丢弃命令");
+            return;
+        };
+        if tx.try_send(cmd).is_err() {
+            debug!("会话命令队列满或会话已结束，丢弃命令");
         }
     }
 
@@ -1285,13 +2108,30 @@ impl RemoteManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 取画面上报目标（未安装时用空实现）。
+    /// 取全局画面上报目标（未安装时用空实现）。
     fn frame_sink_arc(&self) -> Arc<dyn FrameSink> {
         self.frame_sink
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| Arc::new(NullFrameSink))
+    }
+
+    /// 取某个控制器会话专属的画面上报目标：
+    /// `factory(session_id)` → 全局 [`Self::install_frame_sink`] → [`NullFrameSink`]。
+    ///
+    /// 先克隆 factory 再调用（不持读锁调用外部实现），避免 factory 回调里再访问管理器
+    /// （例如读 `share_dir`）时造成读写锁重入/死锁。
+    fn frame_sink_for_session(&self, session_id: &str) -> Arc<dyn FrameSink> {
+        let factory = self
+            .frame_sink_factory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(factory) = factory {
+            return factory(session_id);
+        }
+        self.frame_sink_arc()
     }
 
     /// 本端客户端名（远程接入中的对端标识）。
@@ -1431,69 +2271,51 @@ impl RemoteManager {
         });
     }
 
-    /// 记录当前会话句柄。
-    fn set_active(&self, handle: ActiveHandle) {
-        self.lock_inner().active = Some(handle);
-    }
-
-    /// 取出并清空当前会话句柄。
-    fn take_active(&self) -> Option<ActiveHandle> {
-        self.lock_inner().active.take()
-    }
-
-    /// 当前是否有会话。
-    fn has_active(&self) -> bool {
-        self.lock_inner().active.is_some()
-    }
-
-    /// 把某会话标为 `Active`（若仍是当前会话），并记下数据面实际走的路径。
+    /// 把某会话标为 `Active`（若该槽位仍存在），并记下数据面实际走的路径。
     ///
-    /// 这是「数据面已建立」的唯一判定点：内部句柄的 `established` 与 UI 快照的
-    /// [`SessionState::Active`] 一并置位。
+    /// 这是「数据面已建立」的唯一判定点：槽位句柄的 `established`、会话信息的状态
+    /// [`SessionState::Active`] 与该会话读数里的 `transport` 一并置位，随后重新投影。
     ///
-    /// 路径与 `Active` 同一次写入、同一个 `session_id` 守卫：`establish` 可能跑满
-    /// `establish_timeout`，期间会话完全可能已经被换掉（中断后自动重连就会），此时若无守卫地写
-    /// `transport`，会把**上一条**会话的路径留在 UI 上。两者绑在一起，「路径只在有会话时存在」
-    /// 就成了结构性的，而不是靠各处记得清零。
+    /// 按 `session_id` 落槽位天然自带守卫：会话已被中断/收尾（槽位不存在）时这里的写入直接
+    /// 丢弃。`establish` 可能跑满 `establish_timeout`，期间会话可能已经结束；多开后更不能把
+    /// 一条会话的路径写进另一条的槽位。
     fn mark_active(&self, session_id: &str, path: TransportPath) {
-        {
-            let mut inner = self.lock_inner();
-            if let Some(active) = inner.active.as_mut() {
-                if active.session_id == session_id {
-                    active.established = true;
-                }
-            }
-        }
-        self.update_ui(|s| {
-            if let Some(active) = s.active.as_mut() {
-                if active.session_id == session_id {
-                    active.state = SessionState::Active;
-                    s.transport = Some(path);
-                }
-            }
-        });
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.session_mut(session_id) else {
+            return;
+        };
+        slot.handle.established = true;
+        slot.info.state = SessionState::Active;
+        slot.readings.transport = Some(path);
+        self.refresh_ui_locked(&inner);
     }
 
-    /// 会话收尾：仅当仍是当前会话时清理并通知对端。
+    /// 会话收尾：只移除该 `session_id` 的槽位，写全局 `session_end` 事件，失败时写 `last_error`。
+    ///
+    /// 若结束的是**焦点会话**，焦点自动移交给剩余会话中 `started_at_ms` 最大的一个（否则
+    /// `focus = None`），并重新投影 `ui_tx`。不属于当前任何活动会话的迟到 `finish_session`
+    /// 直接忽略（不会误伤别的会话）。
     fn finish_session(&self, session_id: &str, result: RemoteResult<SessionEnd>) {
-        let is_current = self
-            .lock_inner()
-            .active
-            .as_ref()
-            .is_some_and(|a| a.session_id == session_id);
-        if !is_current {
-            return;
-        }
-        self.take_active();
-        self.lock_cmd().take();
-        // 清掉残留输入：上一场没来得及发出的按键/移动不能带到下一场对端。
-        self.input.clear();
         // `Err` 一律视为「连接是断的/失败的」（`deliberate: false`），这是断线自动重连的唯一判据；
         // `Ok(SessionEnd)` 的 `deliberate` 由会话循环按结束原因给出。
         let (reason, failed, deliberate) = match result {
             Ok(end) => (end.reason, false, end.deliberate),
             Err(err) => (err.to_string(), true, false),
         };
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.remove_session(session_id) else {
+            return;
+        };
+        if let Some(input) = slot.input.as_ref() {
+            // 清掉残留输入：上一场没来得及发出的按键/移动不能带到下一场对端。
+            input.clear();
+        }
+        // 防御性清理：正常情况下授权在 begin 时已消费、乱序暂存在 start 时已摘除。
+        inner.pending_grants.retain(|g| g.session_id != session_id);
+        inner.early_accepts.retain(|sid| sid.as_str() != session_id);
+        if inner.focus.as_deref() == Some(session_id) {
+            inner.reassign_focus();
+        }
         self.send(ControlMessage::RemoteSessionEnd {
             session_id: session_id.to_owned(),
             reason: reason.clone(),
@@ -1503,10 +2325,9 @@ impl RemoteManager {
             reason: reason.clone(),
             deliberate,
         };
+        let projection = Projection::from_inner(&inner);
         self.update_ui(move |s| {
-            s.active = None;
-            // 会话结束：会话级读数随即失效，清掉免得 UI 显示上一次会话的残留。
-            s.clear_session_readings();
+            projection.apply(s);
             s.session_end = Some((sid, end));
             if failed {
                 s.last_error = Some(reason);
@@ -1514,56 +2335,46 @@ impl RemoteManager {
         });
     }
 
-    /// 会话收尾的**唯一**清理路径：中断匹配的会话、清掉与之绑定的 `pending_grant` /
-    /// `early_accept` / `cmd_tx`，把 `active` 置空，并按需记录错误。返回是否清掉了 `active`。
+    /// 会话收尾的**唯一**清理路径：取消并移除匹配的槽位、清掉与之绑定的 `pending_grant` /
+    /// `early_accept`，并按需记录错误。返回是否真的移除了一个会话槽位。
     ///
-    /// `session_id`：`Some(sid)` 只作用于该会话；`None` 作用于**当前任意**会话（开关关闭、空
-    /// `session_id` 拒绝等不针对具体 id 的场景）。
+    /// - `Some(sid)`：只作用于该会话；
+    /// - `None`：作用于**焦点会话**（旧的单会话语义）。
     ///
     /// # 为什么要收敛到一处
     ///
-    /// `active` 一旦残留而没有定时器兜底（例如某条早退分支清了 `pending_grant` 却直接 `return`），
-    /// UI 就会永久停在 `Negotiating`/`Connecting`——用户看到的是「卡住」。让所有结束分支都走这里，
-    /// 就不可能出现「清了授权却漏了 active」的组合。
+    /// 会话槽位一旦残留而没有定时器兜底（例如某条早退分支清了 `pending_grant` 却直接 `return`），
+    /// UI 就会永久停在 `Negotiating`/`Connecting`——用户看到的是「卡住」。让所有结束分支都走
+    /// 这里，就不可能出现「清了授权却漏了会话槽位」的组合。
     fn conclude_session(&self, session_id: Option<&str>, error: Option<String>) -> bool {
-        let matched = {
-            let mut inner = self.lock_inner();
-            // 只清与目标会话绑定的授权/乱序暂存；`None` 表示清掉任意当前会话的授权。
-            let grant_matches = match session_id {
-                Some(sid) => inner
-                    .pending_grant
-                    .as_ref()
-                    .is_some_and(|g| g.session_id == sid),
-                None => inner.pending_grant.is_some(),
+        let mut inner = self.lock_inner();
+        let sid = if let Some(sid) = session_id {
+            sid.to_owned()
+        } else {
+            let Some(sid) = inner.focus.clone() else {
+                // 无焦点会话：仍清掉可能残留的授权/乱序暂存（与旧语义一致），不动任何槽位。
+                inner.pending_grants.clear();
+                inner.early_accepts.clear();
+                return false;
             };
-            if grant_matches {
-                inner.pending_grant = None;
-            }
-            let early_matches = match session_id {
-                Some(sid) => inner.early_accept.as_deref() == Some(sid),
-                None => inner.early_accept.is_some(),
-            };
-            if early_matches {
-                inner.early_accept = None;
-            }
-            match session_id {
-                Some(sid) => inner.active.as_ref().is_some_and(|a| a.session_id == sid),
-                None => inner.active.is_some(),
-            }
+            sid
         };
-        if !matched {
+        // 只清与目标会话绑定的授权 / 乱序暂存（其它会话的授权绝不能误伤）。
+        inner.pending_grants.retain(|g| g.session_id != sid);
+        inner.early_accepts.retain(|s| s != &sid);
+        let Some(slot) = inner.remove_session(&sid) else {
             return false;
+        };
+        slot.handle.cancel.cancel();
+        if let Some(input) = slot.input.as_ref() {
+            input.clear();
         }
-        if let Some(active) = self.take_active() {
-            active.cancel.cancel();
+        if inner.focus.as_deref() == Some(sid.as_str()) {
+            inner.reassign_focus();
         }
-        self.lock_cmd().take();
-        // 清掉残留输入：上一场没来得及发出的按键/移动不能带到下一场对端。
-        self.input.clear();
+        let projection = Projection::from_inner(&inner);
         self.update_ui(move |s| {
-            s.active = None;
-            // 会话已收尾：会话级读数失效，清掉免得 UI 显示残留。
-            s.clear_session_readings();
+            projection.apply(s);
             if let Some(err) = error {
                 s.last_error = Some(err);
             }
@@ -1576,28 +2387,49 @@ impl RemoteManager {
     /// 服务端在会话签发之前就会拒绝（目标离线 / 未开启被控，见
     /// `crates/server/src/control_plane/remote.rs::deny_connect`），此时响应里没有 id 可对号。
     ///
-    /// 为什么不能直接用 [`Self::conclude_session(None, _)`]：它的 `None` 语义是「当前任意会话」，
-    /// 会连**已建立**的会话一起中断。而本机完全可能在同一时刻已经跑着一条会话（例如用户正被
-    /// 远程控制着，又去点了一个离线对端），那条空 `session_id` 的拒绝与它毫无关系，却会把它掐断、
-    /// 并把「对端离线」写成它的失败原因——用户看到的是「好好的会话被人点没了」。
+    /// 为什么不能直接「清掉任意会话」：本机完全可能在同一时刻已经跑着一条**已建立**的会话
+    /// （例如用户正被远程控制着，又去点了一个离线对端），那条空 `session_id` 的拒绝与它毫无
+    /// 关系，却会把它掐断、并把「对端离线」写成它的失败原因——用户看到的是「好好的会话被人
+    /// 点没了」。
     ///
-    /// 因此这里只清**在途协商的占位**：`pending_grant` / `early_accept` 存在，或 `active` 尚未建立
-    /// （`Negotiating`/`Connecting` 占位）。已建立（`Active`）的会话原样保留，只记错误。
+    /// 多开语义：只清**最早一个尚未建立的 pending grant / 占位会话**（没有时退而清最早一条
+    /// 乱序暂存），并记 `last_error`；**已建立**的会话与其它在途协商原样保留——一条不带 id 的
+    /// 拒绝只对应最早那一次未完成的请求。
     ///
-    /// 返回是否清掉了当前会话。
+    /// 返回是否清掉了一个占位会话。
     fn deny_unissued_request(&self, error: String) -> bool {
-        let placeholder = {
+        let target = {
             let inner = self.lock_inner();
-            inner.pending_grant.is_some()
-                || inner.early_accept.is_some()
-                || inner.active.as_ref().is_some_and(|a| !a.established)
+            // ① 最早一条尚未消费的授权（FIFO：`pending_grants` 按受理顺序追加）。
+            inner
+                .pending_grants
+                .first()
+                .map(|g| g.session_id.clone())
+                .or_else(|| {
+                    // ② 没有待确认授权时，找最早建立的「尚未建立数据面」的占位槽位。
+                    inner
+                        .sessions
+                        .iter()
+                        .filter(|slot| !slot.handle.established)
+                        .min_by_key(|slot| slot.info.started_at_ms)
+                        .map(|slot| slot.info.session_id.clone())
+                })
+                .or_else(|| {
+                    // ③ 只有乱序暂存（确认先到、授权还没来）时清最早一条。
+                    inner.early_accepts.first().cloned()
+                })
         };
-        if !placeholder {
+        let Some(sid) = target else {
             // 没有待决协商可清（本机若已有会话，那是**已建立**的一条）：只报错，不动会话。
             self.update_ui(move |s| s.last_error = Some(error));
             return false;
+        };
+        if self.conclude_session(Some(&sid), Some(error.clone())) {
+            return true;
         }
-        self.conclude_session(None, Some(error))
+        // 目标只有乱序暂存（还没有槽位）：conclude 不会写错误，这里补记。
+        self.update_ui(move |s| s.last_error = Some(error));
+        false
     }
 
     /// 处理 `RemoteCapability`。
@@ -1626,8 +2458,9 @@ impl RemoteManager {
 
     /// 受理一次控制器会话（`RemoteConnectGrant`）。
     ///
-    /// 这里**不建立数据面**：先记录授权、置 `Negotiating`，等被控端回 `accepted:true`
-    /// （见 [`Self::begin_controller_session`]）后才 `establish`。若被控端确认先于授权到达
+    /// **多开语义**：不再中止已有控制器会话，直接为本次授权新建槽位并设为焦点。这里**不建立
+    /// 数据面**：先记录授权、置 `Negotiating`，等被控端回 `accepted:true`（见
+    /// [`Self::begin_controller_session`]）后才 `establish`。若被控端确认先于授权到达
     /// （乱序），立刻建立。
     fn start_controller(
         &self,
@@ -1637,41 +2470,10 @@ impl RemoteManager {
         target_platform: &str,
         params: RemoteParams,
     ) {
-        // 本请求的乱序暂存要先摘出来再放回：`abort_active` 走的 `conclude_session(None, _)` 语义是
-        // 「清掉任意当前会话的暂存」，会连**本次**的 `early_accept` 一起抹掉——而被控端确认先于
-        // 授权到达时，那条标记正是这次会话要用的，抹掉后 `already_accepted` 判定失败，会话退化成
-        // 空等 `approval_wait_timeout`。放回前按 id 校验，不把上一条会话的残留带进来。
-        let early_for_me = {
-            let inner = self.lock_inner();
-            inner
-                .early_accept
-                .as_ref()
-                .filter(|sid| sid.as_str() == session_id)
-                .cloned()
-        };
-        // 新请求取代旧会话（沿用既有语义）。
-        self.abort_active();
-        if let Some(sid) = early_for_me {
-            self.lock_inner().early_accept = Some(sid);
-        }
-
         let mut filled = params;
         if filled.rendezvous_host.is_empty() {
             filled.rendezvous_host.clone_from(&self.cfg.server_host);
         }
-        let mode = self
-            .lock_inner()
-            .last_requested_mode
-            .unwrap_or(RemoteMode::Control);
-        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
-        *self.lock_cmd() = Some(cmd_tx);
-        let cancel = CancellationToken::new();
-        self.set_active(ActiveHandle {
-            session_id: session_id.to_owned(),
-            role: SessionRole::Controller,
-            cancel: cancel.clone(),
-            established: false,
-        });
         // `RemoteConnectGrant` 按客户端名寻址：回查可远程列表把展示名补上。
         let peer_name = {
             let ui = self.ui_tx.borrow();
@@ -1680,68 +2482,128 @@ impl RemoteManager {
                 .find(|p| p.client_name == target_client)
                 .map_or_else(|| target_client.clone(), |p| p.display_name.clone())
         };
-        debug!(target_platform = %target_platform, peer = %peer_name, "受理控制器会话，等待对端确认");
-        let info = ActiveSessionInfo {
-            session_id: session_id.to_owned(),
-            role: SessionRole::Controller,
-            peer_name,
-            // 控制器侧已知对端的平台（来自授权消息/目标选择）。
-            peer_platform: target_platform.to_owned(),
-            mode,
-            state: SessionState::Negotiating,
-            started_at_ms: now_ms(),
-        };
-        self.update_ui(move |s| {
-            s.active = Some(info);
-            s.last_error = None;
-            // 新会话开始：清掉上一次会话的结束信息与遗留读数（路径由 establish 成功后写入）。
-            s.session_end = None;
-            s.clear_session_readings();
-        });
+        // 槽位创建时就定下专属画面上报目标（factory 时序：收到授权即生成一次并固定给本会话）。
+        // 在 `Inner` 锁外调用外部实现，避免 factory 回调里访问管理器时死锁。
+        let frame_sink = self.frame_sink_for_session(session_id);
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let cancel = CancellationToken::new();
 
-        let grant = PendingGrant {
-            session_id: session_id.to_owned(),
-            token,
-            target_client,
-            target_platform: target_platform.to_owned(),
-            params: filled,
-            mode,
-            cancel,
-            cmd_rx,
-        };
         let already_accepted = {
             let mut inner = self.lock_inner();
-            inner.pending_grant = Some(grant);
-            let early = inner.early_accept.take();
-            early.as_deref() == Some(session_id)
+            // 按 `target_client` 取最早一条匹配的请求还原模式；无匹配回退 `Control`。
+            let mode = match inner
+                .pending_connects
+                .iter()
+                .position(|req| req.target_client == target_client)
+            {
+                Some(pos) => inner
+                    .pending_connects
+                    .remove(pos)
+                    .map_or(RemoteMode::Control, |req| req.mode),
+                None => RemoteMode::Control,
+            };
+            // 同 id 的旧槽位（理论上不该出现，服务端按会话签发唯一 id）：先移除并取消，避免
+            // 表里出现两个同 id 槽位让查找出现二义。
+            if let Some(old) = inner.remove_session(session_id) {
+                old.handle.cancel.cancel();
+            }
+            inner.pending_grants.retain(|g| g.session_id != session_id);
+            debug!(target_platform = %target_platform, peer = %peer_name, "受理控制器会话，等待对端确认");
+            let info = ActiveSessionInfo {
+                session_id: session_id.to_owned(),
+                role: SessionRole::Controller,
+                peer_name,
+                // 控制器侧已知对端的平台（来自授权消息/目标选择）。
+                peer_platform: target_platform.to_owned(),
+                mode,
+                state: SessionState::Negotiating,
+                started_at_ms: now_ms(),
+            };
+            inner.sessions.push(SessionSlot {
+                handle: ActiveHandle {
+                    role: SessionRole::Controller,
+                    cancel: cancel.clone(),
+                    established: false,
+                },
+                info,
+                cmd_tx: Some(cmd_tx),
+                input: Some(Arc::new(InputBuffer::new())),
+                frame_sink: Some(frame_sink),
+                peer_client: target_client.clone(),
+                readings: SessionReadings::default(),
+            });
+            // 新会话成为焦点：单会话时与旧行为完全一致；多开时切到最新受理的一条。
+            inner.focus = Some(session_id.to_owned());
+            inner.pending_grants.push(PendingGrant {
+                session_id: session_id.to_owned(),
+                token,
+                target_client,
+                target_platform: target_platform.to_owned(),
+                params: filled,
+                mode,
+                cancel,
+                cmd_rx,
+            });
+            // 乱序防御：确认已先到则立刻消费该暂存并建立。
+            let already_accepted =
+                match inner.early_accepts.iter().position(|sid| sid == session_id) {
+                    Some(pos) => {
+                        inner.early_accepts.remove(pos);
+                        true
+                    }
+                    None => false,
+                };
+            let projection = Projection::from_inner(&inner);
+            self.update_ui(move |s| {
+                projection.apply(s);
+                s.last_error = None;
+                // 新会话开始：清掉上一次会话的结束信息（与旧行为一致）。
+                s.session_end = None;
+            });
+            already_accepted
         };
         if already_accepted {
-            self.begin_controller_session();
+            self.begin_controller_session(session_id);
         } else {
             self.arm_wait_timeout(session_id);
         }
     }
 
     /// 被控端确认后真正启动控制器会话：`Negotiating` → `Connecting`，派生 `controller_task`。
-    fn begin_controller_session(&self) {
-        let Some(grant) = self.lock_inner().pending_grant.take() else {
-            return;
+    ///
+    /// 按 `session_id` 取对应授权——多开时各会话的确认互不干扰。
+    fn begin_controller_session(&self, session_id: &str) {
+        let (grant, input, sink) = {
+            let mut inner = self.lock_inner();
+            let Some(pos) = inner
+                .pending_grants
+                .iter()
+                .position(|g| g.session_id == session_id)
+            else {
+                return;
+            };
+            let grant = inner.pending_grants.remove(pos);
+            // 状态推进：`Negotiating` → `Connecting`；`mark_active` 会在 `establish` 返回后升到 `Active`。
+            let (input, sink) = match inner.session_mut(session_id) {
+                Some(slot) => {
+                    slot.info.state = SessionState::Connecting;
+                    (slot.input.clone(), slot.frame_sink.clone())
+                }
+                None => (None, None),
+            };
+            self.refresh_ui_locked(&inner);
+            (grant, input, sink)
         };
         let Some(me) = self.self_weak.upgrade() else {
             warn!("管理器已释放，忽略连接确认");
             return;
         };
         debug!(target_platform = %grant.target_platform, "对端已确认，开始建立数据面");
-        // 状态推进：`Negotiating` → `Connecting`；`mark_active` 会在 `establish` 返回后升到 `Active`。
-        self.update_ui(|s| {
-            if let Some(active) = s.active.as_mut() {
-                if active.session_id == grant.session_id {
-                    active.state = SessionState::Connecting;
-                }
-            }
-        });
         let sid = grant.session_id.clone();
         let cancel = grant.cancel.clone();
+        // 槽位创建时已固定专属输入缓冲与画面上报目标；槽位意外缺失时用空实现兜底。
+        let input = input.unwrap_or_else(|| Arc::new(InputBuffer::new()));
+        let sink = sink.unwrap_or_else(|| Arc::new(NullFrameSink));
         let task = async move {
             let result = me
                 .controller_task(
@@ -1752,6 +2614,8 @@ impl RemoteManager {
                     grant.mode,
                     grant.cmd_rx,
                     cancel,
+                    input,
+                    sink,
                 )
                 .await;
             me.finish_session(&sid, result);
@@ -1773,6 +2637,8 @@ impl RemoteManager {
         mode: RemoteMode,
         cmd_rx: mpsc::Receiver<ControllerCommand>,
         cancel: CancellationToken,
+        input: Arc<InputBuffer>,
+        sink: Arc<dyn FrameSink>,
     ) -> RemoteResult<SessionEnd> {
         let local_name = self.local_name();
         let handshake = plan_controller_handshake(&session_id, &token, &local_name)?;
@@ -1801,7 +2667,7 @@ impl RemoteManager {
         let duplex = established.stream;
         // 会话内迁移：只有中继会话才值得尝试。控制器侧 token **预置好**（迁移 `conn_id` 由它
         // 派生）；统计上报端与会话循环共用同一个句柄。
-        let stats = self.build_stats_reporter(cancel.clone());
+        let stats = self.build_stats_reporter(cancel.clone(), &session_id);
         let migration = self.build_migration_runtime(
             Role::Controller,
             &session_id,
@@ -1819,7 +2685,8 @@ impl RemoteManager {
             warn!(error = %err, dir = %self.cfg.download_dir.display(), "创建下载目录失败");
         }
         let config = ControllerConfig {
-            session_id,
+            // 下面还要用 `session_id` 绑定统计/传输泵，这里克隆一份交给会话循环。
+            session_id: session_id.clone(),
             // token 同时用于 KDF 认证，必须与被控端 `RemoteSessionIncoming` 收到的那个一致。
             token,
             local_name,
@@ -1833,50 +2700,56 @@ impl RemoteManager {
             reliable,
         };
         // 控制器不提供文件服务（`service: None`），只负责发起与落地。
-        let transfer = self.build_transfer_hub(None, self.cfg.download_dir.clone(), cancel.clone());
-        // 输入走独立的缓冲（合并移动、抬起不丢）；`cmd_rx` 仍承载其它命令。管理器与会话循环
-        // 共享同一个 `Arc`，`send_input` 直接 `push` + 唤醒，不再经过容量 256 的 `try_send`。
-        let input = Arc::clone(&self.input);
+        let transfer = self.build_transfer_hub(
+            None,
+            self.cfg.download_dir.clone(),
+            cancel.clone(),
+            &session_id,
+        );
+        // 输入走**本会话槽位**的独立缓冲（合并移动、抬起不丢）；`cmd_rx` 仍承载其它命令。
+        // 管理器与这个会话循环共享同一个 `Arc`，`send_input_for` 直接 `push` + 唤醒，多开时
+        // 各路输入互不串台。画面上报目标同样是槽位创建时固定下来的专属 sink。
         run_controller_inner(
-            duplex,
-            config,
-            handshake,
-            cmd_rx,
-            input,
-            transfer,
-            self.frame_sink_arc(),
-            cancel,
-            migration,
+            duplex, config, handshake, cmd_rx, input, transfer, sink, cancel, migration,
         )
         .await
     }
 
-    /// 造一个传输状态机并把事件泵到 UI 状态。
+    /// 造一个传输状态机并把事件泵到 UI 状态（事件按 `session_id` 落入对应会话槽位）。
     fn build_transfer_hub(
         self: &Arc<Self>,
         service: Option<Arc<FileService>>,
         local_root: PathBuf,
         cancel: CancellationToken,
+        session_id: &str,
     ) -> TransferHub {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let hub = TransferHub::new(service, local_root, event_tx);
         if let Some(me) = self.self_weak.upgrade() {
+            let sid = session_id.to_owned();
             tokio::spawn(async move {
-                pump_transfer_events(me, event_rx, cancel).await;
+                pump_transfer_events(me, event_rx, cancel, sid).await;
             });
         }
         hub
     }
 
-    /// 造一个统计上报句柄，并把事件泵进 UI 状态。
+    /// 造一个统计上报句柄，并把事件泵进 UI 状态（事件按 `session_id` 落入对应会话槽位）。
     ///
     /// 与 [`Self::build_transfer_hub`] 同一套路：会话循环通过通道上报，泵任务（持弱指针，管理器
-    /// 释放即退出）把事件写进 [`RemoteUiState`]。`cancel` 随会话结束触发，泵随之退出，不留悬挂任务。
-    fn build_stats_reporter(self: &Arc<Self>, cancel: CancellationToken) -> SessionStatsReporter {
+    /// 释放即退出）把事件写进对应槽位的 [`SessionReadings`]，仅当该槽位是焦点时同步投影到
+    /// `ui_tx`。`cancel` 随会话结束触发，泵随之退出，不留悬挂任务。绑定 `session_id` 后，
+    /// 旧会话的迟到事件只会因槽位不存在而被丢弃，绝不会写进新会话。
+    fn build_stats_reporter(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        session_id: &str,
+    ) -> SessionStatsReporter {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(me) = self.self_weak.upgrade() {
+            let sid = session_id.to_owned();
             tokio::spawn(async move {
-                pump_session_stats(me, rx, cancel).await;
+                pump_session_stats(me, rx, cancel, sid).await;
             });
         }
         SessionStatsReporter::new(tx)
@@ -1957,7 +2830,10 @@ impl RemoteManager {
             self.send(rejection(session_id, "被控端有待确认的接入请求"));
             return;
         }
-        if self.has_active() {
+        // 被控端同一时刻最多一个会话：已有被控会话时拒绝新的接入；但本机作为**控制端**的
+        // 出站会话不占这个名额（多开后本机完全可以一边控制别人、一边被控）。
+        let has_controlled = self.lock_inner().has_controlled_session();
+        if has_controlled {
             self.send(rejection(session_id, "被控端已有进行中的会话"));
             return;
         }
@@ -2018,12 +2894,6 @@ impl RemoteManager {
             reason: None,
         });
         let cancel = CancellationToken::new();
-        self.set_active(ActiveHandle {
-            session_id: req.session_id.clone(),
-            role: SessionRole::Controlled,
-            cancel: cancel.clone(),
-            established: false,
-        });
         let info = ActiveSessionInfo {
             session_id: req.session_id.clone(),
             role: SessionRole::Controlled,
@@ -2034,12 +2904,36 @@ impl RemoteManager {
             state: SessionState::Connecting,
             started_at_ms: now_ms(),
         };
-        self.update_ui(move |s| {
-            s.active = Some(info);
-            // 新会话开始：清掉上一次会话的结束信息与遗留读数（路径由 establish 成功后写入）。
-            s.session_end = None;
-            s.clear_session_readings();
-        });
+        {
+            let mut inner = self.lock_inner();
+            // 同 id 的旧槽位（理论不该出现）：先移除并取消，避免表里同 id 二义。
+            if let Some(old) = inner.remove_session(&req.session_id) {
+                old.handle.cancel.cancel();
+            }
+            inner.sessions.push(SessionSlot {
+                handle: ActiveHandle {
+                    role: SessionRole::Controlled,
+                    cancel: cancel.clone(),
+                    established: false,
+                },
+                info,
+                // 被控端只发送画面：没有命令通道 / 输入缓冲 / 画面上报目标。
+                cmd_tx: None,
+                input: None,
+                frame_sink: None,
+                // 被控端会话的 `peer_client` 恒为空串（见 `SessionSummary`）。
+                peer_client: String::new(),
+                readings: SessionReadings::default(),
+            });
+            // 被控会话成为焦点（同旧行为：被控端同一时刻最多一个，它一建立就是当前会话）。
+            inner.focus = Some(req.session_id.clone());
+            let projection = Projection::from_inner(&inner);
+            self.update_ui(move |s| {
+                projection.apply(s);
+                // 新会话开始：清掉上一次会话的结束信息（与旧行为一致）。
+                s.session_end = None;
+            });
+        }
 
         let Some(me) = self.self_weak.upgrade() else {
             return;
@@ -2129,7 +3023,7 @@ impl RemoteManager {
         let duplex = established.stream;
         // 会话内迁移：只有中继会话才值得尝试。被控端的 token 只有 `authorize` 之后才有，
         // 由 `run_controlled_inner` 填入运行时；统计上报端与会话循环共用同一个句柄。
-        let stats = self.build_stats_reporter(cancel.clone());
+        let stats = self.build_stats_reporter(cancel.clone(), &session_id);
         let migration = self.build_migration_runtime(
             Role::Controlled,
             &session_id,
@@ -2140,7 +3034,8 @@ impl RemoteManager {
             cancel.clone(),
         );
         let config = ControlledConfig {
-            session_id,
+            // 下面还要用 `session_id` 绑定传输泵，这里克隆一份交给会话循环。
+            session_id: session_id.clone(),
             local_name: self.local_name(),
             mode,
             pending,
@@ -2176,7 +3071,7 @@ impl RemoteManager {
             .share
             .as_ref()
             .map_or_else(|| self.cfg.download_dir.clone(), |s| s.path.clone());
-        let transfer = self.build_transfer_hub(service, local_root, cancel.clone());
+        let transfer = self.build_transfer_hub(service, local_root, cancel.clone(), &session_id);
         let result = run_controlled_inner(
             duplex, config, screen, input, clipboard, transfer, cancel, migration,
         )
@@ -2189,28 +3084,31 @@ impl RemoteManager {
 
     /// 处理 `RemoteSessionResponse`（控制器侧）。
     ///
-    /// - `accepted:true` 命中待确认授权 → 启动数据面；若授权尚未到达（乱序）则先记下，
-    ///   等 [`Self::start_controller`] 到达时立即建立。
-    /// - 拒绝：`session_id` 非空时按 id 收尾；**为空**时只能按「当前待决请求被拒」处理，
-    ///   且只清占位会话（见 [`Self::deny_unissued_request`]）。
+    /// - `accepted:true` 命中该 `session_id` 的待确认授权 → 启动该会话的数据面；若授权尚未
+    ///   到达（乱序）则按 sid 暂存，等 [`Self::start_controller`] 到达时立即建立。
+    /// - 拒绝：`session_id` 非空时只收尾该 sid；**为空**时按「最早一个待决请求被拒」处理，
+    ///   只清占位协商（见 [`Self::deny_unissued_request`]）。
     ///
     /// **拒绝路径的 `session_id` 可能是空串**（服务端在会话签发之前就拒绝了：目标离线/未开启
     /// 被控，见 `crates/server/src/control_plane/remote.rs::deny_connect`），因此不能拿它
-    /// 去对号。注意**不能**假设「当前 active 就是被拒的那一个」：`start_controller` 只在**授权**
-    /// （`RemoteConnectGrant`）到达时才中断旧会话，所以在「发出请求」到「收到授权」之间，`active`
-    /// 仍可能是上一条**已建立**的会话——此时这条空 id 拒绝与它无关，必须原样保留。
+    /// 去对号。多开后更不能假设「某个会话就是被拒的那一个」：已建立的会话一律保留，只清最早
+    /// 一个未建立的占位。
     fn on_session_response(&self, session_id: &str, accepted: bool, reason: Option<String>) {
         if accepted {
             let matches_grant = self
                 .lock_inner()
-                .pending_grant
-                .as_ref()
-                .is_some_and(|g| g.session_id == session_id);
+                .pending_grants
+                .iter()
+                .any(|g| g.session_id == session_id);
             if matches_grant {
-                self.begin_controller_session();
+                self.begin_controller_session(session_id);
             } else if !session_id.is_empty() {
-                // 乱序防御：确认先于授权到达，暂存，等授权到达时立即建立。
-                self.lock_inner().early_accept = Some(session_id.to_owned());
+                // 乱序防御：确认先于授权到达，按 sid 暂存，等授权到达时立即建立。按集合去重，
+                // 服务端重发同一条确认不应堆积多条。
+                let mut inner = self.lock_inner();
+                if !inner.early_accepts.iter().any(|sid| sid == session_id) {
+                    inner.early_accepts.push(session_id.to_owned());
+                }
             }
             return;
         }
@@ -2324,19 +3222,20 @@ impl RemoteManager {
         });
     }
 
-    /// 控制器等待确认超时：清掉授权与 active，记错误。
+    /// 控制器等待确认超时：只清理该 `session_id` 的授权与占位槽位，记错误。
+    ///
+    /// 按 sid 精确清理（不再用「当前会话」泛指）：多开后某条会话的确认超时绝不能把焦点或其它
+    /// 会话清掉。授权已被消费（确认已到、会话已建立）时本超时无操作。
     fn on_wait_timeout(&self, session_id: &str) {
         let is_pending = self
             .lock_inner()
-            .pending_grant
-            .as_ref()
-            .is_some_and(|g| g.session_id == session_id);
+            .pending_grants
+            .iter()
+            .any(|g| g.session_id == session_id);
         if !is_pending {
             return;
         }
-        // 授权与 active 的 `session_id` 恒等（`start_controller` 一起写入），故按「当前会话」
-        // 清理（`None`）即可，避免只清掉授权却把 active 落在 `Negotiating`。
-        self.conclude_session(None, Some("等待对端确认超时".to_owned()));
+        self.conclude_session(Some(session_id), Some("等待对端确认超时".to_owned()));
     }
 }
 
@@ -2410,25 +3309,29 @@ impl RemoteBridge for RemoteManager {
 
     fn on_disconnected(&self) {
         *self.lock_upstream() = None;
-        if let Some(active) = self.take_active() {
-            active.cancel.cancel();
-        }
-        self.lock_cmd().take();
-        // 清掉残留输入：上一场没来得及发出的按键/移动不能带到下一场对端。
-        self.input.clear();
-        // 控制通道已断，服务端会把这侧的会话判死：任何挂起请求/授权都不可能再走通。
+        // 控制通道已断，服务端会把这侧的会话判死：任何挂起请求/授权/连接请求都不可能再走通。
         // 待确认的接入请求**只本地清掉、不发拒绝**（没有通道可发；即便发出去，服务端也已
         // 回收该会话，只会记一条「未知 session」），否则用户点「接受」会给一个永远起不来的
         // 会话登记 token 并回 accepted:true。
         {
             let mut inner = self.lock_inner();
+            // 取消并清空**全部**会话（多开后每一条都要收掉），同时清掉各会话的残留输入。
+            for slot in inner.sessions.drain(..) {
+                slot.handle.cancel.cancel();
+                if let Some(input) = slot.input.as_ref() {
+                    input.clear();
+                }
+            }
+            inner.focus = None;
             inner.pending_request = None;
-            inner.pending_grant = None;
-            inner.early_accept = None;
+            inner.pending_grants.clear();
+            inner.early_accepts.clear();
+            inner.pending_connects.clear();
         }
         self.update_ui(|s| {
             s.connected = false;
             s.active = None;
+            s.sessions.clear();
             s.pending_approval = None;
             // 控制通道已断：会话级读数不再可信，清掉。
             s.clear_session_readings();
@@ -2487,11 +3390,14 @@ async fn pump_outbound(mgr: Weak<RemoteManager>, notify: Arc<Notify>) {
     }
 }
 
-/// 把传输事件泵进 UI 状态，直到会话结束（hub 被 drop，通道关闭）或管理器释放。
+/// 把传输事件泵进对应会话槽位，直到会话结束（hub 被 drop，通道关闭）或管理器释放。
+///
+/// 绑定 `session_id`：旧会话的迟到事件只会落到旧会话的槽位（已不存在则丢弃），不会写进新会话。
 async fn pump_transfer_events(
     mgr: Arc<RemoteManager>,
     mut rx: mpsc::UnboundedReceiver<TransferEvent>,
     cancel: CancellationToken,
+    session_id: String,
 ) {
     loop {
         let event = tokio::select! {
@@ -2502,44 +3408,47 @@ async fn pump_transfer_events(
                 None => break,
             },
         };
-        apply_transfer_event(&mgr, event);
+        apply_transfer_event(&mgr, &session_id, event);
     }
 }
 
-/// 把一条传输事件写进 [`RemoteUiState`]。
-fn apply_transfer_event(mgr: &RemoteManager, event: TransferEvent) {
-    mgr.update_ui(|s| match event {
+/// 把一条传输事件写进**指定会话**的读数（焦点会话会同步投影到 `ui_tx`）。
+fn apply_transfer_event(mgr: &RemoteManager, session_id: &str, event: TransferEvent) {
+    mgr.apply_readings(session_id, move |r| match event {
         TransferEvent::Listed { path, entries } => {
-            s.remote_dir = path;
-            s.remote_entries = entries;
+            r.remote_dir = path;
+            r.remote_entries = entries;
         }
         TransferEvent::Started(progress) => {
-            s.transfers.retain(|t| t.id != progress.id);
-            s.transfers.push(progress);
-            s.transfer_note = None;
+            r.transfers.retain(|t| t.id != progress.id);
+            r.transfers.push(progress);
+            r.transfer_note = None;
         }
         TransferEvent::Progress { id, done, total } => {
-            if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
+            if let Some(t) = r.transfers.iter_mut().find(|t| t.id == id) {
                 t.done = done;
                 t.total = total;
             }
         }
         TransferEvent::Finished { id, path } => {
-            s.transfers.retain(|t| t.id != id);
-            s.transfer_note = Some(format!("已完成：{path}"));
+            r.transfers.retain(|t| t.id != id);
+            r.transfer_note = Some(format!("已完成：{path}"));
         }
         TransferEvent::Failed { id, reason } => {
-            s.transfers.retain(|t| t.id != id);
-            s.transfer_note = Some(format!("失败：{reason}"));
+            r.transfers.retain(|t| t.id != id);
+            r.transfer_note = Some(format!("失败：{reason}"));
         }
     });
 }
 
-/// 把会话统计事件泵进 UI 状态，直到会话结束（reporter 被 drop，通道关闭）或管理器释放。
+/// 把会话统计事件泵进对应会话槽位，直到会话结束（reporter 被 drop，通道关闭）或管理器释放。
+///
+/// 绑定 `session_id`：旧会话的迟到事件只会落到旧会话的槽位（已不存在则丢弃），不会写进新会话。
 async fn pump_session_stats(
     mgr: Arc<RemoteManager>,
     mut rx: mpsc::UnboundedReceiver<SessionStats>,
     cancel: CancellationToken,
+    session_id: String,
 ) {
     loop {
         let event = tokio::select! {
@@ -2550,24 +3459,24 @@ async fn pump_session_stats(
                 None => break,
             },
         };
-        apply_session_stats(&mgr, event);
+        apply_session_stats(&mgr, &session_id, event);
     }
 }
 
-/// 把一条统计事件写进 [`RemoteUiState`]。
+/// 把一条统计事件写进**指定会话**的读数（焦点会话会同步投影到 `ui_tx`，非焦点只更新摘要）。
 #[expect(
     clippy::too_many_lines,
     reason = "一条事件一个分支的扁平 match；拆开只会让新增字段时漏改"
 )]
-fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
+fn apply_session_stats(mgr: &RemoteManager, session_id: &str, event: SessionStats) {
     match event {
         SessionStats::Rtt(rtt) => {
             // 毫秒足够 UI 展示；超长 RTT（> ~49 天）不可信，钳到 u32 上限即可，不 panic。
             let sample = u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX);
-            mgr.update_ui(|s| {
+            mgr.apply_readings(session_id, move |r| {
                 // EMA 平滑：`new = (old * 3 + sample) / 4`，无旧值时直接用样本。用 u64 中间量
                 // 避免 `old * 3` 溢出 u32；结果恒 <= 二者最大值，`try_from` 必成功。
-                s.latency_ms = Some(match s.latency_ms {
+                r.latency_ms = Some(match r.latency_ms {
                     Some(old) => u32::try_from((u64::from(old) * 3 + u64::from(sample)) / 4)
                         .unwrap_or(u32::MAX),
                     None => sample,
@@ -2587,24 +3496,24 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
             changed_permille,
         } => {
             // 被控端编码侧读数：直接写入，不做平滑（数值本身已是 1s 窗口的平均）。
-            mgr.update_ui(|s| {
-                s.encode_ms = Some(encode_ms);
-                s.encode_capture_us = Some(capture_us);
-                s.encode_skipped = Some(skipped);
-                s.encode_fps = Some(fps);
-                s.encode_kbps = Some(bitrate_kbps);
-                s.encode_keyframes = Some(keyframes);
-                s.encode_idr_kbps = Some(idr_kbps);
-                s.encode_idr_bytes = Some(idr_bytes);
-                s.encode_p_kbps = Some(p_kbps);
-                s.encode_changed_permille = Some(changed_permille);
+            mgr.apply_readings(session_id, move |r| {
+                r.encode_ms = Some(encode_ms);
+                r.encode_capture_us = Some(capture_us);
+                r.encode_skipped = Some(skipped);
+                r.encode_fps = Some(fps);
+                r.encode_kbps = Some(bitrate_kbps);
+                r.encode_keyframes = Some(keyframes);
+                r.encode_idr_kbps = Some(idr_kbps);
+                r.encode_idr_bytes = Some(idr_bytes);
+                r.encode_p_kbps = Some(p_kbps);
+                r.encode_changed_permille = Some(changed_permille);
             });
         }
         SessionStats::KeyframeRequest { reason } => {
             // 按原因累计。UI 跨轮询求差得到每秒速率（见 `RemoteView::poll_keyframe_rate`）。
             let index = reason.index();
-            mgr.update_ui(|s| {
-                if let Some(slot) = s.keyframe_requests.get_mut(index) {
+            mgr.apply_readings(session_id, move |r| {
+                if let Some(slot) = r.keyframe_requests.get_mut(index) {
                     *slot = slot.saturating_add(1);
                 }
             });
@@ -2621,76 +3530,73 @@ fn apply_session_stats(mgr: &RemoteManager, event: SessionStats) {
             jitter_ms,
             clock_offset_us,
         } => {
-            mgr.update_ui(|s| {
-                s.decode_ms = Some(decode_ms);
-                s.recv_kbps = Some(recv_kbps);
-                s.decode_frames = Some(frames);
-                s.decode_packets = Some(packets);
-                s.decode_dropped = Some(dropped);
-                s.decode_patches = Some(patches);
-                s.e2e_ms = Some(e2e_ms);
-                s.decode_backlog = Some(backlog);
-                s.jitter_ms = Some(jitter_ms);
+            mgr.apply_readings(session_id, move |r| {
+                r.decode_ms = Some(decode_ms);
+                r.recv_kbps = Some(recv_kbps);
+                r.decode_frames = Some(frames);
+                r.decode_packets = Some(packets);
+                r.decode_dropped = Some(dropped);
+                r.decode_patches = Some(patches);
+                r.e2e_ms = Some(e2e_ms);
+                r.decode_backlog = Some(backlog);
+                r.jitter_ms = Some(jitter_ms);
                 // `UNKNOWN_OFFSET` 是「尚未估计」的哨兵：UI 要显示「—」，不能拿去算延迟。
-                s.clock_offset_us =
+                r.clock_offset_us =
                     (clock_offset_us != crate::clock::UNKNOWN_OFFSET).then_some(clock_offset_us);
             });
         }
         SessionStats::Codec { codec } => {
-            mgr.update_ui(|s| s.codec = Some(codec));
+            mgr.apply_readings(session_id, move |r| r.codec = Some(codec));
         }
         SessionStats::EncodeDims { width, height } => {
-            mgr.update_ui(|s| s.encode_dims = Some((width, height)));
+            mgr.apply_readings(session_id, move |r| r.encode_dims = Some((width, height)));
         }
         SessionStats::DecoderInfo {
             backend,
             adapter,
             hardware,
         } => {
-            mgr.update_ui(|s| {
-                s.decode_backend = Some(backend);
-                s.decode_adapter = if adapter.is_empty() {
+            mgr.apply_readings(session_id, move |r| {
+                r.decode_backend = Some(backend);
+                r.decode_adapter = if adapter.is_empty() {
                     None
                 } else {
                     Some(adapter)
                 };
-                s.decode_hardware = Some(hardware);
+                r.decode_hardware = Some(hardware);
             });
         }
         SessionStats::Host(host) => {
-            // 整机遥测：直接覆盖（字段本身是 1s 窗口读数）。`Box` 在这里解引用，
-            // 旧值随 `update_ui` 的闭包被替换掉。
-            mgr.update_ui(move |s| s.host = Some(*host));
+            // 整机遥测：直接覆盖（字段本身是 1s 窗口读数）。`Box` 在这里解引用。
+            mgr.apply_readings(session_id, move |r| r.host = Some(*host));
         }
         SessionStats::Transport(stats) => {
-            mgr.update_ui(|s| s.transport_stats = Some(stats));
+            mgr.apply_readings(session_id, move |r| r.transport_stats = Some(stats));
         }
         SessionStats::Audio(state) => {
-            mgr.update_ui(move |s| {
-                s.audio_available = state.available;
-                s.audio_enabled = state.enabled;
-                s.audio_reason.clone_from(&state.reason);
+            mgr.apply_readings(session_id, move |r| {
+                r.audio_available = state.available;
+                r.audio_enabled = state.enabled;
+                r.audio_reason.clone_from(&state.reason);
             });
         }
         SessionStats::AudioPlayback(stats) => {
-            mgr.update_ui(move |s| {
-                s.audio_received = stats.received;
-                s.audio_dropped = stats.dropped;
-                s.audio_underruns = stats.underruns;
-                s.audio_buffer_ms = stats.buffer_ms;
+            mgr.apply_readings(session_id, move |r| {
+                r.audio_received = stats.received;
+                r.audio_dropped = stats.dropped;
+                r.audio_underruns = stats.underruns;
+                r.audio_buffer_ms = stats.buffer_ms;
             });
         }
-        SessionStats::TransportPath { session_id, path } => {
-            // **按会话守卫**：统计事件与 `active` 不是原子绑定的，迟到的旧事件会把下一场
-            // 会话标成错误的路径。判据与 `mark_active` 完全一致。
-            mgr.update_ui(move |s| {
-                if s.active
-                    .as_ref()
-                    .is_some_and(|a| a.session_id == session_id)
-                {
-                    s.transport = Some(path);
-                }
-            });
+        SessionStats::TransportPath {
+            session_id: event_sid,
+            path,
+        } => {
+            // **按会话守卫**：事件自带的 sid 必须与泵绑定的 sid 一致（迟到的旧事件不得把路径
+            // 写进别的会话）；再按槽位落库（槽位不存在即丢弃）。
+            if event_sid == session_id {
+                mgr.apply_readings(session_id, move |r| r.transport = Some(path));
+            }
         }
     }
 }
@@ -3359,9 +4265,9 @@ mod tests {
         // 只取消令牌（不调 abort_active），以验证会话任务自身对取消敏感并完成收尾。
         let cancel = mgr
             .lock_inner()
-            .active
-            .as_ref()
+            .session("s1")
             .expect("应处于控制器会话")
+            .handle
             .cancel
             .clone();
         cancel.cancel();
@@ -3468,7 +4374,10 @@ mod tests {
             "关闭被控开关不得中断本机作为控制方的会话"
         );
         assert!(
-            mgr.lock_inner().pending_grant.is_some(),
+            mgr.lock_inner()
+                .pending_grants
+                .iter()
+                .any(|g| g.session_id == "s-control"),
             "也不得清掉控制器会话的待确认授权"
         );
     }
@@ -3519,7 +4428,7 @@ mod tests {
             target_platform: "linux".to_owned(),
             params: params(),
         });
-        // 请求 B 到来，取代 A 并重新武装等待（复现触发路径）。
+        // 请求 B 到来：多开后两条并存（不再取代 A），焦点落在最新的 B。
         mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
             session_id: "s-b".to_owned(),
             token: "t".to_owned(),
@@ -3535,17 +4444,72 @@ mod tests {
             Some("s-b")
         );
 
-        // 服务端在会话签发前拒绝（空 sid，如目标离线/未开启被控）。
+        // 服务端在会话签发前拒绝（空 sid，如目标离线/未开启被控）：只清**最早一个**未建立的
+        // 占位（s-a），后来的 s-b 不受影响。
         mgr.handle_control_message(ControlMessage::RemoteSessionResponse {
             session_id: String::new(),
             accepted: false,
             reason: Some("目标不在线".to_owned()),
         });
 
+        let sids: Vec<String> = mgr
+            .snapshot()
+            .sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(
+            sids,
+            vec!["s-b".to_owned()],
+            "空 sid 拒绝应只清最早的占位 s-a"
+        );
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-b"),
+            "s-b 应保留且仍是焦点"
+        );
+        assert_eq!(
+            mgr.snapshot().last_error.as_deref(),
+            Some("目标不在线"),
+            "应记录拒绝原因"
+        );
+        {
+            let inner = mgr.lock_inner();
+            assert!(
+                inner.pending_grants.iter().all(|g| g.session_id != "s-a"),
+                "s-a 的授权应被清掉"
+            );
+            assert!(
+                inner.pending_grants.iter().any(|g| g.session_id == "s-b"),
+                "s-b 的授权不得被误伤"
+            );
+        }
+
+        // 单会话场景（唯一占位）：空 sid 拒绝后会话清空、不留 Negotiating（与旧行为等价）。
+        let mgr = manager(true);
+        mgr.handle_control_message(ControlMessage::RemoteCapability {
+            params: Some(params()),
+        });
+        mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
+            session_id: "s-only".to_owned(),
+            token: "t".to_owned(),
+            target_client: "987654321".to_owned(),
+            target_platform: "linux".to_owned(),
+            params: params(),
+        });
+        mgr.handle_control_message(ControlMessage::RemoteSessionResponse {
+            session_id: String::new(),
+            accepted: false,
+            reason: Some("目标不在线".to_owned()),
+        });
         assert!(
             mgr.snapshot().active.is_none(),
             "空 sid 拒绝后不得把 active 留在 Negotiating"
         );
+        assert_eq!(mgr.snapshot().sessions.len(), 0, "单会话占位清掉后应无会话");
         assert_eq!(
             mgr.snapshot().last_error.as_deref(),
             Some("目标不在线"),
@@ -3563,25 +4527,8 @@ mod tests {
     async fn empty_sid_denial_keeps_established_session() {
         for role in [SessionRole::Controller, SessionRole::Controlled] {
             let mgr = manager(true);
-            let cancel = CancellationToken::new();
-            // 直接摆出「已建立」状态：`mark_active` 是唯一的置位点，这里不必跑真实会话。
-            mgr.set_active(ActiveHandle {
-                session_id: "s1".to_owned(),
-                role,
-                cancel: cancel.clone(),
-                established: true,
-            });
-            mgr.update_ui(|s| {
-                s.active = Some(ActiveSessionInfo {
-                    session_id: "s1".to_owned(),
-                    role,
-                    peer_name: "office-pc".to_owned(),
-                    peer_platform: "windows".to_owned(),
-                    mode: RemoteMode::Control,
-                    state: SessionState::Active,
-                    started_at_ms: 0,
-                });
-            });
+            // 直接摆出「已建立」状态（真实路径由 `mark_active` 置位，这里不必跑真实会话）。
+            let cancel = mgr.seed_session("s1", role, true);
 
             mgr.handle_control_message(ControlMessage::RemoteSessionResponse {
                 session_id: String::new(),
@@ -3608,26 +4555,22 @@ mod tests {
         }
     }
 
-    /// 乱序防御（被控端确认先于授权到达）不得被 `start_controller` 自己的「中断旧会话」步骤抹掉。
-    ///
-    /// `abort_active` 走的 `conclude_session(None, _)` 会连 `early_accept` 一起清；若不清点出本次
-    /// 请求的那条标记，`already_accepted` 判定必然失败，会话退化成空等 `approval_wait_timeout`
-    /// （60s）后才失败。
+    /// 乱序防御（被控端确认先于授权到达）：确认按 sid 暂存，授权后到时立即消费并建立，
+    /// 不得退化成空等 `approval_wait_timeout`（60s）。
     #[tokio::test]
     async fn early_accept_survives_grant_start() {
         let mgr = manager(true);
         mgr.handle_control_message(ControlMessage::RemoteCapability {
             params: Some(params()),
         });
-        // 确认先到（授权还没来）→ 暂存。
+        // 确认先到（授权还没来）→ 按 sid 暂存。
         mgr.handle_control_message(ControlMessage::RemoteSessionResponse {
             session_id: "s3".into(),
             accepted: true,
             reason: None,
         });
-        assert_eq!(
-            mgr.lock_inner().early_accept.as_deref(),
-            Some("s3"),
+        assert!(
+            mgr.lock_inner().early_accepts.iter().any(|s| s == "s3"),
             "确认应先被暂存"
         );
 
@@ -3641,11 +4584,11 @@ mod tests {
         });
 
         assert!(
-            mgr.lock_inner().pending_grant.is_none(),
+            mgr.lock_inner().pending_grants.is_empty(),
             "确认已到，授权应被立即消费（修复前会退化成 arm_wait_timeout 空等 60s）"
         );
         assert!(
-            mgr.lock_inner().early_accept.is_none(),
+            mgr.lock_inner().early_accepts.is_empty(),
             "暂存应被消费掉，不留残留"
         );
     }
@@ -3654,10 +4597,6 @@ mod tests {
     /// `Ok(deliberate:false)` 与 `Err(_)` → `false`（连接是断的/失败的）。`false` 是断线自动
     /// 重连的唯一判据，判错会让「用户主动挂断」被当成断线而自动重连回来。
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "会话收尾要逐项断言所有会话级读数被清零，拆开反而容易漏测"
-    )]
     async fn finish_session_records_end_and_deliberate_flag() {
         let cases = [
             (
@@ -3678,57 +4617,45 @@ mod tests {
         ];
         for (input, expected_deliberate) in cases {
             let mgr = manager(true);
-            mgr.set_active(ActiveHandle {
-                session_id: "s1".to_owned(),
-                role: SessionRole::Controller,
-                cancel: CancellationToken::new(),
-                established: true,
-            });
-            mgr.update_ui(|s| {
-                s.active = Some(ActiveSessionInfo {
-                    session_id: "s1".to_owned(),
-                    role: SessionRole::Controller,
-                    peer_name: "peer".to_owned(),
-                    peer_platform: "windows".to_owned(),
-                    mode: RemoteMode::Control,
-                    state: SessionState::Active,
-                    started_at_ms: 0,
-                });
-                s.latency_ms = Some(42);
-                s.transport = Some(TransportPath::Relay);
+            // 摆出一个已建立的会话槽位；会话级读数现在存在槽位的 `SessionReadings` 里。
+            let _cancel = mgr.seed_session("s1", SessionRole::Controller, true);
+            mgr.apply_readings("s1", |r| {
+                r.latency_ms = Some(42);
+                r.transport = Some(TransportPath::Relay);
                 // 阶段 3 的编解码读数同样是**会话级**的，必须一起清（曾经漏掉，旧值跨会话残留）。
-                s.encode_ms = Some(8);
-                s.encode_capture_us = Some(5000);
-                s.encode_skipped = Some(7);
-                s.encode_fps = Some(12);
-                s.encode_kbps = Some(4000);
-                s.encode_keyframes = Some(1);
-                s.encode_idr_kbps = Some(300);
-                s.encode_p_kbps = Some(3700);
-                s.encode_changed_permille = Some(30);
-                s.decode_ms = Some(11);
-                s.recv_kbps = Some(3800);
-                s.decode_frames = Some(55);
-                s.decode_packets = Some(400);
-                s.decode_dropped = Some(3);
+                r.encode_ms = Some(8);
+                r.encode_capture_us = Some(5000);
+                r.encode_skipped = Some(7);
+                r.encode_fps = Some(12);
+                r.encode_kbps = Some(4000);
+                r.encode_keyframes = Some(1);
+                r.encode_idr_kbps = Some(300);
+                r.encode_p_kbps = Some(3700);
+                r.encode_changed_permille = Some(30);
+                r.decode_ms = Some(11);
+                r.recv_kbps = Some(3800);
+                r.decode_frames = Some(55);
+                r.decode_packets = Some(400);
+                r.decode_dropped = Some(3);
                 // v8 新增的会话级读数同样必须被清（否则角标会显示上一场的「对端平台/编码器」）。
-                s.codec = Some(crate::session::CodecId::H264);
-                s.encode_dims = Some((1920, 1080));
-                s.decode_backend = Some("MF DXVA".to_owned());
-                s.decode_adapter = Some("NVIDIA".to_owned());
-                s.decode_hardware = Some(true);
-                s.host = Some(crate::session::HostStats::default());
-                s.transport_stats = Some(crate::stats::TransportStats::default());
-                s.e2e_ms = Some(42);
-                s.jitter_ms = Some(3);
-                s.decode_backlog = Some(2);
-                s.clock_offset_us = Some(1234);
+                r.codec = Some(crate::session::CodecId::H264);
+                r.encode_dims = Some((1920, 1080));
+                r.decode_backend = Some("MF DXVA".to_owned());
+                r.decode_adapter = Some("NVIDIA".to_owned());
+                r.decode_hardware = Some(true);
+                r.host = Some(crate::session::HostStats::default());
+                r.transport_stats = Some(crate::stats::TransportStats::default());
+                r.e2e_ms = Some(42);
+                r.jitter_ms = Some(3);
+                r.decode_backlog = Some(2);
+                r.clock_offset_us = Some(1234);
             });
 
             mgr.finish_session("s1", input);
 
             let snap = mgr.snapshot();
             assert!(snap.active.is_none(), "会话应被清空");
+            assert!(snap.sessions.is_empty(), "会话摘要列表应清空");
             assert_eq!(snap.latency_ms, None, "延迟读数应清零");
             assert_eq!(snap.transport, None, "路径应清零");
             assert_eq!(snap.encode_ms, None, "编码耗时读数应清零");
@@ -3763,5 +4690,582 @@ mod tests {
                 "deliberate 判定错误：{end:?}"
             );
         }
+    }
+
+    // ── 多开（多会话）用例 ─────────────────────────────────────────────
+
+    /// 注入一次控制器授权（`RemoteConnectGrant`）。
+    fn grant_controller(mgr: &Arc<RemoteManager>, session_id: &str, target: &str) {
+        mgr.handle_control_message(ControlMessage::RemoteConnectGrant {
+            session_id: session_id.to_owned(),
+            token: format!("tok-{session_id}"),
+            target_client: target.to_owned(),
+            target_platform: "linux".to_owned(),
+            params: params(),
+        });
+    }
+
+    /// ① 两个控制器会话并发存在且互不干扰：统计事件按 sid 写进各自槽位，摘要/投影各归各的。
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "用例要一次性覆盖槽位隔离、投影、摘要与错位事件防御，拆开反而看不出全貌"
+    )]
+    async fn two_controller_sessions_coexist_with_isolated_readings() {
+        let mgr = manager(true);
+        mgr.handle_control_message(ControlMessage::RemoteCapability {
+            params: Some(params()),
+        });
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+
+        let snap = mgr.snapshot();
+        assert_eq!(snap.sessions.len(), 2, "两个控制器会话应并存");
+        assert_eq!(snap.sessions[0].session_id, "s-a");
+        assert_eq!(snap.sessions[1].session_id, "s-b");
+        assert!(!snap.sessions[0].focused, "a 不应是焦点");
+        assert!(snap.sessions[1].focused, "最新受理的 b 应为焦点");
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-b")
+        );
+        assert_eq!(snap.sessions[0].peer_client, "peer-a");
+        assert_eq!(snap.sessions[1].peer_client, "peer-b");
+
+        // 统计事件按会话写进各自槽位。
+        apply_session_stats(&mgr, "s-a", SessionStats::Rtt(Duration::from_millis(120)));
+        apply_session_stats(&mgr, "s-b", SessionStats::Rtt(Duration::from_millis(40)));
+        apply_session_stats(
+            &mgr,
+            "s-a",
+            SessionStats::TransportPath {
+                session_id: "s-a".to_owned(),
+                path: TransportPath::Relay,
+            },
+        );
+        apply_session_stats(
+            &mgr,
+            "s-b",
+            SessionStats::TransportPath {
+                session_id: "s-b".to_owned(),
+                path: TransportPath::Direct,
+            },
+        );
+        // 事件自带的 sid 与泵绑定 sid 不一致时不得写入（迟到/错位事件防御）。
+        apply_session_stats(
+            &mgr,
+            "s-b",
+            SessionStats::TransportPath {
+                session_id: "s-a".to_owned(),
+                path: TransportPath::Punch,
+            },
+        );
+
+        let snap_b = mgr.snapshot();
+        assert_eq!(snap_b.latency_ms, Some(40), "焦点 b 应投影 b 的延迟");
+        assert_eq!(snap_b.transport, Some(TransportPath::Direct));
+        assert_eq!(
+            snap_b
+                .sessions
+                .iter()
+                .find(|s| s.session_id == "s-a")
+                .and_then(|s| s.latency_ms),
+            Some(120),
+            "摘要里 a 的延迟应来自 a 的槽位"
+        );
+        assert_eq!(
+            snap_b
+                .sessions
+                .iter()
+                .find(|s| s.session_id == "s-a")
+                .and_then(|s| s.transport),
+            Some(TransportPath::Relay),
+            "摘要里 a 的路径应来自 a 的槽位"
+        );
+
+        let snap_a = mgr.snapshot_for("s-a").expect("a 应存在");
+        assert_eq!(
+            snap_a.latency_ms,
+            Some(120),
+            "snapshot_for(a) 应取 a 的读数"
+        );
+        assert_eq!(
+            snap_a.transport,
+            Some(TransportPath::Relay),
+            "错位事件不得覆盖 a 的路径"
+        );
+        assert_eq!(
+            snap_a.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-a")
+        );
+        assert!(
+            snap_a
+                .sessions
+                .iter()
+                .any(|s| s.session_id == "s-b" && s.focused),
+            "focused 标志按真实焦点保留"
+        );
+        assert!(
+            mgr.snapshot_for("nope").is_none(),
+            "不存在的会话应返回 None"
+        );
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-b"),
+            "snapshot_for 只读，焦点仍是 b"
+        );
+        {
+            let inner = mgr.lock_inner();
+            assert_eq!(
+                inner
+                    .session("s-a")
+                    .expect("a 槽位应存在")
+                    .readings
+                    .latency_ms,
+                Some(120)
+            );
+            assert_eq!(
+                inner
+                    .session("s-b")
+                    .expect("b 槽位应存在")
+                    .readings
+                    .latency_ms,
+                Some(40)
+            );
+        }
+    }
+
+    /// ② focus 切换后 `snapshot()` / `active` 投影到新焦点，`snapshot_for` 各取各的；不存在返回 false。
+    #[tokio::test]
+    async fn focus_switch_projects_new_focus() {
+        let mgr = manager(true);
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+        apply_session_stats(&mgr, "s-a", SessionStats::Rtt(Duration::from_millis(90)));
+        apply_session_stats(&mgr, "s-b", SessionStats::Rtt(Duration::from_millis(30)));
+
+        assert!(mgr.focus_session("s-a"), "切入已存在的会话应成功");
+        let snap = mgr.snapshot();
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-a")
+        );
+        assert_eq!(snap.latency_ms, Some(90), "切焦点后读数应投影到新焦点");
+        assert_eq!(mgr.focused_session().as_deref(), Some("s-a"));
+        let a = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-a")
+            .expect("摘要应含 a");
+        let b = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-b")
+            .expect("摘要应含 b");
+        assert!(a.focused && !b.focused, "摘要 focused 标记应同步");
+
+        assert!(
+            mgr.focus_session("s-a"),
+            "已在焦点的会话仍返回 true（幂等）"
+        );
+        assert!(!mgr.focus_session("missing"), "不存在的会话返回 false");
+        assert_eq!(
+            mgr.focused_session().as_deref(),
+            Some("s-a"),
+            "失败的切换不改变焦点"
+        );
+
+        // snapshot_for(b) 给出 b 自己的读数与 active 信息，但 focused 标记仍是真实焦点 a。
+        let sb = mgr.snapshot_for("s-b").expect("b 应存在");
+        assert_eq!(
+            sb.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-b")
+        );
+        assert_eq!(sb.latency_ms, Some(30));
+        assert!(sb
+            .sessions
+            .iter()
+            .any(|s| s.session_id == "s-a" && s.focused));
+        assert!(sb
+            .sessions
+            .iter()
+            .any(|s| s.session_id == "s-b" && !s.focused));
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-a"),
+            "snapshot_for 不改焦点"
+        );
+    }
+
+    /// ③ `abort_session(a)` 只结束 a：b 不受影响并接管焦点；会话句柄随状态同步。
+    #[tokio::test]
+    async fn abort_session_only_ends_that_session() {
+        let mgr = manager(true);
+        let (tx, mut rx) = mpsc::channel(16);
+        mgr.attach(tx);
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+
+        let handle_a = mgr.session_handle("s-a");
+        assert_eq!(handle_a.id(), "s-a");
+        assert!(handle_a.is_alive());
+        assert!(handle_a.snapshot().active.is_some());
+
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-b")
+        );
+        mgr.abort_session("s-a");
+
+        // 只发了 a 的 RemoteSessionEnd。
+        let mut ended = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ControlMessage::RemoteSessionEnd { session_id, reason } = msg {
+                ended.push((session_id, reason));
+            }
+        }
+        assert_eq!(ended, vec![("s-a".to_owned(), "用户中断".to_owned())]);
+
+        let snap = mgr.snapshot();
+        assert_eq!(snap.sessions.len(), 1, "只应剩 b");
+        assert_eq!(snap.sessions[0].session_id, "s-b");
+        assert!(snap.sessions[0].focused);
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-b"),
+            "b 不受影响且成为焦点"
+        );
+        assert!(!handle_a.is_alive(), "a 的句柄应报告不再存活");
+        assert!(mgr.session_handle("s-b").is_alive());
+        assert!(mgr.snapshot_for("s-a").is_none());
+        {
+            let inner = mgr.lock_inner();
+            assert!(
+                inner.pending_grants.iter().all(|g| g.session_id != "s-a"),
+                "a 的待确认授权应一并清掉"
+            );
+            assert!(
+                inner.pending_grants.iter().any(|g| g.session_id == "s-b"),
+                "b 的待确认授权不得被误伤"
+            );
+        }
+        // 幂等：重复中止不 panic、不影响 b。
+        mgr.abort_session("s-a");
+        assert_eq!(mgr.snapshot().sessions.len(), 1);
+        assert!(mgr.session_handle("s-b").is_alive());
+    }
+
+    /// ④ request_connect 可并发多次：各 grant 按 target_client 取各自最早一条请求的 mode。
+    #[tokio::test]
+    async fn request_connect_matches_each_grant_by_target_fifo() {
+        let mgr = manager(true);
+        mgr.handle_control_message(ControlMessage::RemoteCapability {
+            params: Some(params()),
+        });
+        let (tx, mut rx) = mpsc::channel(32);
+        mgr.attach(tx);
+        let _ = rx.try_recv(); // attach 的 announce
+
+        mgr.request_connect("peer-a", RemoteMode::ViewOnly);
+        mgr.request_connect("peer-b", RemoteMode::FileTransfer);
+        mgr.request_connect("peer-a", RemoteMode::Control);
+
+        // 发出的连接请求按调用顺序，且没有被后续请求中止/覆盖。
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ControlMessage::RemoteConnectRequest {
+                target_client,
+                mode,
+            } = msg
+            {
+                sent.push((target_client, mode));
+            }
+        }
+        assert_eq!(
+            sent,
+            vec![
+                ("peer-a".to_owned(), RemoteMode::ViewOnly),
+                ("peer-b".to_owned(), RemoteMode::FileTransfer),
+                ("peer-a".to_owned(), RemoteMode::Control),
+            ]
+        );
+
+        // 先授权 peer-b：取到 FileTransfer，且不消耗 peer-a 的请求。
+        grant_controller(&mgr, "s-b", "peer-b");
+        assert_eq!(
+            mgr.snapshot_for("s-b")
+                .expect("b 应存在")
+                .active
+                .expect("b 应有 active")
+                .mode,
+            RemoteMode::FileTransfer
+        );
+        // 两次授权 peer-a：分别取到最早的 ViewOnly 与随后的 Control。
+        grant_controller(&mgr, "s-a1", "peer-a");
+        grant_controller(&mgr, "s-a2", "peer-a");
+        assert_eq!(
+            mgr.snapshot_for("s-a1")
+                .expect("a1 应存在")
+                .active
+                .expect("a1 应有 active")
+                .mode,
+            RemoteMode::ViewOnly
+        );
+        assert_eq!(
+            mgr.snapshot_for("s-a2")
+                .expect("a2 应存在")
+                .active
+                .expect("a2 应有 active")
+                .mode,
+            RemoteMode::Control
+        );
+
+        // 没有匹配请求的授权回退 Control。
+        grant_controller(&mgr, "s-unknown", "peer-z");
+        assert_eq!(
+            mgr.snapshot_for("s-unknown")
+                .expect("unknown 应存在")
+                .active
+                .expect("unknown 应有 active")
+                .mode,
+            RemoteMode::Control
+        );
+        assert_eq!(mgr.snapshot().sessions.len(), 4, "四次授权应并存四个会话");
+    }
+
+    /// ⑤ 会话结束自动转移焦点：交给剩余会话中 `started_at_ms` 最大的一个；全部结束则回到无会话。
+    #[tokio::test]
+    async fn finish_session_transfers_focus() {
+        let mgr = manager(true);
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+        grant_controller(&mgr, "s-c", "peer-c");
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-c")
+        );
+
+        // 结束焦点 c：移交给剩下 a/b 中 started_at_ms 最大的（b）。
+        mgr.finish_session(
+            "s-c",
+            Ok(SessionEnd {
+                reason: "对端已关闭连接".to_owned(),
+                deliberate: false,
+            }),
+        );
+        let snap = mgr.snapshot();
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-b"),
+            "焦点应移交给最新的剩余会话 b"
+        );
+        assert_eq!(snap.sessions.len(), 2);
+        assert_eq!(
+            snap.session_end,
+            Some((
+                "s-c".to_owned(),
+                SessionEnd {
+                    reason: "对端已关闭连接".to_owned(),
+                    deliberate: false,
+                }
+            ))
+        );
+        assert_eq!(snap.last_error, None, "正常结束不记 last_error");
+
+        // 结束非焦点会话 a：焦点不动，失败写 last_error。
+        mgr.finish_session("s-a", Err(RemoteError::Signaling("boom".to_owned())));
+        let snap = mgr.snapshot();
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-b"),
+            "结束非焦点会话不动焦点"
+        );
+        assert_eq!(snap.last_error.as_deref(), Some("signaling error: boom"));
+        assert_eq!(snap.sessions.len(), 1);
+
+        // 结束最后一个：焦点清空、active 为 None、读数清零。
+        mgr.finish_session(
+            "s-b",
+            Ok(SessionEnd {
+                reason: "用户中断".to_owned(),
+                deliberate: true,
+            }),
+        );
+        let snap = mgr.snapshot();
+        assert!(snap.active.is_none());
+        assert_eq!(snap.sessions.len(), 0, "全部结束后会话列表应为空");
+        assert_eq!(mgr.focused_session(), None);
+        // 迟到的 finish 不改变任何状态。
+        mgr.finish_session("s-b", Err(RemoteError::Signaling("late".to_owned())));
+        assert_eq!(mgr.snapshot().sessions.len(), 0, "迟到 finish 不得复活会话");
+    }
+
+    /// `abort_active` 只中止焦点会话（单会话时与旧行为一致）；`on_disconnected` 清空全部会话。
+    #[tokio::test]
+    async fn abort_active_is_focus_only_and_disconnect_clears_all() {
+        let mgr = manager(true);
+        let (tx, _rx) = mpsc::channel(16);
+        mgr.attach(tx);
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+        assert_eq!(
+            mgr.snapshot()
+                .active
+                .as_ref()
+                .map(|a| a.session_id.as_str()),
+            Some("s-b")
+        );
+
+        mgr.abort_active();
+        let snap = mgr.snapshot();
+        assert_eq!(
+            snap.sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-a"],
+            "只应中止焦点的 b"
+        );
+        assert_eq!(
+            snap.active.as_ref().map(|a| a.session_id.as_str()),
+            Some("s-a"),
+            "焦点自动移交给剩下的 a"
+        );
+        assert!(mgr.session_handle("s-a").is_alive());
+
+        // 控制通道断开：取消并清空全部会话与 pending 状态。
+        grant_controller(&mgr, "s-c", "peer-c");
+        mgr.on_disconnected();
+        let snap = mgr.snapshot();
+        assert!(!snap.connected);
+        assert!(snap.sessions.is_empty(), "断开后应清空全部会话");
+        assert!(snap.active.is_none());
+        assert!(mgr.focused_session().is_none());
+        let inner = mgr.lock_inner();
+        assert_eq!(inner.sessions.len(), 0, "断开后槽位表应为空");
+        assert_eq!(inner.pending_grants.len(), 0, "断开后授权表应为空");
+        assert_eq!(inner.early_accepts.len(), 0, "断开后乱序暂存应为空");
+        assert_eq!(
+            inner.pending_connects.len(),
+            0,
+            "断开后待匹配连接请求应为空"
+        );
+    }
+
+    /// 画面上报目标按会话独立：factory 在槽位创建时按 session_id 调用一次并固定给该会话。
+    #[tokio::test]
+    async fn frame_sink_factory_is_called_once_per_session() {
+        let mgr = manager(true);
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        mgr.install_frame_sink_factory(Arc::new(move |session_id: &str| {
+            recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(session_id.to_owned());
+            Arc::new(RecordingSink) as Arc<dyn FrameSink>
+        }));
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b");
+        let got = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(got, vec!["s-a".to_owned(), "s-b".to_owned()]);
+        // 每个槽位各自持有 sink（两个不同实例，不是共享单例）。
+        let inner = mgr.lock_inner();
+        let a = inner.session("s-a").and_then(|s| s.frame_sink.clone());
+        let b = inner.session("s-b").and_then(|s| s.frame_sink.clone());
+        let (Some(a), Some(b)) = (a, b) else {
+            panic!("两个控制器槽位都应持有 frame_sink");
+        };
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "不同会话应各自持有专属 sink，而不是共享单例"
+        );
+    }
+
+    /// 会话作用域命令互不串台：输入缓冲、显示器选择、命令通道都按会话独立。
+    #[tokio::test]
+    async fn session_scoped_commands_do_not_leak_between_sessions() {
+        let mgr = manager(true);
+        grant_controller(&mgr, "s-a", "peer-a");
+        grant_controller(&mgr, "s-b", "peer-b"); // 焦点 = b
+
+        // 输入：只投给 a 的事件不得出现在 b 的缓冲里。
+        let mv = InputEvent::MouseMove {
+            x: 7,
+            y: 9,
+            display: 0,
+        };
+        mgr.send_input_for("s-a", mv);
+        {
+            let inner = mgr.lock_inner();
+            let a = inner.session("s-a").expect("a 槽位应存在");
+            let b = inner.session("s-b").expect("b 槽位应存在");
+            assert!(
+                a.input.as_ref().is_some_and(|i| i.has_pending()),
+                "a 的输入缓冲应有事件"
+            );
+            assert!(
+                !b.input.as_ref().is_some_and(|i| i.has_pending()),
+                "b 的输入缓冲不得收到 a 的事件"
+            );
+        }
+
+        // 显示器选择：只写 a 的读数并发命令到 a 的命令通道。
+        mgr.select_display_for("s-a", 2);
+        assert_eq!(
+            mgr.snapshot_for("s-a").expect("a 应存在").selected_display,
+            2
+        );
+        assert_eq!(
+            mgr.snapshot_for("s-b").expect("b 应存在").selected_display,
+            0,
+            "b 的读数不受 a 的命令影响"
+        );
+        assert_eq!(
+            mgr.snapshot().selected_display,
+            0,
+            "焦点 b 的投影仍是 b 的读数"
+        );
+
+        // 命令通道：a 的命令只到 a 的 cmd_rx。
+        mgr.send_clipboard_for("s-a", "hello-a".to_owned());
+        let mut inner = mgr.lock_inner();
+        let grant_a = inner
+            .pending_grants
+            .iter_mut()
+            .find(|g| g.session_id == "s-a")
+            .expect("a 的授权应存在");
+        assert!(matches!(
+            grant_a.cmd_rx.try_recv(),
+            Ok(ControllerCommand::SelectDisplay(2))
+        ));
+        assert!(matches!(
+            grant_a.cmd_rx.try_recv(),
+            Ok(ControllerCommand::Clipboard(text)) if text == "hello-a"
+        ));
+        let grant_b = inner
+            .pending_grants
+            .iter_mut()
+            .find(|g| g.session_id == "s-b")
+            .expect("b 的授权应存在");
+        assert!(
+            grant_b.cmd_rx.try_recv().is_err(),
+            "b 的命令通道不得收到 a 的命令"
+        );
     }
 }

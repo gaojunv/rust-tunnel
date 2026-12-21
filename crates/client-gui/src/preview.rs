@@ -116,6 +116,10 @@ impl rust_tunnel_remote::TransportEstablisher for PreviewEstablisher {
 /// 构造一份**不联网**的远程引擎并把合成状态写进 UI 快照，供远程页 / 弹窗截图评审。
 ///
 /// 引擎不挂控制通道、不安装平台实现、不打开任何套接字；只有 UI 读取的快照里有数据。
+#[expect(
+    clippy::too_many_lines,
+    reason = "演示数据一次性列完各预设模式的合成快照；拆开只会把 manager 与 mode 反复传递"
+)]
 fn seed_remote(app_state: &AppState, mode: &str) {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -123,7 +127,7 @@ fn seed_remote(app_state: &AppState, mode: &str) {
     use rust_tunnel_common::protocol::RemoteMode;
     use rust_tunnel_remote::{
         ActiveSessionInfo, ApprovalPolicy, EncodeOptions, PendingApproval, RemoteManager,
-        RemoteManagerConfig, SessionRole, SessionState, TransportPath,
+        RemoteManagerConfig, SessionRole, SessionState, SessionSummary, TransportPath,
     };
 
     let manager = RemoteManager::new(RemoteManagerConfig {
@@ -171,6 +175,9 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                 });
             }
             "controlled" => {
+                // 多开后 UI 的会话列表 / 摘要读 `sessions`：合成快照必须同时给出 `active` 与对应
+                // 的 `sessions` 条目（`SessionViews::sync` 据此认领会话；被控会话不建独立窗口）。
+                let started_at_ms = now_ms.saturating_sub(420_000);
                 s.active = Some(ActiveSessionInfo {
                     session_id: "preview-controlled".to_owned(),
                     role: SessionRole::Controlled,
@@ -178,8 +185,21 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     peer_platform: "windows".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
-                    started_at_ms: now_ms.saturating_sub(420_000),
+                    started_at_ms,
                 });
+                s.sessions = vec![SessionSummary {
+                    session_id: "preview-controlled".to_owned(),
+                    role: SessionRole::Controlled,
+                    peer_name: "office-pc".to_owned(),
+                    peer_client: String::new(),
+                    peer_platform: "windows".to_owned(),
+                    mode: RemoteMode::Control,
+                    state: SessionState::Active,
+                    started_at_ms,
+                    latency_ms: Some(8),
+                    transport: Some(TransportPath::Direct),
+                    focused: true,
+                }];
                 s.latency_ms = Some(8);
                 s.transport = Some(TransportPath::Direct);
                 s.audio_available = true;
@@ -187,6 +207,7 @@ fn seed_remote(app_state: &AppState, mode: &str) {
             }
             "other" => {
                 s.peers = demo_peers();
+                let started_at_ms = now_ms.saturating_sub(95_000);
                 s.active = Some(ActiveSessionInfo {
                     session_id: "preview-controller".to_owned(),
                     role: SessionRole::Controller,
@@ -194,8 +215,21 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     peer_platform: "windows".to_owned(),
                     mode: RemoteMode::Control,
                     state: SessionState::Active,
-                    started_at_ms: now_ms.saturating_sub(95_000),
+                    started_at_ms,
                 });
+                s.sessions = vec![SessionSummary {
+                    session_id: "preview-controller".to_owned(),
+                    role: SessionRole::Controller,
+                    peer_name: "HOME-NAS".to_owned(),
+                    peer_client: "home-nas".to_owned(),
+                    peer_platform: "windows".to_owned(),
+                    mode: RemoteMode::Control,
+                    state: SessionState::Active,
+                    started_at_ms,
+                    latency_ms: Some(18),
+                    transport: Some(TransportPath::Punch),
+                    focused: true,
+                }];
                 s.latency_ms = Some(18);
                 s.transport = Some(TransportPath::Punch);
                 s.audio_available = true;

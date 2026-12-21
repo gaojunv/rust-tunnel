@@ -42,6 +42,45 @@ data class RemoteTransfer(
         get() = direction == "upload"
 }
 
+/**
+ * 一个活动远程会话摘要（状态 JSON 的 `sessions[]`；多开切换条 / 切换面板用）。
+ *
+ * 字段名以 Rust 侧 `SessionSummary` 的序列化为准（snake_case），解析时同样容忍 camelCase；
+ * 会话级读数（`fps`/`kbps`/`mode` 顶层字段等）仍只属于焦点会话。
+ */
+data class RemoteSession(
+    val sessionId: String,
+    /** 对端展示名（被控端名）。 */
+    val peerName: String,
+    /** 目标客户端名（发起连接用的 `client_name`；被控会话为空串）。 */
+    val peerClient: String,
+    /** `"controller"`（控制端）或 `"controlled"`。 */
+    val role: String,
+    /** `"control"` / `"view_only"` / `"file_transfer"`；未知为 null。 */
+    val mode: String?,
+    /** `"negotiating"` / `"connecting"` / `"active"` / `"ended"`。 */
+    val state: String,
+    val startedAtMs: Long,
+    /** 最近实测延迟（毫秒）；无样本为 null。 */
+    val latencyMs: Int?,
+    /** 数据面路径 `"direct"` / `"relay"` / `"punch"`；未建立数据面为 null。 */
+    val transport: String?,
+    /** 是否为当前焦点会话。 */
+    val focused: Boolean,
+) {
+    /** 展示名：优先对端展示名，空则回落到目标客户端名 / 会话 ID。 */
+    val label: String
+        get() = peerName.ifBlank { peerClient.ifBlank { sessionId } }
+
+    /** 数据面已建立。 */
+    val isActive: Boolean
+        get() = state == "active"
+
+    /** 等待被控端确认 / 正在建立数据面。 */
+    val isPending: Boolean
+        get() = state == "negotiating" || state == "connecting"
+}
+
 /** `onDisplays` 里的一个显示器。 */
 data class RemoteDisplay(
     val id: Int,
@@ -80,6 +119,10 @@ data class ControllerState(
     val audioAvailable: Boolean = false,
     val latencyMs: Int? = null,
     val peers: List<PeerInfo> = emptyList(),
+    /** 焦点会话 ID（状态 JSON 的 `session_id`；无会话为 null）。 */
+    val sessionId: String? = null,
+    /** 全部活动会话摘要（按建立时间升序；多开切换条/切换面板用）。 */
+    val sessions: List<RemoteSession> = emptyList(),
     val quality: String? = null,
     val codec: String? = null,
     val capability: Boolean? = null,
@@ -148,6 +191,31 @@ data class ControllerState(
     /** 等待被控端确认 / 正在建立数据面（仍停在设备列表页显示进度）。 */
     val isPendingSession: Boolean
         get() = session == "awaiting_approval" || session == "connecting"
+
+    /** 当前焦点会话摘要（`sessions` 中 `focused == true` 的一条，兜底按 [sessionId] 匹配）。 */
+    val focusedSession: RemoteSession?
+        get() = sessions.firstOrNull { it.focused }
+            ?: sessions.firstOrNull { it.sessionId == sessionId }
+
+    /**
+     * 焦点会话是否已建立（进入会话页的条件）。
+     *
+     * 顶层 `session` 仍是焦点会话阶段；多开时以 `sessions` 里的焦点摘要兜底，避免
+     * 两条路径短暂不同步时从会话页掉回设备页。
+     */
+    val isFocusedSessionActive: Boolean
+        get() = session == "active" || sessions.any { it.focused && it.state == "active" }
+
+    /**
+     * 取某台在线设备当前的活动会话（设备行显示「切换 / 断开」入口用）。
+     *
+     * 同一台设备可能被开了多条会话：优先焦点那条，否则取最早建立的一条。
+     */
+    fun sessionForClient(clientName: String): RemoteSession? {
+        if (clientName.isBlank()) return null
+        val matched = sessions.filter { it.peerClient == clientName }
+        return matched.firstOrNull { it.focused } ?: matched.firstOrNull()
+    }
 }
 
 /** 状态 JSON 解析（容错：坏 JSON 返回上一次的状态）。 */
@@ -158,6 +226,16 @@ object StateParser {
         } catch (_: Exception) {
             return previous
         }
+        val sessionId = obj.nullableString("session_id", previous.sessionId)
+        val sessions = obj.arrayOrNull("sessions")?.let { array ->
+            val parsed = parseSessions(array)
+            // 容错：旧/缺字段的 JSON 没带 focused 标记时，用顶层 session_id 标出焦点摘要。
+            if (parsed.none { it.focused } && sessionId != null) {
+                parsed.map { if (it.sessionId == sessionId) it.copy(focused = true) else it }
+            } else {
+                parsed
+            }
+        } ?: previous.sessions
         return ControllerState(
             connection = obj.stringOr("connection", previous.connection),
             session = obj.stringOr("session", previous.session),
@@ -174,6 +252,8 @@ object StateParser {
             audioAvailable = obj.boolOr("audio_available", previous.audioAvailable),
             latencyMs = obj.nullableInt("latency_ms", previous.latencyMs),
             peers = obj.arrayOrNull("peers")?.let(::parsePeers) ?: previous.peers,
+            sessionId = sessionId,
+            sessions = sessions,
             quality = obj.nullableString("quality", previous.quality),
             codec = obj.nullableString("codec", previous.codec),
             capability = obj.nullableBoolean("capability", previous.capability),
@@ -269,6 +349,33 @@ object StateParser {
                     direction = (o.firstString("direction") ?: "download").lowercase(),
                     done = o.optLongOr("done", 0L).coerceAtLeast(0L),
                     total = o.optLongOr("total", 0L).coerceAtLeast(0L),
+                ),
+            )
+        }
+    }
+
+    /**
+     * `sessions`：全部活动会话摘要；缺失 / 非法元素跳过，`session_id` 空白视为非法。
+     * 字段名同时接受 snake_case 与 camelCase，`mode`/`state`/`transport` 统一转小写。
+     */
+    fun parseSessions(array: JSONArray): List<RemoteSession> = buildList {
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            val sessionId = o.firstString("session_id", "sessionId") ?: continue
+            add(
+                RemoteSession(
+                    sessionId = sessionId,
+                    peerName = o.firstString("peer_name", "peerName").orEmpty(),
+                    peerClient = o.firstString("peer_client", "peerClient").orEmpty(),
+                    role = o.firstString("role")?.lowercase() ?: "controller",
+                    mode = o.firstString("mode", "session_mode", "sessionMode")?.lowercase(),
+                    state = o.firstString("state", "session_state", "sessionState")?.lowercase()
+                        ?: "unknown",
+                    startedAtMs = o.optLongOr("started_at_ms", o.optLongOr("startedAtMs", 0L)),
+                    latencyMs = o.nullableInt("latency_ms", o.nullableInt("latencyMs", null)),
+                    transport = o.firstString("transport", "transport_path", "transportPath")
+                        ?.lowercase(),
+                    focused = o.boolOr("focused", false),
                 ),
             )
         }

@@ -22,14 +22,15 @@ use egui::{Align, Color32, Layout, RichText, Ui, Vec2};
 use rust_tunnel_common::protocol::{RemoteMode, RemotePeerInfo};
 use rust_tunnel_remote::{
     ActiveSessionInfo, ApprovalPolicy, RemoteManager, RemoteUiState, SessionRole, SessionState,
-    APPROVAL_TIMEOUT,
+    SessionSummary, APPROVAL_TIMEOUT,
 };
 
 use crate::app::AppState;
-use crate::remote::{self, PermissionKind, ReconnectTarget, RemoteView};
+use crate::remote::sessions::SessionViews;
+use crate::remote::{self, PermissionKind, RemoteView};
 use crate::ui::icons::{self, Icon};
-use crate::ui::session_window::{format_kbps, latency_color, transport_label, viewport_id};
-use crate::ui::theme::palette;
+use crate::ui::session_window::{format_kbps, latency_color, mode_short, transport_label};
+use crate::ui::theme::{palette, Palette};
 use crate::ui::widgets::{self, ButtonKind, Tone};
 
 /// 会话状态中文标签。
@@ -146,7 +147,7 @@ fn header_badge(ui: &mut Ui, state: &RemoteUiState) {
 /// `page` 携带跨帧的 UI 状态（当前 Tab）；页头与 Tab 行留在滚动区外固定，只有 Tab 内容滚动。
 pub fn show(
     ui: &mut Ui,
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     manager: Option<&Arc<RemoteManager>>,
     page: &mut RemotePage,
     highlights: PeerHighlights<'_>,
@@ -179,6 +180,13 @@ pub fn show(
             header_badge(ui, &state);
         },
     );
+
+    // 活动会话切换条：页头下方、Tab 行上方（多开时无论当前在哪个 Tab 都能看到全部会话，
+    // 且不随 Tab 内容滚动）。没有任何会话时整条隐藏。
+    if !state.sessions.is_empty() {
+        show_session_switcher(ui, sessions, manager, &state);
+        ui.add_space(10.0);
+    }
 
     // Tab 行：直接左对齐放在页头下方（**不要**用裸 `with_layout` 做右对齐——它会吃掉父级剩余
     // 高度，把下面的滚动区压成零高）。
@@ -221,11 +229,11 @@ pub fn show(
                     show_local_control(ui, &state, &mut actions);
                     show_trusted_peers(ui, &state, manager);
                     // 被控方的会话摘要只在这个 Tab 出现：它属于「别人正在连我」这条任务线。
-                    show_session(ui, view, manager, &state, SessionRole::Controlled);
+                    show_session(ui, sessions, manager, &state, SessionRole::Controlled);
                 }
             }
             RemoteTab::OtherDevices => {
-                show_reconnect(ui, view, manager);
+                show_reconnect(ui, sessions, manager);
                 // 控制端的最近错误（对端离线 / 被拒绝 / 审批超时等）必须在这个 Tab 也看得到：
                 // 它原本只画在「本机被控」Tab 的本机元信息里，用户点了连接后站在这个 Tab 上
                 // 只会看到「什么都没发生」。放在 show_peers 之前，避免被任何 early return 吞掉。
@@ -234,7 +242,15 @@ pub fn show(
                 }
                 // 控制中的会话摘要并进「在线客户端」卡片，直接显示在列表上方（同一张卡，
                 // 不再单独占一张卡片）；被控方的摘要仍留在「本机被控」Tab。
-                show_peers(ui, &state, manager, view, page, highlights, &mut actions);
+                show_peers(
+                    ui,
+                    &state,
+                    manager,
+                    sessions,
+                    page,
+                    highlights,
+                    &mut actions,
+                );
             }
         });
     actions
@@ -506,55 +522,232 @@ fn show_trusted_peers(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMa
     ui.add_space(10.0);
 }
 
-/// 断线自动重连提示条（与独立窗口里那条同源，这里给没打开窗口时的可见入口）。
-fn show_reconnect(ui: &mut Ui, view: &Arc<Mutex<RemoteView>>, manager: &Arc<RemoteManager>) {
-    let (note, active) = {
-        let v = lock(view);
-        (v.reconnect_note.clone(), v.reconnect_active)
-    };
-    let Some(note) = note else {
-        return;
-    };
+/// 活动会话切换条：主窗口里一眼看全所有会话（含被控会话），点击 chip 切焦点并前置窗口。
+///
+/// 放在页头下方、Tab 行上方：与当前 Tab 无关，用户在任意一条任务线上都能看到「现在有几条
+/// 会话、哪条是焦点」。控制器会话 ≥2 时在条尾给「全部显示 / 全部隐藏」批量窗口操作。
+fn show_session_switcher(
+    ui: &mut Ui,
+    sessions: &Arc<SessionViews>,
+    manager: &Arc<RemoteManager>,
+    state: &RemoteUiState,
+) {
     let p = palette(ui.style());
-    widgets::info_bar_custom(ui, Tone::Warn, |ui| {
-        ui.label(RichText::new(note).size(13.0).color(p.text));
-        if active {
-            ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(p.surface_raised)
+        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if widgets::button(ui, "立即重试", None, ButtonKind::Secondary).clicked() {
-                    if let Some(target) = lock(view).reconnect.retry_now(Instant::now()) {
-                        manager.request_connect(&target.client_name, target.mode);
+                widgets::inline_title(ui, Icon::Switch, "活动会话");
+                widgets::badge(ui, &state.sessions.len().to_string(), Tone::Neutral, None);
+                let controller_count = state
+                    .sessions
+                    .iter()
+                    .filter(|s| s.role == SessionRole::Controller)
+                    .count();
+                widgets::right_row_sized(ui, 26.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // right_to_left：先加的在最右 →「全部显示」在最右（更常用）。
+                    if controller_count >= 2
+                        && widgets::button_sized(
+                            ui,
+                            "全部显示",
+                            None,
+                            ButtonKind::Secondary,
+                            26.0,
+                            12.0,
+                        )
+                        .on_hover_text("显示并前置全部远程会话窗口")
+                        .clicked()
+                    {
+                        sessions.set_controller_windows_open(ui.ctx(), state, true);
                     }
-                }
-                if widgets::button(ui, "停止", None, ButtonKind::Subtle).clicked() {
-                    let mut v = lock(view);
-                    v.reconnect.cancel();
-                    v.reconnect_note = None;
-                    v.reconnect_active = false;
+                    if controller_count >= 2
+                        && widgets::button_sized(
+                            ui,
+                            "全部隐藏",
+                            None,
+                            ButtonKind::Secondary,
+                            26.0,
+                            12.0,
+                        )
+                        .on_hover_text("隐藏全部远程会话窗口（会话继续运行，可随时单独显示）")
+                        .clicked()
+                    {
+                        sessions.set_controller_windows_open(ui.ctx(), state, false);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for summary in &state.sessions {
+                    session_chip(ui, sessions, manager, summary, &p);
                 }
             });
-        }
+        });
+}
+
+/// 单个会话 chip：状态点 + 对端名 + 延迟 + 非完全控制模式标签 +（被控会话）「被控中」+ ✕。
+///
+/// 焦点会话用强调色底与描边高亮。点击 chip（✕ 之外）→ [`SessionViews::activate`]：切焦点并
+/// 打开/前置控制端会话窗口；✕ → 只断开这一条会话（`abort_session`），不影响其它会话。
+fn session_chip(
+    ui: &mut Ui,
+    sessions: &Arc<SessionViews>,
+    manager: &Arc<RemoteManager>,
+    summary: &SessionSummary,
+    p: &Palette,
+) {
+    let focused = summary.focused;
+    let mut close_clicked = false;
+    let frame = egui::Frame::new()
+        .fill(if focused { p.accent_dim } else { p.surface_alt })
+        .stroke(egui::Stroke::new(
+            if focused { 1.5_f32 } else { 1.0 },
+            if focused { p.accent } else { p.stroke },
+        ))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.4, session_dot_color(summary, p));
+                ui.label(
+                    RichText::new(summary.peer_name.as_str())
+                        .strong()
+                        .size(12.5)
+                        .color(p.text),
+                );
+                if let Some(ms) = summary.latency_ms {
+                    ui.label(
+                        RichText::new(format!("{ms} ms"))
+                            .size(11.0)
+                            .color(latency_color(ms)),
+                    );
+                }
+                if summary.mode != RemoteMode::Control {
+                    ui.label(
+                        RichText::new(mode_short(summary.mode))
+                            .size(11.0)
+                            .color(p.accent),
+                    );
+                }
+                if summary.role == SessionRole::Controlled {
+                    ui.label(RichText::new("被控中").size(11.0).color(p.warn));
+                }
+                // ✕ 是 chip 里唯一的交互控件：点它时由按钮消费，不会被当成整块 chip 的切换。
+                if chip_close_button(ui, p, "断开此会话（不影响其它会话）").clicked()
+                {
+                    close_clicked = true;
+                    manager.abort_session(&summary.session_id);
+                }
+            });
+        });
+    let rect = frame.response.rect;
+    // 整块 chip 可点：用原始指针位置判定（不额外注册点击热区，免得与 ✕ 抢命中顺序）。
+    let hovering = ui.rect_contains_pointer(rect);
+    if hovering {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if close_clicked {
+        return;
+    }
+    let clicked = ui.input(|i| {
+        i.pointer
+            .primary_clicked()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
     });
+    if hovering && clicked.is_some_and(|pos| rect.contains(pos)) {
+        sessions.activate(ui.ctx(), manager, &summary.session_id, summary.role);
+    }
+}
+
+/// 紧凑的 ✕ 图标按钮（18×18 点击区，悬停变错误色并带浅底）：会话 chip 与切换菜单行尾共用。
+fn chip_close_button(ui: &mut Ui, p: &Palette, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), p.surface_alt);
+    }
+    let color = if resp.hovered() { p.err } else { p.text_weak };
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(11.0));
+    icons::paint(ui.painter(), icon_rect, Icon::Close, color, 1.6);
+    resp.on_hover_text(tip)
+}
+
+/// 会话状态点颜色：活跃会话按延迟上色（与工具条同源），协商 / 建立中用警告色。
+fn session_dot_color(summary: &SessionSummary, p: &Palette) -> Color32 {
+    match summary.state {
+        SessionState::Active => summary.latency_ms.map_or(p.ok, latency_color),
+        SessionState::Negotiating | SessionState::Connecting => p.warn,
+        SessionState::Ended => p.text_disabled,
+    }
+}
+
+/// 断线自动重连提示条（与独立窗口里那条同源，这里给没打开窗口时的可见入口）。
+///
+/// 重连中的槽位可能有多条（多开时同时断了两条）：逐条给出提示与「立即重试 / 停止」。
+fn show_reconnect(ui: &mut Ui, sessions: &Arc<SessionViews>, manager: &Arc<RemoteManager>) {
+    for view in sessions.reconnecting_views() {
+        let mut v = lock(&view);
+        let Some(note) = v.reconnect_note.clone() else {
+            continue;
+        };
+        let active = v.reconnect_active;
+        let p = palette(ui.style());
+        widgets::info_bar_custom(ui, Tone::Warn, |ui| {
+            ui.label(RichText::new(note).size(13.0).color(p.text));
+            if active {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, "立即重试", None, ButtonKind::Secondary).clicked() {
+                        if let Some(target) = v.reconnect.retry_now(Instant::now()) {
+                            manager.request_connect(&target.client_name, target.mode);
+                        }
+                    }
+                    if widgets::button(ui, "停止", None, ButtonKind::Subtle).clicked() {
+                        v.reconnect.cancel();
+                        v.reconnect_note = None;
+                        v.reconnect_active = false;
+                    }
+                });
+            }
+        });
+        ui.add_space(4.0);
+    }
 }
 
 /// 被控期间的常驻横幅（醒目提示 + 一键中断）。
 ///
 /// 由 `GuiApp` 在**所有 Tab 顶部**调用，确保被控时无论用户切到哪个页都能看到并随时中断。
+/// 被控会话不一定在焦点上（多开时用户可能正看着自己控制别人的窗口），故从 `state.sessions`
+/// 里找被控会话，并取**它自己**的快照显示延迟 / 路径 / 声音状态；中断也只中止这一条。
 pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
     let Some(manager) = manager else {
         return;
     };
     let state = manager.snapshot();
-    let Some(active) = state.active.as_ref() else {
+    let Some(controlled) = state
+        .sessions
+        .iter()
+        .find(|summary| summary.role == SessionRole::Controlled)
+    else {
         return;
     };
-    if active.role != SessionRole::Controlled {
-        return;
-    }
+    let session_id = controlled.session_id.clone();
+    let peer_name = controlled.peer_name.clone();
+    let state = manager.snapshot_for(&session_id).unwrap_or(state);
     let p = palette(ui.style());
     widgets::info_bar_custom(ui, Tone::Err, |ui| {
         ui.horizontal(|ui| {
-            let title = format!("正在被「{}」远程控制", active.peer_name);
+            let title = format!("正在被「{peer_name}」远程控制");
             // 标题限宽截断：按钮固定占右侧，窄窗口下标题不会压到按钮下面。
             let title_w = (ui.available_width() - 212.0).max(120.0);
             ui.allocate_ui_with_layout(
@@ -574,7 +767,8 @@ pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
             // 右对齐布局里先加的在最右：危险的「立即中断」放最右（Windows 对话框惯例）。
             widgets::right_row(ui, |ui| {
                 if widgets::button(ui, "立即中断", None, ButtonKind::Danger).clicked() {
-                    manager.abort_active();
+                    // 只中止这一条被控会话（多开时不动本机控制别人的会话）。
+                    manager.abort_session(&session_id);
                 }
                 // 声音是独立于画面的权限：用户可以在**不中断会话**的前提下只停声音。
                 // 这同时写会话否决位（`audio_allowed`），被控端音频任务 20 ms 内停下。
@@ -609,30 +803,27 @@ pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
 
 /// 会话摘要卡（画面与输入已迁到独立窗口，这里只留状态与动作）。
 ///
-/// `role` 指定本 Tab 关心的是哪一种角色的会话：只有 `active.role == role` 时才绘制摘要。
-/// 角色不符时**不做任何事**（也不消费关闭原因）——两个 Tab 各管一条任务线，在错误的 Tab 里
-/// 显示对方的会话会让用户无从判断自己到底在控制谁；而「会话已结束」提示也只由该角色的 Tab
-/// 取走，否则切到另一个 Tab 会被它的 `take_closed` 吞掉。
+/// `role` 指定本 Tab 关心的是哪一种角色的会话：只有焦点会话属于该角色时才绘制摘要。
+/// 没有焦点会话时若全局也已无任何会话，用引擎的 `session_end` 事件给出「会话已结束」提示
+/// （旧实现靠视图里的 `take_closed` 消费关闭原因；多开后会话结束即回收槽位，改读引擎事件）。
 fn show_session(
     ui: &mut Ui,
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     manager: &Arc<RemoteManager>,
     state: &RemoteUiState,
     role: SessionRole,
 ) {
-    let Some(active) = state.active.as_ref() else {
-        // 没有活动会话：谁先渲染谁取走结束原因（同一时刻只渲染一个 Tab）。
-        if let Some(reason) = lock(view).take_closed() {
-            widgets::info_bar(ui, Tone::Warn, Some("会话已结束"), reason.as_str());
-        }
-        return;
-    };
-    if active.role != role {
+    if let Some(active) = state.active.as_ref().filter(|active| active.role == role) {
+        widgets::card(ui, |ui| session_body(ui, sessions, manager, state, active));
+        ui.add_space(10.0);
         return;
     }
-
-    widgets::card(ui, |ui| session_body(ui, view, manager, state, active));
-    ui.add_space(10.0);
+    if state.sessions.is_empty() {
+        if let Some((_, end)) = state.session_end.as_ref() {
+            widgets::info_bar(ui, Tone::Warn, Some("会话已结束"), end.reason.as_str());
+            ui.add_space(10.0);
+        }
+    }
 }
 
 /// 会话摘要的卡片内容（「控制中」与「被控中」共用）。
@@ -641,22 +832,26 @@ fn show_session(
 /// 「在线客户端」卡片里，让活动会话显示在客户端列表上方，不再单独占一张卡。
 fn session_body(
     ui: &mut Ui,
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     manager: &Arc<RemoteManager>,
     state: &RemoteUiState,
     active: &ActiveSessionInfo,
 ) {
     // 关键帧请求速率：管理面只累计计数，这里按「累计值差分」每秒结算一次（与帧率同款）。
-    // 只有控制器会发关键帧请求；被控端保持 `None`，不显示这一项。
+    // 只有控制器会发关键帧请求；被控端保持 `None`，不显示这一项。多开后每个会话的视图各有
+    // 自己的计数基线，只推进 active 会话对应的那个槽位视图。
     let keyframe_rate = (active.role == SessionRole::Controller).then(|| {
         let total = state
             .keyframe_requests
             .iter()
             .copied()
             .fold(0u32, u32::saturating_add);
-        let mut view = lock(view);
-        view.poll_keyframe_rate(total, Instant::now());
-        view.keyframe_rate
+        let Some(view) = sessions.slot_view(&active.session_id) else {
+            return 0;
+        };
+        let mut v = lock(&view);
+        v.poll_keyframe_rate(total, Instant::now());
+        v.keyframe_rate
     });
 
     let p = palette(ui.style());
@@ -683,7 +878,7 @@ fn session_body(
         );
         ui.label(
             RichText::new(format!("对端：{}", active.peer_name))
-                .size(12.0)
+                .size(11.5)
                 .color(p.text_weak),
         );
     });
@@ -702,21 +897,27 @@ fn session_body(
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         // 控制器才有独立窗口：没打开（最小化 / 关窗后未结束）时给个召回入口。
-        if active.role == SessionRole::Controller
-            && !lock(view).window_open
-            && widgets::button(ui, "显示窗口", None, ButtonKind::Secondary).clicked()
-        {
-            lock(view).set_window_open(true);
-            // 关窗时窗口被 `Visible(false)` 立即隐藏（见 `session_window::hide_window`）；召回
-            // 时要把隐藏状态一起复位，否则旧窗口还在（主窗口隐藏到托盘时父窗口没机会摘掉它），
-            // 只发 Focus 会聚焦到一个不可见的窗口。
-            ui.ctx()
-                .send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
-            ui.ctx()
-                .send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
+        // 注意召回的是**这条会话**的窗口（按 `active.session_id` 定位槽位与 viewport）。
+        if active.role == SessionRole::Controller {
+            let window_open = sessions
+                .slot_view(&active.session_id)
+                .is_some_and(|view| lock(&view).window_open);
+            if !window_open
+                && widgets::button_sized(ui, "显示窗口", None, ButtonKind::Secondary, 28.0, 12.5)
+                    .clicked()
+            {
+                sessions.activate(
+                    ui.ctx(),
+                    manager,
+                    &active.session_id,
+                    SessionRole::Controller,
+                );
+            }
         }
-        if widgets::button(ui, "中断会话", None, ButtonKind::Danger).clicked() {
-            manager.abort_active();
+        if widgets::button_sized(ui, "中断会话", None, ButtonKind::Danger, 28.0, 12.5).clicked()
+        {
+            // 多开后只结束这一条（焦点会话），不动其它会话；要全停用各会话自己的 ✕ / 中断。
+            manager.abort_session(&active.session_id);
         }
     });
 }
@@ -1039,7 +1240,7 @@ fn show_peers(
     ui: &mut Ui,
     state: &RemoteUiState,
     manager: &Arc<RemoteManager>,
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     page: &mut RemotePage,
     highlights: PeerHighlights<'_>,
     actions: &mut RemoteTabActions,
@@ -1068,13 +1269,18 @@ fn show_peers(
             .as_ref()
             .filter(|active| active.role == SessionRole::Controller)
         {
-            session_body(ui, view, manager, state, active);
+            session_body(ui, sessions, manager, state, active);
             ui.add_space(8.0);
             widgets::divider(ui);
             ui.add_space(8.0);
-        } else if state.active.is_none() {
-            if let Some(reason) = lock(view).take_closed() {
-                widgets::info_bar(ui, Tone::Warn, Some("会话已结束"), reason.as_str());
+        } else if !state
+            .sessions
+            .iter()
+            .any(|summary| summary.role == SessionRole::Controller)
+        {
+            // 没有任何控制端会话在跑：若引擎留了最近一次会话结束事件，在原地给出原因。
+            if let Some((_, end)) = state.session_end.as_ref() {
+                widgets::info_bar(ui, Tone::Warn, Some("会话已结束"), end.reason.as_str());
                 ui.add_space(8.0);
             }
         }
@@ -1119,23 +1325,44 @@ fn show_peers(
                 .favorites
                 .iter()
                 .any(|name| name == &peer.client_name);
-            peer_row(ui, peer, view, manager, is_favorite, actions);
+            peer_row(
+                ui,
+                peer,
+                sessions,
+                manager,
+                &state.sessions,
+                is_favorite,
+                actions,
+            );
         }
     });
     ui.add_space(10.0);
 }
 
-/// 单个在线客户端行：浅抬升面卡片（图标砖 + 显示名 + 平台/屏数 + 收藏星标），
-/// 右侧「连接 / 仅观看 / 文件」三个紧凑按钮。
+/// 单个在线客户端行：浅抬升面卡片（图标砖 + 显示名 + 平台/屏数 + 收藏星标），右侧按钮按
+/// 「该客户端当前是否已有控制器会话」二选一：
+///
+/// - **已有会话**（多开后同一对端可同时有多条，这里只认最早一条做展示）：状态点 + 状态标签
+///   + 「切换」（切焦点并前置它自己的会话窗口）+「断开」（`abort_session`，只断这一条）；
+/// - **没有会话**：原「连接 / 仅观看 / 文件」三按钮，点任一个发新的连接请求（多开语义：**不**
+///   中止已有会话）。
+#[expect(
+    clippy::too_many_lines,
+    reason = "一行里同时有图标砖、文本列、已连接时的状态+切换/断开、未连接时的三种连接按钮与星标；按条件拆分会重复传参"
+)]
 fn peer_row(
     ui: &mut Ui,
     peer: &RemotePeerInfo,
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     manager: &Arc<RemoteManager>,
+    session_list: &[SessionSummary],
     is_favorite: bool,
     actions: &mut RemoteTabActions,
 ) {
     let p = palette(ui.style());
+    let existing = session_list.iter().find(|summary| {
+        summary.role == SessionRole::Controller && summary.peer_client == peer.client_name
+    });
     egui::Frame::new()
         .fill(p.surface_raised)
         .stroke(egui::Stroke::new(1.0_f32, p.stroke))
@@ -1175,27 +1402,87 @@ fn peer_row(
                 );
 
                 widgets::right_row(ui, |ui| {
-                    // 三个按钮做紧凑布局（高 28、字号 12.5、间距 4），避免窄窗口下被挤出卡片。
+                    // 按钮做紧凑布局（高 28、字号 12.5、间距 4），避免窄窗口下被挤出卡片。
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    // 右对齐布局里先加的在最右：「连接」在右、往左依次是「仅观看」「文件」、星标。
-                    if widgets::button_sized(ui, "连接", None, ButtonKind::Primary, 28.0, 12.5)
+                    // 右对齐布局里先加的在最右。
+                    if let Some(session) = existing {
+                        if widgets::button_sized(ui, "切换", None, ButtonKind::Primary, 28.0, 12.5)
+                            .on_hover_text("切到该会话并前置它的远程窗口")
+                            .clicked()
+                        {
+                            sessions.activate(
+                                ui.ctx(),
+                                manager,
+                                &session.session_id,
+                                SessionRole::Controller,
+                            );
+                        }
+                        if widgets::button_sized(
+                            ui,
+                            "断开",
+                            None,
+                            ButtonKind::Secondary,
+                            28.0,
+                            12.5,
+                        )
+                        .on_hover_text("只结束这条会话，不影响其它连接")
                         .clicked()
-                    {
-                        connect(view, manager, &peer.client_name, RemoteMode::Control);
-                        actions.connected_peer = Some(peer.client_name.clone());
-                    }
-                    if widgets::button_sized(ui, "仅观看", None, ButtonKind::Secondary, 28.0, 12.5)
+                        {
+                            manager.abort_session(&session.session_id);
+                        }
+                        // 状态点 + 状态文案（在按钮左侧）：一眼看出这条会话是协商中还是已连接。
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.4,
+                            session_dot_color(session, &p),
+                        );
+                        ui.label(
+                            RichText::new(state_label(session.state))
+                                .size(11.5)
+                                .color(p.text_weak),
+                        );
+                    } else {
+                        // 「连接」在右、往左依次是「仅观看」「文件」、星标。
+                        if widgets::button_sized(ui, "连接", None, ButtonKind::Primary, 28.0, 12.5)
+                            .clicked()
+                        {
+                            connect(sessions, manager, &peer.client_name, RemoteMode::Control);
+                            actions.connected_peer = Some(peer.client_name.clone());
+                        }
+                        if widgets::button_sized(
+                            ui,
+                            "仅观看",
+                            None,
+                            ButtonKind::Secondary,
+                            28.0,
+                            12.5,
+                        )
                         .clicked()
-                    {
-                        connect(view, manager, &peer.client_name, RemoteMode::ViewOnly);
-                        actions.connected_peer = Some(peer.client_name.clone());
-                    }
-                    if widgets::button_sized(ui, "文件", None, ButtonKind::Secondary, 28.0, 12.5)
+                        {
+                            connect(sessions, manager, &peer.client_name, RemoteMode::ViewOnly);
+                            actions.connected_peer = Some(peer.client_name.clone());
+                        }
+                        if widgets::button_sized(
+                            ui,
+                            "文件",
+                            None,
+                            ButtonKind::Secondary,
+                            28.0,
+                            12.5,
+                        )
                         .on_hover_text("仅传输文件，不传输画面")
                         .clicked()
-                    {
-                        connect(view, manager, &peer.client_name, RemoteMode::FileTransfer);
-                        actions.connected_peer = Some(peer.client_name.clone());
+                        {
+                            connect(
+                                sessions,
+                                manager,
+                                &peer.client_name,
+                                RemoteMode::FileTransfer,
+                            );
+                            actions.connected_peer = Some(peer.client_name.clone());
+                        }
                     }
                     let star_color = if is_favorite { p.warn } else { p.text_weak };
                     let tip = if is_favorite {
@@ -1219,17 +1506,16 @@ fn peer_meta(peer: &RemotePeerInfo) -> String {
     parts.join(" · ")
 }
 
-/// 发起连接，并记下重连目标（断线时据此自动重连到同一个对端与模式）。
+/// 发起连接：只记下连接意图（新会话出现时由 `SessionViews::sync` 据此写入重连目标）并发请求。
+///
+/// 多开语义下**不中止**任何已有会话；目标客户端名 + 模式由引擎排队，授权到达后各自开窗口。
 fn connect(
-    view: &Arc<Mutex<RemoteView>>,
+    sessions: &Arc<SessionViews>,
     manager: &Arc<RemoteManager>,
     client_name: &str,
     mode: RemoteMode,
 ) {
-    lock(view).reconnect.note_connect(ReconnectTarget {
-        client_name: client_name.to_owned(),
-        mode,
-    });
+    sessions.note_connect_intent(client_name, mode);
     manager.request_connect(client_name, mode);
 }
 

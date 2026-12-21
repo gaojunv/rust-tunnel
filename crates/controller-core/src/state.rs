@@ -8,7 +8,8 @@
 use rust_tunnel_client::ClientStatus;
 use rust_tunnel_common::RemotePeerInfo;
 use rust_tunnel_remote::{
-    ActiveSessionInfo, CodecId, QualityPreset, RemoteUiState, SessionEnd, TransportPath,
+    ActiveSessionInfo, CodecId, QualityPreset, RemoteUiState, SessionEnd, SessionSummary,
+    TransportPath,
 };
 
 /// 控制通道重连循环当前所处的阶段（宿主内部维护）。
@@ -80,8 +81,13 @@ pub struct ControllerSnapshot {
     pub connection: ConnectionState,
     /// 远程会话阶段。
     pub phase: SessionPhase,
-    /// 当前会话（无则 `None`）。
+    /// 当前**焦点**会话（无则 `None`）。
     pub active: Option<ActiveSessionInfo>,
+    /// 全部活动会话摘要（按 `started_at_ms` 升序；供多开切换条使用）。
+    ///
+    /// 与 [`Self::active`] 同源：引擎 `RemoteUiState::sessions` 的原样克隆，焦点标记在
+    /// 各摘要的 `focused` 字段里；会话级读数仍只投影焦点会话。
+    pub sessions: Vec<SessionSummary>,
     /// 最近一次由会话循环观测到的结束信息。
     pub session_end: Option<(String, SessionEnd)>,
     /// 最近一次错误（控制通道或远程引擎）。
@@ -112,6 +118,7 @@ impl ControllerSnapshot {
             connection: connection_state(status, phase),
             phase: session_phase(remote),
             active: remote.active.clone(),
+            sessions: remote.sessions.clone(),
             session_end: remote.session_end.clone(),
             last_error: status
                 .last_error
@@ -396,6 +403,45 @@ mod tests {
                 session_id: "sid-1".into()
             }
         );
+    }
+
+    #[test]
+    fn sessions_are_carried_into_snapshot() {
+        // 多开摘要必须原样带进聚合快照：UI 的会话切换条只读这一份。
+        let mut remote = RemoteUiState::default();
+        remote.sessions = vec![
+            SessionSummary {
+                session_id: "s-a".into(),
+                role: SessionRole::Controller,
+                peer_name: "pc-a".into(),
+                peer_client: "pc-a".into(),
+                peer_platform: "windows".into(),
+                mode: rust_tunnel_common::RemoteMode::Control,
+                state: SessionState::Active,
+                started_at_ms: 1,
+                latency_ms: Some(9),
+                transport: Some(TransportPath::Direct),
+                focused: false,
+            },
+            SessionSummary {
+                session_id: "s-b".into(),
+                role: SessionRole::Controller,
+                peer_name: "pc-b".into(),
+                peer_client: "pc-b".into(),
+                peer_platform: "linux".into(),
+                mode: rust_tunnel_common::RemoteMode::ViewOnly,
+                state: SessionState::Connecting,
+                started_at_ms: 2,
+                latency_ms: None,
+                transport: None,
+                focused: true,
+            },
+        ];
+        let snap = ControllerSnapshot::derive(&status(true, None), &LoopPhase::Connecting, &remote);
+        assert_eq!(snap.sessions, remote.sessions);
+        assert_eq!(snap.sessions.len(), 2);
+        assert!(!snap.sessions[0].focused);
+        assert!(snap.sessions[1].focused);
     }
 
     #[test]

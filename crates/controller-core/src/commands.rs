@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rust_tunnel_common::RemoteMode;
-use rust_tunnel_remote::{InputEvent, QualityPreset, RemoteManager};
+use rust_tunnel_remote::{InputEvent, QualityPreset, RemoteManager, SessionHandle};
 
 use crate::error::{ControllerError, ControllerResult};
 
@@ -52,9 +52,28 @@ impl ControllerCommands {
         Ok(())
     }
 
-    /// 中断当前会话（不分角色）。
+    /// 中断当前**焦点**会话（不分角色；多开时只断这一条，其它会话保持运行）。
     pub fn cancel_session(&self) {
         self.manager.abort_active();
+    }
+
+    /// 切换焦点会话（画面与工具条跟随该会话）；会话不存在时返回 `false`（焦点不变）。
+    #[must_use]
+    pub fn focus_session(&self, session_id: &str) -> bool {
+        self.manager.focus_session(session_id)
+    }
+
+    /// 只中断指定会话（不影响其它会话）；会话不存在时静默返回。
+    pub fn abort_session(&self, session_id: &str) {
+        self.manager.abort_session(session_id);
+    }
+
+    /// 取指定会话的句柄：可对**非焦点**会话直接下发命令（输入 / 画质 / 文件等），
+    /// 也可用它的 `snapshot()` 现取该会话的完整读数；句柄不检查会话是否存在，
+    /// 用 `is_alive()` 判断。
+    #[must_use]
+    pub fn session(&self, session_id: &str) -> SessionHandle {
+        self.manager.session_handle(session_id)
     }
 
     /// 发送一条输入事件（鼠标/滚轮/键盘）。
@@ -187,6 +206,17 @@ mod tests {
         let c = commands();
         assert!(c.connect("  ", RemoteMode::Control).is_err());
         assert!(c.connect("home-pc", RemoteMode::Control).is_ok());
+    }
+
+    #[test]
+    fn session_commands_target_one_session() {
+        let c = commands();
+        // 不存在的会话：切换焦点失败、断开为幂等空操作、句柄仍可取但不存活。
+        assert!(!c.focus_session("missing"));
+        c.abort_session("missing");
+        let handle = c.session("missing");
+        assert_eq!(handle.id(), "missing");
+        assert!(!handle.is_alive());
     }
 
     #[test]

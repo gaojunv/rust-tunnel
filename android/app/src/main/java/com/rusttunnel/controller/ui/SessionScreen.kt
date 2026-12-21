@@ -12,6 +12,7 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +57,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -166,6 +168,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     var confirmDisconnect by remember { mutableStateOf(false) }
     var confirmLock by remember { mutableStateOf(false) }
     var showFileSwitchDialog by remember { mutableStateOf(false) }
+    // 多开：会话切换覆层（点工具条「会话」按钮或文件传输模式右上角入口展开）。
+    var switcherOpen by remember { mutableStateOf(false) }
     // 首次进入会话页的手势提示（确认后写 Prefs.sessionHintSeen；之后仍可在「更多」里查看）。
     var hintDismissed by remember { mutableStateOf(prefs.sessionHintSeen) }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
@@ -179,9 +183,10 @@ fun SessionScreen(modifier: Modifier = Modifier) {
     }
     var recording by remember { mutableStateOf(false) }
     var recordingFile by remember { mutableStateOf<File?>(null) }
-    // 会话时长（统计 HUD 头部显示）：仅在活跃会话期间每秒递增，离开会话归零。
+    // 会话时长（统计 HUD 头部显示）：仅在活跃会话期间每秒递增，离开会话/切焦点归零。
+    val focusKey = state.sessionId ?: state.focusedSession?.sessionId
     var sessionSecs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(state.session) {
+    LaunchedEffect(state.session, focusKey) {
         if (state.session == "active") {
             sessionSecs = 0L
             while (true) {
@@ -249,8 +254,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
 
     // 6 秒无操作自动隐藏。锁定模式下不隐藏（指针被捕获后无法再唤出）；
     // 统计卡片打开时也不隐藏，否则数值刚出现就消失，无法持续观察。
-    LaunchedEffect(chromeVisible, interactTick, inputMode, statsVisible) {
-        if (chromeVisible && inputMode != InputMode.Lock && !statsVisible) {
+    LaunchedEffect(chromeVisible, interactTick, inputMode, statsVisible, switcherOpen) {
+        if (chromeVisible && inputMode != InputMode.Lock && !statsVisible && !switcherOpen) {
             delay(AUTO_HIDE_DELAY_MS)
             chromeVisible = false
         }
@@ -346,6 +351,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
 
     BackHandler(enabled = true) {
         when {
+            // 会话切换面板打开时，返回键先收起面板（不误触断开确认）。
+            switcherOpen -> switcherOpen = false
             // 文件传输模式没有隐藏态工具条：返回键直接弹断开确认。
             fileTransferMode -> confirmDisconnect = true
             !chromeVisible -> pokeChrome()
@@ -367,6 +374,8 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         audioAvailable = state.audioAvailable,
         audioEnabled = soundEnabled,
         audioVolume = audioVolume,
+        sessionCount = state.sessions.size,
+        sessionsOpen = switcherOpen,
     )
     val actions = SessionBarActions(
         onQuality = { pokeChrome(); HostController.setQuality(it) },
@@ -393,6 +402,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         onToggleAudio = { pokeChrome(); HostController.setAudioEnabled(!soundEnabled) },
         onAudioVolume = { pokeChrome(); HostController.setAudioVolume(it) },
         onFiles = { pokeChrome(); showFileSwitchDialog = true },
+        onSessions = { pokeChrome(); switcherOpen = !switcherOpen },
     )
 
     Box(
@@ -420,6 +430,18 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                 modeBadge = "仅文件传输",
                 modifier = Modifier.align(Alignment.TopCenter),
             )
+            // 文件传输模式没有底部工具条：多开时在右上角（状态胶囊下方）给会话切换入口。
+            if (state.sessions.size > 1) {
+                SessionSwitchTrigger(
+                    count = state.sessions.size,
+                    selected = switcherOpen,
+                    onClick = { switcherOpen = !switcherOpen },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 58.dp, end = 12.dp),
+                )
+            }
         } else {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -668,6 +690,37 @@ fun SessionScreen(modifier: Modifier = Modifier) {
                     .align(Alignment.Center)
                     .padding(horizontal = 24.dp),
             )
+        }
+
+        // 多开会话切换覆层：半透明遮罩拦截远端输入，面板列出全部会话（切焦点 / 断开）。
+        if (switcherOpen && state.sessions.size > 1) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.32f))
+                    .clickable(role = Role.Button, onClick = { switcherOpen = false }),
+                contentAlignment = Alignment.Center,
+            ) {
+                SessionSwitcherPanel(
+                    sessions = state.sessions,
+                    onSelect = { session ->
+                        switcherOpen = false
+                        if (!session.focused) HostController.focusSession(session.sessionId)
+                    },
+                    onDisconnect = { session ->
+                        if (session.focused) {
+                            // 焦点会话走既有二次确认（与顶部断开按钮一致）。
+                            switcherOpen = false
+                            confirmDisconnect = true
+                        } else {
+                            // 非焦点会话直接断开即可，当前画面不受影响。
+                            HostController.abortSession(session.sessionId)
+                            HostController.info("已断开：${session.label}")
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
         }
     }
 

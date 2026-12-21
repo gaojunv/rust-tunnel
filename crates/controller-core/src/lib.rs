@@ -74,5 +74,5 @@ pub use rust_tunnel_common::RemoteMode;
 pub use rust_tunnel_remote::screen::DecodedPatch;
 pub use rust_tunnel_remote::{
     CursorShape, DecodedFrame, DisplayInfo, FrameSink, InputEvent, KeyEvent, MouseButton,
-    QualityPreset,
+    QualityPreset, SessionHandle, SessionSummary,
 };

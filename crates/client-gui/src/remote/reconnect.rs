@@ -95,6 +95,12 @@ pub struct ReconnectState {
 }
 
 impl ReconnectState {
+    /// 当前记录的重连目标（克隆）；`None` = 还没记过目标（断线时不会自动重拨）。
+    #[must_use]
+    pub fn target(&self) -> Option<ReconnectTarget> {
+        self.target.clone()
+    }
+
     /// 记下用户主动发起的连接目标（每次「连接」都应调用，重置计数）。
     pub fn note_connect(&mut self, target: ReconnectTarget) {
         self.target = Some(target);

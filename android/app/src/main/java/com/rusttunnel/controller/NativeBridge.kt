@@ -39,6 +39,14 @@ object NativeBridge {
     @JvmStatic
     external fun nativeCancelSession(handle: Long)
 
+    /** 切换渲染焦点会话（多开：画面与工具条跟随该会话；会话不存在时静默忽略）。 */
+    @JvmStatic
+    external fun nativeFocusSession(handle: Long, sessionId: String)
+
+    /** 只断开指定会话（不影响其它会话；会话不存在时幂等忽略）。 */
+    @JvmStatic
+    external fun nativeAbortSession(handle: Long, sessionId: String)
+
     /** 列出被控端共享目录（`path == ""` 视为虚拟根）；结果经 `onState` 的状态 JSON 推回。 */
     @JvmStatic
     external fun nativeListDir(handle: Long, path: String)
@@ -100,6 +108,10 @@ object NativeBridge {
     /** 请求被控端启停声音转发（控制端本地播放开关；`false` 同时是静音）。 */
     @JvmStatic
     external fun nativeSetAudioEnabled(handle: Long, enabled: Boolean)
+
+    /** 按会话 id 启停声音转发（多开时把非焦点会话逐一静音；不依赖引擎当前焦点）。 */
+    @JvmStatic
+    external fun nativeSetAudioEnabledFor(handle: Long, sessionId: String, enabled: Boolean)
 
     /**
      * 设置是否向被控端声明 HEVC 4:4:4 解码能力（只影响下一次会话的 CodecOffer）。
@@ -182,6 +194,12 @@ object Native {
 
     fun cancelSession(handle: Long) = guard(Unit) { NativeBridge.nativeCancelSession(handle) }
 
+    fun focusSession(handle: Long, sessionId: String) =
+        guard(Unit) { NativeBridge.nativeFocusSession(handle, sessionId) }
+
+    fun abortSession(handle: Long, sessionId: String) =
+        guard(Unit) { NativeBridge.nativeAbortSession(handle, sessionId) }
+
     fun listDir(handle: Long, path: String) =
         guard(Unit) { NativeBridge.nativeListDir(handle, path) }
 
@@ -233,6 +251,10 @@ object Native {
 
     fun setAudioEnabled(handle: Long, enabled: Boolean) =
         guard(Unit) { NativeBridge.nativeSetAudioEnabled(handle, enabled) }
+
+    /** 按会话 id 启停声音转发（不依赖引擎当前焦点；多开时把非焦点会话静音）。 */
+    fun setAudioEnabledFor(handle: Long, sessionId: String, enabled: Boolean) =
+        guard(Unit) { NativeBridge.nativeSetAudioEnabledFor(handle, sessionId, enabled) }
 
     fun setPrefer444(handle: Long, enabled: Boolean) =
         guard(Unit) { NativeBridge.nativeSetPrefer444(handle, enabled) }

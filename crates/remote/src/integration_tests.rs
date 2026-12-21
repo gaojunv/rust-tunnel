@@ -467,8 +467,9 @@ async fn establish_session_with_mode(
         params: Some(params()),
     });
     // 控制器记录本次请求模式：`RemoteConnectGrant` 只带 `target_client`、不带模式，
-    // 控制器侧的模式是从这里回查的（见 `start_controller`）。
-    ctrl.request_connect("office-pc", ctrl_mode);
+    // 控制器侧的模式是按 `target_client` 回查请求记录得到的（见 `start_controller`），
+    // 故这里的目标必须与下面 grant 的 `target_client` 一致。
+    ctrl.request_connect("222222222", ctrl_mode);
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(64);
     let (ctld_tx, mut ctld_rx) = mpsc::channel(64);

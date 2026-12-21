@@ -40,6 +40,8 @@ pub mod present_stats;
 #[cfg(test)]
 mod nv12_cas_ab;
 pub mod reconnect;
+/// 多会话语视图容器：每个控制端会话一份 [`RemoteView`] 与帧通道工厂。
+pub mod sessions;
 pub mod view_scale;
 // 实例（`--instance`）的采集/注入/剪贴板：win-platform 支撑 + 桌面绑定的专用线程。
 // 整模块只在 Windows 上编译；它引用的可测纯逻辑在 `desktop_follow` / `input_queue`。
@@ -128,7 +130,8 @@ use rust_tunnel_remote::Clipboard as _;
 use rust_tunnel_remote::{
     DecodedFrame, DecodedNv12, DisplayInfo, FrameSink, InputEvent, InputSink, KeyEvent,
     MouseButton, QualityPreset, RemoteError, RemoteManager, RemoteResult, RemoteUiState,
-    ScreenSource, SessionRole, VideoDecoderFactory, VideoEncoderFactory, DEFAULT_FRAME_RATE,
+    ScreenSource, SessionHandle, SessionRole, VideoDecoderFactory, VideoEncoderFactory,
+    DEFAULT_FRAME_RATE,
 };
 // 补丁相关类型未在 crate 根 re-export（`screen` 是公开模块），直接按模块路径引入。
 use rust_tunnel_remote::screen::{CursorShape, DecodedPatch};
@@ -2224,6 +2227,91 @@ fn release_gpu_paint(paint: Option<&FramePaint>) {
     }
 }
 
+/// [`RemoteView`] 上那组「持久化展示档位」镜像的纯数据快照（见 [`RemoteView::view_prefs`]）。
+///
+/// 多开后每场会话窗口各持一份镜像；`GuiApp::sync_display_prefs` 用 `PartialEq` 找出被用户
+/// 改过的那个视图，把它收编进 `GuiPrefs` 后再广播给其余视图，避免各窗口看到不同的档位。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "展示档位镜像是一组互不相关的用户开关（与本结构不是状态机同理）"
+)]
+pub struct ViewPrefs {
+    /// 画面缩放档位。
+    pub scale: ViewScale,
+    /// 窗口尺寸档位。
+    pub window_size: WindowSize,
+    /// 统计角标是否常显。
+    pub stats_overlay: bool,
+    /// 统计角标是否显示详细指标。
+    pub stats_detail: bool,
+    /// 剪贴板自动同步开关。
+    pub clipboard_sync_enabled: bool,
+    /// 工具条是否自动隐藏。
+    pub toolbar_autohide: bool,
+    /// 工具条是否手动收起。
+    pub toolbar_collapsed: bool,
+    /// 帧率上限。
+    pub frame_rate: u8,
+    /// 画质档位。
+    pub quality: QualityPreset,
+    /// 放大增强开关。
+    pub sharpen: bool,
+    /// 放大锐化强度（0–100）。
+    pub sharpen_strength: u8,
+    /// 放大增强算法。
+    pub upscale_mode: crate::prefs::UpscaleMode,
+    /// 是否请求转发声音。
+    pub audio_enabled: bool,
+    /// 本机播放音量（0–100）。
+    pub audio_volume: u8,
+    /// 首次会话操作提示是否已关闭。
+    pub session_hint_dismissed: bool,
+}
+
+impl ViewPrefs {
+    /// 从持久化偏好取出同一组字段（新建视图与广播比较共用这一处映射）。
+    #[must_use]
+    pub fn from_prefs(prefs: &crate::prefs::GuiPrefs) -> Self {
+        Self {
+            scale: prefs.remote_view_scale,
+            window_size: prefs.remote_window_size,
+            stats_overlay: prefs.remote_stats_overlay,
+            stats_detail: prefs.remote_stats_detail,
+            clipboard_sync_enabled: prefs.remote_clipboard_sync,
+            toolbar_autohide: prefs.remote_toolbar_autohide,
+            toolbar_collapsed: prefs.remote_toolbar_collapsed,
+            frame_rate: prefs.remote_frame_rate,
+            quality: prefs.remote_quality,
+            sharpen: prefs.remote_sharpen,
+            sharpen_strength: prefs.remote_sharpen_strength.min(100),
+            upscale_mode: prefs.remote_upscale_mode,
+            audio_enabled: prefs.remote_audio_enabled,
+            audio_volume: prefs.remote_audio_volume.min(100),
+            session_hint_dismissed: prefs.remote_session_hint_dismissed,
+        }
+    }
+
+    /// 把镜像字段写回持久化偏好（`GuiApp::sync_display_prefs` 收编视图改动时调用）。
+    pub fn write_to_prefs(&self, prefs: &mut crate::prefs::GuiPrefs) {
+        prefs.remote_view_scale = self.scale;
+        prefs.remote_window_size = self.window_size;
+        prefs.remote_stats_overlay = self.stats_overlay;
+        prefs.remote_stats_detail = self.stats_detail;
+        prefs.remote_clipboard_sync = self.clipboard_sync_enabled;
+        prefs.remote_toolbar_autohide = self.toolbar_autohide;
+        prefs.remote_toolbar_collapsed = self.toolbar_collapsed;
+        prefs.remote_frame_rate = self.frame_rate;
+        prefs.remote_quality = self.quality;
+        prefs.remote_sharpen = self.sharpen;
+        prefs.remote_sharpen_strength = self.sharpen_strength;
+        prefs.remote_upscale_mode = self.upscale_mode;
+        prefs.remote_audio_enabled = self.audio_enabled;
+        prefs.remote_audio_volume = self.audio_volume;
+        prefs.remote_session_hint_dismissed = self.session_hint_dismissed;
+    }
+}
+
 /// 远程会话窗口的 GUI 侧状态（纹理、输入边沿状态、独立窗口的展示态）。
 ///
 /// 会被 [`Arc<Mutex<RemoteView>>`] 共享给 deferred viewport 的回调（它可能在别的线程、也可能在
@@ -2263,8 +2351,6 @@ pub struct RemoteView {
     /// NV12→RGBA，故只在内容真的变化时重转。`generation` 是缓冲实例编号（跨会话不复用），
     /// 防止新会话的首帧因版本号相同被跳过。
     nv12_key: Option<(u64, u64)>,
-    /// 是否已安装 [`FrameSink`]。
-    sink_installed: bool,
     /// 当前观看的显示器编号。
     selected_display: Option<u32>,
     /// 会话窗口内的本地输入态（剪贴板文本、上传路径等）。
@@ -2316,6 +2402,11 @@ pub struct RemoteView {
     frame_rate_sent: bool,
     /// 设置弹窗开关，不落盘（纯运行时状态：会话结束时关闭）。
     pub settings_open: bool,
+    /// 工具条上的「会话切换」菜单是否展开（不落盘，会话结束时关闭）。
+    ///
+    /// 菜单是浮在画面之上的浮层，展开期间 [`Self::capture_input`] 直接返回、工具条也不自动隐藏
+    /// （同 `settings_open` 的门控），否则点菜单项的点击/按键会被同时注入远端。
+    pub switch_menu_open: bool,
     /// 锁屏二次确认弹层开关，不落盘（纯运行时状态：会话结束时关闭）。
     ///
     /// 工具条上的锁屏按钮只把它置 true，由 `session_window` 画确认弹层——弹层打开期间
@@ -2390,12 +2481,12 @@ pub struct RemoteView {
     pub side_panel_open: bool,
     /// 当前是否全屏（由 viewport 信息同步，供 `Esc` 退出全屏的判定）。
     pub fullscreen: bool,
+    /// 上一帧本会话窗口是否获得焦点（只用于识别「失焦 → 聚焦」跳变，见 `session_window`）。
+    pub(crate) window_focused: bool,
     /// 是否已锁定初始窗口尺寸（远端首帧到达后置 true，之后不跟用户拖拽打架）。
     pub(crate) size_initialized: bool,
     /// 当前（控制器）会话 ID；用于识别新会话：开窗、复位、重开统计。
     last_session_id: Option<String>,
-    /// 已喂给重连状态机的会话结束 ID（按 id 去重；同一场只喂一次，否则退避每帧被清零）。
-    last_session_end_id: Option<String>,
     /// 断线自动重连状态机（用户在窗口里点「立即重试 / 停止」也直接改它）。
     pub reconnect: ReconnectState,
     /// 重连状态机本帧的展示文案（由 [`Self::reconcile`] 算好，UI 只读）。
@@ -2442,7 +2533,6 @@ impl RemoteView {
             present_window: rust_tunnel_remote::latency::LatencyWindow::new(),
             present_window_at: Instant::now(),
             nv12_key: None,
-            sink_installed: false,
             selected_display: None,
             inputs: SessionInputs::default(),
             last_mouse: None,
@@ -2460,6 +2550,7 @@ impl RemoteView {
             frame_rate: DEFAULT_FRAME_RATE,
             frame_rate_sent: false,
             settings_open: false,
+            switch_menu_open: false,
             confirm_lock: false,
             session_hint_dismissed: false,
             file_transfer_side_opened: false,
@@ -2484,9 +2575,9 @@ impl RemoteView {
             exclusive_keyboard: false,
             side_panel_open: false,
             fullscreen: false,
+            window_focused: false,
             size_initialized: false,
             last_session_id: None,
-            last_session_end_id: None,
             reconnect: ReconnectState::default(),
             reconnect_note: None,
             reconnect_active: false,
@@ -2578,23 +2669,69 @@ impl RemoteView {
         }
     }
 
-    /// 管理器就绪后安装 [`FrameSink`]（幂等；需 egui 上下文以唤醒重绘）。
-    pub fn ensure_sink(&mut self, ctx: &egui::Context, manager: &Arc<RemoteManager>) {
-        if self.sink_installed {
-            return;
+    /// 与帧通道共享的画面槽句柄（[`sessions`] 的帧工厂为新会话构造 [`GuiFrameSink`] 时克隆）。
+    pub(crate) fn shared_frames(&self) -> Arc<Mutex<FrameState>> {
+        Arc::clone(&self.shared)
+    }
+
+    /// 帧通道唤醒闸门句柄（与 [`Self::window_open`] 同源，见 [`GuiFrameSink::wakeup`]）。
+    pub(crate) fn window_visible_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.window_visible)
+    }
+
+    /// 取本视图当前的「持久化展示档位」镜像（见 [`ViewPrefs`]）。
+    ///
+    /// 多开后每场会话的视图各持一份镜像，`GuiApp::sync_display_prefs` 靠它判断哪个视图被
+    /// 用户刚改过、再把结果广播给其余视图。
+    #[must_use]
+    pub fn view_prefs(&self) -> ViewPrefs {
+        ViewPrefs {
+            scale: self.scale,
+            window_size: self.window_size,
+            stats_overlay: self.stats_overlay,
+            stats_detail: self.stats_detail,
+            clipboard_sync_enabled: self.clipboard_sync_enabled,
+            toolbar_autohide: self.toolbar_autohide,
+            toolbar_collapsed: self.toolbar_collapsed,
+            frame_rate: self.frame_rate,
+            quality: self.quality,
+            sharpen: self.sharpen,
+            sharpen_strength: self.sharpen_strength,
+            upscale_mode: self.upscale_mode,
+            audio_enabled: self.audio_enabled,
+            audio_volume: self.audio_volume,
+            session_hint_dismissed: self.session_hint_dismissed,
         }
-        let viewport = if ctx.embed_viewports() {
-            egui::ViewportId::ROOT
-        } else {
-            crate::ui::session_window::viewport_id()
-        };
-        manager.install_frame_sink(Arc::new(GuiFrameSink {
-            shared: Arc::clone(&self.shared),
-            ctx: ctx.clone(),
-            viewport,
-            wakeup: Arc::clone(&self.window_visible),
-        }));
-        self.sink_installed = true;
+    }
+
+    /// 把另一份展示档位镜像写进本视图（`GuiApp::sync_display_prefs` 广播用）。
+    ///
+    /// 只改**本地镜像**，不向引擎下发：各会话已按自己开场时的值协商好了画质/帧率/声音；
+    /// 用户在某场会话里改档由那一场自己的工具条/设置即时下发，这里仅让其它窗口的显示同步。
+    /// 工具条收起/展开走 [`Self::collapse_toolbar`] / [`Self::expand_toolbar`]——直接改字段会让
+    /// `toolbar_visible` 与 `toolbar_collapsed` 不同步。
+    pub fn apply_view_prefs(&mut self, prefs: &ViewPrefs) {
+        self.scale = prefs.scale;
+        self.window_size = prefs.window_size;
+        self.stats_overlay = prefs.stats_overlay;
+        self.stats_detail = prefs.stats_detail;
+        self.clipboard_sync_enabled = prefs.clipboard_sync_enabled;
+        self.toolbar_autohide = prefs.toolbar_autohide;
+        if prefs.toolbar_collapsed != self.toolbar_collapsed {
+            if prefs.toolbar_collapsed {
+                self.collapse_toolbar();
+            } else {
+                self.expand_toolbar();
+            }
+        }
+        self.frame_rate = prefs.frame_rate;
+        self.quality = prefs.quality;
+        self.sharpen = prefs.sharpen;
+        self.sharpen_strength = prefs.sharpen_strength.min(100);
+        self.upscale_mode = prefs.upscale_mode;
+        self.audio_enabled = prefs.audio_enabled;
+        self.audio_volume = prefs.audio_volume.min(100);
+        self.session_hint_dismissed = prefs.session_hint_dismissed;
     }
 
     /// 会话结束后清空纹理与输入门控状态。
@@ -2622,8 +2759,10 @@ impl RemoteView {
         // 画质同理；设置弹窗属于上一场的 UI 状态，不应带到下一场。
         self.quality_sent = false;
         self.settings_open = false;
+        self.switch_menu_open = false;
         self.confirm_lock = false;
         self.file_transfer_side_opened = false;
+        self.window_focused = false;
         // 本机文件浏览器的展开态与目录列表属于上一场会话的 UI 状态；传输采样也随会话作废。
         // （`session_hint_dismissed` 是跨会话的持久化镜像，**不在这里复位**。）
         self.inputs.reset_picker();
@@ -2719,17 +2858,17 @@ impl RemoteView {
     /// 切换帧率上限：更新本地镜像（由父窗口回写 `gui.toml`）并立刻下发给被控端。
     ///
     /// 会话建立时的自动下发走 [`Self::reconcile`]，与本方法共用同一个偏好值。
-    pub fn set_frame_rate(&mut self, fps: u8, manager: &Arc<RemoteManager>) {
+    pub fn set_frame_rate(&mut self, fps: u8, session: &SessionHandle) {
         self.frame_rate = fps;
-        manager.set_frame_rate(fps);
+        session.set_frame_rate(fps);
     }
 
     /// 切换画质档位：更新本地镜像（由父窗口回写 `gui.toml`）并立刻下发给被控端。
     ///
     /// 会话建立时的自动下发走 [`Self::reconcile`]，与本方法共用同一个偏好值。
-    pub fn set_quality(&mut self, preset: QualityPreset, manager: &Arc<RemoteManager>) {
+    pub fn set_quality(&mut self, preset: QualityPreset, session: &SessionHandle) {
         self.quality = preset;
-        manager.set_quality(preset);
+        session.set_quality(preset);
     }
 
     /// 收起顶部工具条：画面之上只留一枚延迟胶囊（见 `ui::session_window` 的 `collapsed_pill`）。
@@ -2760,7 +2899,7 @@ impl RemoteView {
     }
 
     /// 切换观看的显示器：同步引擎，并作废本地纹理（新显示器尺寸不同，等下一个关键帧重建）。
-    pub fn set_selected_display(&mut self, id: u32, manager: &Arc<RemoteManager>) {
+    pub fn set_selected_display(&mut self, id: u32, session: &SessionHandle) {
         if self.selected_display != Some(id) {
             self.selected_display = Some(id);
             self.texture = None;
@@ -2770,14 +2909,8 @@ impl RemoteView {
             self.last_paint = None;
             self.nv12_key = None;
             // 引擎会据此强制下一个关键帧（尺寸变了，差分基准失效）。
-            manager.select_display(id);
+            session.select_display(id);
         }
-    }
-
-    /// 最近一次会话关闭原因（取走即清）。
-    pub fn take_closed(&mut self) -> Option<String> {
-        let mut guard = self.shared.lock().ok()?;
-        guard.closed.take()
     }
 
     /// 把最新画面落到纹理/GPU 回调，返回本帧要画的 [`FramePaint`]；无新画面时返回上一帧。
@@ -2946,7 +3079,7 @@ impl RemoteView {
         clippy::too_many_lines,
         reason = "输入捕获按事件类型逐段处理；拆成子函数会让「指针在不在画面上」这份共享判据与各门控状态更难对齐"
     )]
-    pub fn capture_input(&mut self, ui: &egui::Ui, manager: &Arc<RemoteManager>, rect: egui::Rect) {
+    pub fn capture_input(&mut self, ui: &egui::Ui, session: &SessionHandle, rect: egui::Rect) {
         // 独占键盘的退出组合键**先**拦截：命中即关闭独占、本帧不转发任何输入（组合键不能泄给远端）。
         // 不置 `capture_this_frame`，让窗口回调在本帧补发一次抬起——刚改了键盘语义，先松开最安全。
         if self.exclusive_keyboard && exit_combo_pressed(ui.ctx()) {
@@ -2954,9 +3087,9 @@ impl RemoteView {
             self.pan_anchor = None;
             return;
         }
-        // 设置 / 锁屏确认弹窗打开期间不转发任何输入：弹窗悬浮在画面之上，点击/按键都只属于本地 UI。
-        // 本帧不置 `capture_this_frame`，窗口回调会据此补发一次按键抬起。
-        if self.settings_open || self.confirm_lock {
+        // 设置 / 锁屏确认弹窗 / 会话切换菜单打开期间不转发任何输入：浮层悬在画面之上，
+        // 点击/按键都只属于本地 UI。本帧不置 `capture_this_frame`，窗口回调会据此补发一次按键抬起。
+        if self.settings_open || self.confirm_lock || self.switch_menu_open {
             self.pan_anchor = None;
             return;
         }
@@ -2998,7 +3131,7 @@ impl RemoteView {
             let y = scale_axis(pos.y - rect.min.y, rect.height(), target_h);
             if self.last_mouse != Some((x, y)) {
                 self.last_mouse = Some((x, y));
-                self.forward_input(manager, InputEvent::MouseMove { x, y, display });
+                self.forward_input(session, InputEvent::MouseMove { x, y, display });
             }
         }
 
@@ -3043,7 +3176,7 @@ impl RemoteView {
                             // 原地松开：把这次中键点击补发出去（按下+抬起配对，一次发完）。
                             for pressed in [true, false] {
                                 if let Some(event) = self.gate.mouse_button(button, pressed, true) {
-                                    self.forward_input(manager, event);
+                                    self.forward_input(session, event);
                                 }
                             }
                         }
@@ -3051,7 +3184,7 @@ impl RemoteView {
                     continue;
                 }
                 if let Some(event) = self.gate.mouse_button(button, *pressed, in_image(*pos)) {
-                    self.forward_input(manager, event);
+                    self.forward_input(session, event);
                 }
             }
         }
@@ -3065,14 +3198,14 @@ impl RemoteView {
             let (dx, dy) = self.wheel.push(scroll.x, scroll.y, points_per_line);
             // egui 的滚动量为正表示内容上移，enigo 正值为向下滚动 → 取反。
             if let Some(event) = InputGate::wheel(true, -dx, -dy) {
-                self.forward_input(manager, event);
+                self.forward_input(session, event);
             }
         } else {
             // 指针不在画面上：不累积。否则在输入框里滚一段再移回画面会补发一大截。
             self.wheel.reset();
         }
         for event in self.gate.modifiers(mods, keyboard_enabled) {
-            self.forward_input(manager, event);
+            self.forward_input(session, event);
         }
         // 键盘门控关闭（失焦 / 有控件在吃键盘输入）时每帧收敛：把「已转达按下」的键补发抬起。
         // 这里不能只依赖下面的事件循环——egui 在窗口失焦时不会合成 key-up，若不在门控关闭的这一帧
@@ -3080,7 +3213,7 @@ impl RemoteView {
         // 状态清空后重复调用返回空，故不会每帧重发抬起。
         if !keyboard_enabled {
             for event in self.gate.release_keys() {
-                self.forward_input(manager, event);
+                self.forward_input(session, event);
             }
         }
 
@@ -3114,7 +3247,7 @@ impl RemoteView {
                         // 用帧末的 `i.modifiers` 会让边沿前后的事件带上错误的掩码。
                         let bits = egui_modifiers(*modifiers);
                         for out in self.gate.key(code, *pressed, keyboard_enabled, bits) {
-                            self.forward_input(manager, out);
+                            self.forward_input(session, out);
                         }
                     }
                 }
@@ -3135,7 +3268,7 @@ impl RemoteView {
                         self.gate
                             .shortcut_click(code, shortcut_mod_mask, shortcut_mod_code, mods)
                     {
-                        self.forward_input(manager, out);
+                        self.forward_input(session, out);
                     }
                 }
                 _ => {}
@@ -3147,9 +3280,9 @@ impl RemoteView {
     ///
     /// 捕获路径**一律**经此投递，避免漏计；`release_input` / `end_session` 的收尾补发走
     /// [`InputGate::release_all`] 直接 `send_input`，那是清理而非用户输入，不计入速率。
-    fn forward_input(&mut self, manager: &Arc<RemoteManager>, event: InputEvent) {
+    fn forward_input(&mut self, session: &SessionHandle, event: InputEvent) {
         self.input_count = self.input_count.wrapping_add(1);
-        manager.send_input(event);
+        session.send_input(event);
     }
 
     /// 本次会话结束事件是否该触发**断线自动重连**。
@@ -3175,36 +3308,20 @@ impl RemoteView {
         auto_reconnect && !deliberate && self.last_session_id.as_deref() == Some(ended_session)
     }
 
-    /// 父窗口每帧收敛一次会话相关的本地状态（新会话开窗复位、重连判定与推进、剪贴板、帧率）。
+    /// 多开后由 [`sessions::SessionViews::sync`] 每帧对**每个活动控制器槽位**调用一次：
+    /// 收敛该会话本地的展示状态（新会话开窗复位、自动下发画质/帧率、会话消失时收尾）。
     ///
-    /// 之所以集中在**父窗口**而不是 deferred viewport 回调里做：会话生命周期的转变（开窗 / 关窗 /
-    /// 断线）必须被观测，而回调只在窗口存在时才跑——用户把窗口最小化后回调就不再执行，重连也就无从
-    /// 启动。父窗口的 `update` 每帧都在跑，是唯一可靠的地方。
-    ///
-    /// `state` 为本帧的引擎快照（`manager.snapshot()`），由调用方复用避免多取。
-    pub fn reconcile(
-        &mut self,
-        manager: &Arc<RemoteManager>,
-        state: &RemoteUiState,
-        auto_reconnect: bool,
-        now: Instant,
-    ) {
-        // 1) 会话结束事件：按 session_id 去重，同一场只喂一次——否则每帧都会把重连计数清零、
-        //    退避永不生效。
-        if let Some((session_id, end)) = &state.session_end {
-            if self.last_session_end_id.as_deref() != Some(session_id.as_str()) {
-                self.last_session_end_id = Some(session_id.clone());
-                if self.should_auto_reconnect(session_id, end.deliberate, auto_reconnect) {
-                    self.reconnect.on_session_end(false, now);
-                }
-            }
-        }
-
-        // 2) 会话生命周期（只关心控制器侧；被控端的画面发送由引擎负责）。
-        let active_controller = state
-            .active
-            .as_ref()
-            .filter(|active| active.role == SessionRole::Controller);
+    /// 与多开改造前的区别：**只认 `state.active` 里 `session_id == session.id()` 的控制器会话**。
+    /// 传进来的 `state` 是本槽位自己的 [`SessionHandle::snapshot`]（`snapshot_for`），但会话刚
+    /// 被删时会回退成全局快照——那时 `state.active` 可能是引擎焦点上的**别的**会话；不加
+    /// `session_id` 过滤，焦点一切换本视图就会把别人的会话当成自己的，或把已结束的会话误判成
+    /// 仍在进行。断线重连的「开始」由 `SessionViews::sync` 在槽位消失时判定（它能同时看到
+    /// 槽位表与 `session_end`），推进由 [`Self::poll_reconnect`] 负责，这里不再掺和。
+    pub fn reconcile(&mut self, session: &SessionHandle, state: &RemoteUiState) {
+        // 只关心控制器侧；被控端的画面发送由引擎负责。
+        let active_controller = state.active.as_ref().filter(|active| {
+            active.role == SessionRole::Controller && active.session_id == session.id()
+        });
         match active_controller {
             Some(active) => {
                 if self.last_session_id.as_deref() != Some(active.session_id.as_str()) {
@@ -3220,34 +3337,42 @@ impl RemoteView {
                 // 每场会话自动下发一次画质偏好（与帧率同理）：被控端不会主动问，漏了这一步
                 // 弹窗里选的档位就只在手动点选时生效，下一场会显示已选但实际按默认档编码。
                 if !self.quality_sent {
-                    manager.set_quality(self.quality);
+                    session.set_quality(self.quality);
                     self.quality_sent = true;
                 }
                 // 每场会话自动下发一次帧率偏好（`begin_session` 刚把它复位为未发送）。
                 // 被控端不会主动问，漏了这一步用户的 30/60 选择就只在手动点按钮时生效。
                 if !self.frame_rate_sent {
-                    manager.set_frame_rate(self.frame_rate);
+                    session.set_frame_rate(self.frame_rate);
                     self.frame_rate_sent = true;
                 }
                 // 会话已重新建立（可能是重连成功）→ 收起倒计时；目标保留，下次断线仍可自动重连。
                 if self.reconnect.is_active() {
                     self.reconnect.cancel();
                 }
+                self.reconnect_active = false;
+                self.reconnect_note = None;
             }
             None => {
                 if self.last_session_id.is_some() {
-                    self.end_session(manager);
+                    self.end_session(session);
                 }
             }
         }
+    }
 
-        // 3) 推进重连状态机并把它本帧的结果落成展示文案（UI 只读，不再重复推进）。
+    /// 推进本视图的断线重连状态机一次（由 `SessionViews::sync` 对重连中的槽位每帧调用）。
+    ///
+    /// `Retry` 时用 `session.request_connect` 重发连接请求（经管理器全局排队，不影响其它会话）；
+    /// 结果同时落成本帧展示文案（`reconnect_note` / `reconnect_active`，UI 只读）。
+    /// 返回值交给调用方判断是否已放弃（`Exhausted`）或用户已停止（`Idle` 且不再 active）。
+    pub fn poll_reconnect(&mut self, session: &SessionHandle, now: Instant) -> ReconnectStep {
         let step = self.reconnect.poll(now);
         if let ReconnectStep::Retry { target, .. } = &step {
-            manager.request_connect(&target.client_name, target.mode);
+            session.request_connect(&target.client_name, target.mode);
         }
         self.reconnect_active = self.reconnect.is_active();
-        self.reconnect_note = match step {
+        self.reconnect_note = match &step {
             ReconnectStep::Waiting {
                 attempt,
                 total,
@@ -3264,6 +3389,7 @@ impl RemoteView {
             }
             ReconnectStep::Idle => None,
         };
+        step
     }
 
     /// 打开 / 关闭会话窗口（`window_open` 唯一写入口）。
@@ -3304,9 +3430,9 @@ impl RemoteView {
     }
 
     /// 会话结束：补发一次输入抬起、复位视图、关掉窗口（重连若需要会重新开窗）。
-    fn end_session(&mut self, manager: &Arc<RemoteManager>) {
+    fn end_session(&mut self, session: &SessionHandle) {
         for event in self.gate.release_all() {
-            manager.send_input(event);
+            session.send_input(event);
         }
         self.reset_session();
         self.reset_clipboard_sync();
@@ -3330,10 +3456,10 @@ impl RemoteView {
 
     /// 会话结束后补发一次输入抬起并复位视图（供**窗口回调**在关窗路径上复用；父窗口路径走
     /// [`Self::end_session`]）。窗口回调不能改 `GuiApp` 状态，故这里只做与本视图有关的清理，
-    /// 真正的会话中断由回调调用 `manager.abort_active()` 完成。
-    pub fn release_input(&mut self, manager: &Arc<RemoteManager>) {
+    /// 真正的会话中断由回调调用 `session.abort()` 完成。
+    pub fn release_input(&mut self, session: &SessionHandle) {
         for event in self.gate.release_all() {
-            manager.send_input(event);
+            session.send_input(event);
         }
         // 中键平移 Anchor 不能跨「本帧没捕获输入 / 窗口失焦」存活：那时抬起事件可能已经丢失，
         // 留着它会让下一次中键在画面上按下时被误认成「继续平移」（多滚一段）。
@@ -3368,7 +3494,7 @@ impl RemoteView {
 
     /// 剪贴板：入向把对端文本写本机（自动同步开时）、出向轮询本机剪贴板发给对端、并取回后台读取
     /// 的结果。由父窗口每帧调用一次（不依赖窗口是否可见——最小化时仍应同步）。
-    pub fn poll_clipboard(&mut self, manager: &Arc<RemoteManager>, active: bool, now: Instant) {
+    pub fn poll_clipboard(&mut self, session: &SessionHandle, active: bool, now: Instant) {
         // 入向：对端发来的文本。始终留在本地输入态供展示；自动同步开时才写本机剪贴板。
         if let Some(text) = self.take_clipboard() {
             self.inputs.clipboard_in = Some(text.clone());
@@ -3408,7 +3534,7 @@ impl RemoteView {
                             .clipboard_sync
                             .get_or_insert_with(ClipboardSync::default);
                         if let ClipboardAction::Send(send) = sync.on_local(&text) {
-                            manager.send_clipboard(send);
+                            session.send_clipboard(send);
                         }
                     }
                 }

@@ -74,7 +74,55 @@ impl FrameInfo {
     }
 }
 
-/// Android 宿主的 [`FrameSink`] 实现。
+/// 多开时「当前渲染焦点会话 ID」的跨会话共享状态。
+///
+/// 渲染管线只有一条（单 Surface / 单 EGL 线程），而多开后每个会话各有一个
+/// [`AndroidFrameSink`]，都会在引擎线程上收到本会话的帧回调。只有 `session_id` 等于当前
+/// 焦点的会话才能上屏 / 回调 bridge；其余会话只走 `push_frame_stale` 消费解码缓冲。
+///
+/// 焦点切换与帧回调**共用同一把锁**：镜像任务改焦点时在同一把锁里复位几何并作废渲染队列，
+/// 保证「切焦点前已判定为焦点、还没入队的旧会话帧」要么在 reset 前入队被丢弃，要么在锁内
+/// 看到新焦点后被降级为 stale——切换瞬间不会把旧会话画面再贴上屏。
+pub(crate) struct RenderFocus {
+    /// 当前焦点会话 ID（空串 = 无焦点会话，所有帧一律不上屏）。
+    current: Mutex<String>,
+}
+
+impl RenderFocus {
+    /// 新建（初始无焦点）。
+    pub(crate) fn new() -> Self {
+        Self {
+            current: Mutex::new(String::new()),
+        }
+    }
+
+    /// 加锁（中毒时取回内层数据：一次回调 panic 不应让渲染路由永久失效）。
+    fn lock(&self) -> MutexGuard<'_, String> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 在焦点锁内执行 `f`，参数表示 `session_id` 当前是否为焦点。
+    ///
+    /// 判定与随后的渲染投递在同一临界区里完成，避免检查后焦点切换、旧帧仍被投递上屏。
+    pub(crate) fn with_focus<R>(&self, session_id: &str, f: impl FnOnce(bool) -> R) -> R {
+        let guard = self.lock();
+        f(guard.as_str() == session_id)
+    }
+
+    /// 切换焦点：焦点确实变化时在同一把锁内执行 `on_switch`（复位几何、清渲染队列）；
+    /// 焦点未变则空操作。
+    pub(crate) fn switch(&self, session_id: &str, on_switch: impl FnOnce()) {
+        let mut guard = self.lock();
+        if guard.as_str() == session_id {
+            return;
+        }
+        guard.clear();
+        guard.push_str(session_id);
+        on_switch();
+    }
+}
+
+/// Android 宿主的 [`FrameSink`] 实现（每个控制器会话各一份，共享渲染管线与焦点状态）。
 pub(crate) struct AndroidFrameSink {
     /// 回调桥。
     bridge: Arc<JniBridge>,
@@ -82,6 +130,10 @@ pub(crate) struct AndroidFrameSink {
     render: RenderHandle,
     /// 画面几何共享状态。
     frame_info: Arc<FrameInfo>,
+    /// 渲染焦点共享状态（多开：只有焦点会话的帧/回调生效）。
+    focus: Arc<RenderFocus>,
+    /// 本 sink 绑定的会话 ID。
+    session_id: String,
 }
 
 impl AndroidFrameSink {
@@ -90,54 +142,95 @@ impl AndroidFrameSink {
         bridge: Arc<JniBridge>,
         render: RenderHandle,
         frame_info: Arc<FrameInfo>,
+        focus: Arc<RenderFocus>,
+        session_id: String,
     ) -> Self {
         Self {
             bridge,
             render,
             frame_info,
+            focus,
+            session_id,
         }
     }
 }
 
 impl FrameSink for AndroidFrameSink {
     fn on_displays(&self, displays: Vec<DisplayInfo>) {
-        self.bridge.displays(&displays_json(&displays));
+        // 非焦点会话的显示器列表不属于当前画面，丢弃避免覆盖焦点会话的输入坐标系。
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.bridge.displays(&displays_json(&displays));
+            }
+        });
     }
 
-    /// 整帧（CPU NV12/RGBA 或 Surface 占位帧）：只记几何并投递，路由与帧代数取号在
-    /// [`RenderHandle::push_frame`] 内完成。
+    /// 整帧（CPU NV12/RGBA 或 Surface 占位帧）：焦点会话记几何并投递；非焦点会话只
+    /// 消费解码缓冲 / 归还硬解信用但不上屏（`push_frame_stale` 的既有语义）。
     fn on_frame(&self, frame: DecodedFrame) {
-        self.frame_info
-            .note(&self.bridge, frame.width, frame.height, frame.display);
-        // 投递不阻塞：队列满时丢最旧帧。
-        self.render.push_frame(frame);
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.frame_info
+                    .note(&self.bridge, frame.width, frame.height, frame.display);
+                // 投递不阻塞：队列满时丢最旧帧。
+                self.render.push_frame(frame);
+            } else {
+                self.render.push_frame_stale(frame);
+            }
+        });
     }
 
     /// 迟到的整帧（已被更新载荷取代）：只让渲染线程消费解码缓冲/归还渲染信用，不上屏。
     /// 跳过呈现后画面直接跳到下一张最新帧，避免积压旧帧被按显示节拍逐张慢放。
+    /// 焦点/非焦点都安全：迟到的帧本来就不呈现。
     fn on_frame_stale(&self, frame: DecodedFrame) {
         self.render.push_frame_stale(frame);
     }
 
-    /// 补丁：与整帧同一条 FIFO，渲染线程会在上一次整帧之上按序合成。
+    /// 补丁：与整帧同一条 FIFO，渲染线程会在上一次整帧之上按序合成。非焦点会话的补丁
+    /// 会污染当前焦点画面，直接丢弃（焦点切换时渲染队列会整体作废）。
     fn on_patch(&self, patch: DecodedPatch) {
-        self.render.push_patch(patch);
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.render.push_patch(patch);
+            }
+        });
     }
 
     fn on_clipboard(&self, text: String) {
-        self.bridge.clipboard(&text);
+        // 非焦点会话的剪贴板内容不属于当前会话，丢弃避免写错本机剪贴板。
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.bridge.clipboard(&text);
+            }
+        });
     }
 
     fn on_cursor(&self, shape: CursorShape) {
-        // 判别式顺序即线上契约（0 = Arrow … 15 = Hidden）。
-        self.bridge.cursor(shape as i32);
+        // 判别式顺序即线上契约（0 = Arrow … 15 = Hidden）。非焦点会话的光标形状丢弃。
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.bridge.cursor(shape as i32);
+            }
+        });
     }
 
     fn on_closed(&self, reason: String) {
-        // 会话结束即清场：丢弃队列里上一场残留的帧/补丁并把画面清黑，避免切到下一台
+        // 焦点会话结束才清场并通知 Kotlin（避免把仍在后台运行的会话结束误当成当前画面结束）；
+        // 非焦点会话只记日志。清场要丢队列里上一场残留的帧/补丁并清黑，避免切到下一台
         // 电脑时先闪一下上一场的最后一帧。
-        self.render.reset_session();
-        self.frame_info.reset();
-        self.bridge.session_ended(&reason);
+        self.focus.with_focus(&self.session_id, |focused| {
+            if focused {
+                self.render.reset_session();
+                self.frame_info.reset();
+                crate::render::reset_present();
+                self.bridge.session_ended(&reason);
+            } else {
+                tracing::info!(
+                    "非焦点会话已结束（session_id={}）：{reason}",
+                    self.session_id
+                );
+            }
+        });
     }
 }

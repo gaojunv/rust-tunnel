@@ -37,7 +37,8 @@ cargo test --target x86_64-pc-windows-gnu -p rust-tunnel-android-jni --lib
 
 签名逐字对齐契约 §2：`nativeStart(server, token, clientName, downloadDir, tls, tlsInsecure): Long`、
 `nativeStop(handle)`、`nativeSetSurface(handle, surface: Surface?)`、`nativeConnect(handle, targetClient, mode)`、
-`nativeCancelSession(handle)`、`nativeSendMouseMove(handle, x, y, display)`、
+`nativeCancelSession(handle)`、`nativeFocusSession(handle, sessionId)`、`nativeAbortSession(handle, sessionId)`、
+`nativeSendMouseMove(handle, x, y, display)`、
 `nativeSendMouseButton(handle, button, pressed, display)`、`nativeSendWheel(handle, dx, dy)`、
 `nativeSendKey(handle, code, pressed, modifiers)`、`nativeMapKey(androidKeyCode): Int`、
 `nativeModifiers(androidMetaState): Int`、`nativeSendText(handle, text)`、
@@ -45,7 +46,8 @@ cargo test --target x86_64-pc-windows-gnu -p rust-tunnel-android-jni --lib
 `nativeSendClipboard(handle, text)`、`nativeRequestClipboard(handle)`、`nativeLockScreen(handle)`、
 `nativeListDir(handle, path)`、`nativeDownloadFile(handle, path)`、
 `nativeUploadFile(handle, localPath, remotePath)`、`nativeCancelTransfer(handle, id)`、
-`nativeSnapshot(handle): String`。
+`nativeSnapshot(handle): String`、`nativeSetAudioEnabled(handle, enabled)`、
+`nativeSetAudioEnabledFor(handle, sessionId, enabled)`（多开时按会话静音非焦点会话）。
 
 约定：
 
@@ -92,6 +94,22 @@ Rust 侧追加的字段（Kotlin 忽略即可）：
 | `session_id` | string? | 当前会话 ID |
 | `capability` | bool | 服务端是否启用远程控制 |
 | `connected` | bool | 控制通道是否已注册（`connection == "connected"` 的布尔形式） |
+| `sessions` | array | 全部活动会话摘要（多开切换条用），见下表 |
+
+`sessions[]` 的字段（按 `started_at_ms` 升序，无会话时为空数组）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `session_id` | string | 会话 ID |
+| `peer_name` | string | 对端展示名（被控端名） |
+| `peer_client` | string | 目标客户端名（发起连接用的 `client_name`） |
+| `role` | string | `controller` / `controlled`（Android 控制端恒为 `controller`） |
+| `mode` | string | `control` / `view_only` / `file_transfer` |
+| `state` | string | `negotiating` / `connecting` / `active` / `ended` |
+| `started_at_ms` | number | 会话建立时间（毫秒，自 epoch） |
+| `latency_ms` | number? | 该会话最近实测延迟；无样本为 `null` |
+| `transport` | string? | `direct` / `relay` / `punch`；未建立数据面为 `null` |
+| `focused` | bool | 是否为当前焦点会话（顶层会话级字段投影指向它） |
 
 `peers[]` 的字段：
 

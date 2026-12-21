@@ -23,7 +23,9 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeSetSurface(handle, surface: Surface?)` | 设置/清除渲染目标（ANativeWindow） |
 | `nativeSetSurfaceDecode(handle, enabled: Boolean)` | 强制开/关硬解 Surface 零拷贝输出（进程级开关，下一次 `decode()` 生效；默认开，关闭即回退 ByteBuffer） |
 | `nativeConnect(handle, targetClient: String, mode: Int)` | `mode`: 0=Control，1=ViewOnly，2=FileTransfer |
-| `nativeCancelSession(handle)` | 取消当前会话 |
+| `nativeCancelSession(handle)` | 取消当前**焦点**会话（多开时只断这一条，其余会话保持运行） |
+| `nativeFocusSession(handle, sessionId: String)` | 切换焦点会话（多开：画面与工具条跟随该会话；会话不存在时静默忽略） |
+| `nativeAbortSession(handle, sessionId: String)` | 只断开指定会话（不影响其它会话；会话不存在时幂等忽略） |
 | `nativeListDir(handle, path: String)` | 列出被控端共享目录（`path` 为空串时视为虚拟根 `/`）；结果不直接返回，经状态 JSON 的 `remote_dir` / `remote_entries`（§5）推回 |
 | `nativeDownloadFile(handle, path: String)` | 下载被控端文件到 `nativeStart` 的 `downloadDir`；路径为空等参数错误经 `onError` 上报（不抛 Java 异常），进度见 §5 `transfers` / `transfer_note` |
 | `nativeUploadFile(handle, localPath: String, remotePath: String)` | 上传本机文件到被控端共享目录（`remotePath` 是含文件名的远端虚拟路径）；参数非法经 `onError` 上报（不抛 Java 异常），进度见 §5 `transfers` / `transfer_note` |
@@ -43,6 +45,7 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeLockScreen(handle)` | 锁定远端 |
 | `nativeSnapshot(handle): String` | 当前状态 JSON（字段见 §5） |
 | `nativeSetAudioEnabled(handle, enabled: Boolean)` | 请求被控端启停声音转发；`false` 同时是本地静音（停止采集并立即清空播放缓冲） |
+| `nativeSetAudioEnabledFor(handle, sessionId: String, enabled: Boolean)` | 按会话 id 启停声音转发（不依赖当前焦点；多开切焦点时把非焦点会话逐一静音，避免全局 `AudioSink` 混音；会话不存在时静默忽略） |
 | `nativeSetPrefer444(handle, enabled: Boolean)` | 设置是否向被控端声明 HEVC 4:4:4 解码能力（`CodecOffer.h265_444`，只对下一次会话生效）；关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0 |
 | `nativeH265444Supported(): Boolean` | 纯能力查询（不需要 handle）：本机 MediaCodec 真实解码内置 HEVC 4:4:4 探测码流的结果，进程内缓存；首次调用会创建一次解码器，建议在 IO 线程调用 |
 
@@ -107,7 +110,21 @@ Kotlin 侧必须自己 `runOnUiThread`。
   "transfers": [
     {"id": 7, "name": "report.pdf", "direction": "download", "done": 1024, "total": 123456}
   ],
-  "transfer_note": null
+  "transfer_note": null,
+  "sessions": [
+    {
+      "session_id": "abc123",
+      "peer_name": "home-pc",
+      "peer_client": "HOME-PC",
+      "role": "controller",
+      "mode": "control",
+      "state": "active",
+      "started_at_ms": 1766000000000,
+      "latency_ms": 12,
+      "transport": "direct",
+      "focused": true
+    }
+  ]
 }
 ```
 
@@ -132,6 +149,18 @@ Kotlin 侧必须自己 `runOnUiThread`。
   `done` / `total` 单位字节，`total == 0` 表示总大小未知；`id` 传给 `nativeCancelTransfer`。
 - `transfer_note`：最近一次传输结果提示（`String`：成功时的本地落盘路径 / 远端路径，或
   失败原因）；无提示时为 `null`。
+- `sessions`：**全部活动会话摘要**数组（多开；无会话时为空数组 `[]`），按 `started_at_ms`
+  升序。每项 `{"session_id": String, "peer_name": String, "peer_client": String,
+  "role": "controller"|"controlled", "mode": "control"|"view_only"|"file_transfer",
+  "state": "negotiating"|"connecting"|"active"|"ended", "started_at_ms": u64,
+  "latency_ms": u32|null, "transport": "direct"|"relay"|"punch"|null, "focused": bool}`。
+  `focused == true` 的那一条就是当前焦点会话；顶层 `session` / `target` / `mode` /
+  `session_id` / `remote_dir` / `transfers` 等会话级字段与读数仍全部指向焦点会话。
+  `peer_client` 是发起连接时用的目标客户端名（被控会话为空串）；`latency_ms` /
+  `transport` 无样本或数据面未建立时为 `null`。
+- 多开：`nativeConnect` 不再中止已有会话（可同时连多台，新会话成为焦点）；切焦点用
+  `nativeFocusSession`，只断某一条用 `nativeAbortSession`。画面只有焦点会话上屏，其余会话
+  的帧只消费解码缓冲、不上屏不回调。
 
 ## 5.1 音频（控制器播放被控端声音）
 
@@ -146,6 +175,9 @@ Kotlin 侧必须自己 `runOnUiThread`。
   `AudioStatus{available:true}` 即发 `SetAudioEnabled{true}`）；用户开关走 `nativeSetAudioEnabled`，
   走引擎 `RemoteManager::set_audio_enabled`（同时写偏好位，下一会话沿用）。本地静音还会立即
   `RemoteAudioPlayer.stop()` 丢弃已缓冲包。
+- 多开收敛：引擎的 `AudioSink` 是全局的，多开时只有**焦点会话**出声。Kotlin 在焦点变化时
+  （`HostController.onState`）用 `nativeSetAudioEnabledFor` 把 `sessions` 里其余会话逐一静音，再用
+  `nativeSetAudioEnabled(_soundEnabled)` 按用户当前开关恢复新焦点；切焦点时同时停播旧缓冲。
 - 状态：`audio_available` 仍在状态 JSON（§5）里，工具栏「声音」按钮在不可用时置灰；统计卡片
   「音频」显示 不可用 / 播放中 / 已静音。日志标签 `rt_audio`（每 2 s：解码帧数、输出字节、队列深度、
   欠载、累计收/丢包、PCM RMS dBFS、AudioTrack 状态）。

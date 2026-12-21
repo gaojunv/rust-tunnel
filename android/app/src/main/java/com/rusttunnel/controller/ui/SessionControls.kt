@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -98,6 +100,10 @@ data class SessionBarState(
     val audioAvailable: Boolean,
     val audioEnabled: Boolean,
     val audioVolume: Int = 100,
+    /** 活动会话数量（多开切换入口只在 >1 时显示，单会话不占工具条空间）。 */
+    val sessionCount: Int = 1,
+    /** 会话切换面板是否展开（工具条按钮高亮同步）。 */
+    val sessionsOpen: Boolean = false,
 )
 
 /** 底部控制条的回调集合；会话页给每个动作包一层 `pokeChrome()` 以重置自动隐藏计时。 */
@@ -118,6 +124,8 @@ data class SessionBarActions(
     val onAudioVolume: (Int) -> Unit,
     /** 打开文件传输入口：仅文件传输模式下直接展示面板，其余模式提示切换并重连。 */
     val onFiles: () -> Unit,
+    /** 展开/收起会话切换面板（多开时工具条「会话」按钮）。 */
+    val onSessions: () -> Unit = {},
 )
 
 // ── 顶部状态胶囊 ────────────────────────────────────────────────────────────
@@ -469,6 +477,8 @@ private fun DockButton(
     selected: Boolean = false,
     enabled: Boolean = true,
     tint: Color? = null,
+    /** 图标右上角的小数字徽标（多开时的会话数）。 */
+    badge: Int? = null,
 ) {
     val foreground = when {
         !enabled -> Color.White.copy(alpha = 0.3f)
@@ -489,7 +499,21 @@ private fun DockButton(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(22.dp))
+        Box {
+            Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(22.dp))
+            if (badge != null) {
+                Text(
+                    text = badge.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 9.dp, y = (-5).dp)
+                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(50))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
+        }
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
@@ -517,6 +541,16 @@ private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
         DockButton(icon = Icons.Rounded.Keyboard, label = "键盘", onClick = actions.onKeyboard)
         ClipboardMenu(actions)
         DockButton(icon = Icons.Rounded.FolderOpen, label = "文件", onClick = actions.onFiles)
+        if (bar.sessionCount > 1) {
+            // 多开才显示：会话数 == 1 时隐藏，不占工具条空间。
+            DockButton(
+                icon = Icons.Rounded.SwapHoriz,
+                label = "会话",
+                selected = bar.sessionsOpen,
+                badge = bar.sessionCount,
+                onClick = actions.onSessions,
+            )
+        }
         DockButton(icon = Icons.Rounded.Lock, label = "锁屏", onClick = actions.onLockScreen)
         DockButton(
             icon = Icons.Rounded.BarChart,

@@ -168,8 +168,26 @@ impl ControllerHost {
     }
 
     /// 注入宿主实现的画面/剪贴板/光标回调（Android 层的渲染管线）。
+    ///
+    /// 单会话/兼容入口：多开时会话共用这一个 sink，画面会混在一起；多开请用
+    /// [`Self::set_frame_sink_factory`]。
     pub fn set_frame_sink(&self, sink: Arc<dyn FrameSink>) {
         self.manager.install_frame_sink(sink);
+    }
+
+    /// 注入按会话 ID 生成专属 `FrameSink` 的工厂（多开：每个控制器会话各拿一份）。
+    ///
+    /// 引擎在创建控制器会话槽位时以 `session_id` 调用一次工厂（在引擎线程上，**不能阻塞**）；
+    /// 同一份工厂生成的所有 sink 共享宿主的渲染管线，由宿主自己按焦点路由上屏。
+    #[expect(
+        clippy::type_complexity,
+        reason = "与引擎 install_frame_sink_factory 的公开契约签名保持一致，拆别名只会多一层转手"
+    )]
+    pub fn set_frame_sink_factory(
+        &self,
+        factory: Arc<dyn Fn(&str) -> Arc<dyn FrameSink> + Send + Sync>,
+    ) {
+        self.manager.install_frame_sink_factory(factory);
     }
 
     /// 干净停止：发出停止信号并等待后台任务收尾（超时则 abort）。

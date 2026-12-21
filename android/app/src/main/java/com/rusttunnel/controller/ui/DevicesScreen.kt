@@ -70,6 +70,7 @@ import com.rusttunnel.controller.HostController
 import com.rusttunnel.controller.Prefs
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.PeerInfo
+import com.rusttunnel.controller.model.RemoteSession
 
 /**
  * 设备列表页：控制通道状态 + 在线可被控客户端 + 会话进度。
@@ -123,6 +124,17 @@ private fun CompactDevicesScreen(
 
     Column(modifier.fillMaxSize()) {
         CompactTopBar(onOpenSettings = onOpenSettings, onRefresh = onRefresh)
+        // 多开：顶部横向会话切换条常驻（含等待确认/建连中），随时切回后台仍在运行的会话。
+        if (state.sessions.isNotEmpty()) {
+            SessionSwitchStrip(
+                sessions = state.sessions,
+                onSelect = { session ->
+                    if (!session.focused) HostController.focusSession(session.sessionId)
+                },
+                onDisconnect = { session -> HostController.abortSession(session.sessionId) },
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+        }
         if (state.isPendingSession) {
             PendingSessionView(
                 state = state,
@@ -152,12 +164,20 @@ private fun CompactDevicesScreen(
                     item(key = "empty") { EmptyPeers(state = state, onOpenSettings = onOpenSettings) }
                 } else {
                     items(state.peers, key = { it.clientName }) { peer ->
+                        val session = state.sessionForClient(peer.clientName)
                         PeerCard(
                             peer = peer,
                             enabled = canConnect,
+                            session = session,
                             onClick = {
-                                HostController.connect(peer, HostController.Mode.CONTROL)
+                                if (session != null) {
+                                    HostController.focusSession(session.sessionId)
+                                } else {
+                                    HostController.connect(peer, HostController.Mode.CONTROL)
+                                }
                             },
+                            onSwitch = { session?.let { HostController.focusSession(it.sessionId) } },
+                            onDisconnect = { session?.let { HostController.abortSession(it.sessionId) } },
                             onConnectMode = { mode -> HostController.connect(peer, mode) },
                         )
                     }
@@ -215,13 +235,18 @@ private fun PeerCard(
     peer: PeerInfo,
     enabled: Boolean,
     onClick: () -> Unit,
+    session: RemoteSession? = null,
+    onSwitch: () -> Unit = {},
+    onDisconnect: () -> Unit = {},
     onConnectMode: (Int) -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    // 已有会话的设备：整卡/「切换」切焦点，不再提供重复发起连接；其余设备保持连接入口。
+    val interactive = session != null || enabled
     RtCard(
         modifier = Modifier.fillMaxWidth(),
         onClick = onClick,
-        enabled = enabled,
+        enabled = interactive,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentPadding = PaddingValues(14.dp),
     ) {
@@ -235,7 +260,9 @@ private fun PeerCard(
                 Text(
                     text = peer.label,
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.55f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(
+                        alpha = if (interactive) 1f else 0.55f,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -251,46 +278,110 @@ private fun PeerCard(
                 }
             }
             Spacer(Modifier.width(10.dp))
-            ConnectPill(enabled = enabled)
-            Box {
-                CircleIconButton(
-                    icon = Icons.Rounded.MoreVert,
-                    contentDescription = "更多连接方式",
-                    onClick = { menuOpen = true },
-                    container = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    size = 36.dp,
+            if (session != null) {
+                SessionPeerActions(
+                    session = session,
+                    onSwitch = onSwitch,
+                    onDisconnect = onDisconnect,
+                    compact = true,
                 )
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                    shape = RoundedCornerShape(16.dp),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("仅观看（不发送鼠标键盘）") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Visibility, contentDescription = null)
-                        },
-                        enabled = enabled,
-                        onClick = {
-                            menuOpen = false
-                            onConnectMode(HostController.Mode.VIEW_ONLY)
-                        },
+            } else {
+                ConnectPill(enabled = enabled)
+                Box {
+                    CircleIconButton(
+                        icon = Icons.Rounded.MoreVert,
+                        contentDescription = "更多连接方式",
+                        onClick = { menuOpen = true },
+                        container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        size = 36.dp,
                     )
-                    DropdownMenuItem(
-                        text = { Text("仅文件传输（不传画面）") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null)
-                        },
-                        enabled = enabled,
-                        onClick = {
-                            menuOpen = false
-                            onConnectMode(HostController.Mode.FILE_TRANSFER)
-                        },
-                    )
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("仅观看（不发送鼠标键盘）") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Visibility, contentDescription = null)
+                            },
+                            enabled = enabled,
+                            onClick = {
+                                menuOpen = false
+                                onConnectMode(HostController.Mode.VIEW_ONLY)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("仅文件传输（不传画面）") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                            },
+                            enabled = enabled,
+                            onClick = {
+                                menuOpen = false
+                                onConnectMode(HostController.Mode.FILE_TRANSFER)
+                            },
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+/** 设备行右侧的会话状态 + 「切换」/「断开」按钮（已有会话时替代连接入口）。 */
+@Composable
+private fun SessionPeerActions(
+    session: RemoteSession,
+    onSwitch: () -> Unit,
+    onDisconnect: () -> Unit,
+    compact: Boolean = false,
+) {
+    val rt = LocalRt.current
+    val stateColor = sessionStateColor(session)
+    val statusText = listOfNotNull(sessionStateText(session), sessionLatencyText(session))
+        .joinToString(" · ")
+    Column(
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(stateColor, size = 6.dp)
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = stateColor,
+                maxLines = 1,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(
+                onClick = onSwitch,
+                shape = RoundedCornerShape(50),
+                color = rt.accentSoft,
+                contentColor = MaterialTheme.colorScheme.primary,
+            ) {
+                Text(
+                    text = "切换",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    maxLines = 1,
+                )
+            }
+            CircleIconButton(
+                icon = Icons.Rounded.Close,
+                contentDescription = "断开 ${session.label}",
+                onClick = onDisconnect,
+                container = rt.dangerContainer,
+                tint = rt.danger,
+                size = if (compact) 34.dp else 36.dp,
+            )
         }
     }
 }
@@ -367,6 +458,17 @@ private fun WideDevicesScreen(
     Row(modifier.fillMaxSize()) {
         Column(Modifier.width(388.dp).fillMaxHeight()) {
             WideListHeader(onRefresh = onRefresh)
+            // 多开：左栏顶部横向会话切换条（点 chip 切焦点并进入会话页，✕ 只断该会话）。
+            if (state.sessions.isNotEmpty()) {
+                SessionSwitchStrip(
+                    sessions = state.sessions,
+                    onSelect = { session ->
+                        if (!session.focused) HostController.focusSession(session.sessionId)
+                    },
+                    onDisconnect = { session -> HostController.abortSession(session.sessionId) },
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
@@ -384,10 +486,14 @@ private fun WideDevicesScreen(
                     item(key = "empty") { EmptyPeers(state = state, onOpenSettings = onOpenSettings) }
                 } else {
                     items(state.peers, key = { it.clientName }) { peer ->
+                        val session = state.sessionForClient(peer.clientName)
                         WidePeerRow(
                             peer = peer,
                             selected = current?.clientName == peer.clientName,
+                            session = session,
                             onClick = { onPeerSelected(peer) },
+                            onSwitch = { session?.let { HostController.focusSession(it.sessionId) } },
+                            onDisconnect = { session?.let { HostController.abortSession(it.sessionId) } },
                         )
                     }
                 }
@@ -414,11 +520,17 @@ private fun WideDevicesScreen(
                 )
 
                 current == null -> WideGuidePanel()
-                else -> PeerDetailPanel(
-                    peer = current,
-                    canConnect = canConnect,
-                    onConnect = { mode -> HostController.connect(current, mode) },
-                )
+                else -> {
+                    val session = state.sessionForClient(current.clientName)
+                    PeerDetailPanel(
+                        peer = current,
+                        canConnect = canConnect,
+                        onConnect = { mode -> HostController.connect(current, mode) },
+                        session = session,
+                        onSwitch = { session?.let { HostController.focusSession(it.sessionId) } },
+                        onDisconnect = { session?.let { HostController.abortSession(it.sessionId) } },
+                    )
+                }
             }
         }
     }
@@ -455,7 +567,14 @@ private fun WideListHeader(onRefresh: () -> Unit) {
 }
 
 @Composable
-private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) {
+private fun WidePeerRow(
+    peer: PeerInfo,
+    selected: Boolean,
+    onClick: () -> Unit,
+    session: RemoteSession? = null,
+    onSwitch: () -> Unit = {},
+    onDisconnect: () -> Unit = {},
+) {
     val shape = RoundedCornerShape(18.dp)
     val container = if (selected) {
         MaterialTheme.colorScheme.primaryContainer
@@ -512,12 +631,21 @@ private fun WidePeerRow(peer: PeerInfo, selected: Boolean, onClick: () -> Unit) 
                     )
                 }
             }
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = if (selected) MaterialTheme.colorScheme.primary else detailColor,
-                modifier = Modifier.size(22.dp),
-            )
+            if (session != null) {
+                Spacer(Modifier.width(8.dp))
+                SessionPeerActions(
+                    session = session,
+                    onSwitch = onSwitch,
+                    onDisconnect = onDisconnect,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = if (selected) MaterialTheme.colorScheme.primary else detailColor,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
     }
 }
@@ -527,6 +655,9 @@ private fun PeerDetailPanel(
     peer: PeerInfo,
     canConnect: Boolean,
     onConnect: (Int) -> Unit,
+    session: RemoteSession? = null,
+    onSwitch: () -> Unit = {},
+    onDisconnect: () -> Unit = {},
 ) {
     // 连接模式：完全控制 / 仅观看 / 仅文件传输（下标与选项一一对应，换设备时重置为完全控制）。
     var modeIndex by remember(peer.clientName) { mutableIntStateOf(0) }
@@ -602,56 +733,126 @@ private fun PeerDetailPanel(
                 )
             }
 
-            // 连接模式选择
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "连接模式",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (session != null) {
+                // 该设备已有会话：主操作改为切到该会话 / 只断开这一条（不重复发起同设备连接）。
+                ActiveSessionCard(
+                    session = session,
+                    onSwitch = onSwitch,
+                    onDisconnect = onDisconnect,
                 )
-                ConnectionModeSegment(
-                    selected = modeIndex,
-                    onSelect = { modeIndex = it },
+            } else {
+                // 连接模式选择
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "连接模式",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ConnectionModeSegment(
+                        selected = modeIndex,
+                        onSelect = { modeIndex = it },
+                    )
+                }
+
+                // 主操作（按所选模式发起连接）
+                PrimaryButton(
+                    text = when (mode) {
+                        HostController.Mode.VIEW_ONLY -> "发起仅观看连接"
+                        HostController.Mode.FILE_TRANSFER -> "发起文件传输连接"
+                        else -> "发起远程控制"
+                    },
+                    onClick = { onConnect(mode) },
+                    enabled = canConnect,
+                    icon = when (mode) {
+                        HostController.Mode.VIEW_ONLY -> Icons.Rounded.Visibility
+                        HostController.Mode.FILE_TRANSFER -> Icons.Rounded.FolderOpen
+                        else -> Icons.Rounded.PlayArrow
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = when {
+                        !canConnect -> "控制通道未就绪，暂不可发起连接。"
+                        mode == HostController.Mode.VIEW_ONLY ->
+                            "仅接收远程画面，不发送鼠标、键盘与滚轮输入。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                        mode == HostController.Mode.FILE_TRANSFER ->
+                            "不采集远程画面，只浏览被控端共享目录并上传 / 下载文件。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                        else ->
+                            "画面与鼠标键盘控制，并可在会话中切换文件传输。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (canConnect) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        LocalRt.current.warning
+                    },
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
+        }
+    }
+}
 
-            // 主操作（按所选模式发起连接）
+/** 宽屏详情区的「该设备已有会话」卡片：状态摘要 + 切换 / 断开。 */
+@Composable
+private fun ActiveSessionCard(
+    session: RemoteSession,
+    onSwitch: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    val rt = LocalRt.current
+    val stateColor = sessionStateColor(session)
+    RtCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(stateColor, size = 8.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "该设备已有会话",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = listOfNotNull(
+                        sessionModeText(session.mode),
+                        sessionStateText(session),
+                        sessionLatencyText(session),
+                    ).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (session.focused) {
+                Pill(
+                    text = "当前焦点",
+                    color = rt.accentSoft,
+                    contentColor = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             PrimaryButton(
-                text = when (mode) {
-                    HostController.Mode.VIEW_ONLY -> "发起仅观看连接"
-                    HostController.Mode.FILE_TRANSFER -> "发起文件传输连接"
-                    else -> "发起远程控制"
-                },
-                onClick = { onConnect(mode) },
-                enabled = canConnect,
-                icon = when (mode) {
-                    HostController.Mode.VIEW_ONLY -> Icons.Rounded.Visibility
-                    HostController.Mode.FILE_TRANSFER -> Icons.Rounded.FolderOpen
-                    else -> Icons.Rounded.PlayArrow
-                },
-                modifier = Modifier.fillMaxWidth(),
+                text = "切换到会话",
+                onClick = onSwitch,
+                icon = Icons.Rounded.PlayArrow,
+                modifier = Modifier.weight(1f),
             )
-            Text(
-                text = when {
-                    !canConnect -> "控制通道未就绪，暂不可发起连接。"
-                    mode == HostController.Mode.VIEW_ONLY ->
-                        "仅接收远程画面，不发送鼠标、键盘与滚轮输入。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
-                    mode == HostController.Mode.FILE_TRANSFER ->
-                        "不采集远程画面，只浏览被控端共享目录并上传 / 下载文件。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
-                    else ->
-                        "画面与鼠标键盘控制，并可在会话中切换文件传输。被控端会弹窗请求确认，需在 45 秒内点击「允许」。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (canConnect) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    LocalRt.current.warning
-                },
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
+            SecondaryButton(
+                text = "断开会话",
+                onClick = onDisconnect,
+                icon = Icons.Rounded.Close,
+                contentColor = rt.danger,
+                borderColor = rt.danger.copy(alpha = 0.4f),
+                modifier = Modifier.weight(1f),
             )
         }
     }

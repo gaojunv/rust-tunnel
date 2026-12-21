@@ -20,7 +20,7 @@ use tokio::task::JoinHandle as TaskHandle;
 
 use crate::bridge::JniBridge;
 use crate::render::RenderHandle;
-use crate::sink::FrameInfo;
+use crate::sink::{FrameInfo, RenderFocus};
 use crate::state_json::state_json;
 
 /// 运行时收尾的等待上限（后台任务已在 `ControllerHost::stop` 里等过，这里只是兜底）。
@@ -211,12 +211,28 @@ pub(crate) async fn mirror_loop(
     mut remote: watch::Receiver<RemoteUiState>,
     bridge: Arc<JniBridge>,
     frame_info: Arc<FrameInfo>,
+    render: RenderHandle,
+    focus: Arc<RenderFocus>,
     target: Arc<Mutex<String>>,
 ) {
     let mut last_json = String::new();
     let mut last_emit: Option<Instant> = None;
 
     loop {
+        // 焦点切换/会话消失：先切渲染路由（持焦点锁改 id + 复位几何 + 作废渲染队列里旧会话
+        // 残留帧/补丁），保证随后推送的 onState 与画面一致。会话消失时 id 置空，旧会话
+        // 在途帧一律降级为 stale。
+        let active_id = snapshots
+            .borrow()
+            .active
+            .as_ref()
+            .map(|active| active.session_id.clone())
+            .unwrap_or_default();
+        focus.switch(&active_id, || {
+            frame_info.reset();
+            render.reset_session();
+            crate::render::reset_present();
+        });
         let current = build_json(&snapshots, &remote, &frame_info, &target);
         if current != last_json {
             if let Some(last) = last_emit {
