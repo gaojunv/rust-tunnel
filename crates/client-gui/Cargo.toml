@@ -57,7 +57,11 @@ name = "rust-tunnel-client-gui"
 # 0.32.5 = 数据面 v15（`CodecOffer` 末尾追加 `h265_444`：文字优先时协商 HEVC 4:4:4 硬件编码，两端必须
 #          同版本）；同批含可靠层分级降窗/1024 段接收窗口 + 丢包反馈、解码/编码常驻线程与编码看门狗、
 #          分片流减少整帧拷贝、WGC 事件驱动采集、音频 A/V 同步、剪贴板序列号门控。与 0.32.4 不可互控。
-version = "0.32.5"
+# 0.34.0 = 修复无人值守/远程控制稳定性：GUI 让出被控身份（服务接管/退出「仅控制端」）时释放旧会合
+#          登记，消除同名心跳互覆导致的打洞/中继随机失败；启动时同步判定服务归属；编码器对强制关键帧
+#          请求返回非关键帧时保留未兑现请求，避免首帧冻结；SSDP 对每个本机 IPv4 分别发送，修复多宿主
+#          Windows 多播出口选错导致 UPnP/NAT-PMP/PCP 全部静默跳过。数据面仍是 v15，与 0.32.5 可互控。
+version = "0.34.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
