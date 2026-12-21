@@ -55,7 +55,7 @@ use std::net::{
     UdpSocket as StdUdpSocket,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -393,39 +393,111 @@ struct SsdpDiscovery {
 ///
 /// 预算内会以 [`UDP_RETRY_INTERVAL`] 重发请求（`MX: 1` 允许设备延迟最多 1s 应答，单发
 /// 容易漏掉慢设备）。无响应返回 `None`。
+/// 本机可作为 SSDP 源地址的 IPv4 判定：排除回环 / 未指定 / 链路本地 / 组播 / 广播。
+fn is_ssdp_candidate(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+}
+
+/// 枚举本机可用的 IPv4 接口地址（SSDP 源候选，去重排序保证可复现）。
+///
+/// **不能只用一个未绑定的通配 socket 发 M-SEARCH**：多宿主 Windows 上 `224.0.0.0/4`
+/// 的路由选择不看默认路由 metric，可能优先走一条未连接的虚拟/以太网接口；M-SEARCH 从
+/// 错误接口发出，网关永远收不到，UPnP / NAT-PMP / PCP 会全部静默跳过（表现就是「启动后
+/// 没有注册 UPnP」）。对每个本地 IPv4 各绑一个 socket 发送，用源地址钉住出口接口。
+fn ssdp_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    let mut addrs: Vec<Ipv4Addr> = get_if_addrs::get_if_addrs().map_or_else(
+        |_| Vec::new(),
+        |ifaces| {
+            ifaces
+                .into_iter()
+                .filter_map(|iface| match iface.addr {
+                    get_if_addrs::IfAddr::V4(v4) if !iface.is_loopback() => Some(v4.ip),
+                    _ => None,
+                })
+                .filter(|ip| is_ssdp_candidate(*ip))
+                .collect()
+        },
+    );
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+/// 为每个本地 IPv4 建一个绑定到该地址的 UDP socket（枚举不到时退回通配 socket）。
+async fn ssdp_sockets() -> Vec<Arc<UdpSocket>> {
+    let mut sockets = Vec::new();
+    for ip in ssdp_local_ipv4_addrs() {
+        if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(ip, 0)).await {
+            sockets.push(Arc::new(sock));
+        }
+    }
+    if sockets.is_empty() {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+            sockets.push(Arc::new(sock));
+        }
+    }
+    sockets
+}
+
 async fn discover_ssdp(budget: Duration) -> Option<SsdpDiscovery> {
     if budget.is_zero() {
         return None;
     }
-    let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    socket
-        .send_to(SSDP_MSEARCH.as_bytes(), SSDP_MULTICAST)
-        .await
-        .ok()?;
+    let sockets = ssdp_sockets().await;
+    if sockets.is_empty() {
+        return None;
+    }
+    for sock in &sockets {
+        let _ = sock.send_to(SSDP_MSEARCH.as_bytes(), SSDP_MULTICAST).await;
+    }
+    let mut recv_tasks = tokio::task::JoinSet::new();
+    for sock in &sockets {
+        let sock = Arc::clone(sock);
+        recv_tasks.spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                    return None;
+                };
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if let Some((desc_addr, location)) = parse_ssdp_response(&text, src.ip()) {
+                    return Some(SsdpDiscovery {
+                        desc_addr,
+                        location,
+                        gateway_ip: src.ip(),
+                    });
+                }
+            }
+        });
+    }
     let deadline = Instant::now() + budget;
     let mut next_resend = Instant::now() + UDP_RETRY_INTERVAL;
-    let mut buf = [0u8; 2048];
-    loop {
+    let found = loop {
         tokio::select! {
-            res = socket.recv_from(&mut buf) => {
-                let Ok((n, src)) = res else { return None; };
-                if let Some(raw) = buf.get(..n) {
-                    let text = String::from_utf8_lossy(raw);
-                    if let Some((desc_addr, location)) = parse_ssdp_response(&text, src.ip()) {
-                        return Some(SsdpDiscovery { desc_addr, location, gateway_ip: src.ip() });
-                    }
-                }
-            }
+            joined = recv_tasks.join_next() => match joined {
+                Some(Ok(Some(found))) => break Some(found),
+                // 某接口的收包任务结束（socket 错）或所有任务都已结束：继续等其余或在 deadline 收尾。
+                Some(_) => {}
+                None => break None,
+            },
             () = tokio::time::sleep_until(next_resend) => {
                 if Instant::now() >= deadline {
-                    return None;
+                    break None;
                 }
-                socket.send_to(SSDP_MSEARCH.as_bytes(), SSDP_MULTICAST).await.ok()?;
+                for sock in &sockets {
+                    let _ = sock.send_to(SSDP_MSEARCH.as_bytes(), SSDP_MULTICAST).await;
+                }
                 next_resend = Instant::now() + UDP_RETRY_INTERVAL;
             }
-            () = tokio::time::sleep_until(deadline) => return None,
+            () = tokio::time::sleep_until(deadline) => break None,
         }
-    }
+    };
+    recv_tasks.abort_all();
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -1693,6 +1765,36 @@ mod tests {
     }
 
     // ---- SSDP ----
+
+    #[test]
+    fn ssdp_candidate_filter_excludes_non_unicast_addresses() {
+        assert!(is_ssdp_candidate(Ipv4Addr::new(192, 168, 31, 190)));
+        assert!(is_ssdp_candidate(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(!is_ssdp_candidate(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_ssdp_candidate(Ipv4Addr::LOCALHOST));
+        assert!(!is_ssdp_candidate(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_ssdp_candidate(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_ssdp_candidate(Ipv4Addr::new(239, 255, 255, 250)));
+        assert!(!is_ssdp_candidate(Ipv4Addr::BROADCAST));
+    }
+
+    #[test]
+    fn ssdp_local_addrs_never_include_loopback() {
+        for ip in ssdp_local_ipv4_addrs() {
+            assert!(is_ssdp_candidate(ip), "SSDP 候选不应包含 {ip}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机有支持 UPnP/PCP 的真实网关（真机排查用）"]
+    async fn real_gateway_mapping_roundtrip() {
+        let local_port = 45678;
+        let mapped = map_udp_port(local_port, Duration::from_millis(3000)).await;
+        println!("mapped = {mapped:?}");
+        let mapped = mapped.expect("本机网关应能通过 SSDP + UPnP/PCP 拿到映射");
+        assert_eq!(mapped.local_port, local_port);
+        mapped.release().await;
+    }
 
     #[test]
     fn ssdp_location_case_insensitive_and_crlf() {
