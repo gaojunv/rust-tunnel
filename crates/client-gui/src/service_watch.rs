@@ -131,9 +131,17 @@ pub fn passive_notice() -> &'static str {
 pub fn start_watch(
     tx: Arc<watch::Sender<IdentityOwner>>,
 ) -> Option<watch::Receiver<IdentityOwner>> {
+    // 先**同步**判定一次再返回：调用方紧接着就会读当前归属并决定是否注册控制连接。
+    // 若等 spawn 的任务首次调度，开机/登录时服务已在运行的 GUI 会先按普通客户端身份
+    // 连上服务端（与同名服务实例互踢），还可能按旧名字完成会合预登记（残留传输的
+    // 心跳会覆盖服务实例的登记——无人值守下打洞/中继请求被打到旧传输上）。
+    let initial = decide_owner(query_presence(), *tx.borrow());
+    let _ = tx.send(initial);
     let rx = tx.subscribe();
     tokio::spawn(async move {
         loop {
+            // 初次探测已在上面同步完成；此后才按轮询间隔复查。
+            tokio::time::sleep(POLL_INTERVAL).await;
             let presence = query_presence();
             let next = decide_owner(presence, *tx.borrow());
             if next != *tx.borrow() {
@@ -141,7 +149,6 @@ pub fn start_watch(
                 // 发送失败只可能是「没人订阅」——UI 还没起或已退出，不是错误。
                 let _ = tx.send(next);
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
     Some(rx)

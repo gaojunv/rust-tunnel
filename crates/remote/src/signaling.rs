@@ -64,7 +64,7 @@ use rust_tunnel_remote_access::proto::{
 };
 use sha2::Sha256;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -2744,6 +2744,12 @@ pub struct LazyTransport {
     /// 会话构造迁移运行时，避免在强制中继（kill switch）下白做一次 `PunchHoleRequest` 与一次
     /// 10 秒的 accept。首次构造之前是 `false`（保守），而管理器只会在会话建立**之后**问它。
     migration_ok: std::sync::atomic::AtomicBool,
+    /// 释放代际：每次 [`Self::release`] 递增。
+    ///
+    /// `transport_for` 构造新传输期间持有 `inner` 锁并 `await`；若期间发生身份切换/释放，
+    /// 构造完成后发现代际变了就丢弃刚建好的传输并重试——避免「释放之后又把旧名字的传输
+    /// 登记回去」的竞态。
+    epoch: AtomicU64,
 }
 
 impl LazyTransport {
@@ -2754,6 +2760,7 @@ impl LazyTransport {
             server_host,
             inner: Mutex::new(None),
             migration_ok: std::sync::atomic::AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -2768,21 +2775,30 @@ impl LazyTransport {
         params: &RemoteParams,
         local_name: &str,
     ) -> RemoteResult<std::sync::Arc<RemoteAccessTransport>> {
-        let mut guard = self.inner.lock().await;
-        if let Some((cached_name, transport)) = guard.as_ref() {
-            if cached_name == local_name {
-                return Ok(std::sync::Arc::clone(transport));
+        loop {
+            let mut guard = self.inner.lock().await;
+            if let Some((cached_name, transport)) = guard.as_ref() {
+                if cached_name == local_name {
+                    return Ok(std::sync::Arc::clone(transport));
+                }
             }
+            let epoch = self.epoch.load(AtomicOrdering::SeqCst);
+            let config =
+                SignalingConfig::from_params(params, local_name.to_owned(), &self.server_host);
+            let transport = RemoteAccessTransport::new(config).await?;
+            if self.epoch.load(AtomicOrdering::SeqCst) != epoch {
+                // 构造期间被 `release`：这份传输属于旧的登记窗口，绝不能写回缓存
+                // （否则它继续以旧名字心跳，与服务实例争抢会合登记）。
+                drop(transport);
+                drop(guard);
+                continue;
+            }
+            // 缓存内层的迁移能力（同步 `migration_supported` 不能锁 `inner`，见字段文档）。
+            self.migration_ok
+                .store(transport.migration_supported(), AtomicOrdering::Relaxed);
+            *guard = Some((local_name.to_owned(), std::sync::Arc::clone(&transport)));
+            return Ok(transport);
         }
-        let config = SignalingConfig::from_params(params, local_name.to_owned(), &self.server_host);
-        let transport = RemoteAccessTransport::new(config).await?;
-        // 缓存内层的迁移能力（同步 `migration_supported` 不能锁 `inner`，见字段文档）。
-        self.migration_ok.store(
-            transport.migration_supported(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        *guard = Some((local_name.to_owned(), std::sync::Arc::clone(&transport)));
-        Ok(transport)
     }
 }
 
@@ -2801,6 +2817,16 @@ impl TransportEstablisher for LazyTransport {
             "远程数据面已预登记到会合服务器"
         );
         Ok(())
+    }
+
+    /// 释放缓存的传输：取消后台登记/心跳并撤销端口映射，旧名字不再覆盖会合服务器的登记。
+    async fn release(&self) {
+        self.epoch.fetch_add(1, AtomicOrdering::SeqCst);
+        let released = self.inner.lock().await.take();
+        if let Some((name, _)) = released {
+            debug!(self_name = %name, "已释放数据面传输（停止旧身份会合登记）");
+        }
+        self.migration_ok.store(false, AtomicOrdering::Relaxed);
     }
 
     async fn establish(
@@ -2871,6 +2897,40 @@ mod tests {
         assert_eq!(cfg.host, "signal_server.example");
         assert_eq!(cfg.relay_server, "relay.example");
         assert!(cfg.always_use_relay);
+    }
+
+    /// 身份让出（`set_controller_only(true)`）时必须释放旧名字（被控客户端名）的传输：
+    /// 否则它的 15 秒心跳会继续以旧名字登记，与服务实例交替覆盖会合服务器上的同一
+    /// peer 条目（打洞/中继请求随机打到旧传输，表现为无人值守下只能中继或连不上）。
+    #[tokio::test]
+    async fn lazy_transport_release_stops_old_identity_registration() {
+        let hbbs = FakeRendezvous::start().await;
+        let lazy = LazyTransport::new("127.0.0.1".into());
+        let params = RemoteParams {
+            rendezvous_host: "127.0.0.1".into(),
+            rendezvous_port: hbbs.main_port,
+            relay_port: hbbs.relay_port,
+            relay_server: "127.0.0.1".into(),
+            always_use_relay: false,
+        };
+        lazy.prepare(&params, "HOME-PC")
+            .await
+            .expect("预登记应成功");
+        assert!(lazy.inner.lock().await.is_some(), "预登记后应缓存传输");
+
+        lazy.release().await;
+        assert!(
+            lazy.inner.lock().await.is_none(),
+            "释放后旧名字的传输必须被丢弃（心跳随 Drop 取消）"
+        );
+        assert!(!lazy.migration_supported(), "释放后迁移能力缓存也复位");
+
+        lazy.prepare(&params, "HOME-PC#controller")
+            .await
+            .expect("新名字应能重新登记");
+        let guard = lazy.inner.lock().await;
+        let (name, _) = guard.as_ref().expect("新名字应重新缓存");
+        assert_eq!(name, "HOME-PC#controller");
     }
 
     #[tokio::test]

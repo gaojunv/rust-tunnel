@@ -780,6 +780,10 @@ impl RemoteManager {
             // 避免残留一个还拿着旧身份的数据面会话。
             self.abort_active();
             self.announce();
+            // 旧名字（`<name>`）的传输登记仍会被服务实例共用：必须释放，否则它的 15 秒
+            // 心跳会与服务实例交替覆盖会合服务器上的同一 peer 条目（打洞/中继随机打到
+            // 已不再承载会话的旧传输上）。
+            self.reset_transport(false);
         } else {
             {
                 let mut name = self
@@ -792,10 +796,36 @@ impl RemoteManager {
             self.update_ui(|s| s.enabled = want);
             self.abort_active();
             self.announce();
-            if want {
-                self.prewarm();
-            }
+            // 释放 `<name>#controller` 的登记，再按恢复后的名字重新预登记（两步串行，
+            // 避免「先预登记、后释放」把刚建好的新传输释放掉）。
+            self.reset_transport(want);
         }
+    }
+
+    /// 释放当前缓存的数据面传输；`prewarm_after` 为真时在释放完成后用**当前**名字重新
+    /// 预登记（供让出身份结束后恢复被控端登记）。
+    fn reset_transport(&self, prewarm_after: bool) {
+        let Some(rt) = self.rt.clone() else {
+            return;
+        };
+        let establisher = Arc::clone(&self.cfg.establisher);
+        if !prewarm_after {
+            rt.spawn(async move {
+                establisher.release().await;
+            });
+            return;
+        }
+        let params = self.lock_inner().params.clone();
+        let self_name = self.local_name();
+        rt.spawn(async move {
+            establisher.release().await;
+            let Some(params) = params else {
+                return;
+            };
+            if let Err(err) = establisher.prepare(&params, &self_name).await {
+                warn!(error = %err, "数据面重新预登记失败；会话发起时会重新构造传输");
+            }
+        });
     }
 
     /// 当前是否处于「仅控制端」模式。

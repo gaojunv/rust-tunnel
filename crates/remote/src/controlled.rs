@@ -6643,6 +6643,13 @@ impl EmitState<'_> {
         *self.seq = self.seq.wrapping_add(1);
         let seq = *self.seq;
         let keyframe = packet.keyframe;
+        if meta.idr && !keyframe {
+            // 编码器没按要求产出关键帧（复用编码器 / 异步适配器可能先吐一张 P 帧或空
+            // 参考帧）：包虽非空，但强制 IDR 的请求**没有兑现**。若不保留请求，后续
+            // 编码按「已兑现」继续出 P 帧，控制器停在 `awaiting_keyframe` 丢光它们——
+            // 画面冻结在上一帧而输入仍工作。把请求留给下一帧继续强制，直到真的出 IDR。
+            *self.pending_keyframe = true;
+        }
         if keyframe {
             // 周期 IDR 兜底的水位（主循环读）。必须按**实际编码结果**写：`idr` 为真的
             // 那一拍可能被背压出口跳过，只有 packet 真的是关键帧才算数。
@@ -9844,6 +9851,140 @@ mod tests {
         assert!(
             flags & VIDEO_FLAG_KEYFRAME != 0,
             "空包之后必须保留未兑现的强制关键帧请求并最终产出 IDR"
+        );
+
+        drop(job_tx);
+        let _ = tokio::time::timeout(WAIT, task)
+            .await
+            .expect("编码任务应结束");
+    }
+
+    /// **回归锁**：编码器在强制关键帧请求上产出了**非空但非关键帧**的包（首次连接时
+    /// 复用编码器 / 异步适配器可能如此）时，`pending_keyframe` 必须保留到真正产出 IDR。
+    /// 否则控制器停在 `awaiting_keyframe` 丢弃后续 P 帧，画面冻结在上一帧而输入仍工作。
+    #[tokio::test]
+    async fn non_key_packet_does_not_consume_forced_keyframe() {
+        use std::sync::atomic::AtomicU32;
+
+        struct NonKeyFirstFactory {
+            calls: Arc<AtomicU32>,
+        }
+        impl std::fmt::Debug for NonKeyFirstFactory {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("NonKeyFirstFactory")
+            }
+        }
+        struct NonKeyFirstEncoder {
+            width: u32,
+            height: u32,
+            calls: Arc<AtomicU32>,
+        }
+        impl VideoEncoderFactory for NonKeyFirstFactory {
+            fn codec(&self) -> CodecId {
+                CodecId::H264
+            }
+            fn create(
+                &self,
+                width: u32,
+                height: u32,
+                _target_bitrate_kbps: u32,
+                _max_fps: u8,
+            ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+                Ok(Box::new(NonKeyFirstEncoder {
+                    width,
+                    height,
+                    calls: Arc::clone(&self.calls),
+                }))
+            }
+        }
+        impl VideoEncoderApi for NonKeyFirstEncoder {
+            fn dimensions(&self) -> (u32, u32) {
+                (self.width, self.height)
+            }
+            fn bitrate_kbps(&self) -> u32 {
+                2000
+            }
+            fn fps(&self) -> u32 {
+                30
+            }
+            fn set_bitrate(&mut self, _kbps: u32) -> RemoteResult<()> {
+                Ok(())
+            }
+            fn set_fps(&mut self, _fps: u8) -> RemoteResult<()> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                _rgba: &[u8],
+                _src_width: u32,
+                _src_height: u32,
+                force_keyframe: bool,
+            ) -> RemoteResult<EncodedVideo> {
+                // 第一次调用无视 force_keyframe，先吐一张非关键帧（模拟复用/异步首包）。
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(EncodedVideo {
+                    data: vec![0, 0, 0, 1, 0x41],
+                    keyframe: call > 0 && force_keyframe,
+                })
+            }
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+        let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(encode_loop(
+            job_rx,
+            out_tx,
+            cancel.clone(),
+            Some(ENCODE_REPLY_TIMEOUT),
+            SessionStatsReporter::noop(),
+            CodecId::H264,
+            Arc::new(NonKeyFirstFactory {
+                calls: Arc::new(AtomicU32::new(0)),
+            }),
+            Duration::from_secs(3600),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(ScreenSendMeter::new()),
+            Arc::new(EncodeBudget::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(MAX_ENCODE_WIDTH)),
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::Mutex::new(latency::LatencyWindow::new())),
+            IdrTracker::new(),
+            no_fallback(CodecId::H264),
+        ));
+        let rates = EncodeRates::ceiling(EncodeOptions::default());
+        let job = |force_keyframe: bool| EncodeJob {
+            display: 0,
+            rates,
+            keyframe_bitrate_kbps: rates.bitrate_kbps,
+            force_keyframe,
+            force_encode: false,
+            capture_us: 0,
+            capture_wait_us: None,
+            capture_ts_us: 0,
+            input_to_capture_us: None,
+            input_to_change_us: None,
+            frame: shaded(0, 64, 48, 1),
+        };
+
+        job_tx.send(job(true)).await.expect("投递首帧");
+        let (flags, ..) = next_video(&mut out_rx).await;
+        assert_eq!(
+            flags & VIDEO_FLAG_KEYFRAME,
+            0,
+            "第一次编码器未按请求出关键帧（模拟器行为）"
+        );
+
+        // 第二帧作业不再带 force_keyframe 且像素相同：pending_keyframe 必须让它继续强制
+        // 关键帧，直到编码器真正交出 IDR。
+        job_tx.send(job(false)).await.expect("投递第二帧");
+        let (flags, ..) = next_video(&mut out_rx).await;
+        assert!(
+            flags & VIDEO_FLAG_KEYFRAME != 0,
+            "未兑现的强制关键帧请求必须保留到真正产出 IDR"
         );
 
         drop(job_tx);
