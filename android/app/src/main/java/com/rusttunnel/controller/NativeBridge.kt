@@ -100,6 +100,17 @@ object NativeBridge {
     /** 请求被控端启停声音转发（控制端本地播放开关；`false` 同时是静音）。 */
     @JvmStatic
     external fun nativeSetAudioEnabled(handle: Long, enabled: Boolean)
+
+    /**
+     * 设置是否向被控端声明 HEVC 4:4:4 解码能力（只影响下一次会话的 CodecOffer）。
+     * 关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0。
+     */
+    @JvmStatic
+    external fun nativeSetPrefer444(handle: Long, enabled: Boolean)
+
+    /** 本机 MediaCodec 是否真的能解 HEVC 4:4:4（真实解码探测，结果进程内缓存）。 */
+    @JvmStatic
+    external fun nativeH265444Supported(): Boolean
 }
 
 /**
@@ -222,4 +233,10 @@ object Native {
 
     fun setAudioEnabled(handle: Long, enabled: Boolean) =
         guard(Unit) { NativeBridge.nativeSetAudioEnabled(handle, enabled) }
+
+    fun setPrefer444(handle: Long, enabled: Boolean) =
+        guard(Unit) { NativeBridge.nativeSetPrefer444(handle, enabled) }
+
+    /** 本机 HEVC 4:4:4 硬解能力（真实解码探测，结果进程内缓存；首次调用请在 IO 线程）。 */
+    fun h265444Supported(): Boolean = guard(false) { NativeBridge.nativeH265444Supported() }
 }

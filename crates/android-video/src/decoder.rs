@@ -105,6 +105,11 @@ impl VideoDecoderFactory for MediaCodecDecoderFactory {
             self.surface.clone(),
         )))
     }
+
+    /// H.265 工厂在「开关打开且本机真实探测支持 HEVC 4:4:4」时才声明 4:4:4 能力。
+    fn supports_h265_444(&self) -> bool {
+        self.syntax == Syntax::H265 && crate::h265_444_enabled() && crate::hevc_444_available()
+    }
 }
 
 /// 单个解码器实例（惰性：`configure` 前没有底层实例）。

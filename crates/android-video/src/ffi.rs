@@ -42,7 +42,7 @@ use rust_tunnel_remote::{DecodedVideoFrame, RemoteError, RemoteResult};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `AMEDIA_OK`。
 const AMEDIA_OK: c_int = 0;
@@ -224,6 +224,196 @@ pub(crate) fn probe_available(syntax: Syntax) -> bool {
     // SAFETY: codec 由 createDecoderByType 成功返回且未 start，可直接 delete。
     unsafe { AMediaCodec_delete(codec) };
     true
+}
+
+/// HEVC 4:4:4 探测码流的编码尺寸（256×256）。
+const PROBE_WIDTH: i32 = 256;
+/// HEVC 4:4:4 探测码流的编码高度。
+const PROBE_HEIGHT: i32 = 256;
+/// 探测时单次 `dequeue*` 的等待上限（微秒）。
+const PROBE_DEQUEUE_US: i64 = 20_000;
+/// 探测解码的总时间预算。
+const PROBE_BUDGET: Duration = Duration::from_millis(800);
+/// 探测流的帧率声明（仅用于 `operating-rate` 之外的默认节奏，不影响判定）。
+const PROBE_FPS: u32 = 30;
+/// `COLOR_FormatYUV444Flexible`（4:4:4 灵活布局）。
+const COLOR_FORMAT_YUV444_FLEXIBLE: i32 = 0x7F44_4888;
+/// `COLOR_FormatYUV444Interleaved`（4:4:4 交织）。
+const COLOR_FORMAT_YUV444_INTERLEAVED: i32 = 29;
+/// 4:4:4 单帧最小字节数（256×256×3 = 196 608；4:2:0 只有 98 304）。
+const PROBE_444_MIN_FRAME_BYTES: i32 = PROBE_WIDTH * PROBE_HEIGHT * 3;
+
+/// 探测本机 MediaCodec 的 HEVC 解码器能否真的解 **4:4:4** 码流。
+///
+/// 用内置 256×256 HEVC 4:4:4 探测流创建 `video/hevc` 解码器（ByteBuffer 输出，**不设**
+/// `color-format`，让解码器按码流自选输出格式），送完 4 个访问单元后在预算内等真实输出：
+/// 必须产出一帧非配置输出，且满足「输出格式 `color-format` 是 4:4:4（Flexible/Interleaved）
+/// 或输出缓冲达到 4:4:4 的最小帧长」。任何一步失败（无法创建、configure/start 失败、
+/// 解码报错、超时、仍是 4:2:0 输出）都返回 `false`，调用方据此不声明 `CodecOffer.h265_444`。
+///
+/// 保守选择 ByteBuffer 通路：Surface 通路依赖渲染线程创建的 `SurfaceTexture` 窗口，
+/// 启动期探测拿不到；探测通过才声明能力，宁缺毋滥。
+#[must_use]
+pub(crate) fn probe_hevc_444_decode() -> bool {
+    let Ok(units) = nal::access_units(crate::HEVC_444_PROBE_STREAM) else {
+        return false;
+    };
+    let Some(first) = units.first() else {
+        return false;
+    };
+    if !nal::has_parameter_sets(first, Syntax::H265) {
+        return false;
+    }
+    let csd = nal::parameter_sets(first, Syntax::H265);
+    let mime = Syntax::H265.mime();
+    // SAFETY: mime 是 NUL 结尾的静态字节串。
+    let codec = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr().cast()) };
+    if codec.is_null() {
+        return false;
+    }
+    let started = configure_probe_codec(codec, &csd);
+    let ok = started && run_probe_decode(codec, &units);
+    // SAFETY: codec 由 createDecoderByType 成功返回；started 时先 stop 再 delete。
+    unsafe {
+        if started {
+            AMediaCodec_stop(codec);
+        }
+        AMediaCodec_delete(codec);
+    }
+    ok
+}
+
+/// configure + start 探测解码器：ByteBuffer 输出、不写 `color-format`、填 `csd-0`。
+fn configure_probe_codec(codec: *mut AMediaCodec, csd: &[u8]) -> bool {
+    // SAFETY: AMediaFormat_new 返回新句柄或 null。
+    let fmt = unsafe { AMediaFormat_new() };
+    if fmt.is_null() {
+        return false;
+    }
+    let mime = Syntax::H265.mime();
+    // SAFETY: fmt 有效；键名是 NUL 结尾静态字节串；csd 在调用期间有效。
+    unsafe {
+        AMediaFormat_setString(fmt, KEY_MIME.as_ptr().cast(), mime.as_ptr().cast());
+        AMediaFormat_setInt32(fmt, KEY_WIDTH.as_ptr().cast(), PROBE_WIDTH);
+        AMediaFormat_setInt32(fmt, KEY_HEIGHT.as_ptr().cast(), PROBE_HEIGHT);
+        AMediaFormat_setInt32(fmt, KEY_MAX_INPUT_SIZE.as_ptr().cast(), MAX_INPUT_SIZE);
+        if !csd.is_empty() {
+            AMediaFormat_setBuffer(
+                fmt,
+                KEY_CSD0.as_ptr().cast(),
+                csd.as_ptr().cast(),
+                csd.len(),
+            );
+        }
+    }
+    // SAFETY: codec 有效；surface/crypto 传 null 表示字节缓冲输出、不解密。
+    let status = unsafe { AMediaCodec_configure(codec, fmt, ptr::null_mut(), ptr::null_mut(), 0) };
+    // SAFETY: fmt 不再使用，必须释放。
+    unsafe { AMediaFormat_delete(fmt) };
+    if status != AMEDIA_OK {
+        return false;
+    }
+    // SAFETY: codec 已成功 configure。
+    unsafe { AMediaCodec_start(codec) == AMEDIA_OK }
+}
+
+/// 把探测流送进解码器并等真实输出；成功条件见 [`probe_hevc_444_decode`]。
+fn run_probe_decode(codec: *mut AMediaCodec, units: &[Vec<u8>]) -> bool {
+    let mut pts = 0u64;
+    let frame_step = 1_000_000 / i64::from(PROBE_FPS);
+    for unit in units {
+        let mut queued = false;
+        for _ in 0..MAX_INPUT_ATTEMPTS {
+            // SAFETY: codec 有效且已 start。
+            let index = unsafe { AMediaCodec_dequeueInputBuffer(codec, PROBE_DEQUEUE_US) };
+            if index < 0 {
+                continue;
+            }
+            let Ok(index) = usize::try_from(index) else {
+                return false;
+            };
+            let mut capacity = 0usize;
+            // SAFETY: index 来自 dequeueInputBuffer。
+            let buffer = unsafe { AMediaCodec_getInputBuffer(codec, index, &raw mut capacity) };
+            if buffer.is_null() || unit.len() > capacity {
+                return false;
+            }
+            // SAFETY: buffer 至少可写 capacity 字节，unit 与之不重叠且已校验长度。
+            unsafe { ptr::copy_nonoverlapping(unit.as_ptr(), buffer, unit.len()) };
+            // SAFETY: index 来自 dequeueInputBuffer；offset 0、size 已校验。
+            let status =
+                unsafe { AMediaCodec_queueInputBuffer(codec, index, 0, unit.len(), pts, 0) };
+            if status != AMEDIA_OK {
+                return false;
+            }
+            pts = pts.saturating_add(u64::try_from(frame_step).unwrap_or(33_333));
+            queued = true;
+            break;
+        }
+        if !queued {
+            return false;
+        }
+    }
+
+    let deadline = Instant::now() + PROBE_BUDGET;
+    let mut saw_frame = false;
+    let mut saw_444 = false;
+    while Instant::now() < deadline {
+        let mut info = AMediaCodecBufferInfo::default();
+        // SAFETY: codec 有效；info 指向本栈帧。
+        let index =
+            unsafe { AMediaCodec_dequeueOutputBuffer(codec, &raw mut info, PROBE_DEQUEUE_US) };
+        if index == INFO_TRY_AGAIN_LATER {
+            continue;
+        }
+        if index == INFO_OUTPUT_FORMAT_CHANGED {
+            if probe_output_is_444(codec) {
+                saw_444 = true;
+            }
+            continue;
+        }
+        if index == INFO_OUTPUT_BUFFERS_CHANGED {
+            continue;
+        }
+        if index < 0 {
+            return false;
+        }
+        let Ok(frame_index) = usize::try_from(index) else {
+            return false;
+        };
+        if info.flags & BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0 {
+            saw_frame = true;
+            if info.size >= PROBE_444_MIN_FRAME_BYTES {
+                saw_444 = true;
+            }
+        }
+        // SAFETY: frame_index 来自 dequeueOutputBuffer；探测不上屏，render=false。
+        let _ = unsafe { AMediaCodec_releaseOutputBuffer(codec, frame_index, false) };
+        if saw_frame && saw_444 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 读取当前输出格式的 `color-format`，判断是否为 4:4:4 布局。
+fn probe_output_is_444(codec: *mut AMediaCodec) -> bool {
+    // SAFETY: codec 有效。
+    let fmt = unsafe { AMediaCodec_getOutputFormat(codec) };
+    if fmt.is_null() {
+        return false;
+    }
+    let mut color = 0i32;
+    // SAFETY: fmt 有效；color 指向本栈帧 i32。
+    let has_color =
+        unsafe { AMediaFormat_getInt32(fmt, KEY_COLOR_FORMAT.as_ptr().cast(), &raw mut color) };
+    // SAFETY: fmt 由 getOutputFormat 返回，必须释放。
+    unsafe { AMediaFormat_delete(fmt) };
+    has_color
+        && matches!(
+            color,
+            COLOR_FORMAT_YUV444_FLEXIBLE | COLOR_FORMAT_YUV444_INTERLEAVED
+        )
 }
 
 /// 微秒级耗时（饱和到 `u64::MAX`）。
@@ -640,6 +830,10 @@ impl MediaCodecEngine {
     }
 
     /// 排空当前可用的输出帧，返回最后一张。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Surface/ByteBuffer 双通路的排空与遥测累计在一个循环里，拆分反而割裂状态机"
+    )]
     fn drain(&mut self) -> RemoteResult<Option<DecodedVideoFrame>> {
         let codec = self.codec;
         let output_started = Instant::now();

@@ -43,6 +43,8 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeLockScreen(handle)` | 锁定远端 |
 | `nativeSnapshot(handle): String` | 当前状态 JSON（字段见 §5） |
 | `nativeSetAudioEnabled(handle, enabled: Boolean)` | 请求被控端启停声音转发；`false` 同时是本地静音（停止采集并立即清空播放缓冲） |
+| `nativeSetPrefer444(handle, enabled: Boolean)` | 设置是否向被控端声明 HEVC 4:4:4 解码能力（`CodecOffer.h265_444`，只对下一次会话生效）；关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0 |
+| `nativeH265444Supported(): Boolean` | 纯能力查询（不需要 handle）：本机 MediaCodec 真实解码内置 HEVC 4:4:4 探测码流的结果，进程内缓存；首次调用会创建一次解码器，建议在 IO 线程调用 |
 
 所有方法都允许在任意线程调用；Rust 内部只做入队/转发，不做阻塞操作。
 

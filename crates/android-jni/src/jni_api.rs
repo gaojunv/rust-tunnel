@@ -86,7 +86,8 @@ fn configure_hardware_decoders(
                 decoder_surface,
             ))),
         );
-        tracing::info!("MediaCodec H.265 解码器可用");
+        let hevc_444 = rust_tunnel_android_video::hevc_444_available();
+        tracing::info!("MediaCodec H.265 解码器可用（HEVC 4:4:4 探测：{hevc_444}）");
     } else {
         tracing::info!("本机 MediaCodec 无法创建 H.265 解码器，协商时回退 H.264");
     }
@@ -784,6 +785,42 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetAudi
     if let Some(slot) = lookup(handle) {
         slot.commands.set_audio_enabled(enabled != 0);
     }
+}
+
+/// 设置是否向被控端声明 HEVC 4:4:4 解码能力（只影响下一次会话的 `CodecOffer`）。
+///
+/// 关闭时即使设备支持也不声明，协商回退 VP9（4:4:4 软件）或 H.265 4:2:0；未知句柄忽略。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetPrefer444<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if lookup(handle).is_some() {
+        rust_tunnel_android_video::set_h265_444_enabled(enabled != 0);
+    }
+}
+
+/// 本机 MediaCodec 是否真的能解 HEVC 4:4:4（真实解码内置探测码流，结果进程内缓存）。
+///
+/// 纯能力查询，不需要句柄；首次调用会创建一次 MediaCodec 并解码，建议在 IO 线程调用。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeH265444Supported<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    jboolean::from(rust_tunnel_android_video::hevc_444_available())
 }
 
 /// 当前状态 JSON（字段见契约 §5）；未知句柄返回 `null`。

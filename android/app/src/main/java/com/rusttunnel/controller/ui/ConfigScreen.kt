@@ -44,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -95,6 +96,7 @@ fun ConfigScreen(
     var autoStart by remember { mutableStateOf(prefs.autoStart) }
     var autoReconnect by remember { mutableStateOf(prefs.autoReconnect) }
     var clipboardAutoSync by remember { mutableStateOf(prefs.clipboardAutoSync) }
+    var prefer444 by remember { mutableStateOf(prefs.prefer444) }
     var showToken by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -229,6 +231,11 @@ fun ConfigScreen(
                                 clipboardAutoSync = it
                                 prefs.clipboardAutoSync = it
                             },
+                            prefer444 = prefer444,
+                            onPrefer444Change = {
+                                prefer444 = it
+                                HostController.setPrefer444(it)
+                            },
                         )
                         if (running) HostStatusCard(state)
                         VersionFooter()
@@ -295,6 +302,11 @@ fun ConfigScreen(
                         onClipboardAutoSyncChange = {
                             clipboardAutoSync = it
                             prefs.clipboardAutoSync = it
+                        },
+                        prefer444 = prefer444,
+                        onPrefer444Change = {
+                            prefer444 = it
+                            HostController.setPrefer444(it)
                         },
                     )
                     if (running) HostStatusCard(state)
@@ -676,7 +688,13 @@ private fun AutoStartCard(
 private fun SessionOptionsCard(
     clipboardAutoSync: Boolean,
     onClipboardAutoSyncChange: (Boolean) -> Unit,
+    prefer444: Boolean,
+    onPrefer444Change: (Boolean) -> Unit,
 ) {
+    // HEVC 4:4:4 能力要真实解码一次探测码流（首次几十毫秒），放到 IO 线程，结果进程内缓存。
+    val hevc444Supported by produceState<Boolean?>(initialValue = null) {
+        value = withContext(Dispatchers.IO) { Native.h265444Supported() }
+    }
     RtCard(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(18.dp),
@@ -685,7 +703,7 @@ private fun SessionOptionsCard(
         CardHeader(
             icon = Icons.Rounded.ContentPaste,
             title = "会话",
-            subtitle = "剪贴板与远程输入辅助",
+            subtitle = "剪贴板、远程输入辅助与文字清晰度",
         )
         HorizontalDivider(color = LocalRt.current.hairline)
         SwitchRow(
@@ -695,6 +713,21 @@ private fun SessionOptionsCard(
             checked = clipboardAutoSync,
             enabled = true,
             onCheckedChange = onClipboardAutoSyncChange,
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
+            title = "文字优先 4:4:4（HEVC 硬解）",
+            subtitle = when (hevc444Supported) {
+                true -> "本机支持 HEVC 4:4:4 硬件解码。开启后协商时向被控端声明该能力；" +
+                    "被控端也开启「文字优先」时使用 HEVC 4:4:4 硬编硬解（文字不彩边、不占 CPU），" +
+                    "否则仍为 VP9 4:4:4 软件编码。只对下一次会话生效。"
+                false -> "本机 MediaCodec 未探测到 HEVC 4:4:4 硬件解码（多数平板仅支持 4:2:0）。" +
+                    "被控端开启「文字优先」时仍会走 VP9 4:4:4 软件编码。"
+                null -> "正在探测本机 HEVC 4:4:4 硬件解码能力…"
+            },
+            checked = prefer444 && hevc444Supported != false,
+            enabled = hevc444Supported == true,
+            onCheckedChange = onPrefer444Change,
         )
     }
 }

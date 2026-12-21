@@ -67,6 +67,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_CLIPBOARD_AUTO_SYNC, false)
         set(value) = sp.edit().putBoolean(KEY_CLIPBOARD_AUTO_SYNC, value).apply()
 
+    /** 文字优先 4:4:4（默认关闭）：开启且本机探测支持时向被控端声明 HEVC 4:4:4 解码能力。 */
+    var prefer444: Boolean
+        get() = sp.getBoolean(KEY_PREFER_444, false)
+        set(value) = sp.edit().putBoolean(KEY_PREFER_444, value).apply()
+
     /** 画质档位（0 均衡 / 1 流畅 / 2 高清 / 3 原生；与引擎 preset 数值一致）。 */
     var quality: Int
         get() = sp.getInt(KEY_QUALITY, 0).coerceIn(0, 3)
@@ -111,6 +116,7 @@ class Prefs(context: Context) {
         private const val KEY_AUDIO_VOLUME = "audio_volume"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_CLIPBOARD_AUTO_SYNC = "clipboard_auto_sync"
+        private const val KEY_PREFER_444 = "prefer_444"
         private const val KEY_QUALITY = "quality"
         private const val KEY_FRAME_RATE = "frame_rate"
         private const val KEY_SESSION_HINT_SEEN = "session_hint_seen"

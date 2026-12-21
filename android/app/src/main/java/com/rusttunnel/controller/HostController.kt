@@ -133,6 +133,10 @@ object HostController {
     private val _soundEnabled = MutableStateFlow(true)
     val soundEnabled: StateFlow<Boolean> = _soundEnabled.asStateFlow()
 
+    /** 文字优先 4:4:4（默认关）：开启且本机探测支持时向被控端声明 HEVC 4:4:4 解码能力。 */
+    private val _prefer444 = MutableStateFlow(false)
+    val prefer444: StateFlow<Boolean> = _prefer444.asStateFlow()
+
     /** 当前会话模式（[Mode] 之一）；状态 JSON 的 `mode` 非空时以引擎为准同步。 */
     private val _activeMode = MutableStateFlow(Mode.CONTROL)
     val activeMode: StateFlow<Int> = _activeMode.asStateFlow()
@@ -223,6 +227,7 @@ object HostController {
             val prefs = Prefs(appContext)
             _soundEnabled.value = prefs.audioEnabled
             _audioVolume.value = prefs.audioVolume
+            _prefer444.value = prefs.prefer444
             RemoteAudioPlayer.setVolume(_audioVolume.value)
         }
     }
@@ -324,12 +329,15 @@ object HostController {
         val savedQuality = prefs.quality
         val savedFrameRate = prefs.frameRate
         val savedSound = prefs.audioEnabled
-        // 把持久化的声音开关 / 音量 / 画质 / 帧率同步给引擎：引擎在注入播放器时默认
-        // 「自动请求转发声音」，偏好必须在下一会话发出命令之前落到引擎偏好与 UI 镜像。
+        val savedPrefer444 = prefs.prefer444
+        // 把持久化的声音开关 / 音量 / 画质 / 帧率 / 4:4:4 开关同步给引擎：引擎在注入播放器时
+        // 默认「自动请求转发声音」，偏好必须在下一会话发出命令之前落到引擎偏好与 UI 镜像。
         Native.setAudioEnabled(handle, savedSound)
         Native.setQuality(handle, savedQuality)
         Native.setFrameRate(handle, savedFrameRate)
+        Native.setPrefer444(handle, savedPrefer444)
         _soundEnabled.value = savedSound
+        _prefer444.value = savedPrefer444
         _audioVolume.value = prefs.audioVolume
         RemoteAudioPlayer.setVolume(_audioVolume.value)
         _handle.value = handle
@@ -655,6 +663,18 @@ object HostController {
         if (!enabled) {
             // 立即静音：丢弃已缓冲的包并释放播放器；重新开启后新包会自动重启播放线程。
             RemoteAudioPlayer.stop()
+        }
+    }
+
+    /** 开关文字优先 4:4:4：持久化，并在宿主运行时立即作用于下一次会话的编解码协商。 */
+    fun setPrefer444(enabled: Boolean) {
+        if (::appContext.isInitialized) {
+            Prefs(appContext).prefer444 = enabled
+        }
+        _prefer444.value = enabled
+        val handle = _handle.value
+        if (handle != 0L) {
+            Native.setPrefer444(handle, enabled)
         }
     }
 
