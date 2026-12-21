@@ -53,38 +53,26 @@
 //! `rust-tunnel-remote-access`（[`transport`] 与 [`signaling`] 直接调用其 `frame`/`proto`/`addr`）。
 //! 本 crate 只实现**客户端侧**的会合与中继编排。
 
-pub mod approval;
-pub mod audio;
-pub mod auth;
-pub mod bw;
-pub(crate) mod candidate;
-pub mod chunk;
-pub(crate) mod chunk_stream;
-pub mod clock;
-pub mod codec;
-pub mod controlled;
-pub mod controller;
-pub mod crypto;
+// 实现按职责分组进子目录（见各组 `mod.rs` 的模块文档）；分组模块本身仅在 crate 内可见，
+// 不扩大公开 API。下面随即把每个成员模块按原名重新导出到 crate 根，因此
+// `crate::session::…` / `rust_tunnel_remote::screen::…` 等既有路径全部保持不变。
+pub(crate) mod app;
+pub(crate) mod engine;
+pub(crate) mod media;
+pub(crate) mod net;
+
 pub mod error;
-pub mod fec;
-pub mod file;
-pub(crate) mod input_buffer;
-pub mod latency;
-pub mod manager;
-pub(crate) mod mapped;
-pub(crate) mod migrate;
-pub(crate) mod nat;
-pub(crate) mod punch;
-pub mod qos;
-pub(crate) mod reliable;
-pub mod screen;
-pub mod session;
-pub mod signaling;
-pub mod stats;
-pub(crate) mod tcp_punch;
-pub mod transfer;
-pub mod transport;
-pub mod video;
+
+// 兼容别名：原本 `pub mod` 的用 `pub use`，原本 `pub(crate) mod` 的用 `pub(crate) use`，
+// 可见性与重构前逐项一致（不能把原本私有的模块公开）。
+pub use app::{approval, file, manager, transfer};
+pub use engine::{auth, clock, controlled, controller, crypto, latency, session, stats};
+pub(crate) use engine::{input_buffer, outbound};
+pub use media::{audio, codec, screen, video};
+pub use net::{bw, chunk, fec, qos, signaling, transport};
+pub(crate) use net::{
+    candidate, chunk_stream, mapped, migrate, nat, punch, reliable, tcp_punch,
+};
 
 #[cfg(test)]
 mod impairment_tests;
