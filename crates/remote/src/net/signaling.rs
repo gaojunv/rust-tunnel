@@ -34,6 +34,7 @@
 //! 两端在数据面握手时以 token 做 HMAC 证明（见 [`crate::auth`]）。
 
 mod hello;
+mod session_net;
 mod transport;
 mod udp;
 

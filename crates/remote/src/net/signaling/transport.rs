@@ -1,20 +1,22 @@
 //! 客户端远程接入传输建立器：套接字/NAT 装配、直连与打洞竞速、会话内路径迁移。
 
 use super::hello::exchange_migration_hello;
+use super::session_net::{
+    bind_lease, session_network_task, SessionLease, SessionNetConfig, SessionNetwork,
+    TcpEndpointTarget,
+};
 use super::udp::{
     accept_task, bind_ipv6_endpoints, decode_candidates, discover_host_v4, network_fingerprint,
-    probe_v4_sockets, tcp_endpoint_register_loop, tcp_p2p_enabled, udp_demux_task,
-    udp_demux_v6_task, udp_sibling_demux_task, Candidate, CandidateState, PunchCandidates,
-    PunchSignal, SocketPool,
+    probe_v4_sockets, tcp_p2p_enabled, udp_demux_task, udp_demux_v6_task,
+    udp_sibling_demux_task, Candidate, CandidateState, PunchCandidates, PunchSignal, SocketPool,
 };
 use super::{
     encode_message, read_message, resolve, SignalingConfig, CLIENT_VERSION, DIRECT_CONNECT_TIMEOUT,
-    DIRECT_SIGNAL_TIMEOUT, MAP_PORT_TIMEOUT, RELAY_DIRECT_GRACE, RELAY_HEAD_START, RELAY_WAIT,
-    TCP_PUNCH_BUDGET, UDP_SOCKET_COUNT, V6_HEAD_START,
+    DIRECT_SIGNAL_TIMEOUT, RELAY_DIRECT_GRACE, RELAY_HEAD_START, RELAY_WAIT, TCP_PUNCH_BUDGET,
+    UDP_SOCKET_COUNT, V6_HEAD_START,
 };
 use crate::candidate::{self, add_predicted_targets, CandidateKind, CandidateProto, V6_SOCKET};
 use crate::error::{RemoteError, RemoteResult};
-use crate::mapped;
 use crate::nat::{NatCache, NatClass, NatProfile};
 use crate::punch::PUNCH_BUDGET;
 use crate::reliable::{self, DatagramRx, DatagramSender, ReliableStream};
@@ -76,6 +78,8 @@ pub struct RemoteAccessTransport {
     pub(super) candidate_state: Arc<CandidateState>,
     /// TCP P2P 同时打开端点（实验能力；绑定失败或禁用时为 None）。
     tcp_puncher: Option<Arc<TcpPuncher>>,
+    /// 按需会话网络配置句柄（端口映射 / TCP 端点登记仅在会话尝试或进行期间武装）。
+    session_net: SessionNetwork,
     /// 服务端经 UDP 推送的消息队列。
     pushes: Mutex<mpsc::UnboundedReceiver<RendezvousMessage>>,
     /// 直连接入的流队列（IPv4/IPv6 两个监听共用）。
@@ -88,8 +92,8 @@ pub struct RemoteAccessTransport {
     _sibling_tasks: Vec<JoinHandle<()>>,
     /// IPv6 打洞数据报分发任务（仅 IPv6 UDP 套接字存在时）。
     _registration_v6: Option<JoinHandle<()>>,
-    /// TCP 端点登记保活任务（仅启用 TCP P2P 且登记端点成功时）。
-    _tcp_register: Option<JoinHandle<()>>,
+    /// 按需会话网络配置管理任务（租约计数 → 映射申请/撤销 + TCP 端点登记启停）。
+    _session_net: JoinHandle<()>,
     /// 后台直连接受任务（IPv4）。
     _acceptor: JoinHandle<()>,
     /// 后台直连接受任务（IPv6）。
@@ -212,10 +216,12 @@ impl RemoteAccessTransport {
         let (push_tx, push_rx) = mpsc::unbounded_channel();
         let (direct_tx, direct_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
+        let (session_net, session_net_rx) = SessionNetwork::channel();
 
         let registration = tokio::spawn(udp_demux_task(
             Arc::clone(&pool),
             Arc::clone(&candidate_state),
+            session_net.clone(),
             cfg.clone(),
             signal_server,
             direct_addr,
@@ -243,45 +249,30 @@ impl RemoteAccessTransport {
         let acceptor_v6 =
             listener_v6.map(|l| tokio::spawn(accept_task(l, direct_tx, cancel.clone())));
 
-        // 路由器端口映射（UPnP IGD / NAT-PMP / PCP）：best-effort 后台跑，不阻塞构造与会话。
-        // 测试不发起真实 SSDP/HTTP 探测，避免拖慢/污染单测。
-        if !cfg!(test) {
-            let mapped_state = Arc::clone(&candidate_state);
-            let mapped_cancel = cancel.clone();
-            let mapped_local_port = local_udp_port;
-            drop(tokio::spawn(async move {
-                let mapped = tokio::select! {
-                    () = mapped_cancel.cancelled() => return,
-                    mapped = mapped::map_udp_port(mapped_local_port, MAP_PORT_TIMEOUT) => mapped,
-                };
-                let Some(mapped) = mapped else { return };
-                if mapped.local_port == mapped_local_port {
-                    if let Ok(mut guard) = mapped_state.mapped.lock() {
-                        *guard = Some(mapped.external);
-                    }
-                    debug!(external = %mapped.external, local_port = mapped.local_port, "路由器端口映射成功，已加入候选");
-                }
-                // 映射随传输生命周期存活：传输销毁（重建 / 程序退出）时主动撤销路由器规则，
-                // 不等 3600s 租约到期。进程直接退出时由 `mapped` 模块的 atexit 钩子同步兜底。
-                mapped_cancel.cancelled().await;
-                mapped.release().await;
-            }));
-        }
-
-        // TCP P2P 同时打开端点 + 向会合服务登记固定本地端口的公网 TCP 映射（保活连接）。
+        // 路由器端口映射（UPnP IGD / NAT-PMP / PCP）与 TCP 端点登记改为**按需**：
+        // 只有远程会话尝试接入（PunchHole）或本端发起连接建立时才申请/登记，最后一个会话
+        // 结束时撤销（见 `session_net` 模块）。传输构造本身不再触碰路由器，也不常驻固定
+        // TCP 端点映射。
         let tcp_puncher = if tcp_p2p_enabled() {
             TcpPuncher::bind()
         } else {
             None
         };
-        let tcp_register = tcp_puncher.as_ref().map(|puncher| {
-            tokio::spawn(tcp_endpoint_register_loop(
-                signal_server,
-                cfg.self_name.clone(),
-                puncher.local_port(),
-                cancel.clone(),
-            ))
+        let tcp_target = tcp_puncher.as_ref().map(|puncher| TcpEndpointTarget {
+            signal_server,
+            self_name: cfg.self_name.clone(),
+            local_port: puncher.local_port(),
         });
+        let session_net_task = tokio::spawn(session_network_task(
+            SessionNetConfig {
+                local_udp_port,
+                candidate_state: Arc::clone(&candidate_state),
+                enabled: !cfg!(test),
+                tcp: tcp_target,
+                cancel: cancel.clone(),
+            },
+            session_net_rx,
+        ));
 
         Ok(std::sync::Arc::new(Self {
             cfg,
@@ -299,13 +290,14 @@ impl RemoteAccessTransport {
             nat_cache: NatCache::new(),
             candidate_state,
             tcp_puncher,
+            session_net,
             pushes: Mutex::new(push_rx),
             direct_rx: Mutex::new(direct_rx),
             cancel,
             _registration: registration,
             _sibling_tasks: sibling_tasks,
             _registration_v6: registration_v6,
-            _tcp_register: tcp_register,
+            _session_net: session_net_task,
             _acceptor: acceptor,
             _acceptor_v6: acceptor_v6,
         }))
@@ -377,6 +369,15 @@ impl RemoteAccessTransport {
     /// 失败缓存键：对端名 + 当前网络指纹（换网络后旧失败记录自然失效）。
     fn cache_key(&self, peer_name: &str) -> String {
         format!("{peer_name}@{}", self.network_fp)
+    }
+
+    /// 为一次直连尝试按需取得会话网络租约（UPnP/PMP/PCP 映射 + TCP 端点登记）。
+    ///
+    /// 返回时映射已就绪（或确认本次不可用），可直接参与候选交换；租约必须随返回的会话流
+    /// 存活（经 [`bind_lease`] 绑定到流上），流随会话结束被丢弃时归还，最后一个租约归还即
+    /// 撤销路由器配置。
+    async fn lease_session_network(&self) -> Option<SessionLease> {
+        self.session_net.acquire().await
     }
 
     /// 单条本地套接字向一组候选发 `SYN` 的握手 future（统一类型，供 `FuturesUnordered` 收集）。
@@ -845,11 +846,13 @@ impl RemoteAccessTransport {
     /// 会话。所以迁移与这张表完全隔离：查不查它、写不写它，都不在本函数的职责里。
     async fn migrate_controller(&self, req: &MigrateRequest) -> RemoteResult<EstablishedStream> {
         self.migration_guard()?;
+        // 迁移同样是直连尝试：按需申请/保持会话网络配置（已有会话租约时会直接复用）。
+        let mut lease = self.lease_session_network().await;
         match self.signal_punch(&req.peer_name).await {
             Some(PunchSignal::Punch(candidates)) => {
                 // 迁移尝试与初始建立共用同一套候选检查（多套接字并行 / 端口预测 / TCP P2P），
                 // 但**不查/不写 NatCache**：中继会话本就可能因初始失败而来，迁移必须独立尝试。
-                let stream = self
+                let mut stream = self
                     .try_connect_candidates(
                         req.punch_cookie,
                         &req.peer_name,
@@ -864,6 +867,7 @@ impl RemoteAccessTransport {
                             "迁移打洞/直连不可用：所有候选均未建立连接".to_owned(),
                         )
                     })?;
+                stream.stream = bind_lease(&mut lease, stream.stream);
                 Ok(stream)
             }
             Some(PunchSignal::Local(candidates)) => {
@@ -874,7 +878,7 @@ impl RemoteAccessTransport {
                 let _ = stream.set_nodelay(true);
                 exchange_migration_hello(&mut stream, req, Role::Controller).await?;
                 Ok(EstablishedStream {
-                    stream: Box::new(stream),
+                    stream: bind_lease(&mut lease, Box::new(stream)),
                     path: TransportPath::Direct,
                     reliable: None,
                 })
@@ -900,6 +904,8 @@ impl RemoteAccessTransport {
     /// 会话。
     async fn migrate_controlled(&self, req: &MigrateRequest) -> RemoteResult<EstablishedStream> {
         self.migration_guard()?;
+        // 迁移是直连尝试：按需取得会话网络租约，成功后随新数据流继续持有。
+        let mut lease = self.lease_session_network().await;
         let conn_id = u64::from_be_bytes(req.punch_cookie);
         // 对称 NAT 不再否决打洞（分类只作提示）；在全部本地套接字上并行等 SYN。
         let punch_enabled = true;
@@ -954,12 +960,12 @@ impl RemoteAccessTransport {
 
         Ok(match candidate {
             Candidate::Punch(stream) => EstablishedStream {
-                stream: Box::new(stream.stream),
+                stream: bind_lease(&mut lease, Box::new(stream.stream)),
                 path: TransportPath::Punch,
                 reliable: Some(stream.metrics),
             },
             Candidate::Direct(stream) => EstablishedStream {
-                stream: Box::new(stream),
+                stream: bind_lease(&mut lease, Box::new(stream)),
                 path: TransportPath::Direct,
                 reliable: None,
             },
@@ -997,6 +1003,14 @@ impl RemoteAccessTransport {
                 reliable: None,
             });
         }
+
+        // 需要直连/打洞时按需取得会话网络租约（UPnP/PMP/PCP 映射已就绪后才开始等 SYN / 回候选）；
+        // 租约绑定到最终会话流上，随会话断开归还并在最后一个会话结束时撤销路由器配置。
+        let mut lease = if request.prefer_direct {
+            self.lease_session_network().await
+        } else {
+            None
+        };
 
         // 三个候选：UDP 打洞 accept（全部本地套接字）、TCP 直连接入、中继推送。
         //
@@ -1073,14 +1087,14 @@ impl RemoteAccessTransport {
 
         let established = match candidate {
             Candidate::Punch(stream) => EstablishedStream {
-                stream: Box::new(stream.stream),
+                stream: bind_lease(&mut lease, Box::new(stream.stream)),
                 path: TransportPath::Punch,
                 reliable: Some(stream.metrics),
             },
             Candidate::Direct(stream) => {
                 let _ = stream.set_nodelay(true);
                 EstablishedStream {
-                    stream: Box::new(stream),
+                    stream: bind_lease(&mut lease, Box::new(stream)),
                     path: TransportPath::Direct,
                     reliable: None,
                 }
@@ -1088,7 +1102,7 @@ impl RemoteAccessTransport {
             Candidate::Relay => {
                 let stream = self.connect_relay(&request.session_id, &[]).await?;
                 EstablishedStream {
-                    stream: Box::new(stream),
+                    stream: bind_lease(&mut lease, Box::new(stream)),
                     path: TransportPath::Relay,
                     reliable: None,
                 }
@@ -1128,6 +1142,12 @@ impl TransportEstablisher for RemoteAccessTransport {
                         "数据面建立完成"
                     );
                 };
+                // 直连尝试前按需取得会话网络租约（路由器映射 / TCP 端点登记仅在会话期间存在）。
+                let mut lease = if request.prefer_direct && !self.cfg.always_use_relay {
+                    self.lease_session_network().await
+                } else {
+                    None
+                };
                 if !request.prefer_direct || self.cfg.always_use_relay {
                     self.notify_relay(&request.peer_name, &request.session_id)
                         .await?;
@@ -1136,7 +1156,7 @@ impl TransportEstablisher for RemoteAccessTransport {
                         .await?;
                     log_done(TransportPath::Relay);
                     return Ok(EstablishedStream {
-                        stream: Box::new(stream),
+                        stream: bind_lease(&mut lease, Box::new(stream)),
                         path: TransportPath::Relay,
                         reliable: None,
                     });
@@ -1160,7 +1180,7 @@ impl TransportEstablisher for RemoteAccessTransport {
                             }
                             log_done(TransportPath::Direct);
                             return Ok(EstablishedStream {
-                                stream: Box::new(stream),
+                                stream: bind_lease(&mut lease, Box::new(stream)),
                                 path: TransportPath::Direct,
                                 reliable: None,
                             });
@@ -1180,6 +1200,7 @@ impl TransportEstablisher for RemoteAccessTransport {
                                 )
                                 .await
                             {
+                                established.stream = bind_lease(&mut lease, established.stream);
                                 if !request.early.is_empty() {
                                     established.stream.write_all(&request.early).await?;
                                     established.stream.flush().await?;
@@ -1196,7 +1217,7 @@ impl TransportEstablisher for RemoteAccessTransport {
                             .await?;
                         log_done(TransportPath::Relay);
                         return Ok(EstablishedStream {
-                            stream: Box::new(stream),
+                            stream: bind_lease(&mut lease, Box::new(stream)),
                             path: TransportPath::Relay,
                             reliable: None,
                         });
@@ -1273,7 +1294,8 @@ impl TransportEstablisher for RemoteAccessTransport {
                                 }
                             }
                         };
-                        let established = outcome?;
+                        let mut established = outcome?;
+                        established.stream = bind_lease(&mut lease, established.stream);
                         log_done(established.path);
                         Ok(established)
                     }
@@ -1286,7 +1308,7 @@ impl TransportEstablisher for RemoteAccessTransport {
                             .await?;
                         log_done(TransportPath::Relay);
                         Ok(EstablishedStream {
-                            stream: Box::new(stream),
+                            stream: bind_lease(&mut lease, Box::new(stream)),
                             path: TransportPath::Relay,
                             reliable: None,
                         })

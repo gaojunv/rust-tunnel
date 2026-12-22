@@ -395,7 +395,7 @@ P0–P6 的首版实现已完成，代码已通过远程模块单测与相关依
 | P2 | 多 IPv4 UDP 套接字池（生产 3 条，各自独立路由表 + demux）；候选协议扩展（`Candidate`、候选列表、`TestNatResponse.addr`、`force_punch`）；服务端候选转发与截断；多候选并行检查（`connect_multi`/`accept_any`）；IPv6 并行优先；同公网 IP `force_punch` UDP 兜底 | `candidate.rs`、`signaling.rs`、`reliable.rs`、`proto.rs`、`rendezvous.rs`、`peer.rs` |
 | P3 | `NatProfile`（映射行为 + 可预测性 + 观测端口）；有界端口预测（仅对端多条 srflx 或本端 APDM/可预测时，±2 邻域、上限 8）；`NatCache` 短 TTL + 网络指纹 | `nat.rs`、`candidate.rs`、`signaling.rs` |
 | P4 | TCP P2P 同时打开模块（`TcpPuncher`，`SO_REUSEADDR` + listener/connect 竞速）；会合服务 `RegisterTcpEndpoint`（观测并下发 TCP 公网端点候选）；客户端后台登记保活 + 候选内 TCP 目标尝试（路径记为 `Direct`）；默认开启，`RUST_TUNNEL_TCP_P2P=0` 可关 | `tcp_punch.rs`、`proto.rs`、`peer.rs`、`rendezvous.rs`、`signaling.rs` |
-| P5 | UPnP IGD（SSDP + SOAP）/ NAT-PMP / PCP 精简实现，按总预算 1.5s 后台申请 UDP 端口映射并加入 `Mapped` 候选 | `mapped.rs`、`signaling.rs` |
+| P5 | UPnP IGD（SSDP + SOAP）/ NAT-PMP / PCP 精简实现，按总预算 1.5s 申请 UDP 端口映射并加入 `Mapped` 候选；**按需生命周期**（`session_net`）：仅在远程会话尝试接入（`PunchHole`）/ 本端 `establish`·`migrate` 期间申请并登记 TCP 打洞端点，最后一个会话流断开即撤销映射并停止 TCP 端点登记（失败后 5 分钟冷却，避免无 UPnP 网关反复等满预算） | `mapped.rs`、`session_net.rs`、`signaling.rs` |
 | P6 | 新增单测：多候选/多套接字/中继先行/候选编解码/协议转发/截断/TCP 端点/NAT 画像/端口预测/UPnP-PCP 解析/TCP 同时打开；`remote` 477 passed，`remote-access` 21 passed；改动文件 clippy 干净 | `signaling.rs` 测试、`reliable.rs`、`nat.rs`、`candidate.rs`、`mapped.rs`、`tcp_punch.rs`、`rendezvous.rs`、`peer.rs` |
 
 ### 已知边界与后续验证

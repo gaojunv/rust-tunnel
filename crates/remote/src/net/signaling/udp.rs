@@ -9,6 +9,7 @@ use crate::candidate::{
     V6_SOCKET,
 };
 use crate::error::{RemoteError, RemoteResult};
+use super::session_net::SessionNetwork;
 use crate::nat::{
     classify, profile as nat_profile, NatClass, NatProfile, NAT_PROBE_TIMEOUT,
 };
@@ -599,6 +600,7 @@ pub(super) enum Candidate {
 pub(super) async fn udp_demux_task(
     pool: Arc<SocketPool>,
     candidates: Arc<CandidateState>,
+    session_net: SessionNetwork,
     cfg: SignalingConfig,
     signal_server: SocketAddr,
     direct_addr: SocketAddr,
@@ -691,6 +693,7 @@ pub(super) async fn udp_demux_task(
                             p2p_v6_addr,
                             &pool,
                             &candidates,
+                            &session_net,
                             &ph,
                         );
                     }
@@ -755,16 +758,23 @@ fn spawn_punch_hole_reply(
     p2p_v6_addr: Option<SocketAddr>,
     pool: &Arc<SocketPool>,
     candidates: &Arc<CandidateState>,
+    session_net: &SessionNetwork,
     ph: &PunchHole,
 ) {
-    let wire_candidates = candidates.wire_candidates();
-    tokio::spawn(reply_punch_hole_sent(
-        signal_server,
-        self_name,
-        p2p_v6_addr,
-        ph.clone(),
-        wire_candidates,
-    ));
+    // 远端会话尝试接入：按需武装会话网络配置（路由器端口映射），映射就绪后再生成本端候选
+    // 并回 `PunchHoleSent`，让控制器拿到映射地址；会话建立后由会话流租约继续持有，否则
+    // 本次临时租约在反向打洞窗口结束后自动归还（最后一个租约归还即撤销映射）。
+    let net = session_net.clone();
+    let candidate_state = Arc::clone(candidates);
+    let reply_ph = ph.clone();
+    tokio::spawn(async move {
+        let lease = net.acquire().await;
+        let wire_candidates = candidate_state.wire_candidates();
+        reply_punch_hole_sent(signal_server, self_name, p2p_v6_addr, reply_ph, wire_candidates)
+            .await;
+        tokio::time::sleep(PUNCH_BACK_WINDOW).await;
+        drop(lease);
+    });
 
     // 收集请求方 UDP 候选（IPv4/IPv6 各取前几个，限制总探测量）。
     let mut remote = decode_candidates(&ph.requester_candidates);
