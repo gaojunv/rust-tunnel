@@ -32,28 +32,31 @@ impl RemoteManager {
 
     /// 处理 `RemoteSessionResponse`（控制器侧）。
     ///
-    /// - `accepted:true` 命中待确认授权 → 启动数据面；若授权尚未到达（乱序）则先记下，
-    ///   等 [`Self::start_controller`] 到达时立即建立。
-    /// - 拒绝：`session_id` 非空时按 id 收尾；**为空**时只能按「当前待决请求被拒」处理，
-    ///   且只清占位会话（见 [`Self::deny_unissued_request`]）。
+    /// - `accepted:true` 命中该 `session_id` 的待确认授权 → 启动该会话的数据面；若授权尚未
+    ///   到达（乱序）则按 sid 暂存，等 [`Self::start_controller`] 到达时立即建立。
+    /// - 拒绝：`session_id` 非空时只收尾该 sid；**为空**时按「最早一个待决请求被拒」处理，
+    ///   只清占位协商（见 [`Self::deny_unissued_request`]）。
     ///
     /// **拒绝路径的 `session_id` 可能是空串**（服务端在会话签发之前就拒绝了：目标离线/未开启
     /// 被控，见 `crates/server/src/control_plane/remote.rs::deny_connect`），因此不能拿它
-    /// 去对号。注意**不能**假设「当前 active 就是被拒的那一个」：`start_controller` 只在**授权**
-    /// （`RemoteConnectGrant`）到达时才中断旧会话，所以在「发出请求」到「收到授权」之间，`active`
-    /// 仍可能是上一条**已建立**的会话——此时这条空 id 拒绝与它无关，必须原样保留。
-    fn on_session_response(&self, session_id: &str, accepted: bool, reason: Option<String>) {
+    /// 去对号。多开后更不能假设「某个会话就是被拒的那一个」：已建立的会话一律保留，只清最早
+    /// 一个未建立的占位。
+    pub(super) fn on_session_response(&self, session_id: &str, accepted: bool, reason: Option<String>) {
         if accepted {
             let matches_grant = self
                 .lock_inner()
-                .pending_grant
-                .as_ref()
-                .is_some_and(|g| g.session_id == session_id);
+                .pending_grants
+                .iter()
+                .any(|g| g.session_id == session_id);
             if matches_grant {
-                self.begin_controller_session();
+                self.begin_controller_session(session_id);
             } else if !session_id.is_empty() {
-                // 乱序防御：确认先于授权到达，暂存，等授权到达时立即建立。
-                self.lock_inner().early_accept = Some(session_id.to_owned());
+                // 乱序防御：确认先于授权到达，按 sid 暂存，等授权到达时立即建立。按集合去重，
+                // 服务端重发同一条确认不应堆积多条。
+                let mut inner = self.lock_inner();
+                if !inner.early_accepts.iter().any(|sid| sid == session_id) {
+                    inner.early_accepts.push(session_id.to_owned());
+                }
             }
             return;
         }
@@ -74,7 +77,7 @@ impl RemoteManager {
     }
 
     /// 处理 `RemoteSessionEnd`：中断匹配的会话且**不再回发**结束（避免回声）。
-    fn on_remote_session_end(&self, session_id: &str, reason: &str) {
+    pub(super) fn on_remote_session_end(&self, session_id: &str, reason: &str) {
         // 会话已被服务端判死：挂起记录留着也不会再被消费。
         self.lock_inner().pending.remove(session_id);
         self.conclude_session(Some(session_id), Some(reason.to_owned()));
@@ -151,25 +154,29 @@ impl RemoteBridge for RemoteManager {
 
     fn on_disconnected(&self) {
         *self.lock_upstream() = None;
-        if let Some(active) = self.take_active() {
-            active.cancel.cancel();
-        }
-        self.lock_cmd().take();
-        // 清掉残留输入：上一场没来得及发出的按键/移动不能带到下一场对端。
-        self.input.clear();
-        // 控制通道已断，服务端会把这侧的会话判死：任何挂起请求/授权都不可能再走通。
+        // 控制通道已断，服务端会把这侧的会话判死：任何挂起请求/授权/连接请求都不可能再走通。
         // 待确认的接入请求**只本地清掉、不发拒绝**（没有通道可发；即便发出去，服务端也已
         // 回收该会话，只会记一条「未知 session」），否则用户点「接受」会给一个永远起不来的
         // 会话登记 token 并回 accepted:true。
         {
             let mut inner = self.lock_inner();
+            // 取消并清空**全部**会话（多开后每一条都要收掉），同时清掉各会话的残留输入。
+            for slot in inner.sessions.drain(..) {
+                slot.handle.cancel.cancel();
+                if let Some(input) = slot.input.as_ref() {
+                    input.clear();
+                }
+            }
+            inner.focus = None;
             inner.pending_request = None;
-            inner.pending_grant = None;
-            inner.early_accept = None;
+            inner.pending_grants.clear();
+            inner.early_accepts.clear();
+            inner.pending_connects.clear();
         }
         self.update_ui(|s| {
             s.connected = false;
             s.active = None;
+            s.sessions.clear();
             s.pending_approval = None;
             // 控制通道已断：会话级读数不再可信，清掉。
             s.clear_session_readings();

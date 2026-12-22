@@ -6,6 +6,7 @@ import com.rusttunnel.controller.audio.RemoteAudioPlayer
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.PeerInfo
 import com.rusttunnel.controller.model.RemoteDisplay
+import com.rusttunnel.controller.model.RemoteSession
 import com.rusttunnel.controller.model.StateParser
 import com.rusttunnel.controller.stats.StatsRecorder
 import java.io.File
@@ -161,6 +162,14 @@ object HostController {
 
     /** 是否处于自动重连周期（包含等待延迟与重试连接中）。 */
     private var reconnectActive = false
+
+    /**
+     * 本轮自动重连开始前就存在的会话 ID 快照。
+     *
+     * 多开时焦点可能停在另一条已在运行的会话上：只有焦点落到**不在该快照里**的新会话
+     * 才说明重连真的建立了（不能把另一条活动的旧会话误判为「重连成功」）。
+     */
+    private var retryBaselineIds: Set<String> = emptySet()
 
     /** 本轮已发出的重连次数（0..[RECONNECT_MAX_ATTEMPTS]）。 */
     private var reconnectAttempts = 0
@@ -427,7 +436,7 @@ object HostController {
         Native.connect(handle, peer.clientName, clamped)
     }
 
-    /** 用户主动取消 / 断开：抑制本次会话的自动重连。 */
+    /** 用户主动取消 / 断开当前**焦点**会话：抑制本次会话的自动重连（多开时其余会话保持运行）。 */
     fun cancelSession() {
         val handle = _handle.value
         synchronized(reconnectLock) {
@@ -437,6 +446,51 @@ object HostController {
         _reconnectNotice.value = null
         if (handle == 0L) return
         Native.cancelSession(handle)
+    }
+
+    /**
+     * 切换焦点会话（多开）：画面/工具条跟随该会话，其余会话仍在后台保持连接。
+     *
+     * 纯切焦点不算会话结束：取消上一场等待中的自动重连并清提示，把新焦点记为后续自动
+     * 重连目标；新会话是否已 active 决定它之后的断线是否走自动重连。
+     */
+    fun focusSession(sessionId: String) {
+        val handle = _handle.value
+        if (handle == 0L || sessionId.isBlank()) return
+        val state = _state.value
+        if (focusSessionId(state) == sessionId) return
+        val target = state.sessions.firstOrNull { it.sessionId == sessionId } ?: return
+        synchronized(reconnectLock) {
+            cancelReconnectLocked()
+            sessionWasActive = target.isActive
+            userEnded = false
+            syncReconnectTargetLocked(target)
+        }
+        _reconnectNotice.value = null
+        // 乐观更新工具条模式；几何读数不在这里清——切换失败（目标刚好结束）时旧会话仍在
+        // 播帧，Rust 侧不会重发 onFrameInfo，清掉会让画面一直停在「正在接收远程画面」。
+        // 真正切换后由 Rust 复位几何并在新焦点首帧回调 onFrameInfo，onState 再同步其余状态。
+        modeFromState(target.mode)?.let { _activeMode.value = it }
+        Native.focusSession(handle, sessionId)
+    }
+
+    /**
+     * 只断开指定会话（不影响其它会话）。
+     *
+     * 断开的是当前焦点会话时同步取消自动重连并清提示（与 [cancelSession] 一致）；
+     * 非焦点会话直接让引擎移除，当前画面不受影响。
+     */
+    fun abortSession(sessionId: String) {
+        val handle = _handle.value
+        if (handle == 0L || sessionId.isBlank()) return
+        if (focusSessionId(_state.value) == sessionId) {
+            synchronized(reconnectLock) {
+                userEnded = true
+                cancelReconnectLocked()
+            }
+            _reconnectNotice.value = null
+        }
+        Native.abortSession(handle, sessionId)
     }
 
     /** 界面「停止重连」：终止自动重连周期；若正在等待被控端确认则一并取消本次连接。 */
@@ -850,15 +904,74 @@ object HostController {
         if (parsedMode != null && _activeMode.value != parsedMode) {
             _activeMode.value = parsedMode
         }
-        val sessionChanged = previous.session != parsed.session
-        if (parsed.session == "active") {
-            onSessionBecameActive()
-        } else if (sessionChanged && isSessionEndTransition(previous, parsed)) {
-            val reason = parsed.reason ?: "会话已结束"
+
+        // ── 多开会话生命周期（焦点语义） ─────────────────────────────────────
+        val prevFocusId = focusSessionId(previous)
+        val newFocusId = focusSessionId(parsed)
+        val sessionsKnown = parsed.sessions.isNotEmpty() || previous.sessions.isNotEmpty()
+        val focusChanged = prevFocusId != newFocusId
+        // 只有焦点会话真的从 sessions 消失（或旧版不带 sessions 时阶段从进行中转结束）
+        // 才算「焦点会话结束」；纯切焦点（旧会话仍在 sessions 里）不算结束，不触发重连/提示。
+        val focusedVanished = sessionsKnown && prevFocusId != null &&
+            parsed.sessions.none { it.sessionId == prevFocusId }
+        val legacyEnded = !sessionsKnown && parsed.session != previous.session &&
+            isSessionEndTransition(previous, parsed)
+        if (focusedVanished || legacyEnded) {
+            val reason = sessionEndReason(previous, parsed, prevFocusId)
             onSessionEndedInternal(reason)
             notifySessionEnded(reason)
         }
-        if (sessionChanged && !parsed.isActiveSession) {
+        // 这次焦点变化是不是自动重连 connect 出的新会话（重连开始后才出现的新 id）？
+        val retriedArrival = newFocusId != null && synchronized(reconnectLock) {
+            retryInFlight && newFocusId !in retryBaselineIds
+        }
+        if (focusChanged) {
+            // 焦点切换（含焦点会话消失后引擎把焦点移交给另一条）：停播上一场的缓冲声音。
+            // 不清 `_frameInfo`——Rust 复位几何后会为新焦点首帧回调 onFrameInfo（它可能
+            // 先于 onState 到达，在这里清掉会把新几何又抹成 0）；几何只由 onFrameInfo 更新。
+            RemoteAudioPlayer.stop()
+            synchronized(reconnectLock) {
+                if (!focusedVanished && !retriedArrival && (sessionsKnown || newFocusId != null)) {
+                    // 用户/新连接切到另一条会话：取消上一场的重连等待，把新焦点记为重连目标。
+                    cancelReconnectLocked()
+                    sessionWasActive = parsed.isFocusedSessionActive
+                    parsed.focusedSession?.let { syncReconnectTargetLocked(it) }
+                    if (newFocusId != null) userEnded = false
+                } else if (retriedArrival) {
+                    // 重连出的新会话刚出现（可能还在等待确认）：它尚未 active，重新计。
+                    sessionWasActive = false
+                    parsed.focusedSession?.let { syncReconnectTargetLocked(it) }
+                }
+            }
+            if (!focusedVanished && !retriedArrival) _reconnectNotice.value = null
+            // 声音只跟焦点会话走：引擎的 AudioSink 是全局的，多开时若其它会话也在请求转发，
+            // 两路音频会混在同一个播放器里。按会话 id 把其余会话逐一静音（不依赖焦点，避免
+            // 在切焦点完成前后误伤新焦点），再按用户当前的声音开关恢复新焦点。
+            val handle = _handle.value
+            if (handle != 0L && newFocusId != null) {
+                for (session in parsed.sessions) {
+                    if (session.sessionId != newFocusId) {
+                        Native.setAudioEnabledFor(handle, session.sessionId, false)
+                    }
+                }
+                Native.setAudioEnabled(handle, _soundEnabled.value)
+            }
+        }
+        if (parsed.isFocusedSessionActive) {
+            onSessionBecameActive(newFocusId)
+            // 旧焦点会话结束且未进入重连（用户主动断开 / 不该重连）时，把新焦点记为重连目标；
+            // 若正在为旧会话重连则保留原 lastPeer，重连成功前不覆盖。
+            if (focusedVanished) {
+                synchronized(reconnectLock) {
+                    if (!reconnectActive && !retryInFlight) {
+                        parsed.focusedSession?.let { syncReconnectTargetLocked(it) }
+                    }
+                }
+            }
+        }
+        // 离开 active（切到等待中的新会话 / 全部结束）：按既有语义清掉画面几何读数并停播
+        // 旧会话声音（连接本身保持运行/由重连状态机处理）。
+        if (parsed.session != previous.session && !parsed.isFocusedSessionActive) {
             _frameInfo.value = FrameInfo(0, 0, _display.value)
             RemoteAudioPlayer.stop()
         }
@@ -874,10 +987,15 @@ object HostController {
     @Synchronized
     private fun updateKeepAlive(state: ControllerState) {
         if (!::appContext.isInitialized) return
-        val active = state.isActiveSession || state.isPendingSession
+        val active = state.isFocusedSessionActive || state.isPendingSession
         val text = when {
-            state.isActiveSession ->
-                "远程控制会话进行中${state.target?.let { "：$it" }.orEmpty()}"
+            state.isFocusedSessionActive -> {
+                // 多开时在文案里带会话总数；设备名取焦点会话摘要（缺失回落到顶层 target）。
+                val total = state.sessions.size
+                val name = (state.focusedSession?.label ?: state.target).orEmpty()
+                val title = if (total > 1) "远程控制会话进行中（$total 个）" else "远程控制会话进行中"
+                if (name.isNotBlank()) "$title：$name" else title
+            }
 
             state.session == "awaiting_approval" -> "等待被控端确认…"
             state.session == "connecting" -> "正在建立远程会话…"
@@ -969,6 +1087,46 @@ object HostController {
         else -> null
     }
 
+    /** 焦点会话 ID（优先 `sessions` 里的焦点摘要，兜底顶层 `session_id`）。 */
+    private fun focusSessionId(state: ControllerState): String? =
+        state.focusedSession?.sessionId ?: state.sessionId
+
+    /**
+     * 焦点会话消失时的展示原因：只有引擎的 `reason` 确实属于刚结束的那一场时才采用
+     * （焦点已移交到另一条活动会话时，顶层 `reason` 可能仍是上一场残留）。
+     */
+    private fun sessionEndReason(
+        previous: ControllerState,
+        current: ControllerState,
+        prevFocusId: String?,
+    ): String {
+        val fromEngine = current.reason?.takeIf { it.isNotBlank() }
+        if (fromEngine != null) {
+            val belongsToEnded = current.session != "active" ||
+                current.sessionId == null || current.sessionId == prevFocusId
+            if (belongsToEnded) return fromEngine
+        }
+        return when {
+            previous.isFocusedSessionActive -> "连接已断开"
+            previous.isPendingSession -> "连接已取消"
+            else -> "会话已结束"
+        }
+    }
+
+    /** 把焦点会话摘要记为自动重连目标（必须在 [reconnectLock] 内调用）。 */
+    private fun syncReconnectTargetLocked(session: RemoteSession) {
+        val client = session.peerClient.ifBlank { session.peerName }
+        if (client.isBlank()) return
+        val peers = _state.value.peers
+        lastPeer = peers.firstOrNull { it.clientName == client } ?: PeerInfo(
+            clientName = client,
+            displayName = session.peerName,
+            platform = "",
+            displays = 1,
+        )
+        modeFromState(session.mode)?.let { lastMode = it }
+    }
+
     /** 会话从进行中转入结束（`ended`，或直接从 `active/pending` 掉回 `none`）。 */
     private fun isSessionEndTransition(previous: ControllerState, current: ControllerState): Boolean {
         if (current.session == "active") return false
@@ -982,15 +1140,26 @@ object HostController {
         reconnectActive = false
         reconnectAttempts = 0
         retryInFlight = false
+        retryBaselineIds = emptySet()
     }
 
     private fun autoReconnectEnabled(): Boolean =
         if (::appContext.isInitialized) Prefs(appContext).autoReconnect else true
 
-    /** 会话到达 active：结束重连周期（若刚从重连恢复则清除提示并通知一次）。 */
-    private fun onSessionBecameActive() {
+    /**
+     * 焦点会话到达 active：结束重连周期（若刚从重连恢复则清除提示并通知一次）。
+     *
+     * 多开时重连周期中焦点可能仍停在另一条早已 active 的会话上：只有焦点落到本轮重连
+     * 才出现的新会话（id 不在 [retryBaselineIds] 里）才算重连成功。
+     */
+    private fun onSessionBecameActive(focusedId: String?) {
         var recovered = false
         synchronized(reconnectLock) {
+            val retriedArrival = focusedId != null && focusedId !in retryBaselineIds
+            if (reconnectActive && !retriedArrival) {
+                sessionWasActive = true
+                return
+            }
             sessionWasActive = true
             retryInFlight = false
             if (reconnectActive || reconnectAttempts > 0) {
@@ -998,6 +1167,7 @@ object HostController {
                 reconnectToken++
                 reconnectActive = false
                 reconnectAttempts = 0
+                retryBaselineIds = emptySet()
             }
         }
         if (recovered) {
@@ -1041,6 +1211,8 @@ object HostController {
             }
             reconnectAttempts = next
             reconnectActive = true
+            // 基准：当前仍存在的会话 id（重连出的新会话不在其中 → 可识别为「重连到达」）。
+            retryBaselineIds = _state.value.sessions.map { it.sessionId }.toSet()
             val token = ++reconnectToken
             plan = RetryPlan(
                 token = token,
@@ -1161,8 +1333,12 @@ object HostController {
             }
             val failed = synchronized(reconnectLock) {
                 val state = _state.value
+                val focusedId = focusSessionId(state)
+                // 只有焦点落到本轮重连新建立的会话才说明 connect 生效；停在多开的另一条
+                // 旧会话上不代表这次重连成功，超时仍按失败进入下一档退避。
+                val retriedArrival = focusedId != null && focusedId !in retryBaselineIds
                 reconnectActive && retryInFlight && reconnectToken == token && _handle.value != 0L &&
-                    state.session != "active" && !state.isPendingSession
+                    !retriedArrival
             }
             if (failed) onSessionEndedInternal("重连超时")
         }, "rust-tunnel-reconnect-watchdog").apply { isDaemon = true }.start()

@@ -39,7 +39,8 @@
 use rust_tunnel_common::RemoteMode;
 use rust_tunnel_controller_core::{ConnectionState, ControllerSnapshot, SessionPhase};
 use rust_tunnel_remote::{
-    CodecId, DisplayInfo, QualityPreset, RemoteUiState, TransferDirection, TransportPath,
+    CodecId, DisplayInfo, QualityPreset, RemoteUiState, SessionRole, SessionState,
+    TransferDirection, TransportPath,
 };
 use serde_json::{json, Value};
 
@@ -119,6 +120,27 @@ pub(crate) fn state_json(
     // 会话模式（无活跃会话时为 null）：Kotlin 据此区分控制 / 仅观看 / 仅文件传输。
     let mode = snap.active.as_ref().map(|active| mode_str(active.mode));
 
+    // 全部活动会话摘要（多开切换条用）：按 `started_at_ms` 升序，`focused` 标出焦点会话；
+    // 没有会话时为空数组。会话级读数（`fps`/`kbps`/`mode` 等）仍只属于焦点会话。
+    let sessions: Vec<Value> = snap
+        .sessions
+        .iter()
+        .map(|session| {
+            json!({
+                "session_id": session.session_id,
+                "peer_name": session.peer_name,
+                "peer_client": session.peer_client,
+                "role": session_role_str(session.role),
+                "mode": mode_str(session.mode),
+                "state": session_state_str(session.state),
+                "started_at_ms": session.started_at_ms,
+                "latency_ms": session.latency_ms,
+                "transport": session.transport.map(path_str),
+                "focused": session.focused,
+            })
+        })
+        .collect();
+
     // 文件浏览器当前目录项（虚拟路径；`path` 已含目录前缀，根目录项为空串）。
     let remote_entries: Vec<Value> = remote
         .remote_entries
@@ -190,6 +212,8 @@ pub(crate) fn state_json(
         "audio_available": remote.audio_available,
         "error": snap.last_error,
         "peers": peers,
+        // 多开：全部活动会话摘要（新增字段；旧键语义不变，仍指焦点会话）。
+        "sessions": sessions,
         "quality": quality_str(snap.quality),
         "latency_ms": snap.latency_ms,
         "codec": snap.codec.map(codec_str),
@@ -331,6 +355,24 @@ fn codec_str(codec: CodecId) -> &'static str {
     }
 }
 
+/// 会话角色 → 字符串（`controller` = 本端控制方，Android 控制端恒为此值）。
+fn session_role_str(role: SessionRole) -> &'static str {
+    match role {
+        SessionRole::Controller => "controller",
+        SessionRole::Controlled => "controlled",
+    }
+}
+
+/// 会话生命周期状态 → 字符串。
+fn session_state_str(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Negotiating => "negotiating",
+        SessionState::Connecting => "connecting",
+        SessionState::Active => "active",
+        SessionState::Ended => "ended",
+    }
+}
+
 /// 会话模式 → 契约取值。
 fn mode_str(mode: RemoteMode) -> &'static str {
     match mode {
@@ -355,7 +397,7 @@ mod tests {
     use rust_tunnel_controller_core::LoopPhase;
     use rust_tunnel_remote::{
         ActiveSessionInfo, CodecId, FileEntry, SessionEnd, SessionRole, SessionState,
-        TransferProgress, TransportPath,
+        SessionSummary, TransferProgress, TransportPath,
     };
 
     fn snapshot_default() -> ControllerSnapshot {
@@ -363,6 +405,7 @@ mod tests {
             connection: ConnectionState::Connected,
             phase: SessionPhase::Idle,
             active: None,
+            sessions: Vec::new(),
             session_end: None,
             last_error: None,
             peers: Vec::new(),
@@ -410,6 +453,7 @@ mod tests {
         assert_eq!(v["audio_available"], false);
         assert!(v["error"].is_null());
         assert_eq!(v["peers"].as_array().expect("peers 数组").len(), 0);
+        assert_eq!(v["sessions"].as_array().expect("sessions 数组").len(), 0);
         // 追加字段
         assert_eq!(v["quality"], "balanced");
         assert_eq!(v["capability"], true);
@@ -531,6 +575,68 @@ mod tests {
         assert_eq!(transfers[1]["total"], 0);
 
         assert_eq!(v["transfer_note"], "已保存到 /sdcard/Download/report.pdf");
+    }
+
+    #[test]
+    fn sessions_array_serializes_all_summaries() {
+        let mut snap = snapshot_default();
+        snap.sessions = vec![
+            SessionSummary {
+                session_id: "s-a".into(),
+                role: SessionRole::Controller,
+                peer_name: "office-pc".into(),
+                peer_client: "office-pc".into(),
+                peer_platform: "windows".into(),
+                mode: RemoteMode::Control,
+                state: SessionState::Connecting,
+                started_at_ms: 1_700_000_000_000,
+                latency_ms: None,
+                transport: None,
+                focused: false,
+            },
+            SessionSummary {
+                session_id: "s-b".into(),
+                role: SessionRole::Controller,
+                peer_name: "home-nas".into(),
+                peer_client: "home-nas".into(),
+                peer_platform: "linux".into(),
+                mode: RemoteMode::ViewOnly,
+                state: SessionState::Active,
+                started_at_ms: 1_700_000_001_000,
+                latency_ms: Some(14),
+                transport: Some(TransportPath::Relay),
+                focused: true,
+            },
+        ];
+        let v = parse(&state_json(
+            &snap,
+            &RemoteUiState::default(),
+            FrameGeometry::default(),
+            "pc",
+        ));
+        let sessions = v["sessions"].as_array().expect("sessions 数组");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["session_id"], "s-a");
+        assert_eq!(sessions[0]["peer_name"], "office-pc");
+        assert_eq!(sessions[0]["peer_client"], "office-pc");
+        assert_eq!(sessions[0]["role"], "controller");
+        assert_eq!(sessions[0]["mode"], "control");
+        assert_eq!(sessions[0]["state"], "connecting");
+        assert_eq!(sessions[0]["started_at_ms"], 1_700_000_000_000_u64);
+        assert!(sessions[0]["latency_ms"].is_null(), "无样本延迟为 null");
+        assert!(
+            sessions[0]["transport"].is_null(),
+            "未建立数据面时路径为 null"
+        );
+        assert_eq!(sessions[0]["focused"], false);
+
+        assert_eq!(sessions[1]["session_id"], "s-b");
+        assert_eq!(sessions[1]["peer_name"], "home-nas");
+        assert_eq!(sessions[1]["mode"], "view_only");
+        assert_eq!(sessions[1]["state"], "active");
+        assert_eq!(sessions[1]["latency_ms"], 14);
+        assert_eq!(sessions[1]["transport"], "relay");
+        assert_eq!(sessions[1]["focused"], true);
     }
 
     #[test]

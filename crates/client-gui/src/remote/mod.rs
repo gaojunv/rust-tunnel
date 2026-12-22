@@ -82,6 +82,8 @@ mod input;
 mod capture;
 // 本机文件浏览器条目排序与传输速率估算（纯数据，便于单测）。
 mod files;
+/// 多会话语视图容器：每个控制端会话一份 [`RemoteView`] 与帧通道工厂。
+pub mod sessions;
 // 会话视图状态：RemoteView / SessionInputs / FramePaint / 坐标与光标换算。
 mod view;
 // 会话视图的纯换算辅助（帧校验/转换、坐标缩放、光标图标、退出组合键）。
@@ -121,7 +123,7 @@ pub use files::{
     LOCAL_PICKER_LIMIT,
 };
 
-pub use view::{FramePaint, RemoteView, SessionInputs};
+pub use view::{FramePaint, RemoteView, SessionInputs, ViewPrefs};
 
 // 音频平台适配：Windows 是 WASAPI loopback，macOS 是 ScreenCaptureKit 系统声音 +
 // AudioQueue；两者都经 Opus 编解码。

@@ -19,7 +19,8 @@ use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::JNIEnv;
 use ndk::native_window::NativeWindow;
 use rust_tunnel_controller_core::{
-    ControllerConfig, ControllerHost, InputEvent, KeyEvent, MouseButton, QualityPreset, RemoteMode,
+    ControllerConfig, ControllerHost, FrameSink, InputEvent, KeyEvent, MouseButton, QualityPreset,
+    RemoteMode,
 };
 use rust_tunnel_remote::CodecId;
 
@@ -28,7 +29,7 @@ use crate::handle::{self, HostSlot, WORKER_THREADS};
 use crate::keycode::{keycode, map_android_key, modifiers_from_meta_state};
 use crate::logcat;
 use crate::render;
-use crate::sink::{AndroidFrameSink, FrameInfo};
+use crate::sink::{AndroidFrameSink, FrameInfo, RenderFocus};
 
 /// 读取 Java 字符串；失败（含待处理异常）时返回 `None` 并清掉异常。
 fn read_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Option<String> {
@@ -212,11 +213,25 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeStart<'
     };
 
     let frame_info = Arc::new(FrameInfo::new());
-    host.set_frame_sink(Arc::new(AndroidFrameSink::new(
-        Arc::clone(&bridge),
-        render_handle.clone(),
-        Arc::clone(&frame_info),
-    )));
+    // 多开：引擎为每个控制器会话按 `session_id` 调用一次工厂，各拿一份专属 sink；它们共享
+    // 同一条渲染管线与「渲染焦点会话 id」，由 sink 自己只放行焦点会话的帧/回调上屏。
+    // 工厂在引擎线程上被调用，只做分配与 Arc 克隆，不阻塞。
+    let render_focus = Arc::new(RenderFocus::new());
+    {
+        let bridge_sink = Arc::clone(&bridge);
+        let render_sink = render_handle.clone();
+        let frame_info_sink = Arc::clone(&frame_info);
+        let focus_sink = Arc::clone(&render_focus);
+        host.set_frame_sink_factory(Arc::new(move |session_id: &str| {
+            Arc::new(AndroidFrameSink::new(
+                Arc::clone(&bridge_sink),
+                render_sink.clone(),
+                Arc::clone(&frame_info_sink),
+                Arc::clone(&focus_sink),
+                session_id.to_owned(),
+            )) as Arc<dyn FrameSink>
+        }));
+    }
 
     let snapshots = host.snapshots();
     let remote_state = host.remote_state();
@@ -227,6 +242,8 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeStart<'
         remote_state.clone(),
         Arc::clone(&bridge),
         Arc::clone(&frame_info),
+        render_handle.clone(),
+        Arc::clone(&render_focus),
         Arc::clone(&target),
     ));
 
@@ -326,12 +343,9 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeConnect
     let Some(slot) = lookup(handle) else {
         return;
     };
-    // 新会话：清掉上一场的上屏耗时读数（未出帧前 UI 显示 —，不显示旧值）。
-    crate::render::reset_present();
-    // 切到别的电脑时先把上一场的画面状态清干净：丢弃队列里旧帧/补丁、复位几何，
-    // 渲染线程作废 OES/NV12 基底并清黑，等新会话首帧到来才上屏。
-    slot.render.reset_session();
-    slot.frame_info.reset();
+    // 多开语义：这里**不再**清画面/几何——已有会话仍在后台运行，新会话真正成为焦点时由
+    // 镜像任务（`mirror_loop`）统一切渲染路由并复位几何/清场，避免发起连接瞬间把当前
+    // 正在观看的画面误清黑。
     let Some(target) = read_string(&mut env, &target_client) else {
         return;
     };
@@ -351,7 +365,7 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeConnect
     }
 }
 
-/// 取消当前会话。
+/// 取消当前**焦点**会话（多开时只断这一条，其余会话保持运行）。
 ///
 /// # Safety
 ///
@@ -365,6 +379,50 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeCancelS
     if let Some(slot) = lookup(handle) {
         slot.commands.cancel_session();
     }
+}
+
+/// 切换焦点会话（画面/工具条跟随该会话）；目标不存在时只记日志，不向 Java 抛异常。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；`session_id` 必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeFocusSession<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: JString<'local>,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Some(session_id) = read_string(&mut env, &session_id) else {
+        return;
+    };
+    if !slot.commands.focus_session(&session_id) {
+        tracing::debug!("nativeFocusSession 目标会话不存在：{session_id}");
+    }
+}
+
+/// 只断开指定会话（不影响其它会话）；会话不存在时幂等静默返回。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；`session_id` 必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeAbortSession<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: JString<'local>,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Some(session_id) = read_string(&mut env, &session_id) else {
+        return;
+    };
+    slot.commands.abort_session(&session_id);
 }
 
 /// 列出被控端共享目录（`path` 为空串时由命令层当作虚拟根 `/`）。
@@ -785,6 +843,36 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetAudi
     if let Some(slot) = lookup(handle) {
         slot.commands.set_audio_enabled(enabled != 0);
     }
+}
+
+/// 针对**指定会话**请求被控端启停声音转发（多开时的焦点音频收敛用）。
+///
+/// 与 [`nativeSetAudioEnabled`] 的差别是不依赖引擎当前焦点：切换焦点后，Kotlin 侧按
+/// `session_id` 把非焦点会话逐一静音，再用焦点作用域的方法恢复新焦点，避免在焦点切换
+/// 前后误把别的会话留在「请求音频」状态（多个会话共用同一个 `AudioSink` 会混音）。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用；`session_id` 必须是合法的 Java 字符串。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetAudioEnabledFor<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: JString<'local>,
+    enabled: jboolean,
+) {
+    let Some(slot) = lookup(handle) else {
+        return;
+    };
+    let Some(session_id) = read_string(&mut env, &session_id) else {
+        return;
+    };
+    slot.commands
+        .session(&session_id)
+        .set_audio_enabled(enabled != 0);
 }
 
 /// 设置是否向被控端声明 HEVC 4:4:4 解码能力（只影响下一次会话的 `CodecOffer`）。

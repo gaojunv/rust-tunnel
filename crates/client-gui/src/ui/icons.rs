@@ -76,6 +76,8 @@ pub enum Icon {
     SpeakerMuted,
     /// 收藏（星标）。
     Star,
+    /// 会话切换：上下两支反向箭头（⇆）。
+    Switch,
 }
 
 /// 分配一枚 `size`×`size` 的图标并返回悬停响应。
@@ -288,6 +290,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             }
             pen.closed_line(&points);
         }
+        Icon::Switch => {
+            // 上排向右（→），下排向左（←）：表达「在多个会话之间来回切」。
+            pen.line(&[(4.0, 8.6), (20.0, 8.6)]);
+            pen.line(&[(16.4, 5.0), (20.0, 8.6), (16.4, 12.2)]);
+            pen.line(&[(20.0, 15.4), (4.0, 15.4)]);
+            pen.line(&[(7.6, 11.8), (4.0, 15.4), (7.6, 19.0)]);
+        }
     }
 }
 
@@ -437,7 +446,8 @@ mod tests {
             Icon::Speaker,
             Icon::SpeakerMuted,
             Icon::Star,
+            Icon::Switch,
         ];
-        assert_eq!(icons.len(), 29);
+        assert_eq!(icons.len(), 30);
     }
 }

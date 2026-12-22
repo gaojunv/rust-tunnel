@@ -6,12 +6,16 @@ use crate::auth::PendingSessions;
 use crate::codec::{VideoDecoderFactory, VideoEncoderFactory};
 use crate::controller::ControllerCommand;
 use crate::file::FileService;
-use crate::screen::{EncodeOptions, FileEntry, InputSink, QualityPreset, ScreenSource};
+use crate::input_buffer::InputBuffer;
+use crate::screen::{
+    EncodeOptions, FileEntry, FrameSink, InputSink, QualityPreset, ScreenSource,
+};
 use crate::session::{CodecId, HostStats, SessionEnd};
 use crate::stats::TransportStats;
 use crate::transfer::TransferProgress;
 use crate::transport::{TransportEstablisher, TransportPath};
 use rust_tunnel_common::protocol::{RemoteMode, RemoteParams, RemotePeerInfo};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -21,6 +25,11 @@ use tokio_util::sync::CancellationToken;
 
 /// 会话命令队列容量。
 pub(super) const COMMAND_CAPACITY: usize = 256;
+
+/// 待匹配连接请求（`request_connect`）队列的上限。
+///
+/// 只为防止服务端长期不回应（目标离线且未回拒绝）时队列无限增长；正常多开远达不到。
+pub(super) const MAX_PENDING_CONNECTS: usize = 64;
 
 /// 建立数据面的整体超时兜底。
 ///
@@ -79,6 +88,188 @@ pub struct ActiveSessionInfo {
     pub started_at_ms: u64,
 }
 
+/// 一个活动会话的摘要（会话切换条 / 标签栏用）。
+///
+/// 只含展示所需的轻量字段；完整读数（编码/解码遥测、文件浏览等）用
+/// [`crate::manager::RemoteManager::snapshot_for`] 按会话现取。列表由 [`RemoteUiState::sessions`] 按
+/// `started_at_ms` 升序给出，`focused` 标记当前焦点会话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// 会话 ID。
+    pub session_id: String,
+    /// 本端角色。
+    pub role: SessionRole,
+    /// 对端展示名。
+    pub peer_name: String,
+    /// 控制端会话：目标客户端名（`RemoteConnectGrant.target_client`）；被控端会话：空串。
+    pub peer_client: String,
+    /// 对端平台标识（被控端会话为空串，见 [`ActiveSessionInfo::peer_platform`]）。
+    pub peer_platform: String,
+    /// 会话模式。
+    pub mode: RemoteMode,
+    /// 生命周期状态。
+    pub state: SessionState,
+    /// 建立时间（毫秒，自 epoch）。
+    pub started_at_ms: u64,
+    /// 最近实测延迟（毫秒，EMA 平滑）；无样本时为 `None`。
+    pub latency_ms: Option<u32>,
+    /// 数据面路径（P2P 直连 / 中继）；未建立时为 `None`。
+    pub transport: Option<TransportPath>,
+    /// 是否为当前焦点会话。
+    pub focused: bool,
+}
+
+/// 单个会话的**会话级读数**集合。
+///
+/// 多开后每个会话槽位各持有一份：统计/传输事件按 `session_id` 落入对应槽位，UI 只投影
+/// **焦点会话**的那一份（见 [`SessionReadings::apply_to`]）。`snapshot_for` 则不依赖投影，
+/// 直接从目标槽位现取。
+///
+/// 字段集合 = [`RemoteUiState::clear_session_readings`] 覆盖的会话级字段 + 显示器选择 /
+/// 剪贴板 / 文件浏览 / 传输进度这些同样随会话走、不能跨会话混用的读数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionReadings {
+    /// 最近实测延迟（毫秒，EMA 平滑）。
+    pub(crate) latency_ms: Option<u32>,
+    /// 数据面路径（P2P 直连 / 中继 / 打洞）。
+    pub(crate) transport: Option<TransportPath>,
+    /// 被控端编码耗时（毫秒）。
+    pub(crate) encode_ms: Option<u32>,
+    /// 被控端采集耗时（微秒）。
+    pub(crate) encode_capture_us: Option<u32>,
+    /// 被控端每秒跳过帧数。
+    pub(crate) encode_skipped: Option<u32>,
+    /// 被控端实测编码帧率。
+    pub(crate) encode_fps: Option<u32>,
+    /// 被控端当前生效码率（kbps）。
+    pub(crate) encode_kbps: Option<u32>,
+    /// 被控端窗口内关键帧数。
+    pub(crate) encode_keyframes: Option<u32>,
+    /// 被控端关键帧出码码率（kbps）。
+    pub(crate) encode_idr_kbps: Option<u32>,
+    /// 被控端关键帧累计出码字节数。
+    pub(crate) encode_idr_bytes: Option<u64>,
+    /// 被控端普通帧出码码率（kbps）。
+    pub(crate) encode_p_kbps: Option<u32>,
+    /// 被控端平均变化面积（千分比）。
+    pub(crate) encode_changed_permille: Option<u32>,
+    /// 控制器累计关键帧请求数（按原因分桶）。
+    pub(crate) keyframe_requests: [u32; 7],
+    /// 控制器最近一帧解码耗时（毫秒）。
+    pub(crate) decode_ms: Option<u32>,
+    /// 控制器接收码率（kbps）。
+    pub(crate) recv_kbps: Option<u32>,
+    /// 控制器每秒解码并上屏的整帧数。
+    pub(crate) decode_frames: Option<u32>,
+    /// 控制器每秒收到的视频包数。
+    pub(crate) decode_packets: Option<u32>,
+    /// 控制器每秒丢弃的视频包数。
+    pub(crate) decode_dropped: Option<u32>,
+    /// 控制器每秒应用的补丁批数。
+    pub(crate) decode_patches: Option<u32>,
+    /// 会话协商出的 codec。
+    pub(crate) codec: Option<CodecId>,
+    /// 当前编码尺寸。
+    pub(crate) encode_dims: Option<(u32, u32)>,
+    /// 本端解码后端名。
+    pub(crate) decode_backend: Option<String>,
+    /// 本端解码适配器名。
+    pub(crate) decode_adapter: Option<String>,
+    /// 本端是否硬件解码。
+    pub(crate) decode_hardware: Option<bool>,
+    /// 被控端上报的整机遥测。
+    pub(crate) host: Option<HostStats>,
+    /// 可靠层每秒增量。
+    pub(crate) transport_stats: Option<TransportStats>,
+    /// 端到端延迟（毫秒）。
+    pub(crate) e2e_ms: Option<u32>,
+    /// 帧到达抖动（毫秒）。
+    pub(crate) jitter_ms: Option<u32>,
+    /// 解码队列积压（帧）。
+    pub(crate) decode_backlog: Option<u32>,
+    /// 对端音频采集能力。
+    pub(crate) audio_available: bool,
+    /// 对端是否正在转发声音。
+    pub(crate) audio_enabled: bool,
+    /// 对端给出的音频不可用原因。
+    pub(crate) audio_reason: Option<String>,
+    /// 本端播放累计收到的编码包数。
+    pub(crate) audio_received: u64,
+    /// 本端播放队列满丢弃的包数。
+    pub(crate) audio_dropped: u64,
+    /// 本端播放抖动缓冲欠载次数。
+    pub(crate) audio_underruns: u64,
+    /// 本端播放当前目标缓冲（毫秒）。
+    pub(crate) audio_buffer_ms: u32,
+    /// 对端时钟偏差估计（微秒）。
+    pub(crate) clock_offset_us: Option<i64>,
+    /// 控制器当前观看的显示器编号。
+    pub(crate) selected_display: u32,
+    /// 最近一次收到的对端剪贴板文本。
+    pub(crate) clipboard_in: Option<String>,
+    /// 文件浏览器当前虚拟路径。
+    pub(crate) remote_dir: String,
+    /// 文件浏览器当前目录项。
+    pub(crate) remote_entries: Vec<FileEntry>,
+    /// 在途/刚结束的传输。
+    pub(crate) transfers: Vec<TransferProgress>,
+    /// 最近一次传输结果提示。
+    pub(crate) transfer_note: Option<String>,
+}
+
+impl SessionReadings {
+    /// 把本份读数写进 UI 状态（**覆盖全部**会话级字段）。
+    ///
+    /// 这是「会话级读数 → UI」的唯一映射入口：新增会话级读数时把它加到这里与
+    /// [`SessionReadings`] 字段即可，投影、清空（[`RemoteUiState::clear_session_readings`]）
+    /// 都会自动带上，不会像早期那样在几个调用点各抄一遍而漏改。
+    pub(crate) fn apply_to(&self, s: &mut RemoteUiState) {
+        s.latency_ms = self.latency_ms;
+        s.transport = self.transport;
+        s.encode_ms = self.encode_ms;
+        s.encode_capture_us = self.encode_capture_us;
+        s.encode_skipped = self.encode_skipped;
+        s.encode_fps = self.encode_fps;
+        s.encode_kbps = self.encode_kbps;
+        s.encode_keyframes = self.encode_keyframes;
+        s.encode_idr_kbps = self.encode_idr_kbps;
+        s.encode_idr_bytes = self.encode_idr_bytes;
+        s.encode_p_kbps = self.encode_p_kbps;
+        s.encode_changed_permille = self.encode_changed_permille;
+        s.keyframe_requests = self.keyframe_requests;
+        s.decode_ms = self.decode_ms;
+        s.recv_kbps = self.recv_kbps;
+        s.decode_frames = self.decode_frames;
+        s.decode_packets = self.decode_packets;
+        s.decode_dropped = self.decode_dropped;
+        s.decode_patches = self.decode_patches;
+        s.codec = self.codec;
+        s.encode_dims = self.encode_dims;
+        s.decode_backend.clone_from(&self.decode_backend);
+        s.decode_adapter.clone_from(&self.decode_adapter);
+        s.decode_hardware = self.decode_hardware;
+        s.host.clone_from(&self.host);
+        s.transport_stats = self.transport_stats;
+        s.e2e_ms = self.e2e_ms;
+        s.jitter_ms = self.jitter_ms;
+        s.decode_backlog = self.decode_backlog;
+        s.audio_available = self.audio_available;
+        s.audio_enabled = self.audio_enabled;
+        s.audio_reason.clone_from(&self.audio_reason);
+        s.audio_received = self.audio_received;
+        s.audio_dropped = self.audio_dropped;
+        s.audio_underruns = self.audio_underruns;
+        s.audio_buffer_ms = self.audio_buffer_ms;
+        s.clock_offset_us = self.clock_offset_us;
+        s.selected_display = self.selected_display;
+        s.clipboard_in.clone_from(&self.clipboard_in);
+        s.remote_dir.clone_from(&self.remote_dir);
+        s.remote_entries.clone_from(&self.remote_entries);
+        s.transfers.clone_from(&self.transfers);
+        s.transfer_note.clone_from(&self.transfer_note);
+    }
+}
+
 /// 控制端帧率上限的默认值（30 fps）。
 pub const DEFAULT_FRAME_RATE: u8 = 30;
 
@@ -101,8 +292,14 @@ pub struct RemoteUiState {
     pub self_platform: String,
     /// 可被远程控制的在线客户端列表。
     pub peers: Vec<RemotePeerInfo>,
-    /// 当前会话（无则为 `None`）。
+    /// **焦点会话**的只读快照（无会话时为 `None`）。
+    ///
+    /// 多开语义：它等于 [`crate::manager::RemoteManager::focused_session`] 指向的那一条；
+    /// 其余会话的摘要见 [`Self::sessions`]，指定会话的完整快照用
+    /// [`crate::manager::RemoteManager::snapshot_for`]。
     pub active: Option<ActiveSessionInfo>,
+    /// 所有活动会话（含唯一可能的被控会话），按 `started_at_ms` 升序；供多开切换条使用。
+    pub sessions: Vec<SessionSummary>,
     /// 最近一次错误（UI 提示用）。
     pub last_error: Option<String>,
     /// 控制器当前选中的画质档位（下发后由被控端生效）。
@@ -257,46 +454,14 @@ impl RemoteUiState {
     /// 断开、新会话开始时都必须清掉，否则 UI 会把上一次会话的数字当成当前会话的显示出来
     /// （新会话起来后要等约 1s 才收到第一份读数，这段时间窗口里旧值就是纯粹的假象）。
     ///
-    /// **新增会话级读数时把它加到这里**，不要在几个调用点各抄一遍——`latency_ms` 当初就是那样
-    /// 抄了五处，阶段 3 加编解码读数时漏掉了四处，于是旧值跨会话残留。
+    /// **新增会话级读数时把它加进 [`SessionReadings`] 与 [`SessionReadings::apply_to`]**，
+    /// 不要在几个调用点各抄一遍——`latency_ms` 当初就是那样抄了五处，阶段 3 加编解码读数时
+    /// 漏掉了四处，于是旧值跨会话残留。
+    ///
+    /// 多开后它等价于「把默认（空）读数投影进来」，即 [`SessionReadings::apply_to`] 的统一
+    /// 映射，避免两处字段清单漂移。
     pub(super) fn clear_session_readings(&mut self) {
-        self.latency_ms = None;
-        self.transport = None;
-        self.encode_ms = None;
-        self.encode_capture_us = None;
-        self.encode_skipped = None;
-        self.encode_fps = None;
-        self.encode_kbps = None;
-        self.encode_keyframes = None;
-        self.encode_idr_kbps = None;
-        self.encode_idr_bytes = None;
-        self.encode_p_kbps = None;
-        self.encode_changed_permille = None;
-        self.keyframe_requests = [0; 7];
-        self.decode_ms = None;
-        self.recv_kbps = None;
-        self.decode_frames = None;
-        self.decode_packets = None;
-        self.decode_dropped = None;
-        self.decode_patches = None;
-        self.codec = None;
-        self.encode_dims = None;
-        self.decode_backend = None;
-        self.decode_adapter = None;
-        self.decode_hardware = None;
-        self.host = None;
-        self.transport_stats = None;
-        self.e2e_ms = None;
-        self.jitter_ms = None;
-        self.decode_backlog = None;
-        self.clock_offset_us = None;
-        self.audio_available = false;
-        self.audio_enabled = false;
-        self.audio_reason = None;
-        self.audio_received = 0;
-        self.audio_dropped = 0;
-        self.audio_underruns = 0;
-        self.audio_buffer_ms = 0;
+        SessionReadings::default().apply_to(self);
     }
 }
 
@@ -381,17 +546,57 @@ pub struct RemoteManagerConfig {
 
 /// 正在进行的会话句柄。
 pub(super) struct ActiveHandle {
-    /// 会话 ID。
-    pub(super) session_id: String,
     /// 本端角色（关闭被控开关时据此判断是否该中断）。
+    ///
+    /// 会话 ID 不在这里重复存：槽位的 `info.session_id` 是唯一真源（避免两份 id 漂移）。
     pub(super) role: SessionRole,
     /// 中断信号。
     pub(super) cancel: CancellationToken,
-    /// 数据面是否**已建立**（`establish` 返回后才置位，见 [`RemoteManager::mark_active`]）。
+    /// 数据面是否**已建立**（`establish` 返回后才置位，见 [`crate::manager::RemoteManager::mark_active`]）。
     ///
     /// 用来区分「已跑起来的会话」与「刚受理、还在协商的占位会话」：针对**未签发**会话的空
     /// `session_id` 拒绝只该清掉后者，不该顺手掐断前者（见 `deny_unissued_request`）。
     pub(super) established: bool,
+}
+
+/// 一个活动会话槽位（控制端 / 被控端共用）。
+///
+/// # 为什么需要槽位
+///
+/// 单会话时代，命令通道、输入缓冲、画面上报目标、UI 读数都挂在 `RemoteManager` 的单例字段
+/// 上，于是「同一时刻只能有一个会话」被写死在结构里。多开要求每个控制器会话各自独立持有一套
+/// 资源：集中到槽位后，中断 / 收尾 / 投影 / 命令投递全部按 `session_id` 落到具体槽位，
+/// 互不干扰。
+pub(super) struct SessionSlot {
+    /// 基础句柄（取消令牌、是否已建立、角色）。
+    pub(super) handle: ActiveHandle,
+    /// UI 展示用的会话信息（含生命周期状态）。
+    pub(super) info: ActiveSessionInfo,
+    /// 控制端命令投递端；被控端没有 `ControllerCommand` 通道，为 `None`。
+    pub(super) cmd_tx: Option<mpsc::Sender<ControllerCommand>>,
+    /// 控制端输入缓冲（**每会话独立**）；被控端为 `None`。
+    ///
+    /// 输入不走 `cmd_tx`：那条通道满即静默丢，而按键抬起丢了会让远端永久卡键。
+    /// 见 [`crate::input_buffer::InputBuffer`]。
+    pub(super) input: Option<Arc<InputBuffer>>,
+    /// 控制端画面上报目标（来自 frame-sink factory / 全局 sink / 空实现）；被控端为 `None`。
+    pub(super) frame_sink: Option<Arc<dyn FrameSink>>,
+    /// 控制端目标客户端名（`RemoteConnectGrant.target_client`）；被控端为空串。
+    pub(super) peer_client: String,
+    /// 本会话的会话级读数（统计 / 传输事件按 `session_id` 写进这里）。
+    pub(super) readings: SessionReadings,
+}
+
+/// 一次已发出、尚未匹配到授权的连接请求。
+///
+/// `RemoteConnectGrant` 不携带会话模式，控制器只能按目标客户端名回查自己当初请求的模式。
+/// 多开后同一目标可能被连续请求多次（例如「仅观看」后再「完全控制」），故用 FIFO 队列保留
+/// 全部请求、授权到达时取**最早一条**匹配项。
+pub(super) struct PendingConnectRequest {
+    /// 目标客户端名。
+    pub(super) target_client: String,
+    /// 请求的会话模式。
+    pub(super) mode: RemoteMode,
 }
 
 /// 被控端当前待用户确认的接入请求（内部）。
@@ -433,18 +638,22 @@ pub(super) struct PendingGrant {
 pub(super) struct Inner {
     /// 服务端下发的会合/中继参数（已补齐 host）。
     pub(super) params: Option<RemoteParams>,
-    /// 当前会话句柄。
-    pub(super) active: Option<ActiveHandle>,
+    /// 活动会话槽位表（按建立顺序追加）。
+    pub(super) sessions: Vec<SessionSlot>,
+    /// **焦点会话** ID（`None` = 无会话；有会话时恒指向某个槽位，见 [`Inner::reassign_focus`]）。
+    ///
+    /// UI 的 `active` 与全部会话级读数投影的就是这一个槽位；`focus_session` 切换它。
+    pub(super) focus: Option<String>,
     /// 被控端挂起会话表。
     pub(super) pending: Arc<PendingSessions>,
-    /// 最近一次请求的会话模式（`RemoteConnectGrant` 不携带模式）。
-    pub(super) last_requested_mode: Option<RemoteMode>,
+    /// 待匹配的连接请求（`RemoteConnectGrant` 不携带模式，授权到达时按 `target_client` 回查）。
+    pub(super) pending_connects: VecDeque<PendingConnectRequest>,
     /// 被控端待用户确认的接入请求。
     pub(super) pending_request: Option<PendingRequest>,
-    /// 控制器已受理、等待被控端确认的授权。
-    pub(super) pending_grant: Option<PendingGrant>,
-    /// 乱序防御：被控端 `accepted` 先于授权到达时暂存的 `session_id`。
-    pub(super) early_accept: Option<String>,
+    /// 控制器已受理、等待被控端确认的授权（多会话并发时按 sid 各存一条）。
+    pub(super) pending_grants: Vec<PendingGrant>,
+    /// 乱序防御：被控端 `accepted` 先于授权到达时暂存的 `session_id` 集合（按 sid）。
+    pub(super) early_accepts: Vec<String>,
     /// 被控端等待确认的时限（默认 [`APPROVAL_TIMEOUT`]，测试可注入）。
     pub(super) approval_timeout: Duration,
     /// 控制器等待确认的时限（默认 [`APPROVAL_WAIT_TIMEOUT`]，测试可注入）。
@@ -457,6 +666,107 @@ pub(super) struct Inner {
     /// 可用的注入通道，也绝不能回传文件；与其让控制器以为拿到了完全控制，不如在
     /// `RemoteSessionIncoming` 阶段就明确拒绝。
     pub(super) read_only: bool,
+}
+
+impl Inner {
+    /// 按 `session_id` 查槽位。
+    pub(super) fn session(&self, session_id: &str) -> Option<&SessionSlot> {
+        self.sessions
+            .iter()
+            .find(|slot| slot.info.session_id == session_id)
+    }
+
+    /// 按 `session_id` 查可变槽位。
+    pub(super) fn session_mut(&mut self, session_id: &str) -> Option<&mut SessionSlot> {
+        self.sessions
+            .iter_mut()
+            .find(|slot| slot.info.session_id == session_id)
+    }
+
+    /// 移除并返回指定会话槽位（焦点移交由调用方按需处理，见 [`Self::reassign_focus`]）。
+    pub(super) fn remove_session(&mut self, session_id: &str) -> Option<SessionSlot> {
+        let pos = self
+            .sessions
+            .iter()
+            .position(|slot| slot.info.session_id == session_id)?;
+        Some(self.sessions.remove(pos))
+    }
+
+    /// 当前是否已有被控端会话（被控端同一时刻最多一个，见 [`crate::manager::RemoteManager::handle_incoming`]）。
+    pub(super) fn has_controlled_session(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|slot| slot.handle.role == SessionRole::Controlled)
+    }
+
+    /// 焦点会话被移除后，把焦点移交给剩余会话中 `started_at_ms` 最大的一个（否则清空）。
+    ///
+    /// 选最新建立的一条：多开时用户刚开的会话最可能是他还在看的那条；全部结束则回到 `None`。
+    pub(super) fn reassign_focus(&mut self) {
+        self.focus = self
+            .sessions
+            .iter()
+            .max_by_key(|slot| slot.info.started_at_ms)
+            .map(|slot| slot.info.session_id.clone());
+    }
+
+    /// 当前全部活动会话的摘要（按 `started_at_ms` 升序，同刻保持插入顺序）。
+    pub(super) fn summaries(&self) -> Vec<SessionSummary> {
+        let focus = self.focus.as_deref();
+        let mut list: Vec<SessionSummary> = self
+            .sessions
+            .iter()
+            .map(|slot| SessionSummary {
+                session_id: slot.info.session_id.clone(),
+                role: slot.info.role,
+                peer_name: slot.info.peer_name.clone(),
+                peer_client: slot.peer_client.clone(),
+                peer_platform: slot.info.peer_platform.clone(),
+                mode: slot.info.mode,
+                state: slot.info.state,
+                started_at_ms: slot.info.started_at_ms,
+                latency_ms: slot.readings.latency_ms,
+                transport: slot.readings.transport,
+                focused: focus == Some(slot.info.session_id.as_str()),
+            })
+            .collect();
+        // 稳定排序：同一毫秒内建立的两个会话保持插入顺序，不会每帧抖动。
+        list.sort_by_key(|summary| summary.started_at_ms);
+        list
+    }
+}
+
+/// 从 [`Inner`] 提取的会话级 UI 投影。
+///
+/// 把「焦点会话的 `ActiveSessionInfo` + 读数」和「全部会话摘要」打包成一份，供
+/// [`crate::manager::RemoteManager::refresh_ui_locked`] 一次写入 `ui_tx`。这样「UI 里的 `active` 与读数恒等于
+/// 焦点槽位」是结构性保证，而不是靠每个调用点记得同步。
+pub(super) struct Projection {
+    /// 焦点会话信息。
+    pub(super) active: Option<ActiveSessionInfo>,
+    /// 焦点会话读数（无焦点时为默认值 = 空读数）。
+    pub(super) readings: SessionReadings,
+    /// 全部会话摘要。
+    pub(super) sessions: Vec<SessionSummary>,
+}
+
+impl Projection {
+    /// 按当前 `Inner` 计算投影。
+    pub(super) fn from_inner(inner: &Inner) -> Self {
+        let focused = inner.focus.as_deref().and_then(|sid| inner.session(sid));
+        Self {
+            active: focused.map(|slot| slot.info.clone()),
+            readings: focused.map_or_else(SessionReadings::default, |slot| slot.readings.clone()),
+            sessions: inner.summaries(),
+        }
+    }
+
+    /// 写进 UI 状态（只覆写会话级字段，不碰全局字段）。
+    pub(super) fn apply(self, s: &mut RemoteUiState) {
+        s.sessions = self.sessions;
+        s.active = self.active;
+        self.readings.apply_to(s);
+    }
 }
 
 /// 已安装的平台实现。
@@ -479,6 +789,9 @@ impl Drop for ReleaseCaptureOnDrop {
         self.0.release_capture();
     }
 }
+
+/// 按会话 ID 生成专属 [`FrameSink`] 的工厂类型（见 [`crate::manager::RemoteManager::install_frame_sink_factory`]）。
+pub(super) type FrameSinkFactory = dyn Fn(&str) -> Arc<dyn FrameSink> + Send + Sync;
 
 /// 被控端共享目录（构造一次，会话间复用）。
 pub(super) struct ShareDir {

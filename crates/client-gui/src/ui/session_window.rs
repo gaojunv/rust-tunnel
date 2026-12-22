@@ -26,8 +26,8 @@ use rust_tunnel_common::protocol::{RemoteMode, RemotePeerInfo};
 use rust_tunnel_remote::session::HostStats;
 use rust_tunnel_remote::stats::{KeyframeReason, TransportStats};
 use rust_tunnel_remote::{
-    ActiveSessionInfo, CodecId, QualityPreset, RemoteManager, RemoteUiState, SessionRole,
-    SessionState, TransportPath,
+    ActiveSessionInfo, CodecId, QualityPreset, RemoteManager, RemoteUiState, SessionHandle,
+    SessionRole, SessionState, SessionSummary, TransportPath,
 };
 
 use super::{
@@ -35,18 +35,20 @@ use super::{
     theme, widgets,
 };
 use crate::remote::nv12_renderer::Nv12Callback;
+use crate::remote::sessions::SessionViews;
 use crate::remote::zero_copy_renderer::ZeroCopyCallback;
 use crate::remote::{
-    display_size, download_dir, FramePaint, ReconnectTarget, RemoteView, ViewScale, WindowSize,
-    MIN_INNER,
+    display_size, download_dir, FramePaint, RemoteView, ViewScale, WindowSize, MIN_INNER,
 };
 use crate::ui::remote::state_label;
 
-/// 会话窗口的 viewport ID（父窗口定位子窗口、子窗口发给自身都用它）。
-/// 用常量字符串哈希：同一进程里唯一即可，不需要再维护一个全局变量。
+/// 指定会话的独立窗口 viewport ID（父窗口定位子窗口、子窗口发给自身、帧通道唤醒都用它）。
+///
+/// 用 `("remote-session", session_id)` 哈希：多开时每条会话一个稳定 ID，同一进程里唯一，
+/// 父窗口每帧按当前会话列表重新注册即可；不需要再维护一张全局 ID 表。
 #[must_use]
-pub fn viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("remote-session")
+pub fn viewport_id_for(session_id: &str) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("remote-session", session_id))
 }
 
 /// 工具条静止多久后自动隐藏。
@@ -73,53 +75,73 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
     ICON.get_or_init(crate::load_window_icon).clone()
 }
 
-/// 渲染/维护远程会话窗口。每帧由 `GuiApp::update` 调用一次。
+/// 渲染 / 维护全部远程会话窗口。每帧由 `GuiApp::update` 调用一次。
 ///
-/// 只在「本端是控制器 + 有活跃会话 + `window_open`」时注册 viewport；否则直接返回（等于关闭子窗口）。
-pub fn show(ctx: &egui::Context, view: &Arc<Mutex<RemoteView>>, manager: &Arc<RemoteManager>) {
+/// 遍历引擎当前的控制器会话（`state.sessions` 顺序）：取对应槽位的视图，`window_open` 为真则按
+/// 该会话专属的 viewport ID 注册 / 续约窗口；为假（用户隐藏 / 最小化）时不注册——父窗口不再
+/// 注册的 viewport 会被 egui 摘掉、eframe 随之销毁原生窗口。
+pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<RemoteManager>) {
     let state = manager.snapshot();
-    let Some(active) = state
-        .active
-        .as_ref()
-        .filter(|active| active.role == SessionRole::Controller)
-    else {
-        return; // 非控制器会话（或无会话）：不注册 viewport
-    };
-    let title = session_window_title(active.mode, &active.peer_name, active.state);
+    let total = state.sessions.len();
+    for (index, summary) in state
+        .sessions
+        .iter()
+        .filter(|summary| summary.role == SessionRole::Controller)
+        .enumerate()
+    {
+        let Some((view, handle)) = sessions.slot(&summary.session_id) else {
+            continue; // 槽位尚未建立（下一帧 sync 会补）：本帧先不注册窗口
+        };
+        let title = if total > 1 {
+            // 多开时标题带序号：任务栏 / Alt+Tab 里一眼区分是哪一台。
+            format!(
+                "{} ({}/{total})",
+                session_window_title(summary.mode, &summary.peer_name, summary.state),
+                index + 1
+            )
+        } else {
+            session_window_title(summary.mode, &summary.peer_name, summary.state)
+        };
 
-    // 锁内取值算好 builder 参数，**锁外**再注册（见模块文档：持锁注册会自死锁）。工具条自动隐藏
-    // 开关也在这里读——它由工具条上的开关改动（写在回调里），必须在锁内取到最新镜像。
-    let (inner, autohide) = {
-        let mut v = lock(view);
-        if !v.window_open {
-            return; // 用户最小化 / 关窗
-        }
-        // 初始尺寸只在远端首帧到达前反复重算，之后锁死——否则会每帧和用户拖拽抢窗口。
-        if !v.size_initialized {
-            let monitor = ctx.input(|i| i.viewport().monitor_size);
-            v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
-            if v.frame_dims().0 > 0 {
-                v.size_initialized = true;
+        // 锁内取值算好 builder 参数，**锁外**再注册（见模块文档：持锁注册会自死锁）。工具条自动
+        // 隐藏开关也在这里读——它由工具条上的按钮改动（写在回调里），必须在锁内取到最新镜像。
+        let (inner, autohide) = {
+            let mut v = lock(&view);
+            if !v.window_open {
+                continue; // 用户隐藏 / 关窗（会话仍在引擎里）：本帧不注册即销毁窗口
             }
+            // 初始尺寸只在远端首帧到达前反复重算，之后锁死——否则会每帧和用户拖拽抢窗口。
+            if !v.size_initialized {
+                let monitor = ctx.input(|i| i.viewport().monitor_size);
+                v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
+                if v.frame_dims().0 > 0 {
+                    v.size_initialized = true;
+                }
+            }
+            (v.inner_size, v.toolbar_autohide)
+        };
+
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_inner_size(inner)
+            .with_min_inner_size(MIN_INNER);
+        if let Some(icon) = window_icon() {
+            builder = builder.with_icon(icon);
         }
-        (v.inner_size, v.toolbar_autohide)
-    };
 
-    let mut builder = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_decorations(true)
-        .with_resizable(true)
-        .with_inner_size(inner)
-        .with_min_inner_size(MIN_INNER);
-    if let Some(icon) = window_icon() {
-        builder = builder.with_icon(icon);
+        let view_cb = Arc::clone(&view);
+        let handle_cb = handle.clone();
+        let sessions_cb = Arc::clone(sessions);
+        ctx.show_viewport_deferred(
+            viewport_id_for(&summary.session_id),
+            builder,
+            move |ctx, class| {
+                session_viewport_ui(ctx, class, &view_cb, &handle_cb, &sessions_cb, autohide);
+            },
+        );
     }
-
-    let view_cb = Arc::clone(view);
-    let manager_cb = Arc::clone(manager);
-    ctx.show_viewport_deferred(viewport_id(), builder, move |ctx, class| {
-        session_viewport_ui(ctx, class, &view_cb, &manager_cb, autohide);
-    });
 }
 
 /// 关闭 / 隐藏会话窗口（标题栏 X 与工具条「隐藏窗口」共用）：**不结束会话**，只把窗口收起来。
@@ -133,40 +155,54 @@ pub fn show(ctx: &egui::Context, view: &Arc<Mutex<RemoteView>>, manager: &Arc<Re
 ///    关窗就会驻留成「点了 X 没反应」的僵尸窗口；
 /// 3. 叫醒根窗口跑一帧，让它停止注册本 viewport、egui 摘掉它、eframe 完成窗口销毁与
 ///    swapchain 回收。
-fn hide_window(ctx: &egui::Context, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
-    v.release_input(manager);
+fn hide_window(ctx: &egui::Context, v: &mut RemoteView, session: &SessionHandle) {
+    v.release_input(session);
     v.set_window_open(false);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
-/// 子窗口每个 pass 的入口。
+/// 子窗口每个 pass 的入口（`session` 是本窗口对应的那条会话，所有命令只发它）。
 fn session_viewport_ui(
     ctx: &egui::Context,
     class: egui::ViewportClass,
     view: &Arc<Mutex<RemoteView>>,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
     autohide: bool,
 ) {
-    let state = manager.snapshot();
-    let Some(active) = state
-        .active
-        .as_ref()
-        .filter(|active| active.role == SessionRole::Controller)
-    else {
-        return; // 会话已结束（父窗口会停止注册）；这里只是兜底
+    let state = session.snapshot();
+    let Some(active) = state.active.as_ref().filter(|active| {
+        active.role == SessionRole::Controller && active.session_id == session.id()
+    }) else {
+        return; // 本会话已结束（父窗口会停止注册）；这里只是兜底
     };
-
     let mut v = lock(view);
+
+    // 窗口从失焦变为获得焦点（用户点进本窗口 / Alt+Tab 切过来）时把引擎焦点切到本会话：
+    // 主窗口会话条的高亮与切换菜单的「当前」随之更新，用户不必再回主窗口点一次。
+    // 只认「失焦 → 聚焦」跳变（`window_focused`）：若每帧按 `vp.focused` 强行对齐，刚用快捷键
+    // 切走的那一帧旧窗口可能还没收到 OS 失焦事件，会把引擎焦点又抢回自己。
+    let window_focused = ctx.input(|i| i.viewport().focused == Some(true));
+    if window_focused
+        && !v.window_focused
+        && state
+            .sessions
+            .iter()
+            .any(|summary| summary.session_id == session.id() && !summary.focused)
+    {
+        session.focus();
+    }
+    v.window_focused = window_focused;
 
     // 点标题栏 X = 只隐藏窗口、**不结束会话**（与工具条上的「隐藏窗口」按钮、以及主窗口点 X
     // 隐藏到托盘同一套心智）。置 `window_open = false` 后父窗口停止注册 viewport，会话本身
-    // 保留在引擎里，可在「远程」Tab 点「显示窗口」召回；要结束会话请用工具条红色按钮或
-    // 「远程」Tab 的「中断会话」。这里必须**当场**补发一次输入抬起——回调随后不再运行，
+    // 保留在引擎里，可经工具条切换菜单 / 「远程」页的「显示窗口」召回；要结束会话请用工具条
+    // 红色按钮或「远程」页的「中断会话」。这里必须**当场**补发一次输入抬起——回调随后不再运行，
     // 否则用户此刻按住的键会在远端一直按着（会话仍在，没人替它收尾）。
     let vp = ctx.input(|i| i.viewport().clone());
     if vp.close_requested() {
-        hide_window(ctx, &mut v, manager);
+        hide_window(ctx, &mut v, session);
         return;
     }
     if !v.window_open {
@@ -177,7 +213,7 @@ fn session_viewport_ui(
 
     // 全屏状态以 viewport 为准（用户可能用系统快捷键切的）。
     v.fullscreen = vp.fullscreen.unwrap_or(false);
-    handle_shortcuts(ctx, &mut v);
+    handle_shortcuts(ctx, &mut v, session, sessions, &state);
     update_toolbar_visibility(ctx, &mut v, autohide);
 
     // 首帧前把默认显示器同步给引擎：输入坐标按**所选显示器**的尺寸映射（见
@@ -187,7 +223,7 @@ fn session_viewport_ui(
     if v.selected_display().is_none() {
         let displays = v.displays();
         if let Some(display) = displays.first() {
-            v.set_selected_display(display.id, manager);
+            v.set_selected_display(display.id, session);
         }
     }
 
@@ -196,7 +232,7 @@ fn session_viewport_ui(
     // 「仅文件传输」且侧栏被用户收起时，画面区仍要接收拖入的文件（侧栏打开时由 `show_files`
     // 处理；同一帧不能两处都消费 `raw.dropped_files`，否则会重复上传）。
     if active.mode == RemoteMode::FileTransfer && !v.side_panel_open {
-        let uploaded = upload_dropped_files(ctx, manager, &state.remote_dir);
+        let uploaded = upload_dropped_files(ctx, session, &state.remote_dir);
         if uploaded > 0 {
             tracing::info!(count = uploaded, dir = %state.remote_dir, "已把拖入的文件加入上传队列");
         }
@@ -205,21 +241,21 @@ fn session_viewport_ui(
     // 会话视口的样式覆盖：必须在**本视口的第一次绘制之前**装上，且守卫活到回调结束（析构时恢复
     // 主窗口样式）。放在 `render` 前而不是回调开头，是因为前面的逻辑只读视图状态、不画任何东西。
     let _style = theme::scoped_session_style(ctx);
-    render(&mut v, ctx, manager, active, &state, embedded);
+    render(&mut v, ctx, session, sessions, active, &state, embedded);
     // 设置弹层在画面**之后**画：它要以浮层身份盖在画面与工具条之上，并吃掉本帧的 Esc
     // （`Modal::should_close` 会消费它，故 `handle_shortcuts` 在弹层打开时不碰 Esc）。
-    settings_modal(ctx, &mut v, manager, &state);
+    settings_modal(ctx, &mut v, session, &state);
     // 锁屏二次确认弹层：与设置弹层同一套「模态期间不注入输入、Esc 只关弹层」的规则。
-    lock_confirm_modal(ctx, &mut v, manager);
+    lock_confirm_modal(ctx, &mut v, session);
     // 首次会话操作提示：不抢焦点、不挡操作；提示本身是可交互浮层，点它的按钮不会注入远端
     // （`capture_input` 用 `layer_id_at` 判定指针是否在画面面板层上）。
     session_hint(ctx, &mut v);
 
-    // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下），或窗口失焦/最小化 →
-    // 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等，多调用无副作用。
+    // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下 / 切换菜单展开），或窗口
+    // 失焦/最小化 → 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等，多调用无副作用。
     let view_unfocused = vp.minimized.unwrap_or(false) || vp.focused == Some(false);
     if !v.capture_this_frame || view_unfocused {
-        v.release_input(manager);
+        v.release_input(session);
     }
 
     // 延迟胶囊恒可见、每秒都在刷新读数，所以**总是**安排定时重绘：否则静止画面下心跳更新
@@ -236,7 +272,31 @@ fn session_viewport_ui(
 ///
 /// 设置弹层打开时**不处理** Esc：那是「关掉弹层」的语义，由 `egui::Modal::should_close` 自己
 /// 消费（它 `consume_key` 掉这一帧的 Esc），本端若同时退出全屏，用户按一次 Esc 会连做两件事。
-fn handle_shortcuts(ctx: &egui::Context, v: &mut RemoteView) {
+/// 会话切换快捷键见 [`handle_switch_shortcuts`]：独占键盘与模态弹层打开时整块跳过。
+fn handle_shortcuts(
+    ctx: &egui::Context,
+    v: &mut RemoteView,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+    state: &RemoteUiState,
+) {
+    // 菜单只该在工具条可用时存在：若同时弹出了设置或锁屏确认（模态层独占输入），先收起菜单，
+    // 免得关掉模态层后它又「复活」在画面上。
+    if v.switch_menu_open && (v.settings_open || v.confirm_lock) {
+        v.switch_menu_open = false;
+    }
+    // 会话切换快捷键只在「非独占键盘、且无模态弹层」时生效：独占键盘的语义是除退出组合键外
+    // 全部键盘都给远端，本端截走 Ctrl+Tab 会破坏它；设置 / 锁屏确认弹层正在收集按键。
+    if !v.exclusive_keyboard && !v.settings_open && !v.confirm_lock {
+        // 切换菜单展开时 Esc 先关菜单（`consume_key` 消费掉这一下，本帧不再当成退出全屏）。
+        if v.switch_menu_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            v.switch_menu_open = false;
+            return;
+        }
+        handle_switch_shortcuts(ctx, session, sessions, &state.sessions);
+    }
     if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
         v.fullscreen = !v.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
@@ -248,6 +308,84 @@ fn handle_shortcuts(ctx: &egui::Context, v: &mut RemoteView) {
         // 刻意**不**在这里把 `v.fullscreen` 改成 false：本帧还要靠它让 `capture_input` 吞掉这次
         // Esc（否则它会透传给远端）。下一帧 `vp.fullscreen` 变 false 时自然同步。
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
+}
+
+/// 消费本帧的会话切换快捷键，返回目标会话在列表里的下标（没有按 / 单会话时为 `None`）。
+///
+/// - `Ctrl+Tab` / `Ctrl+PageDown`：下一个；`Ctrl+Shift+Tab` / `Ctrl+PageUp`：上一个（循环）；
+/// - `Ctrl+1`…`Ctrl+9`：直达第 N 个会话（顺序即 `state.sessions`）。
+///
+/// 用 `input_mut().consume_key` 把按键从本帧事件流摘掉：会话窗口里 `capture_input` 从同一份
+/// `events` 转发键盘，不消费的话这次按键会被同时注入远端。`matches_logically` 对纯 Ctrl 的
+/// 匹配也认 Ctrl+Shift 组合，故必须先查带 Shift 的「上一个」。主窗口与会话窗口共用这一处键位
+/// 口径（主窗口侧见 `main.rs` 的 `handle_main_switch_shortcuts`）。
+pub(crate) fn consume_switch_shortcut(
+    ctx: &egui::Context,
+    current: Option<usize>,
+    len: usize,
+) -> Option<usize> {
+    if len < 2 {
+        return None; // 只有一场会话（或没有）：没有可切的目标，也不该吞掉远端需要的按键
+    }
+    let (next, prev, digit) = ctx.input_mut(|i| {
+        let ctrl = egui::Modifiers::CTRL;
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let prev = i.consume_key(ctrl_shift, egui::Key::Tab)
+            || i.consume_key(ctrl_shift, egui::Key::PageUp)
+            || i.consume_key(ctrl, egui::Key::PageUp);
+        let next = i.consume_key(ctrl, egui::Key::Tab) || i.consume_key(ctrl, egui::Key::PageDown);
+        let mut digit = None;
+        if !next && !prev {
+            for (idx, key) in [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i.consume_key(ctrl, key) {
+                    digit = Some(idx);
+                    break;
+                }
+            }
+        }
+        (next, prev, digit)
+    });
+    if let Some(idx) = digit {
+        return (idx < len).then_some(idx);
+    }
+    if next {
+        return Some(current.map_or(0, |c| (c + 1) % len));
+    }
+    if prev {
+        return Some(current.map_or(len - 1, |c| (c + len - 1) % len));
+    }
+    None
+}
+
+/// 会话窗口里的会话切换快捷键：动作与工具条切换菜单、主窗口会话条完全一致
+/// （`sessions.activate`：设焦点 + 打开并前置该会话窗口）。
+fn handle_switch_shortcuts(
+    ctx: &egui::Context,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+    list: &[SessionSummary],
+) {
+    let current = list.iter().position(|s| s.session_id == session.id());
+    let Some(idx) = consume_switch_shortcut(ctx, current, list.len()) else {
+        return;
+    };
+    let target = &list[idx];
+    if target.session_id != session.id() {
+        sessions.activate(ctx, session.manager(), &target.session_id, target.role);
     }
 }
 
@@ -286,9 +424,10 @@ fn update_toolbar_visibility(ctx: &egui::Context, v: &mut RemoteView, autohide: 
         moved,
         down,
         idle: now.saturating_duration_since(v.last_pointer_move),
-        // 任何模态弹层（设置 / 锁屏确认）打开期间工具条都保持可见——它们是弹层的召回入口，
-        // 也是「当前档位」的读数；用户关掉弹层后还应完整停留一个 `TOOLBAR_IDLE` 窗口。
-        modal_open: v.settings_open || v.confirm_lock,
+        // 任何模态弹层 / 切换菜单（设置 / 锁屏确认 / 会话切换）打开期间工具条都保持可见——
+        // 它们是弹层的召回入口，也是「当前档位」的读数；用户关掉后还应完整停留一个
+        // `TOOLBAR_IDLE` 窗口。
+        modal_open: v.settings_open || v.confirm_lock || v.switch_menu_open,
     });
     if decision.reset_activity {
         v.last_pointer_move = now;
@@ -403,10 +542,15 @@ fn toolbar_fallback_rect() -> egui::Rect {
 ///
 /// 不要把两者同时画出来：延迟会在胶囊和面板里各出现一次，而且「小胶囊 + 大面板」两截叠在
 /// 一起既重复又不成形状。
+#[expect(
+    clippy::too_many_lines,
+    reason = "窗口主体按「中央画面 / 顶部浮层 / 重连条 / 侧栏 / 切换菜单 / 统计角标」顺序铺陈，拆分只会把同一组参数反复传递"
+)]
 fn render(
     v: &mut RemoteView,
     ctx: &egui::Context,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
     active: &ActiveSessionInfo,
     state: &RemoteUiState,
     embedded: bool,
@@ -422,7 +566,7 @@ fn render(
                         collapsed_pill(ui, v, state);
                     } else if v.toolbar_visible {
                         let bar = theme::toolbar_frame(ui.style()).show(ui, |ui| {
-                            toolbar_contents(ui, v, manager, state, active);
+                            toolbar_contents(ui, v, session, sessions, state, active);
                         });
                         // 实测矩形供**下一帧**的热区判据用（见 `update_toolbar_visibility`）。
                         v.toolbar_rect = Some(bar.response.rect);
@@ -430,21 +574,25 @@ fn render(
                 }
                 if v.reconnect_note.is_some() {
                     theme::card_frame(ui.style()).show(ui, |ui| {
-                        reconnect_strip(ui, v, manager);
+                        reconnect_strip(ui, v, session);
                     });
                 }
                 if v.side_panel_open {
-                    side_contents(ui, v, manager, state, active);
+                    side_contents(ui, v, session, state, active);
                 }
-                scene(ui, v, manager, active);
+                scene(ui, v, session, active);
             });
+        // 嵌入模式没有独立原生窗口：切换菜单同样以浮层画在内容之上。
+        if v.switch_menu_open && !v.settings_open {
+            switch_menu_overlay(ctx, v, session, sessions, state);
+        }
         return;
     }
 
     // 画面先铺满整块中央区域（浮层不影响它的可用矩形）。
     egui::CentralPanel::default()
         .frame(theme::scene_frame(&ctx.style()))
-        .show(ctx, |ui| scene(ui, v, manager, active));
+        .show(ctx, |ui| scene(ui, v, session, active));
 
     // 顶部只画**一个**浮层，二者互斥：
     // - 面板开着（`!collapsed && visible`）→ 一条贴顶面板，延迟等读数在它自己里面；
@@ -461,7 +609,7 @@ fn render(
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 theme::toolbar_frame_top(ui.style()).show(ui, |ui| {
-                    toolbar_contents(ui, v, manager, state, active);
+                    toolbar_contents(ui, v, session, sessions, state, active);
                 });
             });
         bar.response.rect
@@ -478,6 +626,11 @@ fn render(
         v.toolbar_rect = Some(rect);
     }
 
+    // 会话切换菜单：浮在工具条正下方，不参与布局、不改变画面矩形（与工具条同为前景浮层）。
+    if v.switch_menu_open && !v.settings_open {
+        switch_menu_overlay(ctx, v, session, sessions, state);
+    }
+
     // 重连提示浮在工具条下方（同为浮层：它出现/消失也不该挪动画面）。
     if v.reconnect_note.is_some() {
         egui::Area::new(egui::Id::new("session_reconnect"))
@@ -488,7 +641,7 @@ fn render(
             )
             .show(ctx, |ui| {
                 theme::card_frame(ui.style()).show(ui, |ui| {
-                    reconnect_strip(ui, v, manager);
+                    reconnect_strip(ui, v, session);
                 });
             });
     }
@@ -512,7 +665,7 @@ fn render(
                 ui.add_space(6.0);
                 widgets::divider(ui);
                 ui.add_space(6.0);
-                side_contents(ui, v, manager, state, active);
+                side_contents(ui, v, session, state, active);
             });
     }
 
@@ -541,13 +694,29 @@ fn render(
 fn toolbar_contents(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
     state: &RemoteUiState,
     active: &ActiveSessionInfo,
 ) {
     let p = theme::palette(ui.style());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        // 会话切换入口：多开（>1 条会话，含被控会话）时才占位；单会话保持旧工具条干净。
+        // 当前条目是「本窗口会话」而不是焦点会话——用户在别的窗口操作时这里仍指认自己。
+        if state.sessions.len() > 1 {
+            let count = state.sessions.len();
+            let resp = widgets::summary_chip(
+                ui,
+                Icon::Switch,
+                &format!("{count} 台"),
+                "切换远程会话（Ctrl+Tab 下一个 · Ctrl+Shift+Tab 上一个 · Ctrl+1…9 直达）",
+            );
+            if resp.clicked() {
+                v.switch_menu_open = !v.switch_menu_open;
+            }
+            widgets::toolbar_divider(ui);
+        }
         // 状态点：延迟已知时按延迟上色（一眼看出链路好坏），否则用弱色。
         let dot = state.latency_ms.map_or(p.text_weak, latency_color);
         widgets::status_dot(ui, dot, state_label(active.state));
@@ -593,7 +762,7 @@ fn toolbar_contents(
             .on_hover_text("结束当前仅观看会话并重新请求「完全控制」；对方需要再次确认接入")
             .clicked()
         {
-            request_control(v, manager, state, active);
+            request_control(v, session, sessions, state, active);
         }
 
         widgets::toolbar_divider(ui);
@@ -609,18 +778,20 @@ fn toolbar_contents(
         .clicked()
         {
             v.settings_open = true;
+            // 两个浮层互斥：开设置就把切换菜单收起来，免得关掉设置后菜单又冒出来。
+            v.switch_menu_open = false;
         }
         // 多显示器时在工具条上直接给一个紧凑下拉，不必打开设置弹层就能切屏。
-        toolbar_display_switch(ui, v, manager);
+        toolbar_display_switch(ui, v, session);
 
         widgets::toolbar_divider(ui);
-        audio_controls(ui, v, manager, state);
-        toolbar_actions(ui, v, manager, active, state.transport, &p);
+        audio_controls(ui, v, session, state);
+        toolbar_actions(ui, v, session, active, state.transport, &p);
     });
 }
 
 /// 工具条上的多显示器快捷切换：只有一台显示器时不占位（设置弹层里仍有选择器）。
-fn toolbar_display_switch(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn toolbar_display_switch(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     let displays = v.displays();
     if displays.len() <= 1 {
         return;
@@ -641,7 +812,7 @@ fn toolbar_display_switch(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteM
             }
         });
     if let Some(id) = picked.filter(|id| Some(*id) != current) {
-        v.set_selected_display(id, manager);
+        v.set_selected_display(id, session);
     }
 }
 
@@ -652,20 +823,20 @@ fn toolbar_display_switch(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteM
 /// 并把重连目标更新成 Control——新会话若再断线，自动重连才会按完全控制重试。
 fn request_control(
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
     state: &RemoteUiState,
     active: &ActiveSessionInfo,
 ) {
-    v.release_input(manager);
+    v.release_input(session);
     let target = resolve_peer_client_name(&state.peers, &active.peer_name);
-    v.reconnect.note_connect(ReconnectTarget {
-        client_name: target.clone(),
-        mode: RemoteMode::Control,
-    });
-    // 先结束当前只读会话再发起新请求：`abort_active` 会清掉当前 active / pending_grant，
-    // 若放在 `request_connect` 之后，可能把刚发出的新请求的协商状态一并抹掉。
-    manager.abort_active();
-    manager.request_connect(&target, RemoteMode::Control);
+    // 新会话会拿到新的 session_id（旧槽位随只读会话中止被回收），重连目标要记在
+    // `SessionViews` 的连接意图里：新槽位出现时按目标客户端名认领，断线后才会按完全控制重连。
+    sessions.note_connect_intent(&target, RemoteMode::Control);
+    // 先结束当前只读会话再发起新请求：只中止这一条（`abort`），不动其它会话；放在
+    // `request_connect` 之前，避免把刚发出的新请求的协商状态一并抹掉。
+    session.abort();
+    session.request_connect(&target, RemoteMode::Control);
 }
 
 /// 按展示名从在线客户端列表反查 `client_name`（查不到时用展示名兜底）。
@@ -682,12 +853,7 @@ fn resolve_peer_client_name(peers: &[RemotePeerInfo], peer_name: &str) -> String
 /// - 开启态用强调色浅底标示（和文件 / 全屏开关同一套激活语言）；
 /// - 播放音量是「进去改一次」的东西，放在[会话设置](settings_sections)里；
 /// - 对端不可用时整枚禁用，悬停显示原因。
-fn audio_controls(
-    ui: &mut Ui,
-    v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
-    state: &RemoteUiState,
-) {
+fn audio_controls(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle, state: &RemoteUiState) {
     let available = state.audio_available;
     // 图标跟**本地意图**走，而不是对端回报的 `state.audio_enabled`：后者要等一个来回去
     // 更新（甚至可能一直不更新），点下去没有即时反馈就会像「按钮坏了」。对端的真实状态
@@ -716,7 +882,7 @@ fn audio_controls(
     let response = widgets::toolbar_toggle_enabled(ui, icon, v.audio_enabled, available, &tip);
     if available && response.clicked() {
         v.audio_enabled = !v.audio_enabled;
-        manager.set_audio_enabled(v.audio_enabled);
+        session.set_audio_enabled(v.audio_enabled);
     }
 }
 
@@ -728,7 +894,7 @@ fn audio_controls(
 fn toolbar_actions(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     active: &ActiveSessionInfo,
     transport: Option<TransportPath>,
     p: &theme::Palette,
@@ -769,7 +935,7 @@ fn toolbar_actions(
     };
     if lock.clicked() {
         // 锁屏不可逆（且 GUI 被控端锁屏后可能无法继续采集画面）→ 先弹确认框，
-        // 由 `lock_confirm_modal` 在用户确认后才真正调用 `manager.lock_screen()`。
+        // 由 `lock_confirm_modal` 在用户确认后才真正调用 `session.lock_screen()`。
         v.confirm_lock = true;
     }
     // 只在中继会话上出现：再点一次也只是「再试一次打洞」，不会打断会话。
@@ -782,7 +948,7 @@ fn toolbar_actions(
         )
         .clicked()
     {
-        manager.trigger_migration();
+        session.trigger_migration();
     }
 
     widgets::toolbar_divider(ui);
@@ -798,13 +964,203 @@ fn toolbar_actions(
     )
     .clicked()
     {
-        hide_window(ui.ctx(), v, manager);
+        hide_window(ui.ctx(), v, session);
     }
 
     widgets::toolbar_divider(ui);
 
     if widgets::toolbar_close(ui, "结束本次远程会话").clicked() {
-        manager.abort_active();
+        session.abort();
+    }
+}
+
+/// 工具条「会话切换」下拉浮层：列出 `state.sessions` 全部会话，点击切换、行尾 ✕ 单独断开。
+///
+/// 浮层是 `egui::Area`（前景层）：`capture_input` 在 `switch_menu_open` 时直接返回，工具条自动
+/// 隐藏也把它视为模态（见 `update_toolbar_visibility`），所以点菜单不会注入远端、工具条也不会
+/// 在菜单还开着时淡出。点菜单外部 / Esc / 再点按钮都会关闭。
+fn switch_menu_overlay(
+    ctx: &egui::Context,
+    v: &mut RemoteView,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+    state: &RemoteUiState,
+) {
+    // 锚在工具条实测底边下方 6px（首帧尚未测得时退回贴顶默认高度）。
+    let top = v.toolbar_rect.map_or(44.0, |rect| rect.bottom()) + 6.0;
+    let area = egui::Area::new(egui::Id::new("session_switch_menu"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+        .show(ctx, |ui| {
+            theme::card_frame(ui.style()).show(ui, |ui| {
+                switch_menu_contents(ui, ctx, v, session, sessions, state);
+            });
+        });
+    let menu_rect = area.response.rect;
+    let pointer = ctx.input(|i| i.pointer.interact_pos());
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    // 落在菜单外、也不在工具条上（可能是点切换按钮本身，由按钮的 clicked 决定开合）才收起。
+    let inside = pointer.is_some_and(|pos| {
+        menu_rect.contains(pos) || v.toolbar_rect.is_some_and(|bar| bar.contains(pos))
+    });
+    if pressed && !inside {
+        v.switch_menu_open = false;
+        ctx.request_repaint();
+    }
+}
+
+/// 切换菜单的内容：会话行（状态点 / 对端名 / 模式 / 延迟 / ✕）与底部快捷键提示。
+#[expect(
+    clippy::too_many_lines,
+    reason = "菜单头 / 会话列表行（状态点+徽标+延迟+✕）/ 底部快捷键提示与动作分派放在一起才看得出交互顺序"
+)]
+fn switch_menu_contents(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    v: &mut RemoteView,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+    state: &RemoteUiState,
+) {
+    let p = theme::palette(ui.style());
+    ui.set_width(316.0);
+    ui.horizontal(|ui| {
+        icons::icon(ui, Icon::Switch, 14.0, p.accent);
+        ui.label(
+            RichText::new("切换会话")
+                .font(icons::heading_font(13.5))
+                .color(p.text),
+        );
+        widgets::right_row_sized(ui, 18.0, |ui| {
+            widgets::badge(
+                ui,
+                &format!("{} 个", state.sessions.len()),
+                widgets::Tone::Neutral,
+                None,
+            );
+        });
+    });
+    ui.add_space(6.0);
+    widgets::divider(ui);
+    ui.add_space(4.0);
+
+    // 整行点击用原始指针位置判定：✕ 是正常按钮（自己消费点击），行内其余文字/点只是 hover
+    // 控件，故「点在行矩形内且不是 ✕」就是切换——不必再注册一个会与 ✕ 抢命中顺序的大热区。
+    let click_pos = ui.input(|i| {
+        i.pointer
+            .primary_clicked()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    });
+    let mut switch_to: Option<(String, SessionRole)> = None;
+    let mut abort_sid: Option<String> = None;
+    for summary in &state.sessions {
+        let is_own = summary.session_id == session.id();
+        let fill = if summary.focused {
+            p.accent_dim
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if summary.focused {
+            egui::Stroke::new(1.0_f32, p.accent)
+        } else {
+            egui::Stroke::NONE
+        };
+        let frame = egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let dot = session_state_color(summary, &p);
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.6, dot);
+                    ui.label(
+                        RichText::new(summary.peer_name.as_str())
+                            .strong()
+                            .size(12.5)
+                            .color(p.text),
+                    );
+                    if summary.role == SessionRole::Controlled {
+                        widgets::badge(ui, "被控中", widgets::Tone::Warn, None);
+                    } else if summary.mode != RemoteMode::Control {
+                        widgets::badge(ui, mode_short(summary.mode), widgets::Tone::Accent, None);
+                    }
+                    if let Some(ms) = summary.latency_ms {
+                        ui.label(
+                            RichText::new(format!("{ms} ms"))
+                                .size(11.0)
+                                .color(latency_color(ms)),
+                        );
+                    }
+                    widgets::right_row_sized(ui, 24.0, |ui| {
+                        // right_to_left：先加的在最右。✕ 最右，其次是「本窗口 / 焦点」标记。
+                        if widgets::icon_button_colored(
+                            ui,
+                            Icon::Close,
+                            "断开此会话（不影响其它会话）",
+                            Some(p.text_weak),
+                        )
+                        .clicked()
+                        {
+                            abort_sid = Some(summary.session_id.clone());
+                        }
+                        if is_own {
+                            ui.label(RichText::new("本窗口").size(11.0).color(p.text_weak));
+                        } else if summary.focused {
+                            icons::icon(ui, Icon::Check, 13.0, p.accent);
+                        }
+                    });
+                });
+            });
+        let rect = frame.response.rect;
+        let hovering = ui.rect_contains_pointer(rect);
+        if hovering {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        // ✕ 命中时不切换（✕ 按钮自己已经处理这次点击）。
+        if abort_sid.as_deref() != Some(summary.session_id.as_str()) {
+            if let Some(pos) = click_pos {
+                if rect.contains(pos) && hovering {
+                    switch_to = Some((summary.session_id.clone(), summary.role));
+                }
+            }
+        }
+    }
+    ui.add_space(4.0);
+    widgets::divider(ui);
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Ctrl+Tab 下一个 · Ctrl+Shift+Tab 上一个 · Ctrl+1…9 直达")
+            .size(11.0)
+            .color(p.text_weak),
+    );
+
+    if let Some((session_id, role)) = switch_to {
+        if session_id == session.id() {
+            // 点的是本窗口自己的行：视图锁此刻正被本回调持有（`session_viewport_ui`），
+            // 不能再走 `activate` 去锁同一个视图（自死锁）；只需把引擎焦点对齐到本会话。
+            session.focus();
+        } else {
+            sessions.activate(ctx, session.manager(), &session_id, role);
+        }
+        v.switch_menu_open = false;
+    }
+    if let Some(session_id) = abort_sid {
+        session.manager().abort_session(&session_id);
+        v.switch_menu_open = false;
+    }
+}
+
+/// 会话摘要的状态点颜色：活跃会话按延迟上色（与工具条同源），协商 / 建立中用警告色。
+fn session_state_color(summary: &SessionSummary, p: &theme::Palette) -> Color32 {
+    match summary.state {
+        SessionState::Active => summary.latency_ms.map_or(p.ok, latency_color),
+        SessionState::Negotiating | SessionState::Connecting => p.warn,
+        SessionState::Ended => p.text_disabled,
     }
 }
 
@@ -835,7 +1191,7 @@ fn collapsed_pill(ui: &mut Ui, v: &mut RemoteView, state: &RemoteUiState) {
 fn settings_modal(
     ctx: &egui::Context,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     state: &RemoteUiState,
 ) {
     if !v.settings_open {
@@ -887,7 +1243,7 @@ fn settings_modal(
             .id_salt("session_settings_scroll")
             .max_height(scroll_max)
             .auto_shrink([false, true])
-            .show(ui, |ui| settings_sections(ui, v, manager));
+            .show(ui, |ui| settings_sections(ui, v, session));
 
         ui.add_space(8.0);
         widgets::divider(ui);
@@ -932,7 +1288,7 @@ fn settings_modal(
                 .on_hover_text("立刻探测一次往返延迟")
                 .clicked()
             {
-                manager.ping();
+                session.ping();
             }
         });
         close
@@ -950,7 +1306,7 @@ fn settings_modal(
 /// 用 `egui::Modal` 与设置弹层同款：模态期间 `capture_input` 直接返回（点击/按键不注入远端），
 /// `should_close()` 消费 Esc（`handle_shortcuts` 在 `confirm_lock` 时不退出全屏），
 /// `update_toolbar_visibility` 把弹层打开视为 `modal_open` 让工具条保持可见。
-fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, session: &SessionHandle) {
     if !v.confirm_lock {
         return;
     }
@@ -991,7 +1347,7 @@ fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, manager: &Arc<Rem
         });
     });
     if confirmed {
-        manager.lock_screen();
+        session.lock_screen();
     }
     if confirmed || cancelled || resp.should_close() {
         v.confirm_lock = false;
@@ -1096,13 +1452,13 @@ fn settings_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
 /// 设置弹层的四个小节（画面 / 交互 / 声音 / 界面）。
 ///
 /// 从 [`settings_modal`] 拆出来只为控制函数长度；内容与「逐项改一次」的语义完全对应
-/// （各控件在改动时才下发，不做每帧轮询）。四个小节顺序展开，再拆只会把共享的 `v`/`manager`
+/// （各控件在改动时才下发，不做每帧轮询）。四个小节顺序展开，再拆只会把共享的 `v`/`session`
 /// 反复传一遍，故整体豁免行长上限。
 #[expect(
     clippy::too_many_lines,
-    reason = "四个设置小节顺序展开；再拆分只会把共享的 v/manager 反复传递"
+    reason = "四个设置小节顺序展开；再拆分只会把共享的 v/session 反复传递"
 )]
-fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn settings_sections(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     settings_group(ui, "画面", |ui| {
         widgets::labeled_row(ui, "画质", |ui| {
             let picked = widgets::segmented(
@@ -1116,18 +1472,18 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
                 ],
             );
             if let Some(preset) = picked {
-                v.set_quality(preset, manager);
+                v.set_quality(preset, session);
             }
         });
         widgets::labeled_row(ui, "帧率上限", |ui| {
             // 帧率是**上限**：QoS 闭环仍可在拥塞时降到 15。
             let picked = widgets::segmented(ui, v.frame_rate(), &[(30u8, "30"), (60u8, "60")]);
             if let Some(fps) = picked {
-                v.set_frame_rate(fps, manager);
+                v.set_frame_rate(fps, session);
             }
         });
         widgets::labeled_row(ui, "显示器", |ui| {
-            display_selector(ui, v, manager);
+            display_selector(ui, v, session);
         });
         widgets::labeled_row(ui, "缩放", |ui| {
             // 固定档忽略可用区域、溢出交给滚动区（见 `ViewScale`）。比例是**远端像素 :
@@ -1209,7 +1565,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
         );
     });
 
-    audio_section(ui, v, manager);
+    audio_section(ui, v, session);
 
     settings_group(ui, "界面", |ui| {
         // 收起 = 画面之上只留一枚延迟胶囊。它是**持久化**的显式选择（工具条上的「收起」也改它），
@@ -1252,7 +1608,7 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManage
 ///
 /// 工具条上只留扬声器开关（每多一个常驻控件，窄窗口就多一次折行）；音量是「想起来才调
 /// 一次」的东西，放这里。它是本地增益、不上线，对端仍在发流。
-fn audio_section(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn audio_section(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     settings_group(ui, "声音", |ui| {
         widgets::labeled_row(ui, "播放音量", |ui| {
             let mut volume = v.audio_volume;
@@ -1262,14 +1618,14 @@ fn audio_section(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) 
                 .changed()
             {
                 v.audio_volume = volume;
-                manager.set_audio_volume(u32::from(volume));
+                session.set_audio_volume(u32::from(volume));
             }
         });
     });
 }
 
 /// 显示器选择：多显示器时下拉切换，单显示器时把当前显示器同步给引擎。
-fn display_selector(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn display_selector(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     let displays = v.displays();
     if displays.len() > 1 {
         let current = v
@@ -1289,19 +1645,19 @@ fn display_selector(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager
                 }
             });
         if let Some(id) = picked.filter(|id| Some(*id) != current) {
-            v.set_selected_display(id, manager);
+            v.set_selected_display(id, session);
         }
     } else if let Some(display) = displays.first() {
         // 只有一台：没有可选的内容，但仍要把编号同步给引擎（否则输入坐标映射不到显示器）。
         ui.label(display.name.as_str());
-        v.set_selected_display(display.id, manager);
+        v.set_selected_display(display.id, session);
     } else {
         ui.label(RichText::new("—").weak());
     }
 }
 
 /// 重连提示条：文案 + 「立即重试 / 停止」（外层 frame 由调用方给）。
-fn reconnect_strip(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn reconnect_strip(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     let Some(note) = v.reconnect_note.clone() else {
         return;
     };
@@ -1311,7 +1667,7 @@ fn reconnect_strip(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>
         if v.reconnect_active {
             if ui.button("立即重试").clicked() {
                 if let Some(target) = v.reconnect.retry_now(Instant::now()) {
-                    manager.request_connect(&target.client_name, target.mode);
+                    session.request_connect(&target.client_name, target.mode);
                 }
             }
             if ui.button("停止").clicked() {
@@ -1380,7 +1736,7 @@ fn waiting_copy(state: SessionState) -> WaitingCopy {
 fn waiting_scene(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     active: &ActiveSessionInfo,
 ) {
     let p = theme::palette(ui.style());
@@ -1412,8 +1768,8 @@ fn waiting_scene(
                     )
                     .clicked()
                     {
-                        v.release_input(manager);
-                        manager.abort_active();
+                        v.release_input(session);
+                        session.abort();
                     }
                 }
             });
@@ -1467,12 +1823,7 @@ fn file_transfer_scene(ui: &mut Ui, v: &mut RemoteView) {
 
 /// 画面区域：按缩放档位决定绘制尺寸。两个「适应窗口」档都等比适配可用区域
 /// （`Fit` 铺满、`FitNoUpscale` 只缩不放）；固定档位用滚动区承载溢出，并支持中键拖拽平移。
-fn scene(
-    ui: &mut Ui,
-    v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
-    active: &ActiveSessionInfo,
-) {
+fn scene(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle, active: &ActiveSessionInfo) {
     // 「仅文件传输」没有画面：不要转圈等首帧，直接给出文件面板引导。
     if active.mode == RemoteMode::FileTransfer {
         file_transfer_scene(ui, v);
@@ -1480,7 +1831,7 @@ fn scene(
     }
     let Some(paint) = v.upload(ui.ctx()) else {
         // 首帧未到：按会话阶段给出等待文案（等待对方确认 / 建立安全通道 / 等待首帧）。
-        waiting_scene(ui, v, manager, active);
+        waiting_scene(ui, v, session, active);
         return;
     };
     let (width, height) = paint.size();
@@ -1493,7 +1844,7 @@ fn scene(
         // 比例按**物理像素**算，绘制矩形再对齐到整物理像素（见 `paint_image`）。
         let (_id, outer) = ui.allocate_space(avail);
         let rect = egui::Rect::from_center_size(outer.center(), want.min(avail));
-        paint_image(ui, v, manager, active, &paint, rect);
+        paint_image(ui, v, session, active, &paint, rect);
     } else {
         egui::ScrollArea::both()
             .auto_shrink([false, false])
@@ -1504,7 +1855,7 @@ fn scene(
                 let content = want.max(viewport);
                 let (outer, _) = ui.allocate_exact_size(content, egui::Sense::click_and_drag());
                 let rect = egui::Rect::from_center_size(outer.center(), want.min(content));
-                paint_image(ui, v, manager, active, &paint, rect);
+                paint_image(ui, v, session, active, &paint, rect);
                 // 平移放在绘制之后：`capture_input` 会按远端光标形状设置图标，这里再把
                 // 「抓手」盖上去。只有内容真的溢出时才有得平移。
                 pan_with_middle(
@@ -1570,7 +1921,7 @@ fn pan_with_middle(
 fn paint_image(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     active: &ActiveSessionInfo,
     image: &FramePaint,
     rect: egui::Rect,
@@ -1627,7 +1978,7 @@ fn paint_image(
     // 只有「完全控制」模式捕获输入：仅观看 / 仅文件传输不该注入键鼠。
     if active.mode == RemoteMode::Control {
         // 坐标按所选显示器的尺寸映射（由 `capture_input` 内部取），与纹理是否缩放无关。
-        v.capture_input(ui, manager, rect);
+        v.capture_input(ui, session, rect);
     }
 }
 
@@ -2479,7 +2830,7 @@ fn codec_label(codec: Option<CodecId>) -> &'static str {
 }
 
 /// 会话模式短标签（详细档一行放得下；完整说明见 `ui::remote::mode_label`）。
-fn mode_short(mode: RemoteMode) -> &'static str {
+pub(crate) fn mode_short(mode: RemoteMode) -> &'static str {
     match mode {
         RemoteMode::Control => "完全控制",
         RemoteMode::ViewOnly => "仅观看",
@@ -2575,12 +2926,12 @@ fn e2e_ms_from(now_us: u64, offset_us: i64, capture_ts_us: u64) -> u32 {
 fn side_contents(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     state: &RemoteUiState,
     active: &ActiveSessionInfo,
 ) {
-    show_clipboard(ui, v, manager);
-    show_files(ui, v, manager, state, active);
+    show_clipboard(ui, v, session);
+    show_files(ui, v, session, state, active);
 }
 
 /// 剪贴板同步：发送本机剪贴板、索取对端剪贴板、展示收到的对端文本。
@@ -2588,7 +2939,7 @@ fn side_contents(
 /// 读取本机剪贴板借 [`crate::remote::SystemClipboard`]（arboard）——egui 0.31 只提供**写**系统
 /// 剪贴板的 `Context::copy_text`，没有读取 API。这里只**发起**异步读取（结果由父窗口的
 /// [`RemoteView::poll_clipboard`] 每帧取回并填入输入框），绝不阻塞 UI 线程。
-fn show_clipboard(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>) {
+fn show_clipboard(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("剪贴板").strong());
@@ -2597,10 +2948,10 @@ fn show_clipboard(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>)
         }
         if ui.button("发送本机剪贴板").clicked() {
             let text = v.inputs_mut().clipboard_out.clone();
-            manager.send_clipboard(text);
+            session.send_clipboard(text);
         }
         if ui.button("获取对端剪贴板").clicked() {
-            manager.request_clipboard();
+            session.request_clipboard();
         }
     });
     ui.add(
@@ -2641,7 +2992,7 @@ fn show_clipboard(ui: &mut Ui, v: &mut RemoteView, manager: &Arc<RemoteManager>)
 fn show_files(
     ui: &mut Ui,
     v: &mut RemoteView,
-    manager: &Arc<RemoteManager>,
+    session: &SessionHandle,
     state: &RemoteUiState,
     active: &ActiveSessionInfo,
 ) {
@@ -2655,7 +3006,7 @@ fn show_files(
         .pointer_hover_pos()
         .is_some_and(|pos| ui.max_rect().contains(pos));
     if active.mode == RemoteMode::FileTransfer || pointer_in_panel {
-        let uploaded = upload_dropped_files(ui.ctx(), manager, &state.remote_dir);
+        let uploaded = upload_dropped_files(ui.ctx(), session, &state.remote_dir);
         if uploaded > 0 {
             tracing::info!(count = uploaded, dir = %state.remote_dir, "已把拖入的文件加入上传队列");
         }
@@ -2680,10 +3031,10 @@ fn show_files(
                         .small(),
                 );
                 if ui.button("上级").clicked() {
-                    manager.list_remote_dir(&parent_virtual(&state.remote_dir));
+                    session.list_remote_dir(&parent_virtual(&state.remote_dir));
                 }
                 if ui.button("刷新").clicked() {
-                    manager.list_remote_dir(&state.remote_dir);
+                    session.list_remote_dir(&state.remote_dir);
                 }
             });
             ui.label(
@@ -2708,9 +3059,9 @@ fn show_files(
                     };
                     if ui.selectable_label(false, label).clicked() {
                         if entry.is_dir {
-                            manager.list_remote_dir(&entry.path);
+                            session.list_remote_dir(&entry.path);
                         } else {
-                            manager.download_remote_file(&entry.path);
+                            session.download_remote_file(&entry.path);
                         }
                     }
                     if !entry.is_dir {
@@ -2754,7 +3105,7 @@ fn show_files(
                     let name = v.inputs_mut().upload_name.clone();
                     if !local.is_empty() && !name.is_empty() {
                         let remote = join_virtual(&state.remote_dir, &name);
-                        manager.upload_local_file(std::path::PathBuf::from(local), &remote);
+                        session.upload_local_file(std::path::PathBuf::from(local), &remote);
                     }
                 }
             });
@@ -2794,7 +3145,7 @@ fn show_files(
                             .small(),
                     );
                     if ui.button("取消").clicked() {
-                        manager.cancel_transfer(transfer.id);
+                        session.cancel_transfer(transfer.id);
                     }
                 });
                 if let Some(bps) = bps {
@@ -2810,7 +3161,7 @@ fn show_files(
             let active_ids: Vec<u64> = state.transfers.iter().map(|t| t.id).collect();
             v.inputs_mut().retain_transfer_samples(&active_ids);
 
-            if let Some(dir) = manager.share_dir() {
+            if let Some(dir) = session.share_dir() {
                 ui.label(
                     RichText::new(format!("本机对外共享：{}", dir.display()))
                         .weak()
@@ -2915,11 +3266,7 @@ fn local_picker(ui: &mut Ui, v: &mut RemoteView) {
 ///
 /// 返回实际入队的文件数。`raw.dropped_files` 是每帧事件（只在这一帧存在），同一帧只应由一个
 /// 调用方消费，否则会重复上传。
-fn upload_dropped_files(
-    ctx: &egui::Context,
-    manager: &Arc<RemoteManager>,
-    remote_dir: &str,
-) -> usize {
+fn upload_dropped_files(ctx: &egui::Context, session: &SessionHandle, remote_dir: &str) -> usize {
     let paths: Vec<std::path::PathBuf> = ctx.input(|i| {
         i.raw
             .dropped_files
@@ -2940,7 +3287,7 @@ fn upload_dropped_files(
             continue;
         };
         let remote = join_virtual(remote_dir, &name);
-        manager.upload_local_file(path, &remote);
+        session.upload_local_file(path, &remote);
         uploaded += 1;
     }
     uploaded

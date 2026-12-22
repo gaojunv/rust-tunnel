@@ -107,6 +107,32 @@ CLI：`--remote-access-enabled` / `--remote-access-rendezvous-port` /
 - 端口转发、画面、输入、文件传输、剪贴板等会话协议细节见 `crates/remote` 注释与
   `REMOTE-LATENCY-REVIEW.md`。
 
+## 多会话（多开）
+
+控制端（桌面 GUI / Android 平板）可同时与多台被控电脑建立会话：每台电脑一条独立会话，画面、输入、
+剪贴板、文件传输、画质档位、重连状态互不干扰；被控端仍只接受**同一时刻一个**接入会话。
+
+- **引擎模型**（`crates/remote/src/manager.rs`）：`RemoteUiState.sessions: Vec<SessionSummary>` 按建立时间
+  列出全部活动会话（`session_id` / `peer_name` / `peer_client` / `mode` / `state` / `latency_ms` /
+  `transport` / `focused`）；`active` 与各会话级读数投影到**焦点会话**，指定会话的完整快照用
+  `RemoteManager::snapshot_for(sid)`。`request_connect` 不再中止已有会话，重复发起会各开一条。
+  焦点切换用 `focus_session(sid)`；结束单条用 `abort_session(sid)`（`abort_active` 只作用于焦点会话）。
+- **每会话隔离**：独立的取消令牌、命令通道、输入缓冲、`FrameSink`（新 `install_frame_sink_factory`
+  在会话创建时按 `session_id` 生成）与会话读数；统计/传输事件泵按 `session_id` 绑定，旧会话迟到事件
+  不会污染新会话。焦点会话结束时自动移交给剩余会话中最近建立的一条。
+- **会话句柄**：`RemoteManager::session_handle(sid)` 返回 `SessionHandle`，提供与旧单会话 API 同名同参的
+  会话作用域命令（输入 / 显示器 / 画质 / 帧率 / 剪贴板 / 文件 / 锁屏 / 音频 / 路径迁移 / 断开）。
+- **桌面端切换方式**：每个控制器会话各占一个独立窗口；工具条「N 台」下拉菜单、`Ctrl+Tab` /
+  `Ctrl+Shift+Tab` / `Ctrl+PageDown` / `Ctrl+PageUp` / `Ctrl+1…9` 快捷键、主窗口远程页顶部「活动会话」
+  条（含「全部显示 / 全部隐藏」）、以及在线客户端行的「切换 / 断开」按钮都会切到同一入口；窗口获得焦点
+  时自动跟随切换焦点。
+- **Android 端切换方式**：设备页顶部横向会话切换条；会话页底部工具坞「会话」按钮（多会话时显示数量徽标）
+  展开会话列表覆盖层；仅文件传输模式在右上角提供入口。画面只渲染焦点会话，其余会话的帧只消费解码缓冲、
+  不上屏（保持解码不断流，切回即可继续）。
+- **音频**：引擎的 `AudioSink` 是全局的，多开时只有焦点会话出声——焦点变化时把其余会话静音，再按用户
+  当前声音开关恢复新焦点（桌面端 `SessionViews::sync`、Android `HostController.onState` + JNI
+  `nativeSetAudioEnabledFor`）。
+
 ## 管理 API
 
 - `GET /api/remote-access`：返回配置与运行状态（`enabled`、`rendezvous_port`、`relay_port`、

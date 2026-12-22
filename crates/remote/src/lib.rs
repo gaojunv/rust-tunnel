@@ -93,8 +93,8 @@ pub use controller::ControllerCommand;
 pub use error::{RemoteError, RemoteResult};
 pub use file::{FileService, TransferMeta};
 pub use manager::{
-    ActiveSessionInfo, RemoteManager, RemoteManagerConfig, RemoteUiState, SessionRole,
-    SessionState, DEFAULT_FRAME_RATE,
+    ActiveSessionInfo, RemoteManager, RemoteManagerConfig, RemoteUiState, SessionHandle,
+    SessionRole, SessionState, SessionSummary, DEFAULT_FRAME_RATE,
 };
 pub use qos::{Feedback, QosAction, QosDecision, QosParams, RateController};
 pub use reliable::{ReliableMetrics, ReliableSnapshot};

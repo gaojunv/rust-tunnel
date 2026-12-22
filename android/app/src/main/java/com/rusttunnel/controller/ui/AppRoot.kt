@@ -106,7 +106,9 @@ fun AppRoot() {
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val expanded = maxWidth >= 840.dp
-        val sessionActive = handle != 0L && state.isActiveSession
+        // 会话页显示条件：存在**焦点**活动会话（多开时只展示当前焦点那一场，其余在后台
+        // 保持连接）；全部会话结束（焦点回到 none/ended）自动回设备页。
+        val sessionActive = handle != 0L && state.isFocusedSessionActive
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),

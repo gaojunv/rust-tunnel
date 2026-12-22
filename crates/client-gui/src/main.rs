@@ -33,7 +33,7 @@ use eframe::egui;
 
 use rust_tunnel_client::{ClientConfig, ClientStatus, LogBuffer, ReconnectPolicy};
 use rust_tunnel_remote::{
-    ApprovalPolicy, EncodeOptions, RemoteManager, RemoteManagerConfig, SessionRole,
+    ApprovalPolicy, EncodeOptions, RemoteManager, RemoteManagerConfig, RemoteUiState,
 };
 
 use service_watch::IdentityOwner;
@@ -109,18 +109,16 @@ struct GuiApp {
     last_tray_texts: Option<(String, String, String, String)>,
     /// GUI 偏好（主题等），切换时落盘 gui.toml。
     prefs: prefs::GuiPrefs,
-    /// 远程会话窗口的 GUI 侧状态。**共享**给独立会话窗口的回调（它可能在别的线程执行），
-    /// 故用 `Arc<Mutex<..>>`；临界区必须短，且绝不在持锁时注册 deferred viewport。
-    remote_view: Arc<Mutex<remote::RemoteView>>,
+    /// 多会话视图容器：每个控制端会话一份 `RemoteView`（含独立窗口状态）与帧通道工厂。
+    /// 共享给独立会话窗口回调与引擎线程的帧工厂，故用 `Arc`；临界区必须短，且绝不在持锁时
+    /// 注册 deferred viewport（规则见 `remote::sessions` 模块文档）。
+    sessions: Arc<remote::sessions::SessionViews>,
     /// 接入确认弹窗的「本次运行内不再询问该对端」勾选态。放在这里而非 `RemoteView`：弹窗每帧都要
     /// 可写，而视图已共享给子窗口回调，不该再承载与画面无关的弹窗状态。
     approval_remember: bool,
     /// 上一帧待确认请求的会话 ID。用于检测 `None → Some` 跳变，仅在**首次出现**时
     /// 强制显示并聚焦窗口（见 `update`），避免每帧与用户抢焦点。
     last_pending_approval: Option<String>,
-    /// 是否已为「自动重连已放弃」发过系统通知 / 提示音。note 清除或不再是「放弃」时复位，
-    /// 从而下一轮重连耗尽还能再提醒一次。
-    reconnect_exhausted_alerted: bool,
     /// 无人值守被控端的操作与状态（在途操作 / 最近结果 / 服务状态缓存），跨帧存活。
     service_ui: service_ui::ServiceOps,
     /// 上一帧看到的「可用更新版本」。用于检测新版本首次出现时强制显示并聚焦窗口
@@ -158,10 +156,12 @@ impl GuiApp {
             .config_snapshot()
             .as_ref()
             .map_or_default(ui::settings::SettingsState::from_config);
-        let remote_view = Arc::new(Mutex::new(remote::RemoteView::from_prefs(
-            &prefs,
+        // 会话视图容器一开始就带上偏好与渲染格式：引擎线程的帧工厂为新会话建视图时只能从这里
+        // 取（拿不到 `GuiApp::prefs`）。
+        let sessions = Arc::new(remote::sessions::SessionViews::new(
+            prefs.clone(),
             wgpu_target_format,
-        )));
+        ));
         Self {
             app_state,
             settings,
@@ -170,10 +170,9 @@ impl GuiApp {
             tray_bridge,
             last_tray_texts: None,
             prefs,
-            remote_view,
+            sessions,
             approval_remember: false,
             last_pending_approval: None,
-            reconnect_exhausted_alerted: false,
             service_ui: service_ui::ServiceOps::default(),
             last_update_version: None,
             apply_rx: None,
@@ -477,77 +476,66 @@ impl GuiApp {
     /// 这些字段在 [`remote::RemoteView`] 上是运行时镜像——改动发生在 deferred viewport 的回调里
     /// （与 `update` 不在同一时刻），只能靠每帧比对把差异落盘。`save` 只在确有变化时才写。
     fn sync_display_prefs(&mut self) {
-        let view = self
-            .remote_view
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 多开后每个会话窗口视图各持一份「持久化展示档位」镜像（`remote::ViewPrefs`）。改动发生
+        // 在 deferred viewport 回调里（与 `update` 不在同一时刻），所以：
+        // 1) 找出第一个与 `self.prefs` 不一致的视图（**焦点会话的槽位优先**）——那就是用户刚在
+        //    某个窗口里改过的值，把它收编进 `self.prefs` 并落盘；
+        // 2) 把收编后的档位广播给所有其它视图，避免切到另一个窗口时看到过期的档位；
+        // 3) 把最新快照交给 `SessionViews`，供帧工厂之后新建的会话直接继承。
+        // 每帧都把不一致的视图归位，所以新出现的分歧一定来自本帧回调里的用户操作。
+        let current = remote::ViewPrefs::from_prefs(&self.prefs);
+        let views = self.sessions.ordered_views();
         let mut changed = false;
-        if self.prefs.remote_view_scale != view.scale {
-            self.prefs.remote_view_scale = view.scale;
-            changed = true;
+        for view in &views {
+            let mirror = view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .view_prefs();
+            if mirror != current {
+                mirror.write_to_prefs(&mut self.prefs);
+                changed = true;
+                break;
+            }
         }
-        if self.prefs.remote_window_size != view.window_size {
-            self.prefs.remote_window_size = view.window_size;
-            changed = true;
-        }
-        if self.prefs.remote_stats_overlay != view.stats_overlay {
-            self.prefs.remote_stats_overlay = view.stats_overlay;
-            changed = true;
-        }
-        if self.prefs.remote_stats_detail != view.stats_detail {
-            self.prefs.remote_stats_detail = view.stats_detail;
-            changed = true;
-        }
-        if self.prefs.remote_clipboard_sync != view.clipboard_sync_enabled {
-            self.prefs.remote_clipboard_sync = view.clipboard_sync_enabled;
-            changed = true;
-        }
-        if self.prefs.remote_toolbar_autohide != view.toolbar_autohide {
-            self.prefs.remote_toolbar_autohide = view.toolbar_autohide;
-            changed = true;
-        }
-        if self.prefs.remote_toolbar_collapsed != view.toolbar_collapsed {
-            self.prefs.remote_toolbar_collapsed = view.toolbar_collapsed;
-            changed = true;
-        }
-        if self.prefs.remote_frame_rate != view.frame_rate {
-            self.prefs.remote_frame_rate = view.frame_rate;
-            changed = true;
-        }
-        if self.prefs.remote_quality != view.quality {
-            self.prefs.remote_quality = view.quality;
-            changed = true;
-        }
-        if self.prefs.remote_sharpen != view.sharpen {
-            self.prefs.remote_sharpen = view.sharpen;
-            changed = true;
-        }
-        if self.prefs.remote_sharpen_strength != view.sharpen_strength {
-            self.prefs.remote_sharpen_strength = view.sharpen_strength;
-            changed = true;
-        }
-        if self.prefs.remote_upscale_mode != view.upscale_mode {
-            self.prefs.remote_upscale_mode = view.upscale_mode;
-            changed = true;
-        }
-        if self.prefs.remote_audio_enabled != view.audio_enabled {
-            self.prefs.remote_audio_enabled = view.audio_enabled;
-            changed = true;
-        }
-        if self.prefs.remote_audio_volume != view.audio_volume {
-            self.prefs.remote_audio_volume = view.audio_volume;
-            changed = true;
-        }
-        if self.prefs.remote_session_hint_dismissed != view.session_hint_dismissed {
-            self.prefs.remote_session_hint_dismissed = view.session_hint_dismissed;
-            changed = true;
-        }
-        drop(view);
         if changed {
             if let Err(e) = prefs::save(&self.prefs) {
                 tracing::warn!("GUI 偏好保存失败：{e}");
             }
         }
+        let target = remote::ViewPrefs::from_prefs(&self.prefs);
+        for view in &views {
+            let mut guard = view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.view_prefs() != target {
+                guard.apply_view_prefs(&target);
+            }
+        }
+        self.sessions.update_prefs(&self.prefs);
+    }
+}
+
+/// 主窗口的会话切换快捷键（`Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+PageDown`·`PageUp` /
+/// `Ctrl+1…9`）：与独立会话窗口里的那套共用 [`ui::session_window::consume_switch_shortcut`] 的
+/// 键位口径，只是「当前会话」取引擎焦点。
+///
+/// 只在主窗口有焦点、没控件吃键盘（搜索框 / 文本框）时生效；会话窗口获得焦点时由子窗口
+/// 自己的回调处理（各自消费自己 viewport 的按键）。
+fn handle_main_switch_shortcuts(
+    ctx: &egui::Context,
+    sessions: &Arc<remote::sessions::SessionViews>,
+    manager: &Arc<RemoteManager>,
+    state: &RemoteUiState,
+) {
+    if state.sessions.len() < 2 || ctx.wants_keyboard_input() {
+        return;
+    }
+    let current = state.sessions.iter().position(|summary| summary.focused);
+    if let Some(idx) =
+        ui::session_window::consume_switch_shortcut(ctx, current, state.sessions.len())
+    {
+        let target = &state.sessions[idx];
+        sessions.activate(ctx, manager, &target.session_id, target.role);
     }
 }
 
@@ -674,40 +662,34 @@ impl eframe::App for GuiApp {
         self.last_update_version = offered_version;
 
         // 远程会话的每帧收敛（父窗口负责，因为它必须每帧都跑，而子窗口回调只在窗口存在时才跑）：
-        // 安装帧通道、开窗 / 关窗 / 断线重连、剪贴板同步、帧率结算。
-        let mut reconnect_note_after: Option<String> = None;
-        if let Some(manager) = remote_manager.as_ref() {
-            let now = Instant::now();
-            let mut view = self
-                .remote_view
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            view.ensure_sink(ctx, manager);
-            if let Some(state) = remote_state.as_ref() {
-                view.reconcile(manager, state, self.prefs.remote_auto_reconnect, now);
-                // 演示模式下的会话窗口界面预设（正常启动为空操作）。
-                preview::apply_view_flags(&mut view);
-                let active_controller = state
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.role == SessionRole::Controller);
-                view.poll_clipboard(manager, active_controller, now);
-            }
-            view.poll_fps(now);
-            reconnect_note_after.clone_from(&view.reconnect_note);
-        }
-        // 自动重连次数用尽：系统通知 + 提示音提醒一次。note 消失或换成非「放弃」文案时复位，
-        // 下一轮重连耗尽还能再提醒（`reconnect_exhausted_alerted` 去重，避免每帧重复弹）。
-        if let Some(note) = reconnect_note_after
-            .as_deref()
-            .filter(|note| note.contains("放弃"))
-        {
-            if !self.reconnect_exhausted_alerted {
+        // 安装按会话的帧通道工厂、槽位与会话列表对齐（开窗 / 关窗 / 断线重连 / 回收）、剪贴板
+        // 同步与帧率结算。全部经 `SessionViews` 按 `session_id` 分槽，互不串台。
+        let now = Instant::now();
+        if let (Some(manager), Some(state)) = (remote_manager.as_ref(), remote_state.as_ref()) {
+            self.sessions.install_factory(ctx, manager);
+            let alerts = self
+                .sessions
+                .sync(manager, state, self.prefs.remote_auto_reconnect, now);
+            // 自动重连次数用尽：每条放弃的槽位各提醒一次（状态机同帧回收槽位，不会重复弹）。
+            for note in &alerts {
                 notify::alert("rust-tunnel — 自动重连已放弃", note);
-                self.reconnect_exhausted_alerted = true;
             }
-        } else {
-            self.reconnect_exhausted_alerted = false;
+        }
+        // 演示模式下的会话窗口界面预设（正常启动为空操作）：只作用于焦点会话的视图。
+        if let Some(active) = remote_state
+            .as_ref()
+            .and_then(|state| state.active.as_ref())
+        {
+            if let Some(view) = self.sessions.slot_view(&active.session_id) {
+                let mut guard = view
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                preview::apply_view_flags(&mut guard);
+            }
+        }
+        // 主窗口的会话切换快捷键（Ctrl+Tab 等）：与独立会话窗口里的那套共用键位口径。
+        if let (Some(manager), Some(state)) = (remote_manager.as_ref(), remote_state.as_ref()) {
+            handle_main_switch_shortcuts(ctx, &self.sessions, manager, state);
         }
 
         let mut remote_actions = ui::remote::RemoteTabActions::default();
@@ -720,7 +702,7 @@ impl eframe::App for GuiApp {
         let remote_page = &mut self.remote_page;
         let prefs_mut = &mut self.prefs;
         let status_history = &self.status_history;
-        let remote_view = Arc::clone(&self.remote_view);
+        let sessions_ui = Arc::clone(&self.sessions);
         let app_state = &self.app_state;
         egui::CentralPanel::default()
             .frame(ui::theme::page_frame(ctx.style().as_ref()))
@@ -733,7 +715,7 @@ impl eframe::App for GuiApp {
                     2 => {
                         remote_actions = ui::remote::show(
                             ui,
-                            &remote_view,
+                            &sessions_ui,
                             remote_manager.as_ref(),
                             remote_page,
                             ui::remote::PeerHighlights {
@@ -817,7 +799,7 @@ impl eframe::App for GuiApp {
 
         // 独立会话窗口本体（仅控制器会话且窗口应存在时注册）。
         if let Some(manager) = remote_manager.as_ref() {
-            ui::session_window::show(ctx, &self.remote_view, manager);
+            ui::session_window::show(ctx, &self.sessions, manager);
         }
 
         self.sync_display_prefs();
