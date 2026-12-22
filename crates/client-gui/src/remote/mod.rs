@@ -123,7 +123,7 @@ pub use files::{
     LOCAL_PICKER_LIMIT,
 };
 
-pub use view::{FramePaint, RemoteView, SessionInputs, ViewPrefs};
+pub use view::{ControlPanelKind, FramePaint, RemoteView, SessionInputs, ToolbarTier, ViewPrefs};
 
 // 音频平台适配：Windows 是 WASAPI loopback，macOS 是 ScreenCaptureKit 系统声音 +
 // AudioQueue；两者都经 Opus 编解码。

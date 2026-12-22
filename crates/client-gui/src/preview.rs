@@ -57,12 +57,17 @@ pub fn seed(app_state: &AppState) {
     }
 }
 
-/// 演示模式下的会话窗口界面状态（`RUST_TUNNEL_GUI_DEMO_SESSION=settings|collapsed|stats|detail`）。
+/// 演示模式下的会话窗口界面状态。
 ///
-/// 仅 `RUST_TUNNEL_GUI_DEMO=1` 时生效；用来在无真实画面时直接截到设置弹层 / 收起胶囊 / 统计角标。
-/// 演示的合成会话在 `RemoteView::reconcile` 里走「开始会话」，会把设置弹层复位，所以由
-/// `GuiApp::update` **每帧收敛后**调用一次（仅演示模式；正常启动直接返回）。
+/// `RUST_TUNNEL_GUI_DEMO_SESSION=` 取值：
+/// - 面板：`settings`（旧名，兼容已有截图脚本 → 画质面板）、`quality` / `window` / `sound` /
+///   `interact` / `tools` / `display`；
+/// - 其它：`stats` / `detail`（统计角标）、`collapsed`（折叠态延迟胶囊）。
+///
+/// 仅 `RUST_TUNNEL_GUI_DEMO=1` 时生效。演示的合成会话在 `RemoteView::reconcile` 里走「开始会话」，
+/// 会把面板复位，所以由 `GuiApp::update` **每帧收敛后**调用一次（仅演示模式；正常启动直接返回）。
 pub fn apply_view_flags(view: &mut crate::remote::RemoteView) {
+    use crate::remote::ControlPanelKind;
     static FLAGS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let flag = FLAGS
         .get_or_init(|| {
@@ -73,10 +78,16 @@ pub fn apply_view_flags(view: &mut crate::remote::RemoteView) {
         })
         .as_deref();
     match flag {
-        Some("settings") => {
-            view.settings_open = true;
+        // 面板：`settings` 是旧截图脚本里的名字（原来的设置弹层），现在落在画质面板。
+        Some("settings" | "quality") => {
+            view.panel = Some(ControlPanelKind::Quality);
             view.stats_overlay = false;
         }
+        Some("window") => view.panel = Some(ControlPanelKind::Window),
+        Some("sound") => view.panel = Some(ControlPanelKind::Sound),
+        Some("interact") => view.panel = Some(ControlPanelKind::Interact),
+        Some("tools") => view.panel = Some(ControlPanelKind::Tools),
+        Some("display") => view.panel = Some(ControlPanelKind::Display),
         Some("stats") => view.stats_overlay = true,
         Some("detail") => {
             view.stats_overlay = true;

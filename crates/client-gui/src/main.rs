@@ -21,6 +21,7 @@ mod remote;
 mod service_ui;
 mod service_watch;
 mod tray;
+mod tray_icon;
 mod tray_worker;
 mod ui;
 mod update;
@@ -68,12 +69,13 @@ fn initial_map_state() -> ui::mappings::MapState {
     state
 }
 
-/// 设置页初始分组；`RUST_TUNNEL_GUI_SETTINGS_PAGE=remote|service|update` 仅供截图评审。
+/// 设置页初始分类；`RUST_TUNNEL_GUI_SETTINGS_PAGE=general|remote|service|update` 仅供截图评审。
 fn initial_settings_page() -> ui::settings::SettingsPage {
     match std::env::var("RUST_TUNNEL_GUI_SETTINGS_PAGE")
         .ok()
         .as_deref()
     {
+        Some("general") => ui::settings::SettingsPage::General,
         Some("remote") => ui::settings::SettingsPage::Remote,
         Some("service") => ui::settings::SettingsPage::Service,
         Some("update") => ui::settings::SettingsPage::Update,
@@ -107,6 +109,13 @@ struct GuiApp {
     tray_bridge: Arc<tray_worker::TrayBridge>,
     /// 上次已写入托盘的文案签名（首行/服务器行/tooltip/服务行），逐字段比较避免每帧写托盘。
     last_tray_texts: Option<(String, String, String, String)>,
+    /// 上次已写入托盘的图标状态 `(连接态, 待确认)`。
+    ///
+    /// 与文案签名分开判：`set_icon` 走 IPC，每帧调一次会让 Windows 托盘闪烁，而且图标的
+    /// 变化与文案并不总是同步（比如 pending 只改红点、状态文案可能恰好没变）。
+    last_tray_icon: Option<(tray::TrayState, bool)>,
+    /// 上次写入托盘的「允许被远程控制」启用态（服务接管时置灰，见 `refresh_tray`）。
+    last_tray_allow_enabled: Option<bool>,
     /// GUI 偏好（主题等），切换时落盘 gui.toml。
     prefs: prefs::GuiPrefs,
     /// 多会话视图容器：每个控制端会话一份 `RemoteView`（含独立窗口状态）与帧通道工厂。
@@ -169,6 +178,8 @@ impl GuiApp {
             tray,
             tray_bridge,
             last_tray_texts: None,
+            last_tray_icon: None,
+            last_tray_allow_enabled: None,
             prefs,
             sessions,
             approval_remember: false,
@@ -288,11 +299,97 @@ impl GuiApp {
     }
 }
 
-/// 应用主题偏好：egui 绘制 + 原生标题栏外观。
+/// 按当前状态构造托盘图标（Windows 彩色四态 / macOS 模板图）。
+///
+/// 返回 `None` 表示构造失败——调用方保留旧图标即可，不要让整个托盘挂掉。
+///
+/// 尺寸：系统缩放 < 1.5 用 16，否则用 32（`tray-icon` 会把 32 下采样到 20/24，比直接放大
+/// 16 清晰）。`dark_taskbar` 只在 Windows 有意义（macOS 的模板图由系统反相）。
+fn tray_icon_for(
+    state: tray::TrayState,
+    pending: bool,
+    ctx: &egui::Context,
+) -> Option<::tray_icon::Icon> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx;
+        let rgba = tray_icon::template_rgba_for(state, pending, 36);
+        ::tray_icon::Icon::from_rgba(rgba, 36, 36).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let size = if ctx.pixels_per_point() >= 1.5 {
+            32
+        } else {
+            16
+        };
+        let dark_taskbar = !system_uses_light_taskbar();
+        let rgba = tray_icon::rgba_for(state, pending, size, dark_taskbar);
+        ::tray_icon::Icon::from_rgba(rgba, size, size).ok()
+    }
+}
+
+/// 任务栏是否为浅色（决定 Windows 离线态图标的底色）。
+///
+/// 读 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`
+/// （DWORD，1 = 浅色任务栏）。**读不到 / 值异常时按浅色任务栏处理**（`dark_taskbar = false`），
+/// 因为浅色底上的 `#8A97A8` 比深色底上的 `#4A586B` 在灰度下更容易读出来。
+///
+/// **只在真正要 `set_icon` 时调用**（`refresh_tray` 的图标分支），不要每帧读注册表。
+#[cfg(target_os = "windows")]
+fn system_uses_light_taskbar() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = wide("SystemUsesLightTheme");
+    // 初值取 1（浅色）：读失败时原样返回，即「异常按浅色处理」。
+    let mut data: u32 = 1;
+    let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    let mut kind: u32 = 0;
+    // SAFETY: 所有指针都指向本函数栈上的有效存储；`size` 以字节为单位且与 `data` 匹配。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::addr_of_mut!(kind),
+            std::ptr::addr_of_mut!(data).cast(),
+            std::ptr::addr_of_mut!(size),
+        )
+    };
+    if status != 0 {
+        return true;
+    }
+    data != 0
+}
+
+/// 非 Windows：托盘图标不走深浅任务栏分支（macOS 用模板图），恒按浅色返回。
+#[cfg(not(target_os = "windows"))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(
+        dead_code,
+        reason = "macOS 用模板图、不读任务栏深浅；保留函数以保持 cfg 对称"
+    )
+)]
+fn system_uses_light_taskbar() -> bool {
+    true
+}
+
+/// 应用主题偏好：强调色来源 + egui 绘制 + 原生标题栏外观。
 ///
 /// 主题切换后必须**重新落一遍 Fluent 样式**：`set_theme` 只切主题，不会把自定义令牌
 /// 带过去；`all_styles_mut` 会把浅色/深色两份都按当前偏好重算。
-fn apply_theme(ctx: &egui::Context, pref: prefs::ThemePref) {
+///
+/// 强调色来源写在这里而不是调用点：`palette()` 每帧读 `ACCENT_SOURCE` 原子，写漏一处就会
+/// 出现「设置页说品牌蓝青、界面还是系统色」的错位。
+fn apply_theme(ctx: &egui::Context, pref: prefs::ThemePref, source: prefs::AccentSource) {
+    ui::accent::set_source(source);
     ctx.set_theme(pref.to_egui());
     let native = match pref {
         prefs::ThemePref::System => egui::SystemTheme::SystemDefault,
@@ -346,14 +443,38 @@ impl GuiApp {
         self.prefs.allow_remote = on;
     }
 
-    /// 托盘状态菜单/Tooltip 随连接态刷新（逐字段比较，仅写入变化字段）。
+    /// 托盘状态菜单/Tooltip/图标随连接态刷新（逐字段比较，仅写入变化字段）。
     ///
     /// `pending_approval` 为真时覆盖 tooltip：此时窗口可能已隐藏到托盘，tooltip 是用户
     /// 唯一能看到的线索，提示有接入请求待确认。
-    fn refresh_tray(&mut self, status: &ClientStatus, pending_approval: bool) {
+    ///
+    /// 三件事各自独立判变化，互不干扰：
+    /// - **图标**：只在 `(连接态, 待确认)` 变化时 `set_icon`（每帧写会闪烁 + 走 IPC，01 §4.5.1）；
+    /// - **文案**：四字段签名比较（首行含待确认后缀，见 [`tray::status_menu_text_with_pending`]）；
+    /// - **勾选项启用态**：服务接管时「允许被远程控制」必须置灰（本窗口不承载被控身份）。
+    fn refresh_tray(&mut self, ctx: &egui::Context, status: &ClientStatus, pending_approval: bool) {
         // 服务接管身份时托盘不能再说「已连接/离线」——本窗口根本没注册，那两句话都是假的。
         // 归属直接从 `AppState` 读（由 `service_watch` 的轮询任务持续刷新）。
         let owner = self.app_state.service_owner();
+
+        // ── ① 图标：状态用形状 + 颜色表达，只在变化那一帧写一次 ──
+        let state = tray::TrayState::from_status_with_service(status, owner);
+        if self.last_tray_icon != Some((state, pending_approval)) {
+            if let Some(handle) = self.tray.as_ref() {
+                if let Some(icon) = tray_icon_for(state, pending_approval, ctx) {
+                    if let Err(e) = handle.icon.set_icon(Some(icon)) {
+                        tracing::warn!("托盘图标更新失败：{e}");
+                    }
+                }
+                // macOS：`set_icon` 换掉的是新的 NSImage，模板标记要重新置上（tray-icon 0.19
+                // 提供 `set_icon_as_template`），否则系统会按彩色图渲染、在浅色菜单栏上发白。
+                #[cfg(target_os = "macos")]
+                handle.icon.set_icon_as_template(true);
+            }
+            self.last_tray_icon = Some((state, pending_approval));
+        }
+
+        // ── ② 文案：四字段签名 ──
         let tooltip = if pending_approval {
             "rust-tunnel — 有远程接入请求待确认".to_owned()
         } else {
@@ -362,32 +483,40 @@ impl GuiApp {
         // 服务状态行（只读项）：装/没装、跑/没跑由它给出（1 秒缓存，见 `service_ui::ServiceOps`）。
         let service_text = service_ui::service_menu_text(self.service_ui.presence());
         let sig = (
-            tray::status_menu_text_with_service(status, owner),
+            tray::status_menu_text_with_pending(status, owner, pending_approval),
             tray::server_menu_text(status),
             tooltip,
             service_text,
         );
-        if self.last_tray_texts.as_ref() == Some(&sig) {
-            return;
-        }
-        if let Some(handle) = self.tray.as_ref() {
-            let prev = self.last_tray_texts.as_ref();
-            if prev.map(|p| &p.0) != Some(&sig.0) {
-                handle.status_item.set_text(&sig.0);
-            }
-            if prev.map(|p| &p.1) != Some(&sig.1) {
-                handle.server_item.set_text(&sig.1);
-            }
-            if prev.map(|p| &p.3) != Some(&sig.3) {
-                handle.service_item.set_text(&sig.3);
-            }
-            if prev.map(|p| &p.2) != Some(&sig.2) {
-                if let Err(e) = handle.icon.set_tooltip(Some(sig.2.clone())) {
-                    tracing::warn!("托盘 tooltip 更新失败：{e}");
+        if self.last_tray_texts.as_ref() != Some(&sig) {
+            if let Some(handle) = self.tray.as_ref() {
+                let prev = self.last_tray_texts.as_ref();
+                if prev.map(|p| &p.0) != Some(&sig.0) {
+                    handle.status_item.set_text(&sig.0);
+                }
+                if prev.map(|p| &p.1) != Some(&sig.1) {
+                    handle.server_item.set_text(&sig.1);
+                }
+                if prev.map(|p| &p.3) != Some(&sig.3) {
+                    handle.service_item.set_text(&sig.3);
+                }
+                if prev.map(|p| &p.2) != Some(&sig.2) {
+                    if let Err(e) = handle.icon.set_tooltip(Some(sig.2.clone())) {
+                        tracing::warn!("托盘 tooltip 更新失败：{e}");
+                    }
                 }
             }
+            self.last_tray_texts = Some(sig);
         }
-        self.last_tray_texts = Some(sig);
+
+        // ── ③ 服务接管时「允许被远程控制」不可拨：本窗口不承载被控身份，拨它没有效果 ──
+        let allow_enabled = !owner.is_service();
+        if self.last_tray_allow_enabled != Some(allow_enabled) {
+            if let Some(handle) = self.tray.as_ref() {
+                handle.allow_remote_item.set_enabled(allow_enabled);
+            }
+            self.last_tray_allow_enabled = Some(allow_enabled);
+        }
     }
 
     /// 导航栏底部的主题切换按钮（循环三态，落盘 gui.toml）。
@@ -411,19 +540,27 @@ impl GuiApp {
         if btn.clicked() {
             let next = cur.next();
             self.prefs.theme = next;
-            apply_theme(ui.ctx(), next);
+            apply_theme(ui.ctx(), next, self.prefs.accent_source);
             if let Err(e) = prefs::save(&self.prefs) {
                 tracing::warn!("GUI 偏好保存失败：{e}");
             }
         }
     }
 
-    /// 左侧导航栏：品牌区 + 五个导航项 + 底部主题切换。
+    /// 左侧导航栏：品牌区 + 分组标签与五个导航项 + 底部连接状态迷你卡 + 主题切换。
     ///
-    /// 窗口加宽到 760×600 后，左侧导航比顶部 Tab 更符合 Fluent 的桌面应用习惯，也让
-    /// 内容区能放下统计块、规则卡片与日志表格。`selected_tab` 的 0..=4 语义保持不变
-    /// （托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
-    fn show_nav(&mut self, ctx: &egui::Context) {
+    /// 宽 208（原 196）；分组标签让「概览 / 远程会话 / 系统」三段一眼可扫，底部迷你卡把
+    /// 「现在连没连上、延迟多少、几条活跃」放到任何页面都看得见（01 §4.1.1）。
+    /// `selected_tab` 的 0..=4 语义保持不变（托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
+    ///
+    /// 状态快照由调用方传进来（`show_nav` 不自己去 borrow watch 的 `Ref`——那个守卫不能跨
+    /// 帧持有）。
+    fn show_nav(
+        &mut self,
+        ctx: &egui::Context,
+        status: &ClientStatus,
+        owner: service_watch::IdentityOwner,
+    ) {
         let items = [
             (ui::icons::Icon::Pulse, "状态"),
             (ui::icons::Icon::Route, "映射"),
@@ -431,45 +568,96 @@ impl GuiApp {
             (ui::icons::Icon::Settings, "设置"),
             (ui::icons::Icon::List, "日志"),
         ];
-        egui::SidePanel::left("app_nav")
+        // 分组顺序必须等于 `selected_tab` 下标顺序：键盘 ↑↓、托盘跳转与眼睛看到的次序要一致
+        // （02 §1.1）。系统组里「设置」在上、「日志」在下。
+        let groups: [(&str, &[usize]); 3] =
+            [("概览", &[0, 1]), ("远程会话", &[2]), ("系统", &[3, 4])];
+        let state = tray::TrayState::from_status_with_service(status, owner);
+        let panel = egui::SidePanel::left("app_nav")
             .resizable(false)
-            .exact_width(196.0)
+            .exact_width(208.0)
             .frame(ui::theme::nav_frame(ctx.style().as_ref()))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui::icons::app_mark(ui, 26.0);
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("rust-tunnel")
-                                .font(ui::icons::heading_font(15.0))
-                                .strong(),
+                // 列表区先占「面板高 − 底部区」，底部迷你卡与主题按钮永远贴底：
+                // 窗口压到最小高度（480×430）时列表自己滚动，而不是把状态卡挤出可视区。
+                let bottom_h = 76.0 + 8.0 + 34.0;
+                let list_h = (ui.available_height() - bottom_h).max(0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("app_nav_list")
+                    .auto_shrink([false, false])
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        // 品牌区（高 48）：品牌标记 + 两行字。
+                        let brand = ui::theme::palette(ui.style());
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 48.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(2.0);
+                                ui::icons::app_mark(ui, 28.0);
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("rust-tunnel")
+                                            .font(ui::icons::heading_font(15.0))
+                                            .color(brand.text),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(11.0)
+                                        .color(brand.text_disabled),
+                                    );
+                                });
+                            },
                         );
-                        ui.label(
-                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
-                                .weak(),
-                        );
+                        for (group_idx, (label, indices)) in groups.iter().enumerate() {
+                            ui::widgets::nav_group_label(ui, label, group_idx == 0);
+                            for &idx in *indices {
+                                let (icon, text) = items[idx];
+                                if ui::widgets::nav_item(ui, icon, text, self.selected_tab == idx)
+                                    .clicked()
+                                {
+                                    self.selected_tab = idx;
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
                     });
-                });
-                ui.add_space(16.0);
-                for (idx, (icon, label)) in items.iter().enumerate() {
-                    if ui::widgets::nav_item(ui, *icon, label, self.selected_tab == idx).clicked() {
-                        self.selected_tab = idx;
-                    }
-                    ui.add_space(2.0);
+                let p = ui::theme::palette(ui.style());
+                let dot = match state {
+                    tray::TrayState::Connected => p.ok,
+                    tray::TrayState::Reconnecting => p.warn,
+                    tray::TrayState::Offline => p.text_disabled,
+                    tray::TrayState::ServiceOwned => p.teal,
+                };
+                let label = match state {
+                    tray::TrayState::Connected => "已连接",
+                    tray::TrayState::Reconnecting => "重连中",
+                    tray::TrayState::Offline => "离线",
+                    tray::TrayState::ServiceOwned => "服务接管",
+                };
+                let rtt = status
+                    .rtt_ms
+                    .map_or_else(|| "延迟 —".to_owned(), |ms| format!("{ms:.0} ms"));
+                let detail = format!("{rtt} · {} 活跃", status.active_tunnels);
+                // 整卡可点 → 状态页（唯一的「现在怎样」总览）。
+                if ui::widgets::nav_status_card(ui, dot, label, &status.server, &detail).clicked() {
+                    self.selected_tab = 0;
                 }
-                // 主题按钮贴底：`bottom_up` 在 SidePanel 里拿到的可用高度会被前面的
-                // 水平布局吃掉，改成显式留白更可靠（窗口再矮也只会贴底而不是消失）。
-                let remaining = ui.available_height() - 48.0;
-                if remaining > 0.0 {
-                    ui.add_space(remaining);
-                }
-                ui::widgets::divider(ui);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 self.show_theme_button(ui);
             });
+        // 导航底板不描边（`nav_frame`），与内容区的分界靠这条 1px 竖线：
+        // `Frame` 只能四边描边，画不出「只有右边」。
+        let rect = panel.response.rect;
+        ctx.layer_painter(egui::LayerId::background()).vline(
+            rect.right() - 0.5,
+            rect.y_range(),
+            egui::Stroke::new(1.0_f32, ui::theme::palette(ctx.style().as_ref()).divider),
+        );
     }
     /// 把工具条 / 会话设置里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
     /// 工具条自动隐藏 / 帧率上限 / 控制端编码偏好）回写 `gui.toml`。
@@ -632,8 +820,9 @@ impl eframe::App for GuiApp {
         let pending_id = remote_state
             .as_ref()
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
-        self.refresh_tray(&status, pending_id.is_some());
-        self.show_nav(ctx);
+        self.refresh_tray(ctx, &status, pending_id.is_some());
+        // 导航底部迷你卡要读连接态与服务归属（先 clone 成局部值，不跨帧持 watch 守卫）。
+        self.show_nav(ctx, &status, self.app_state.service_owner());
 
         // 待确认请求首次出现：窗口可能已隐藏到托盘（见 `intercept_close`），安全提示绝不能
         // 静默超时，故强制显示并聚焦。仅在 None→Some 跳变时做，避免每帧与用户抢焦点。
@@ -706,6 +895,7 @@ impl eframe::App for GuiApp {
 
         let mut remote_actions = ui::remote::RemoteTabActions::default();
         let mut update_action: Option<ui::update::UpdateAction> = None;
+        let mut settings_nav: Option<ui::settings::SettingsNav> = None;
         let settings = &mut self.settings;
         let service_ui = &mut self.service_ui;
         let logs_state = &mut self.logs_state;
@@ -738,8 +928,8 @@ impl eframe::App for GuiApp {
                         );
                     }
                     3 => {
-                        // 设置页自带「页头 + 顶部分组 Tab + 滚动内容」，调用方不再包 ScrollArea。
-                        let (prefs_changed, action) = ui::settings::show(
+                        // 设置页自带「页头 + 左分类栏 + 滚动内容」，调用方不再包 ScrollArea。
+                        let outcome = ui::settings::show(
                             ui,
                             settings_page,
                             settings,
@@ -749,14 +939,16 @@ impl eframe::App for GuiApp {
                             service_ui,
                             app_state.update.as_ref(),
                         );
-                        if prefs_changed {
+                        if outcome.prefs_changed {
                             if let Err(e) = prefs::save(prefs_mut) {
                                 tracing::warn!("GUI 偏好保存失败：{e}");
                             }
                         }
-                        if action.is_some() {
-                            update_action = action;
+                        if outcome.update_action.is_some() {
+                            update_action = outcome.update_action;
                         }
+                        // 主题 / 强调色 / 跳页由 `main` 统一应用（设置页不碰全局样式与页签）。
+                        settings_nav = outcome.nav;
                     }
                     4 => ui::logs::show(ui, &app_state.log_buffer, logs_state),
                     _ => {}
@@ -764,6 +956,20 @@ impl eframe::App for GuiApp {
             });
         if let Some(on) = remote_actions.allow_remote {
             self.apply_allow_remote(on);
+        }
+        // 设置页带回来的界面级动作：主题 / 强调色变化要重算全局样式；「前往远程页」切页签。
+        if let Some(nav) = settings_nav {
+            match nav {
+                ui::settings::SettingsNav::Restyle => {
+                    apply_theme(ctx, self.prefs.theme, self.prefs.accent_source);
+                }
+                ui::settings::SettingsNav::RemotePage => {
+                    self.selected_tab = 2;
+                    self.remote_page.tab = ui::remote::RemoteTab::LocalControl;
+                }
+            }
+            // 样式/页签在本帧已经画完之后才换：立刻重绘一帧，别让用户看到一帧旧配色。
+            ctx.request_repaint();
         }
         if let Some(policy) = remote_actions.approval_policy {
             self.apply_approval_policy(policy);
@@ -2017,7 +2223,7 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
 
     let viewport = {
         let mut vp = egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 600.0])
+            .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([480.0, 430.0])
             .with_visible(true);
         if let Some(icon) = load_window_icon() {
@@ -2059,7 +2265,7 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             fonts::setup_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx, prefs.theme);
+            apply_theme(&cc.egui_ctx, prefs.theme, prefs.accent_source);
             // 把 HWND 与 egui 上下文交给托盘线程：隐藏窗口的还原必须走原生调用。
             tray_bridge.attach(cc);
             // `wgpu_render_state` 是「本次运行真的在 wgpu 上」的唯一判据：有它才能用 GPU

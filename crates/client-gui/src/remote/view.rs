@@ -34,6 +34,78 @@ use super::{
 };
 use super::{keycode, modifier};
 
+/// 控制中心的下拉面板种类（`RemoteView::panel` 的值，`Copy` 枚举、不落盘）。
+///
+/// 六个栏目 + T4 的「更多」：`More` 不是第七个栏目，而是窄窗口下把「交互」「工具」两组收进
+/// 一个下拉的容器（02 §6.2 T4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPanelKind {
+    /// 显示屏。
+    Display,
+    /// 画质（预设卡 + 帧率 + 编码偏好）。
+    Quality,
+    /// 窗口（尺寸 / 缩放 / 放大增强 / 全屏 / 收起 / 自动隐藏 / 隐藏窗口）。
+    Window,
+    /// 声音（转发开关 + 播放音量）。
+    Sound,
+    /// 交互（剪贴板 / 独占键盘 / 锁屏 / 请求控制）。
+    Interact,
+    /// 工具（侧栏 / 统计角标 / 测延迟 / 重试 P2P）。
+    Tools,
+    /// 窄窗口的「更多」：交互 + 工具两组（T4）。
+    More,
+}
+
+/// 控制中心顶栏的四个宽度档（02 §6.2）。
+///
+/// **按窗口逻辑宽判定、渲染前定档**：egui 的 `Area` 按内容自适应宽度、不会换行，事后看有
+/// 没有溢出再补救是来不及的（整条会被 `constrain` 推到屏幕外）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarTier {
+    /// ≥ 900：状态簇全量（含状态文字）+ 6 个栏目（图标 + 文字）。
+    Full,
+    /// 760–899：去掉状态文字，其余同 Full。
+    NoStatusText,
+    /// 620–759：去掉路径文字与栏目文字（栏目只剩 32×32 图标，tooltip 带当前值）。
+    IconsOnly,
+    /// < 620：「交互」「工具」收进「更多」。
+    Overflow,
+}
+
+impl ToolbarTier {
+    /// 按窗口逻辑宽判定档位（断点见 02 §6.2）。
+    #[must_use]
+    pub fn of(width: f32) -> Self {
+        if width >= 900.0 {
+            Self::Full
+        } else if width >= 760.0 {
+            Self::NoStatusText
+        } else if width >= 620.0 {
+            Self::IconsOnly
+        } else {
+            Self::Overflow
+        }
+    }
+
+    /// 栏目按钮是否带文字（Full / NoStatusText）。
+    #[must_use]
+    pub fn shows_category_text(self) -> bool {
+        matches!(self, Self::Full | Self::NoStatusText)
+    }
+
+    /// 状态簇是否显示状态文字（仅 Full）。
+    #[must_use]
+    pub fn shows_state_text(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// 状态簇是否显示路径文字（Full / NoStatusText）。
+    #[must_use]
+    pub fn shows_path_text(self) -> bool {
+        matches!(self, Self::Full | Self::NoStatusText)
+    }
+}
+
 /// 会话窗口内需要跨帧留存的**本地输入态**（纯 UI 用，引擎不读取）。
 ///
 /// egui 是即时模式：文本框内容必须自己存着，否则每帧都会被清空。放在这里而不是 egui
@@ -372,13 +444,19 @@ pub struct RemoteView {
     pub frame_rate: u8,
     /// 本会话是否已把帧率下发给被控端；会话结束时复位，下一场重新下发。
     frame_rate_sent: bool,
-    /// 设置弹窗开关，不落盘（纯运行时状态：会话结束时关闭）。
-    pub settings_open: bool,
-    /// 工具条上的「会话切换」菜单是否展开（不落盘，会话结束时关闭）。
+    /// 控制中心当前展开的下拉面板（不落盘，会话结束时关闭）。
     ///
-    /// 菜单是浮在画面之上的浮层，展开期间 [`Self::capture_input`] 直接返回、工具条也不自动隐藏
-    /// （同 `settings_open` 的门控），否则点菜单项的点击/按键会被同时注入远端。
-    pub switch_menu_open: bool,
+    /// 面板是浮在画面之上的浮层：展开期间 [`Self::capture_input`] 直接返回、工具条也不自动隐藏
+    /// （同锁屏确认的门控），否则点面板控件的点击/按键会被同时注入远端。
+    pub panel: Option<ControlPanelKind>,
+    /// 会话标签条上一帧的实测矩形（点面板外关闭的判据之一）。
+    ///
+    /// 瞬态：每帧渲染时覆盖；会话切换（[`Self::reset_session`]）清空。
+    pub tab_strip_rect: Option<egui::Rect>,
+    /// 「测延迟」按钮最后一次点击的时刻（1.2s 内按钮文字显示「已发送」）。
+    ///
+    /// 瞬态：`reset_session` 清空，避免新会话沿用上一场的「已发送」。
+    pub ping_sent_at: Option<Instant>,
     /// 锁屏二次确认弹层开关，不落盘（纯运行时状态：会话结束时关闭）。
     ///
     /// 工具条上的锁屏按钮只把它置 true，由 `session_window` 画确认弹层——弹层打开期间
@@ -532,8 +610,9 @@ impl RemoteView {
             scale: ViewScale::default(),
             frame_rate: DEFAULT_FRAME_RATE,
             frame_rate_sent: false,
-            settings_open: false,
-            switch_menu_open: false,
+            panel: None,
+            tab_strip_rect: None,
+            ping_sent_at: None,
             confirm_lock: false,
             session_hint_dismissed: false,
             file_transfer_side_opened: false,
@@ -750,8 +829,10 @@ impl RemoteView {
         self.frame_rate_sent = false;
         // 画质同理；设置弹窗属于上一场的 UI 状态，不应带到下一场。
         self.quality_sent = false;
-        self.settings_open = false;
-        self.switch_menu_open = false;
+        // 控制中心面板与标签条矩形都属于上一场的 UI 状态：不带进下一场。
+        self.panel = None;
+        self.tab_strip_rect = None;
+        self.ping_sent_at = None;
         self.confirm_lock = false;
         self.file_transfer_side_opened = false;
         self.window_focused = false;
@@ -870,6 +951,9 @@ impl RemoteView {
         self.toolbar_collapsed = true;
         // 收起态不画展开工具条，可见性同步归位；展开时由 [`Self::expand_toolbar`] 重新置 true。
         self.toolbar_visible = false;
+        // 面板只能从顶栏的栏目按钮打开，而折叠态不画顶栏——不收起来的话面板会孤零零地悬在
+        // 一枚胶囊下面（02 §6.5「折叠态 + 面板打开：不可能同时成立」）。
+        self.panel = None;
     }
 
     /// 从收起态展开工具条，并把自动隐藏计时重置到现在——用户刚点过，就该完整停留一个窗口。
@@ -1079,9 +1163,9 @@ impl RemoteView {
             self.pan_anchor = None;
             return;
         }
-        // 设置 / 锁屏确认弹窗 / 会话切换菜单打开期间不转发任何输入：浮层悬在画面之上，
+        // 控制中心面板 / 锁屏确认弹窗打开期间不转发任何输入：浮层悬在画面之上，
         // 点击/按键都只属于本地 UI。本帧不置 `capture_this_frame`，窗口回调会据此补发一次按键抬起。
-        if self.settings_open || self.confirm_lock || self.switch_menu_open {
+        if self.panel.is_some() || self.confirm_lock {
             self.pan_anchor = None;
             return;
         }

@@ -110,6 +110,35 @@ impl UpscaleMode {
     }
 }
 
+/// 强调色来源。
+///
+/// 默认 [`Self::Brand`]：品牌蓝青是设计期算好的色阶（`accent / accent_hover / accent_dim /
+/// brand 渐变`），对比度可预测；跟随系统强调色降级为显式选项——用户选黄/绿时 `accent_dim`
+/// 会变成脏黄/脏绿，选中态、图标砖、进度条颜色全部漂移（见 01 §2.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentSource {
+    /// 固定品牌蓝青（默认）。
+    #[default]
+    Brand,
+    /// 跟随系统强调色（走亮度钳制，见 `ui::theme::accent_set`）。
+    System,
+}
+
+impl AccentSource {
+    /// 全部选项（设置页分段控件顺序）。
+    pub const ALL: [Self; 2] = [Self::Brand, Self::System];
+
+    /// 中文标签。
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brand => "品牌蓝青",
+            Self::System => "跟随系统",
+        }
+    }
+}
+
 /// GUI 偏好根结构（serde(default) 保证前向兼容）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[expect(
@@ -120,6 +149,9 @@ pub struct GuiPrefs {
     /// 主题偏好。
     #[serde(default)]
     pub theme: ThemePref,
+    /// 强调色来源。旧 `gui.toml` 缺此字段 → 默认品牌蓝青（一次性的视觉变化）。
+    #[serde(default)]
+    pub accent_source: AccentSource,
     /// 是否允许被其他客户端远程控制。**默认关闭**：开启等于把本机屏幕与输入
     /// 交给持有效 token 的对端，必须是用户的显式选择，且随进程重启保留。
     #[serde(default)]
@@ -311,6 +343,8 @@ impl Default for GuiPrefs {
     fn default() -> Self {
         Self {
             theme: ThemePref::default(),
+            // 与字段上的 `#[serde(default)]` 保持一致（默认品牌蓝青）。
+            accent_source: AccentSource::default(),
             allow_remote: false,
             remote_approval: ApprovalPolicy::default(),
             remote_auto_lock_on_disconnect: false,
@@ -1091,5 +1125,30 @@ mod tests {
         assert_eq!(list, vec!["mini"]);
         toggle_favorite_peer(&mut list, "");
         assert_eq!(list, vec!["mini"]);
+    }
+
+    /// 强调色来源：旧配置缺键 → 默认品牌蓝青；显式选择能往返。
+    #[test]
+    fn accent_source_defaults_to_brand_and_roundtrips() {
+        // 全新默认与「旧 gui.toml 缺字段」两条路径都必须落到品牌蓝青。
+        assert_eq!(GuiPrefs::default().accent_source, AccentSource::Brand);
+        let legacy: GuiPrefs = toml::from_str("theme = \"dark\"\n").expect("旧配置应能解析");
+        assert_eq!(legacy.accent_source, AccentSource::Brand);
+
+        // 显式切到跟随系统后能原样读回（用户选择必须保留）。
+        let prefs = GuiPrefs {
+            accent_source: AccentSource::System,
+            ..GuiPrefs::default()
+        };
+        let text = toml::to_string(&prefs).expect("序列化");
+        let parsed: GuiPrefs = toml::from_str(&text).expect("反序列化");
+        assert_eq!(parsed.accent_source, AccentSource::System);
+
+        // 两种来源的标签互不相同（分段控件靠它区分）。
+        assert_ne!(
+            AccentSource::Brand.label(),
+            AccentSource::System.label(),
+            "强调色来源标签不得重复"
+        );
     }
 }

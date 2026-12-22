@@ -206,9 +206,12 @@ fn poll_pending_approval(
 
 fn handle(bridge: &TrayBridge, app_state: &AppState, action: TrayAction) {
     match action {
-        TrayAction::Restore => bridge.show(),
-        TrayAction::Show => {
-            bridge.set_tab(0);
+        // 左键还原与菜单「打开主界面…」现在同落地：都只把窗口叫回来、**保持当前页**
+        // （菜单里已经有三个明确的跳转项，这个入口再偷偷跳页会让人丢掉正在看的上下文，02 §7.1）。
+        TrayAction::Restore | TrayAction::Show => bridge.show(),
+        // 「远程控制…」：直达远程页（2 → 远程）。托盘是常驻入口，多一步导航就少一次直达。
+        TrayAction::Remote => {
+            bridge.set_tab(2);
             bridge.show();
         }
         // 「设置」与「服务设置」同落地（设置就是那个 Tab），下标见 `show_tabs`：

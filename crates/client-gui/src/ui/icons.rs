@@ -78,6 +78,50 @@ pub enum Icon {
     Star,
     /// 会话切换：上下两支反向箭头（⇆）。
     Switch,
+    /// 控制中心「显示屏」：两台错位的显示器。
+    ///
+    /// 下列图标属于 01 §6.3 的既定清单（`every_icon_is_listed` 已锁 43 项）。其中 6 个已被
+    /// 控制中心栏目用上；剩下 6 个暂无调用点（原因逐项注明），故按项豁免 `dead_code`。
+    Displays,
+    /// 控制中心「画质」：四角星。
+    Sparkle,
+    /// 控制中心「窗口」：带顶栏的应用窗口。
+    Window,
+    /// 控制中心「交互」：鼠标。
+    Mouse,
+    /// 控制中心「工具」：扳手。
+    Wrench,
+    /// 全屏。
+    Fullscreen,
+    /// 退出远控：门框 + 右向箭头。
+    #[allow(
+        dead_code,
+        reason = "暂无调用点：控制中心的「退出」是 Danger 文字按钮（01 §4.4.2 要求有文字）"
+    )]
+    Logout,
+    /// 溢出「更多」：三个点。
+    More,
+    /// 置顶（窗口）。
+    #[allow(dead_code, reason = "暂无调用点：窗口置顶功能尚未实现")]
+    Pin,
+    /// 剪贴板。
+    #[allow(
+        dead_code,
+        reason = "暂无调用点：「剪贴板自动同步」是 switch_row（无图标）"
+    )]
+    Clipboard,
+    /// 独占键盘。
+    #[allow(dead_code, reason = "暂无调用点：「独占键盘」是 switch_row（无图标）")]
+    Keyboard,
+    /// 文件上传（`Download` 的镜像）。
+    #[allow(dead_code, reason = "暂无调用点：文件侧栏的上传入口仍是文字按钮")]
+    Upload,
+    /// 文件夹（文件与剪贴板侧栏）。
+    #[allow(
+        dead_code,
+        reason = "暂无调用点：「文件与剪贴板侧栏」是 switch_row（无图标）"
+    )]
+    Folder,
 }
 
 /// 分配一枚 `size`×`size` 的图标并返回悬停响应。
@@ -297,15 +341,114 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.line(&[(20.0, 15.4), (4.0, 15.4)]);
             pen.line(&[(7.6, 11.8), (4.0, 15.4), (7.6, 19.0)]);
         }
+        Icon::Displays => {
+            // 两台错位的显示器：后框在左上，前框在右下（前框内一条底边标出屏幕下沿）。
+            pen.rounded_rect(2.5, 5.0, 16.5, 15.0, 1.8);
+            pen.rounded_rect(7.5, 9.0, 21.5, 19.0, 1.8);
+            pen.line(&[(11.5, 15.6), (17.5, 15.6)]);
+        }
+        Icon::Sparkle => {
+            // 四角星（8 尖，外 9.2 / 内 3.1）+ 右上角一枚小星。
+            let mut points = Vec::with_capacity(8);
+            for i in 0..8 {
+                let radius = if i % 2 == 0 { 9.2 } else { 3.1 };
+                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32) / 8.0;
+                points.push((10.0 + angle.cos() * radius, 13.5 + angle.sin() * radius));
+            }
+            pen.closed_line(&points);
+            let mut small = Vec::with_capacity(8);
+            for i in 0..8 {
+                let radius = if i % 2 == 0 { 2.5 } else { 0.9 };
+                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32) / 8.0;
+                small.push((19.4 + angle.cos() * radius, 4.8 + angle.sin() * radius));
+            }
+            pen.closed_line(&small);
+        }
+        Icon::Window => {
+            // 应用窗口：外框 + 顶栏横线 + 左上一个圆点（够读，不堆三个点）。
+            pen.rounded_rect(3.0, 4.5, 21.0, 19.5, 2.0);
+            pen.line(&[(3.0, 9.0), (21.0, 9.0)]);
+            pen.dot(6.4, 6.8, 0.8);
+        }
+        Icon::Mouse => {
+            // 鼠标：竖向圆角矩形 + 中线（键区分界）+ 左键分线。
+            pen.rounded_rect(8.0, 3.0, 16.0, 21.0, 4.0);
+            pen.line(&[(8.0, 10.5), (16.0, 10.5)]);
+            pen.line(&[(12.0, 3.4), (12.0, 10.5)]);
+        }
+        Icon::Wrench => {
+            // 45° 扳手：斜杆 + 端部开口圆弧（缺口朝右上，远离手柄）。
+            pen.line(&[(6.5, 17.5), (14.6, 9.4)]);
+            pen.arc(16.6, 7.4, 3.3, 0.4, 4.2);
+        }
+        Icon::Fullscreen => {
+            // 四个角折线（L 形），外框 3.5 → 20.5。
+            pen.line(&[(3.5, 9.0), (3.5, 3.5), (9.0, 3.5)]);
+            pen.line(&[(15.0, 3.5), (20.5, 3.5), (20.5, 9.0)]);
+            pen.line(&[(3.5, 15.0), (3.5, 20.5), (9.0, 20.5)]);
+            pen.line(&[(15.0, 20.5), (20.5, 20.5), (20.5, 15.0)]);
+        }
+        Icon::Logout => {
+            // 门框（左侧开口）+ 右向箭头：退出远控是「离开这扇门」。
+            pen.line(&[(11.0, 4.0), (4.0, 4.0), (4.0, 20.0), (11.0, 20.0)]);
+            pen.line(&[(10.5, 12.0), (20.0, 12.0)]);
+            pen.line(&[(16.4, 8.4), (20.0, 12.0), (16.4, 15.6)]);
+        }
+        Icon::More => {
+            for x in [6.0_f32, 12.0, 18.0] {
+                pen.dot(x, 12.0, 1.4);
+            }
+        }
+        Icon::Pin => {
+            // 钉头（上宽下窄的梯形）+ 针身。
+            pen.closed_line(&[(7.6, 3.6), (16.4, 3.6), (14.2, 9.4), (9.8, 9.4)]);
+            pen.line(&[(12.0, 9.4), (12.0, 20.4)]);
+        }
+        Icon::Clipboard => {
+            // 剪贴板：板面 + 顶部夹子 + 两行内容线。
+            pen.rounded_rect(5.0, 5.5, 19.0, 21.0, 2.0);
+            pen.rounded_rect(9.0, 3.0, 15.0, 7.5, 1.4);
+            pen.line(&[(8.5, 11.8), (15.5, 11.8)]);
+            pen.line(&[(8.5, 15.6), (15.5, 15.6)]);
+        }
+        Icon::Keyboard => {
+            // 键盘：外框 + 两行三列按键 + 空格线。
+            pen.rounded_rect(2.5, 6.5, 21.5, 18.5, 2.0);
+            for y in [10.4_f32, 13.6] {
+                for x in [6.8_f32, 12.0, 17.2] {
+                    pen.dot(x, y, 0.85);
+                }
+            }
+            pen.line(&[(8.6, 16.4), (15.4, 16.4)]);
+        }
+        Icon::Upload => {
+            // 与 `Download` 同构、箭头朝上。
+            pen.line(&[(12.0, 15.0), (12.0, 3.0)]);
+            pen.line(&[(7.2, 7.6), (12.0, 2.8), (16.8, 7.6)]);
+            pen.line(&[(4.0, 19.5), (20.0, 19.5)]);
+        }
+        Icon::Folder => {
+            // 文件夹：外轮廓 + 左上标签（3,6 → 9,6 → 11,8.5）。
+            pen.line(&[
+                (3.0, 19.0),
+                (3.0, 6.0),
+                (9.0, 6.0),
+                (11.0, 8.6),
+                (21.0, 8.6),
+                (21.0, 19.0),
+                (3.0, 19.0),
+            ]);
+        }
     }
 }
 
-/// 应用品牌标记：强调色圆角方块 + 双向箭头（隧道）。
+/// 应用品牌标记：圆角方底（品牌渐变 `brand_from → brand_to`）+ 双向箭头（隧道）。
 pub fn app_mark(ui: &mut Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = crate::ui::theme::palette(ui.style());
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(6), p.accent);
+    // 圆角 0.28·size（28 → 8，与 01 §4.1.1 的「圆角 8」一致）。
+    crate::ui::theme::brand_fill(painter, rect, size * 0.28, p.brand_from, p.brand_to);
     let k = size / 24.0;
     let origin = rect.min + (rect.size() - Vec2::splat(size)) / 2.0;
     let pen = Pen {
@@ -447,7 +590,20 @@ mod tests {
             Icon::SpeakerMuted,
             Icon::Star,
             Icon::Switch,
+            Icon::Displays,
+            Icon::Sparkle,
+            Icon::Window,
+            Icon::Mouse,
+            Icon::Wrench,
+            Icon::Fullscreen,
+            Icon::Logout,
+            Icon::More,
+            Icon::Pin,
+            Icon::Clipboard,
+            Icon::Keyboard,
+            Icon::Upload,
+            Icon::Folder,
         ];
-        assert_eq!(icons.len(), 30);
+        assert_eq!(icons.len(), 43);
     }
 }

@@ -58,8 +58,10 @@ impl TrayState {
 
 /// 菜单项 ID（与 eframe 侧分发对齐）。
 pub mod ids {
-    /// 显示/聚焦主面板。
+    /// 显示/聚焦主面板（保持当前页）。
     pub const SHOW: &str = "show";
+    /// 远程 Tab（「远程控制…」）。
+    pub const REMOTE: &str = "remote";
     /// 设置 Tab。
     pub const SETTINGS: &str = "settings";
     /// 设置 Tab 的「无人值守被控端」一节（与 [`SETTINGS`] 分开：那条只是打开设置，
@@ -117,13 +119,18 @@ pub struct TrayHandle {
 
 /// 构造托盘图标与菜单，返回可持久持有的句柄（调用方需持有其生命周期）。
 ///
-/// 图标三态可通过 `handle.icon.set_icon(...)` 切换；此处先以离线态创建。
+/// 图标四态可通过 `handle.icon.set_icon(...)` 切换；此处先以离线态创建。
 /// `allow_remote` 为「允许被远程控制」的初始勾选态（取自持久化偏好）。
+///
+/// 菜单顺序见 02 §7.1：三项只读状态 → 「打开主界面… / 远程控制… / 允许被远程控制 / 重连」→
+/// 「设置… / 服务设置…」→ 「退出」。**文案除「打开面板…」→「打开主界面…」外一字未改**
+/// （首行状态由 [`status_menu_text_with_pending`] 生成，被单测锁住）。
 pub fn build_tray(allow_remote: bool) -> anyhow::Result<TrayHandle> {
     let status_item = MenuItem::with_id("status", "● 离线", false, None);
     let server_item = MenuItem::with_id("server", "服务器：未配置", false, None);
     let service_item = MenuItem::with_id(SERVICE_STATE_ID, "服务：—", false, None);
-    let show_item = MenuItem::with_id(ids::SHOW, "打开面板…", true, None);
+    let show_item = MenuItem::with_id(ids::SHOW, "打开主界面…", true, None);
+    let remote_item = MenuItem::with_id(ids::REMOTE, "远程控制…", true, None);
     let settings_item = MenuItem::with_id(ids::SETTINGS, "设置…", true, None);
     let service_settings_item = MenuItem::with_id(ids::SERVICE, "服务设置…", true, None);
     let reconnect_item = MenuItem::with_id(ids::RECONNECT, "重连", true, None);
@@ -142,32 +149,28 @@ pub fn build_tray(allow_remote: bool) -> anyhow::Result<TrayHandle> {
         &service_item,
         &PredefinedMenuItem::separator(),
         &show_item,
+        &remote_item,
+        &allow_remote_item,
+        &reconnect_item,
+        &PredefinedMenuItem::separator(),
         &settings_item,
         &service_settings_item,
-        &PredefinedMenuItem::separator(),
-        &allow_remote_item,
-        &PredefinedMenuItem::separator(),
-        &reconnect_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ])?;
 
-    let icon_bytes = offline_icon_bytes();
-    let icon = if let Some((rgba, w, h)) = load_icon_rgba(icon_bytes) {
-        tray_icon::Icon::from_rgba(rgba, w, h)?
-    } else {
-        // 空图标兜底
-        tray_icon::Icon::from_rgba(vec![0, 0, 0, 0], 1, 1)?
-    };
+    let icon = initial_icon()?;
 
     let tray = TrayIconBuilder::new()
         .with_tooltip("rust-tunnel — 离线")
         .with_icon(icon)
-        .with_icon_as_template(true)
+        // 模板图只在 macOS 有意义（系统按菜单栏深浅自动反相）；Windows 上是彩色图。
+        .with_icon_as_template(cfg!(target_os = "macos"))
         .with_menu(Box::new(menu))
-        // 左键直接还原主窗口，右键才弹菜单：托盘常驻应用最自然的操作预期。
-        // 若保持默认 `true`，左键只会弹菜单，用户会觉得「点图标没反应」。
-        .with_menu_on_left_click(false)
+        // Windows：左键直接还原主窗口、右键才弹菜单——托盘常驻应用最自然的操作预期。
+        // macOS：左键点菜单栏图标就是「打开菜单」，此时再 Restore 会一次点击做两件事
+        // （见 `from_tray_event` 的 `menu_on_left_click`）。
+        .with_menu_on_left_click(cfg!(target_os = "macos"))
         .build()?;
 
     // 消费未处理的菜单事件（避免堆积）；点击/菜单事件由 tray-icon + muda 的全局
@@ -181,6 +184,32 @@ pub fn build_tray(allow_remote: bool) -> anyhow::Result<TrayHandle> {
         service_item,
         allow_remote_item,
     })
+}
+
+/// 初始托盘图标（离线态）。
+///
+/// Windows：程序化生成的 16px 彩色图标（浅色任务栏假设）；macOS：36px 模板图。
+/// 构造失败时回退到仓库里的 `icons/tray-icon@2x.png`，再失败给一枚全透明 1×1 图标——
+/// 图标画不出来不该让整个托盘构建失败。
+fn initial_icon() -> anyhow::Result<tray_icon::Icon> {
+    #[cfg(target_os = "macos")]
+    let generated = {
+        let rgba = crate::tray_icon::template_rgba_for(TrayState::Offline, false, 36);
+        tray_icon::Icon::from_rgba(rgba, 36, 36).ok()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let generated = {
+        let rgba = crate::tray_icon::rgba_for(TrayState::Offline, false, 16, false);
+        tray_icon::Icon::from_rgba(rgba, 16, 16).ok()
+    };
+    if let Some(icon) = generated {
+        return Ok(icon);
+    }
+    if let Some((rgba, w, h)) = load_icon_rgba(offline_icon_bytes()) {
+        return Ok(tray_icon::Icon::from_rgba(rgba, w, h)?);
+    }
+    // 空图标兜底
+    Ok(tray_icon::Icon::from_rgba(vec![0, 0, 0, 0], 1, 1)?)
 }
 
 /// 错误文案在托盘菜单中展示的最大字符数（超出截断）。
@@ -244,6 +273,25 @@ pub fn status_menu_text_with_service(
         return SERVICE_OWNED_MENU.to_string();
     }
     status_menu_text(status)
+}
+
+/// 带「待确认接入」后缀的首行文案（02 §7.2）。
+///
+/// 待确认请求出现时，托盘图标会加红点、tooltip 会换文案，但**菜单首行是唯一常驻的文字
+/// 通道**（用户可能正开着菜单）。后缀追加在既有首行之后，不改常量文案：
+/// `pending == false` 时与 [`status_menu_text_with_service`] 逐字相同。
+#[must_use]
+pub fn status_menu_text_with_pending(
+    status: &rust_tunnel_client::ClientStatus,
+    owner: IdentityOwner,
+    pending: bool,
+) -> String {
+    let base = status_menu_text_with_service(status, owner);
+    if pending {
+        format!("{base} · 待确认接入")
+    } else {
+        base
+    }
 }
 
 /// 菜单次行文案：服务器地址（截断 28 字符，空则显示未配置）。
@@ -318,8 +366,13 @@ pub enum TrayAction {
     /// 与 [`Self::Show`] 分开：用户只是想把窗口叫回来，不该顺手把他正在看的页面
     /// （比如日志）切走。
     Restore,
-    /// 显示主窗口并切到状态 Tab（菜单「打开面板…」）。
+    /// 显示主窗口并**保持当前页**（菜单「打开主界面…」）。
+    ///
+    /// 菜单里已有「远程控制…」「设置…」「服务设置…」三个明确跳转项，这个入口再偷偷跳页
+    /// 会让人丢上下文（02 §7.1）。
     Show,
+    /// 显示主窗口并切到远程 Tab（菜单「远程控制…」）。
+    Remote,
     /// 聚焦设置 Tab。
     Settings,
     /// 打开设置 Tab 的「无人值守被控端」一节（与 [`Self::Settings`] 同落地：设置就是那个 Tab，
@@ -338,6 +391,7 @@ impl TrayAction {
     fn from_menu_id(id: &str) -> Option<Self> {
         match id {
             ids::SHOW => Some(Self::Show),
+            ids::REMOTE => Some(Self::Remote),
             ids::SETTINGS => Some(Self::Settings),
             ids::SERVICE => Some(Self::Service),
             ids::RECONNECT => Some(Self::Reconnect),
@@ -350,7 +404,13 @@ impl TrayAction {
     /// 托盘图标点击 → 动作：左键单击/双击 = 还原主窗口（右键由 muda 弹菜单）。
     ///
     /// 只认 `Up`：Windows 会同时发按下与抬起两个事件，认 `Down` 会让一次点击触发两遍。
-    fn from_tray_event(event: &TrayIconEvent) -> Option<Self> {
+    ///
+    /// `menu_on_left_click` 为真（macOS）时左键本身就是「打开菜单」，**不能再还原窗口**，
+    /// 否则一次点击会同时弹菜单并把主窗口拉到前台。Windows 上为假，行为与旧版一致。
+    fn from_tray_event(event: &TrayIconEvent, menu_on_left_click: bool) -> Option<Self> {
+        if menu_on_left_click {
+            return None;
+        }
         match event {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -381,7 +441,8 @@ pub fn poll_tray_actions() -> Vec<TrayAction> {
         }
     }
     while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-        if let Some(a) = TrayAction::from_tray_event(&ev) {
+        // macOS 的菜单由左键触发（`with_menu_on_left_click(true)`），左键事件不该再还原窗口。
+        if let Some(a) = TrayAction::from_tray_event(&ev, cfg!(target_os = "macos")) {
             out.push(a);
         }
     }
@@ -492,6 +553,7 @@ mod tests {
     fn every_menu_id_maps_to_an_action_and_unknown_ids_are_none() {
         let cases: &[(&str, TrayAction)] = &[
             (ids::SHOW, TrayAction::Show),
+            (ids::REMOTE, TrayAction::Remote),
             (ids::SETTINGS, TrayAction::Settings),
             (ids::SERVICE, TrayAction::Service),
             (ids::RECONNECT, TrayAction::Reconnect),
@@ -501,8 +563,8 @@ mod tests {
         for (id, expected) in cases {
             assert_eq!(TrayAction::from_menu_id(id), Some(*expected), "菜单项 {id}");
         }
-        // 表必须覆盖 `ids` 的**全部**常量（现在是 6 个）——加常量却漏测时这里先炸。
-        assert_eq!(cases.len(), 6);
+        // 表必须覆盖 `ids` 的**全部**常量（现在是 7 个）——加常量却漏测时这里先炸。
+        assert_eq!(cases.len(), 7);
 
         // 只读项用的是裸字符串 id（刻意不在 `ids` 里），必须得到 `None`：它们被禁用、
         // 不会产生 MenuEvent，不该被当成动作。
@@ -528,34 +590,86 @@ mod tests {
     #[test]
     fn left_click_restores_and_right_click_does_not() {
         assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up)),
+            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up), false),
             Some(TrayAction::Restore)
         );
         assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down)),
+            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down), false),
             None
         );
         assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Right, MouseButtonState::Up)),
+            TrayAction::from_tray_event(&click(MouseButton::Right, MouseButtonState::Up), false),
             None
         );
         assert_eq!(
-            TrayAction::from_tray_event(&TrayIconEvent::DoubleClick {
-                id: tray_icon::TrayIconId::new("test"),
-                position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-                rect: tray_icon::Rect::default(),
-                button: MouseButton::Left,
-            }),
+            TrayAction::from_tray_event(
+                &TrayIconEvent::DoubleClick {
+                    id: tray_icon::TrayIconId::new("test"),
+                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+                    rect: tray_icon::Rect::default(),
+                    button: MouseButton::Left,
+                },
+                false
+            ),
             Some(TrayAction::Restore)
         );
         // 鼠标进出/移动不能触发窗口操作。
         assert_eq!(
-            TrayAction::from_tray_event(&TrayIconEvent::Enter {
-                id: tray_icon::TrayIconId::new("test"),
-                position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-                rect: tray_icon::Rect::default(),
-            }),
+            TrayAction::from_tray_event(
+                &TrayIconEvent::Enter {
+                    id: tray_icon::TrayIconId::new("test"),
+                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+                    rect: tray_icon::Rect::default(),
+                },
+                false
+            ),
             None
         );
+    }
+
+    /// macOS：菜单由左键触发，左键事件**一律**不能还原窗口（否则一次点击做两件事）。
+    #[test]
+    fn menu_on_left_click_ignores_left_clicks() {
+        assert_eq!(
+            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up), true),
+            None
+        );
+        assert_eq!(
+            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down), true),
+            None
+        );
+        assert_eq!(
+            TrayAction::from_tray_event(
+                &TrayIconEvent::DoubleClick {
+                    id: tray_icon::TrayIconId::new("test"),
+                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+                    rect: tray_icon::Rect::default(),
+                    button: MouseButton::Left,
+                },
+                true
+            ),
+            None
+        );
+    }
+
+    /// 待确认后缀：只在 pending 时追加「 · 待确认接入」，且必须**保留**原首行文案；
+    /// `pending == false` 时与原函数逐字相同（常量文案不能被后缀改掉）。
+    #[test]
+    fn pending_suffix_keeps_status_text_and_adds_marker() {
+        let connected = status(true, None);
+        let base = status_menu_text_with_service(&connected, IdentityOwner::Gui);
+        let pending = status_menu_text_with_pending(&connected, IdentityOwner::Gui, true);
+        assert!(pending.contains(&base), "待确认文案丢了原状态：{pending}");
+        assert!(pending.contains("待确认接入"), "{pending}");
+        assert_eq!(
+            status_menu_text_with_pending(&connected, IdentityOwner::Gui, false),
+            base,
+            "pending=false 必须与原函数逐字相同"
+        );
+
+        // 服务接管 + 待确认：两条信息都要在（服务接管首行不能被后缀覆盖）。
+        let owned = status_menu_text_with_pending(&connected, IdentityOwner::Service, true);
+        assert!(owned.contains("服务已接管"), "{owned}");
+        assert!(owned.contains("待确认接入"), "{owned}");
     }
 }
