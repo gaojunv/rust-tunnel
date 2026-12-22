@@ -44,7 +44,8 @@ name = "rust-tunnel-client"
 #          默认 16ms 最小更新间隔（4K120 实测编码 117fps）。数据面协议未变。
 # 0.32.5 = 数据面 v15（与 client-gui 同版本列车）；含编码看门狗/可靠层/分片流/音频同步等。
 # 0.34.0 = 与 client-gui 同版本列车：无人值守会合登记修复、首帧强制 IDR 兜底、UPnP SSDP 多接口发送。
-version = "0.34.0"
+# 0.35.0 = 与 client-gui 同版本列车：远程桌面多开、UPnP/PMP/PCP 映射与 TCP 打洞端点按会话按需申请/撤销。
+version = "0.35.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

@@ -61,7 +61,10 @@ name = "rust-tunnel-client-gui"
 #          登记，消除同名心跳互覆导致的打洞/中继随机失败；启动时同步判定服务归属；编码器对强制关键帧
 #          请求返回非关键帧时保留未兑现请求，避免首帧冻结；SSDP 对每个本机 IPv4 分别发送，修复多宿主
 #          Windows 多播出口选错导致 UPnP/NAT-PMP/PCP 全部静默跳过。数据面仍是 v15，与 0.32.5 可互控。
-version = "0.34.0"
+# 0.35.0 = 远程桌面多开（控制端同时控制多台 + 会话切换/焦点音频收敛）与 Android 文字优先 HEVC 4:4:4
+#          探测开关；UPnP/NAT-PMP/PCP 端口映射与 TCP 打洞端点登记改为会话按需（仅在远程会话尝试/进行期间
+#          申请，最后一个会话断开即撤销）。数据面仍为 v15，与 0.34.0 可互控。
+version = "0.35.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
