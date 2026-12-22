@@ -117,7 +117,7 @@ impl ServiceOp {
 /// `host.toml` 的 `auto_lock` 键，由实例在**会话收尾**时执行；实例模式下锁屏后仍可由服务
 /// 实例继续承载身份并接受下一次接入（GUI 模式则通常失去画面，见根 `CLAUDE.md`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-// 这些布尔字段一一对应 `host.toml` 的键（TLS / 跳过校验 / 自动锁屏 / 原生分辨率），
+// 这些布尔字段一一对应 `host.toml` 的键（TLS / 跳过校验 / 自动锁屏 / 被控端上限），
 // 拆成状态机会让「写文件时逐键对账」变得难读。
 #[expect(
     clippy::struct_excessive_bools,
@@ -142,15 +142,13 @@ pub struct HostSeed {
     approval: ApprovalPolicy,
     /// 会话结束后是否自动锁定屏幕。
     auto_lock: bool,
-    /// 是否允许原生分辨率（4K）编码。**不写进 host.toml 时缺省也是 true**；这里落盘是为了
-    /// 让「GUI 里的选择」原样带到服务实例（用户在设置里关掉，装完的实例也不该偷偷开着）。
-    native_resolution: bool,
-    /// 是否优先协商 H.265/HEVC（不写进 host.toml 时缺省也是 true）。同样把 GUI 当前选择
-    /// 原样带到服务实例。
-    prefer_h265: bool,
-    /// 是否优先 4:4:4（VP9 profile 1，不写进 host.toml 时缺省也是 false）。把 GUI 当前选择
-    /// 原样带到服务实例。
-    prefer_444: bool,
+    /// 被控端上限：是否允许对端请求原生分辨率（4K）编码。**不写进 host.toml 时缺省也是
+    /// true**；这里落盘是为了让「GUI 里的选择」原样带到服务实例（用户在设置里关掉，装完的
+    /// 实例也不该偷偷允许）。
+    allow_native_resolution: bool,
+    /// 被控端上限：是否允许对端请求 4:4:4（文字优先；不写进 host.toml 时缺省也是 true）。
+    /// 把 GUI 当前上限原样带到服务实例，由实例决定是否响应 `CodecOffer.want_444`。
+    allow_444: bool,
     /// 是否允许向对端转发系统声音（不写进 host.toml 时缺省也是 true）。
     audio: bool,
     /// 分阶段延迟诊断日志（安装时把 GUI 当前开关原样带进 `host.toml`）。
@@ -171,9 +169,8 @@ impl HostSeed {
         config: &rust_tunnel_client::ClientConfig,
         approval: ApprovalPolicy,
         auto_lock: bool,
-        native_resolution: bool,
-        prefer_h265: bool,
-        prefer_444: bool,
+        allow_native_resolution: bool,
+        allow_444: bool,
         audio: bool,
         latency_log: bool,
         latency_log_frames: bool,
@@ -188,9 +185,8 @@ impl HostSeed {
             log: config.log.clone(),
             approval,
             auto_lock,
-            native_resolution,
-            prefer_h265,
-            prefer_444,
+            allow_native_resolution,
+            allow_444,
             audio,
             latency_log,
             latency_log_frames,
@@ -230,9 +226,8 @@ impl HostSeed {
             log: &'a str,
             approval: ApprovalPolicy,
             auto_lock: bool,
-            native_resolution: bool,
-            prefer_h265: bool,
-            prefer_444: bool,
+            allow_native_resolution: bool,
+            allow_444: bool,
             audio: bool,
             latency_log: bool,
             latency_log_frames: bool,
@@ -247,9 +242,8 @@ impl HostSeed {
             log: &self.log,
             approval: self.approval,
             auto_lock: self.auto_lock,
-            native_resolution: self.native_resolution,
-            prefer_h265: self.prefer_h265,
-            prefer_444: self.prefer_444,
+            allow_native_resolution: self.allow_native_resolution,
+            allow_444: self.allow_444,
             audio: self.audio,
             latency_log: self.latency_log,
             latency_log_frames: self.latency_log_frames,
@@ -850,7 +844,6 @@ mod tests {
             true,
             true,
             true,
-            true,
             false,
         );
         assert_eq!(seed.approval(), ApprovalPolicy::Auto);
@@ -870,19 +863,27 @@ mod tests {
             "会话结束自动锁屏应写进 host.toml"
         );
         assert_eq!(
-            parsed["native_resolution"].as_bool(),
+            parsed["allow_native_resolution"].as_bool(),
             Some(true),
-            "原生分辨率偏好应原样写进 host.toml（实例据此决定编码宽度）"
+            "被控端「允许对端请求原生分辨率」上限应原样写进 host.toml（实例据此决定编码宽度）"
         );
         assert_eq!(
-            parsed["prefer_h265"].as_bool(),
+            parsed["allow_444"].as_bool(),
             Some(true),
-            "优先 H.265 偏好应原样写进 host.toml（实例据此决定协商优先级）"
+            "被控端「允许对端请求 4:4:4」上限应原样写进 host.toml（实例据此决定是否响应 4:4:4 请求）"
         );
-        assert_eq!(
-            parsed["prefer_444"].as_bool(),
-            Some(true),
-            "4:4:4（VP9）优先偏好应原样写进 host.toml（实例据此决定协商优先级）"
+        // 控制端请求偏好不属于 host.toml（无人值守实例不发起会话）：旧键不得再写出。
+        assert!(
+            parsed.get("prefer_h265").is_none(),
+            "host.toml 不应再写 prefer_h265（实例不发起会话，只保留上限）"
+        );
+        assert!(
+            parsed.get("native_resolution").is_none(),
+            "旧键 native_resolution 应已改名为 allow_native_resolution"
+        );
+        assert!(
+            parsed.get("prefer_444").is_none(),
+            "旧键 prefer_444 应已改名为 allow_444"
         );
         assert_eq!(
             parsed["audio"].as_bool(),
@@ -911,7 +912,6 @@ mod tests {
         let seed = HostSeed::from_config(
             &config,
             ApprovalPolicy::Confirm,
-            false,
             false,
             false,
             false,

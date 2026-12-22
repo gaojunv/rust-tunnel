@@ -180,9 +180,11 @@ mod imp {
                 // 没有 UI 可点；只读策略保证只会接受「仅观看」。
                 approval_policy: rust_tunnel_remote::ApprovalPolicy::Auto,
                 auto_lock_on_disconnect: false,
-                native_resolution: settings.native_resolution,
-                prefer_h265: settings.prefer_h265,
-                prefer_444: settings.prefer_444,
+                allow_native_resolution: settings.allow_native_resolution,
+                // 登录窗口 agent 不发起会话：控制端请求偏好用不到，留默认关闭。
+                controller_prefer_h265: false,
+                controller_prefer_444: false,
+                allow_444: settings.allow_444,
                 punch_migration: true,
                 platform_mode: crate::remote::PlatformMode::LoginWindow,
                 share_dir: None,

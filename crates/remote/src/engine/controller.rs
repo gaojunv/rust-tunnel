@@ -152,8 +152,18 @@ pub struct ControllerConfig {
     /// `None` = 本端不能解 H.265。是否向被控端**声明**该能力还取决于 [`Self::prefer_h265`]：
     /// `CodecOffer.h265 = prefer_h265 && h265_decoder_factory.is_some()`。
     pub h265_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
-    /// 是否**优先接受 H.265/HEVC**（默认 `true`）。`false` 时 offer 里不声明 H.265。
+    /// 控制端是否**请求优先 H.265/HEVC**（默认 `true`）；`false` 时 offer 里不声明 H.265。
+    ///
+    /// 这是**控制端的请求偏好**：经 `CodecOffer.h265` / `h265_444` 上线，被控端只按自身能力
+    /// 与允许开关决定是否接受。只在会话开始时读一次。
     pub prefer_h265: bool,
+    /// 控制端是否**请求文字优先 4:4:4**（默认 `false`）；`false` 时 offer 的 `want_444` 为 false。
+    ///
+    /// 这是**控制端的请求偏好**：经 `CodecOffer.want_444` 上线，被控端只有在自己
+    /// `allow_444` 打开时才理会（优先 HEVC 4:4:4、回退 VP9，见被控端 `choose_codec`）。
+    /// 即便请求了，被控端不允许或双方能力不足时也按普通优先级自动回退 H.265/H.264/VP9。
+    /// 只在会话开始时读一次。
+    pub prefer_444: bool,
     /// 可选的音频播放目标（控制端注入；`None` = 本端不能播放，不会请求对端采集）。
     pub audio: Option<Arc<dyn AudioSink>>,
     /// 会话开始时是否请求转发声音（用户偏好）。
@@ -1154,11 +1164,32 @@ pub(crate) async fn run_controller_inner(
     result
 }
 
-/// 控制器 `CodecOffer.h265_444` 的判定：受 H.265 偏好开关与解码器工厂能力共同约束。
+/// 控制器 `CodecOffer.h265_444` 的判定：受 H.265 请求偏好开关与解码器工厂能力共同约束。
 ///
-/// 偏好关闭（或环境变量强制关闭 H.265）时一律不声明，避免被控端选到用户已禁用的 HEVC。
+/// 请求偏好关闭（或环境变量强制关闭 H.265）时一律不声明，避免被控端选到用户已禁用的 HEVC；
+/// 注意它只是**能力声明**，是否真的走 4:4:4 还要看 `CodecOffer.want_444`（[`ControllerConfig::prefer_444`]）
+/// 以及被控端的 `allow_444`。
 fn offer_h265_444(prefer_h265: bool, factory: Option<&Arc<dyn VideoDecoderFactory>>) -> bool {
     prefer_h265 && factory.is_some_and(|factory| factory.supports_h265_444())
+}
+
+/// 构造控制器握手后发出的 [`SessionMessage::CodecOffer`]：本端解码能力 + 本会话的请求偏好。
+///
+/// - `h264` / `vp9`：解码能力；`vp9` 恒为 `true`（内置实现）。
+/// - `h265`：请求优先 H.265（[`ControllerConfig::prefer_h265`]）且注入了 H.265 解码器。
+/// - `h265_444`：同上且工厂声明支持 4:4:4（见 [`offer_h265_444`]）。
+/// - `want_444`：文字优先 4:4:4 请求（[`ControllerConfig::prefer_444`]）；被控端只有自身
+///   `allow_444` 打开时才理会，否则按普通优先级协商。
+fn codec_offer(config: &ControllerConfig) -> SessionMessage {
+    SessionMessage::CodecOffer {
+        h264: config.h264_decoder_factory.is_some(),
+        vp9: true,
+        h265: config.prefer_h265 && config.h265_decoder_factory.is_some(),
+        // HEVC 4:4:4 解码能力：受同一个 H.265 偏好开关约束；解码器工厂自己做真实探测。
+        h265_444: offer_h265_444(config.prefer_h265, config.h265_decoder_factory.as_ref()),
+        // 文字优先 4:4:4 是**控制端的请求偏好**；被控端未开 `allow_444` 时自行忽略。
+        want_444: config.prefer_444,
+    }
 }
 
 /// 控制器收到一条 `AudioStatus` 后是否应**自动**请求开始转发。纯函数，便于单测。

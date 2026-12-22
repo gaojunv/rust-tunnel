@@ -379,7 +379,8 @@ pub(super) fn handle_qos_feedback(
         // 本窗口实测发出帧率（0 = 首条反馈尚无样本 → QoS 回退到生效设定值）。
         fps: measured_fps_now.unwrap_or(0),
     };
-    let estimate = transport_estimate_from_wire(bw_kbps, trend_permille, trend_state, loss_permille);
+    let estimate =
+        transport_estimate_from_wire(bw_kbps, trend_permille, trend_state, loss_permille);
     let decision = apply_qos_feedback(
         rate,
         &feedback,
@@ -407,9 +408,9 @@ pub(super) fn handle_qos_feedback(
     if *last_qos_log != Some(signature) {
         *last_qos_log = Some(signature);
         // 投递率也内联进消息文本：GUI 日志层会丢掉 tracing 字段，只保留文本。
-        let delivery_ratio = sent_kbps_now.filter(|sent| *sent > 0).map_or(0.0, |sent| {
-            f64::from(recv_kbps) / f64::from(sent)
-        });
+        let delivery_ratio = sent_kbps_now
+            .filter(|sent| *sent > 0)
+            .map_or(0.0, |sent| f64::from(recv_kbps) / f64::from(sent));
         // 首条反馈尚无窗口时打印 `-`，别让读者把 0 当成真实出码。
         let sent_label = sent_kbps_now.map_or_else(|| "-".to_owned(), |sent| sent.to_string());
         info!(
@@ -467,10 +468,10 @@ pub(super) fn handle_set_quality(
     display_id: u32,
 ) {
     // 档位是**上限**：换上限并把闭环重置到新上限（用户显式意图，不带降级历史）。
-    // 「原生」档由控制端显式选择时无视被控端本机偏好，直接把编码宽度上限
-    // 放宽到原生（仅硬件 H.264/H.265；VP9 仍 1920）。切回其它档位则恢复到
-    // 本机 `native_resolution` 偏好对应的上限。
-    let native_requested = config.native_resolution || preset == QualityPreset::Native;
+    // 原生分辨率由**控制端**显式选「原生」档请求，被控端只保留「允许」开关
+    //（`allow_native_resolution`）：两者同时成立才放宽到原生宽度（仅硬件 H.264/H.265；
+    // VP9 仍 1920）；其它档位恢复到 1920，控制端没选原生时被控端绝不自作主张。
+    let native_requested = config.allow_native_resolution && preset == QualityPreset::Native;
     let want_width = effective_max_encode_width(codec, native_requested);
     if want_width != *max_encode_width {
         *max_encode_width = want_width;
@@ -578,7 +579,8 @@ pub(super) async fn handle_heartbeat_tick(
         .front()
         .is_some_and(|sent| sent.elapsed() >= LIVENESS_TIMEOUT)
     {
-        let last_ack_ms = last_ack_at.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let last_ack_ms =
+            last_ack_at.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
         warn!(?last_ack_ms, "对端心跳超时（链路可能已中断），结束会话");
         return Ok(Some("对端心跳超时（链路可能已中断）".to_owned()));
     }
@@ -712,7 +714,10 @@ pub(super) async fn handle_heartbeat_tick(
     *diag = LoopDiag::default();
     stats.report(SessionStats::Host(Box::new(host.clone())));
     queues
-        .enqueue_ctrl(cancel, SessionFrame::control(SessionMessage::HostStats(host)))
+        .enqueue_ctrl(
+            cancel,
+            SessionFrame::control(SessionMessage::HostStats(host)),
+        )
         .await?;
     // C5 的每秒增量上报完即清零，下一窗口重新累计。
     *capture_failures = 0;

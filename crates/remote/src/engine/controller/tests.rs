@@ -134,6 +134,7 @@ fn config(session_id: &str, token: &str) -> ControllerConfig {
         h264_decoder_factory: None,
         h265_decoder_factory: None,
         prefer_h265: true,
+        prefer_444: false,
         audio: None,
         audio_enabled: false,
         reliable: None,
@@ -604,6 +605,27 @@ fn h265_444_offer_requires_preference_and_factory_capability() {
         "默认工厂不支持 4:4:4（trait 默认值必须为 false）"
     );
     assert!(!offer_h265_444(true, None), "没有解码器工厂时不得声明");
+}
+
+/// 控制端 `CodecOffer.want_444` 是**请求偏好**的直通：由 [`ControllerConfig::prefer_444`]
+/// 决定，与解码能力无关（是否采纳由被控端 `allow_444` 决定）。
+#[test]
+fn codec_offer_want_444_follows_controller_request_preference() {
+    let mut cfg = config("sess-1", "TOK");
+    cfg.prefer_444 = true;
+    match codec_offer(&cfg) {
+        SessionMessage::CodecOffer { want_444, .. } => {
+            assert!(want_444, "prefer_444=true 时请求应经 want_444 上线");
+        }
+        other => panic!("应为 CodecOffer，实际 {other:?}"),
+    }
+    cfg.prefer_444 = false;
+    match codec_offer(&cfg) {
+        SessionMessage::CodecOffer { want_444, .. } => {
+            assert!(!want_444, "prefer_444=false 时不得请求 4:4:4");
+        }
+        other => panic!("应为 CodecOffer，实际 {other:?}"),
+    }
 }
 
 /// 假解码器记录到的生命周期调用（按发生顺序）。

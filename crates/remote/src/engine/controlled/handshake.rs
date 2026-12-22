@@ -16,7 +16,7 @@ pub(super) type SessionReader = FramedRead<tokio::io::ReadHalf<BoxDuplex>, Sessi
 
 /// 协商阶段等待 offer 的结果。
 pub(super) enum CodecOfferOutcome {
-    /// 收到了控制器的能力声明。
+    /// 收到了控制器的能力声明与偏好请求。
     Offer {
         /// 控制器是否支持 H.264 解码。
         h264: bool,
@@ -26,6 +26,8 @@ pub(super) enum CodecOfferOutcome {
         h265: bool,
         /// 控制器的 H.265 解码器是否支持 4:4:4 码流。
         h265_444: bool,
+        /// 控制器本会话是否**请求文字优先 4:4:4**（被控端只按 `allow_444` 决定是否放行）。
+        want_444: bool,
     },
     /// 等待超时，调用方回退 VP9。
     Timeout,
@@ -86,37 +88,40 @@ impl VideoEncoderFactory for H265444EncoderFactory {
     }
 }
 
-/// 纯函数：根据 offer 与本端编码能力选 codec（以及是否 HEVC 4:4:4）。
+/// 纯函数：根据控制器的 offer、被控端编码能力与允许开关选 codec（以及是否 HEVC 4:4:4）。
 ///
-/// 规则（`offer` 是 `(h264, vp9, h265, h265_444)` 四元组，顺序重要）：
-/// - `prefer_444` 且 `prefer_h265` 且 `offer.h265_444` 且本端有 HEVC 4:4:4 编码器
-///   → H.265 4:4:4（硬件 HEVC 4:4:4，文字不子采样且不占 CPU）；**它压过软件 VP9**；
-/// - 否则 `prefer_444 && offer.vp9` → VP9（4:4:4 软件兜底；控制器不提供 4:4:4 硬件能力时
-///   保持原行为）；
-/// - 否则 `prefer_h265 && offer.h265 && 本端有 H.265 编码器` → H.265（4:2:0）；
-/// - 否则 `offer.h264 && 本端有 H.264 编码器` → H.264；
+/// `offer` 是 `(h264, vp9, h265, h265_444, want_444)` 五元组，顺序重要。职责分离后
+/// **偏好只由控制端请求**（`h265` / `h265_444` / `want_444`），**被控端只保留允许/上限**
+/// （`allow_444` 与本端工厂能力）。规则：
+/// - `want_444 && allow_444`（控制端请求文字优先且被控端允许）时：
+///   - `h265 && h265_444 && 本端有 HEVC 4:4:4 编码器` → H.265 4:4:4（硬件 HEVC 4:4:4，
+///     文字不子采样且不占 CPU）；**它压过软件 VP9**；
+///   - 否则 `vp9` → VP9（4:4:4 软件兜底）；
+///   - 否则落回下面的普通规则（不把会话逼死）。
+/// - `h265 && 本端有 H.265 编码器` → H.265（4:2:0）；
+/// - `h264 && 本端有 H.264 编码器` → H.264；
 /// - 否则 VP9。超时/关闭（`None`）同样回退 VP9。
 ///
-/// `prefer_h265 == false` 时不会选 H.265 4:4:4（尊重「不用 HEVC」的偏好）。除 `prefer_444`
-/// 分支外，`offer.vp9` 不参与判断：VP9 解码是内置实现，它是双方唯一都必定具备的兜底 codec。
+/// 4:4:4 分支里 `h265` 必须为真：控制端已经通过 `h265`/`h265_444` 表达「不想/不能要 HEVC」，
+/// 只在 `h265_444` 上为真不足以选 HEVC 4:4:4。除 4:4:4 分支外，`offer.vp9` 不参与判断：
+/// VP9 解码是内置实现，它是双方唯一都必定具备的兜底 codec。
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "四个能力位 + 三个本端能力位 + 两个偏好位就是协商矩阵的全部输入，拆结构体只会掩盖优先级顺序"
+    reason = "五个 offer 位 + 三个本端能力位 + 一个允许开关就是协商矩阵的全部输入，拆结构体只会掩盖优先级顺序"
 )]
 #[must_use]
 pub(super) fn choose_codec(
-    offer: Option<(bool, bool, bool, bool)>,
+    offer: Option<(bool, bool, bool, bool, bool)>,
     has_h264_encoder: bool,
     has_h265_encoder: bool,
     has_h265_444_encoder: bool,
-    prefer_h265: bool,
-    prefer_444: bool,
+    allow_444: bool,
 ) -> CodecChoice {
-    let Some((h264, vp9, h265, h265_444)) = offer else {
+    let Some((h264, vp9, h265, h265_444, want_444)) = offer else {
         return CodecChoice::plain(CodecId::Vp9);
     };
-    if prefer_444 {
-        if prefer_h265 && h265_444 && has_h265_444_encoder {
+    if want_444 && allow_444 {
+        if h265 && h265_444 && has_h265_444_encoder {
             return CodecChoice {
                 codec: CodecId::H265,
                 h265_444: true,
@@ -126,7 +131,7 @@ pub(super) fn choose_codec(
             return CodecChoice::plain(CodecId::Vp9);
         }
     }
-    if prefer_h265 && h265 && has_h265_encoder {
+    if h265 && has_h265_encoder {
         return CodecChoice::plain(CodecId::H265);
     }
     if h264 && has_h264_encoder {
@@ -160,12 +165,14 @@ pub(super) async fn read_codec_offer(
                         vp9,
                         h265,
                         h265_444,
+                        want_444,
                     } => {
                         return Ok(CodecOfferOutcome::Offer {
                             h264,
                             vp9,
                             h265,
                             h265_444,
+                            want_444,
                         });
                     }
                     SessionMessage::Heartbeat { .. } => {
@@ -221,8 +228,8 @@ pub(super) struct EstablishedSession {
     pub(super) displays: Vec<DisplayInfo>,
     /// 协商选中的线上 codec。
     pub(super) codec: CodecId,
-    /// 控制器 offer 的四元组（超时/回退时为 `None`），供运行时回退链判断。
-    pub(super) offer: Option<(bool, bool, bool, bool)>,
+    /// 控制器 offer 的五元组（超时/回退时为 `None`），供运行时回退链判断。
+    pub(super) offer: Option<(bool, bool, bool, bool, bool)>,
     /// 协商选中的编码器工厂。
     pub(super) encoder_factory: Arc<dyn VideoEncoderFactory>,
     /// 音频启停监督任务的开关通道（无音频源/仅文件传输时 `None`）。
@@ -451,7 +458,8 @@ pub(super) async fn establish_session(
             vp9,
             h265,
             h265_444,
-        } => Some((h264, vp9, h265, h265_444)),
+            want_444,
+        } => Some((h264, vp9, h265, h265_444, want_444)),
         CodecOfferOutcome::Timeout => {
             warn!(
                 timeout = ?CODEC_OFFER_TIMEOUT,
@@ -474,8 +482,7 @@ pub(super) async fn establish_session(
             .h265_encoder_factory
             .as_ref()
             .is_some_and(|factory| factory.supports_h265_444()),
-        config.prefer_h265,
-        config.prefer_444,
+        config.allow_444,
     );
     let codec = choice.codec;
     // 按协商结果取编码器工厂。`choose_codec` 只在对应工厂存在时才返回该硬件 codec；这里仍是
@@ -545,10 +552,11 @@ pub(super) async fn establish_session(
         None
     };
 
-    // 本会话的**有效编码宽度上限**：只有硬件 H.264/H.265 + 用户显式开启原生分辨率才放宽到
-    // 3840（见 [`effective_max_encode_width`]）。采集侧也按它预缩放——采集实现必须与编码循环用
+    // 本会话的**有效编码宽度上限**：起步按非原生（1920）——只有控制端经 `SetQuality` 显式选
+    // 「原生」档且本端 `allow_native_resolution` 允许时才放宽到 3840（见 `handle_set_quality`
+    // 与 [`effective_max_encode_width`]）。采集侧也按它预缩放——采集实现必须与编码循环用
     // 同一个值，否则补丁/全帧两条路径的尺寸会差一档。
-    let max_encode_width = effective_max_encode_width(codec, config.native_resolution);
+    let max_encode_width = effective_max_encode_width(codec, false);
     let native_active = max_encode_width > MAX_ENCODE_WIDTH;
     screen.set_max_encode_width(max_encode_width);
     // 画质档位（`SetQuality`）可在会话中切到「原生」/切回，编码宽度上限随之变化。

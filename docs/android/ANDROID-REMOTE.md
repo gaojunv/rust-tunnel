@@ -348,14 +348,17 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode,...（压测列�
 
 ### 5.5 H.265 前提
 
-H.265 需要**两端同时满足**：
+H.265 由**控制端请求**、**被控端具备能力**共同决定（被控端不再有 `prefer_h265` 开关）：
 
-1. **被控端（Windows GUI）**打开 `prefer_h265`：设置 → 远程控制 → 「优先 H.265」
-   （默认开启；无人值守实例看 `host.toml` 的 `prefer_h265`）。Windows 端还需可用的
-   HEVC 硬件编码器（NVENC / QSV / MF），否则会回 H.264。
-2. **Android 平板**有可用的 HEVC 解码器：`crates/android-video` 用
+1. **控制端请求 H.265**：桌面 GUI 在 设置 → 远程 →「画面与编码（控制端）」的
+   「优先 H.265/HEVC」（或会话设置弹窗「画面」组，默认开启，下次连接生效）；
+   Android 控制器侧 `prefer_h265` 默认为 `true`。只有控制端请求且本端解码器可用，
+   才会在 `CodecOffer` 里声明 `h265` / `h265_444`。
+2. **被控端（Windows / macOS）**具备可用的 HEVC 硬件编码器（NVENC / QSV / MF 等），
+   否则自动回 H.264。无人值守实例无需配置（旧 `host.toml` 的 `prefer_h265` 已废弃）。
+3. **Android 平板**有可用的 HEVC 解码器：`crates/android-video` 用
    `AMediaCodec_createDecoderByType("video/hevc")` 做**创建式探测**，能建出来才会在
-   `CodecOffer` 里声明 H.265；建不出来自动回 H.264。控制器侧 `prefer_h265` 默认为 `true`。
+   `CodecOffer` 里声明 H.265；建不出来自动回 H.264。
 
 确认方式：会话统计卡片「编码」显示 `h265` 即生效；显示 `h264` / `vp9` 说明有一端不满足。
 
@@ -452,10 +455,11 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
 
 ### 7.3 稳定性问题与结论
 
-1. **4K 原生分辨率会把平板解码压垮**：被控端 `remote_native_resolution=true` 时
-   编码 3840×2160，平板 MediaCodec `decode_ms≈45`、出站队列满，主机 5 秒收不到
-   会话 ack 后主动结束（`对端心跳超时 last_ack_ms≈5s`）。把被控端
-   `remote_native_resolution` 关掉（1920×1080）后恢复稳定。
+1. **4K 原生分辨率会把平板解码压垮**：控制端选「原生」画质档且被控端允许
+   （`remote_allow_native_resolution=true`）时编码 3840×2160，平板 MediaCodec
+   `decode_ms≈45`、出站队列满，主机 5 秒收不到会话 ack 后主动结束
+   （`对端心跳超时 last_ack_ms≈5s`）。被控端关掉 `remote_allow_native_resolution`
+   （或控制端不选「原生」档）回到 1920×1080 后恢复稳定。
    **Android 控制器建议固定 1080p**；不要在平板会话里开原生 4K。
 2. **App 切后台会结束会话**：按 Meta 键打开平板应用抽屉后，控制器侧 ack 停止，
    主机 5 秒后结束会话。使用时应保持会话页在前台。

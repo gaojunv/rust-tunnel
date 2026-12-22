@@ -888,8 +888,9 @@ pub const fn scale_bitrate(preset_kbps: u32, permille: u32) -> u32 {
 /// 原生分辨率会话把档位码率上限按**最大**像素倍数放大（封顶
 /// [`NATIVE_MAX_BITRATE_KBPS`]），帧率不变。
 ///
-/// 只有 `native_resolution == true` **且**协商到硬件 H.264 时才会用到；真正下发时
-/// 用 [`bitrate_permille_for_pixels`] 按当前显示器算，1080p 显示器不会拿到 4 倍。
+/// 只有控制端显式选了「原生」档、被控端 `allow_native_resolution` 允许，**且**协商到硬件
+/// H.264/H.265 时才会用到；真正下发时用 [`bitrate_permille_for_pixels`] 按当前显示器算，
+/// 1080p 显示器不会拿到 4 倍。
 #[must_use]
 pub const fn native_bitrate_ceiling(preset_kbps: u32) -> u32 {
     scale_bitrate(preset_kbps, NATIVE_BITRATE_FACTOR * 1000)
@@ -905,9 +906,9 @@ pub const fn native_bitrate_ceiling(preset_kbps: u32) -> u32 {
 /// 需要重建编码器 + 强制 IDR；而 `target_bitrate_kbps` / `max_fps` 由闭环**在线重配置**，不重建、
 /// 不插 IDR（见 `vendor/shiguredo_libvpx` 的补丁 6）。把码率放进「重建键」会让闭环每秒插一个关键帧。
 ///
-/// **原生分辨率会话**（`ControlledConfig::native_resolution` 且协商到硬件 H.264）：封顶宽度换成
-/// [`crate::video::NATIVE_MAX_ENCODE_WIDTH`]（3840），`target_bitrate_kbps` 经
-/// [`native_bitrate_ceiling`] 翻倍。VP9 与默认会话不变。
+/// **原生分辨率会话**（控制端选「原生」档 + `ControlledConfig::allow_native_resolution` 且协商到
+/// 硬件 H.264/H.265）：封顶宽度换成 [`crate::video::NATIVE_MAX_ENCODE_WIDTH`]（3840），
+/// `target_bitrate_kbps` 经 [`native_bitrate_ceiling`] 翻倍。VP9 与默认会话不变。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EncodeOptions {
     /// 目标码率**上限**（kbps）。VP9 CBR 的目标值；实际值由闭环在 `[BR_MIN, 本值]` 内浮动。
@@ -991,8 +992,9 @@ pub enum QualityPreset {
     /// 高清：原始分辨率（≤ 封顶宽度）+ 10 Mbps + 60 fps（上限）。同内网直连场景。
     Hd,
     /// 原生：原生分辨率（硬件 H.264/H.265 下不受 1920 封顶，放宽到
-    /// [`crate::video::NATIVE_MAX_ENCODE_WIDTH`]）+ 最高码率上限（[`NATIVE_MAX_BITRATE_KBPS`]）
-    /// + 60 fps。用户显式选择时即使被控端未开「原生分辨率」偏好也按原生宽度编码。
+    /// [`crate::video::NATIVE_MAX_ENCODE_WIDTH`]）+ 最高码率上限
+    /// （[`NATIVE_MAX_BITRATE_KBPS`]）+ 60 fps。这是**控制端**显式提出的请求；被控端
+    /// `allow_native_resolution` 允许时才按原生宽度编码，否则仍按 1920 封顶。
     Native,
 }
 

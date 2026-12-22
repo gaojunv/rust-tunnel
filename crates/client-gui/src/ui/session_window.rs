@@ -1482,6 +1482,24 @@ fn settings_sections(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
                 v.set_frame_rate(fps, session);
             }
         });
+        // 控制端编码请求：只改**持久化镜像**，由父窗口的 `sync_display_prefs` 回写 gui.toml
+        // 并下发引擎。引擎在**会话开始时**读取这两个请求，所以这里改了只对下一次连接生效
+        // （不重建当前编码器、不插 IDR）。被控端是否接受由对端自己的「被控端策略」决定。
+        widgets::switch_row(
+            ui,
+            "优先 H.265/HEVC",
+            Some("双方硬件都支持时省 25–50% 码率；缺能力自动回退 H.264 → VP9。下次连接生效"),
+            &mut v.prefer_h265,
+        );
+        widgets::switch_row(
+            ui,
+            "文字优先（4:4:4）",
+            Some(
+                "请求对端用 4:4:4 编码（色度不子采样、文字彩边最少）；需对端允许且双方支持 \
+                 HEVC 4:4:4 硬件或 VP9，否则回退 H.265/H.264。下次连接生效",
+            ),
+            &mut v.prefer_444,
+        );
         widgets::labeled_row(ui, "显示器", |ui| {
             display_selector(ui, v, session);
         });

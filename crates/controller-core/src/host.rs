@@ -226,7 +226,8 @@ struct HostShared {
 /// 按控制器视角装配 [`RemoteManager`]：不承担被控、只解控制器需要的 codec。
 ///
 /// 解码器工厂全部来自 [`ControllerConfig`]（未注入时为 `None`，协商结果只有 VP9）；
-/// `CodecOffer` 由引擎按工厂能力自动填写。
+/// `CodecOffer` 由引擎按控制端请求偏好（`controller_prefer_h265` / `controller_prefer_444`）
+/// 与解码器工厂自动填写。
 pub(crate) fn build_manager(config: &ControllerConfig) -> ControllerResult<Arc<RemoteManager>> {
     // 下载目录必须存在，否则文件传输在收尾阶段才会失败。Android 应传入应用私有目录。
     std::fs::create_dir_all(&config.download_dir).map_err(|e| {
@@ -243,8 +244,10 @@ pub(crate) fn build_manager(config: &ControllerConfig) -> ControllerResult<Arc<R
 
 /// 由宿主配置拼出引擎配置（纯函数，便于单测注入结果）。
 ///
-/// 控制器**不承担被控**：`enabled = false`、不共享目录、不注入任何编码器或音频设备。
-/// 解码器工厂与 `prefer_h265` 原样透传——注入后本端才会在被控端协商时声明 H.264/H.265 能力。
+/// 控制器**不承担被控**：`enabled = false`、不共享目录、不注入任何编码器或音频设备，
+/// 被控端上限 `allow_native_resolution` / `allow_444` 恒为 `false`（Android 平板是纯控制端，
+/// 永远不接受被控）。解码器工厂与控制端请求偏好 `prefer_h265` 原样透传——注入后本端才会在
+/// 会话开始时按 [`RemoteManagerConfig::controller_prefer_h265`] 决定是否请求（声明）H.265/H.264。
 pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
     RemoteManagerConfig {
         server_host: config.server.clone(),
@@ -255,7 +258,8 @@ pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
         // 控制器不承担被控：不接受接入请求、不上报「可被远程控制」。
         enabled: false,
         establisher: Arc::new(LazyTransport::new(config.server.clone())),
-        native_resolution: false,
+        // 纯控制端：被控端上限（原生分辨率 / 4:4:4 编码）一律关闭，不接受被控。
+        allow_native_resolution: false,
         encode: EncodeOptions::default(),
         // 控制器不共享目录、不提供服务端文件。
         share_dir: None,
@@ -266,8 +270,11 @@ pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
         h264_decoder_factory: config.h264_decoder_factory.clone(),
         h265_encoder_factory: None,
         h265_decoder_factory: config.h265_decoder_factory.clone(),
-        prefer_h265: config.prefer_h265,
-        prefer_444: false,
+        // 控制端请求：是否优先请求 H.265 / 请求 4:4:4 均只由本端决定（会话开始时读入、写进 CodecOffer）。
+        controller_prefer_h265: config.prefer_h265,
+        controller_prefer_444: false,
+        // 纯控制端不充当被控端，上限开关恒关。
+        allow_444: false,
         audio_source: None,
         audio_sink: config.audio_sink.clone(),
         // 有播放器时默认请求转发声音（用户静音由宿主在会话前调用 set_audio_enabled(false)
@@ -425,8 +432,8 @@ mod tests {
         }
     }
 
-    /// 未注入工厂时引擎只能协商 VP9：编码/解码工厂全 `None`，但 H.265 偏好仍为默认 `true`
-    /// （偏好本身不构成能力声明）。
+    /// 未注入工厂时引擎只能协商 VP9：编码/解码工厂全 `None`，但「控制端请求优先 H.265」
+    /// 仍为默认 `true`（请求偏好本身不构成能力声明）。
     #[test]
     fn manager_config_defaults_to_vp9_only() {
         let cfg = ControllerConfig::new("host:3000", "tok");
@@ -435,8 +442,14 @@ mod tests {
         assert!(engine.h265_decoder_factory.is_none());
         assert!(engine.h264_encoder_factory.is_none());
         assert!(engine.h265_encoder_factory.is_none());
-        assert!(engine.prefer_h265, "默认偏好应与桌面端一致为 true");
-        assert!(!engine.prefer_444);
+        assert!(
+            engine.controller_prefer_h265,
+            "控制端请求偏好应与桌面端一致为 true"
+        );
+        assert!(!engine.controller_prefer_444);
+        // 纯控制端：被控端上限（原生分辨率 / 4:4:4）恒关。
+        assert!(!engine.allow_native_resolution);
+        assert!(!engine.allow_444);
         assert!(!engine.enabled, "控制器不承担被控");
         assert!(engine.share_dir.is_none());
         assert!(engine.audio_source.is_none());
@@ -464,13 +477,13 @@ mod tests {
             engine.h265_decoder_factory.as_ref().map(|f| f.codec()),
             Some(CodecId::H265)
         );
-        assert!(!engine.prefer_h265);
+        assert!(!engine.controller_prefer_h265);
         // 控制器永远不会注入编码器（它只解不编）。
         assert!(engine.h264_encoder_factory.is_none());
         assert!(engine.h265_encoder_factory.is_none());
     }
 
-    /// 只注入 H.264（设备无 HEVC 硬解）也是合法的组合，H.265 偏好保持默认。
+    /// 只注入 H.264（设备无 HEVC 硬解）也是合法的组合，H.265 请求偏好保持默认。
     #[test]
     fn manager_config_allows_h264_only() {
         let cfg = ControllerConfig::new("host:3000", "tok")
@@ -478,7 +491,7 @@ mod tests {
         let engine = manager_config(&cfg);
         assert!(engine.h264_decoder_factory.is_some());
         assert!(engine.h265_decoder_factory.is_none());
-        assert!(engine.prefer_h265);
+        assert!(engine.controller_prefer_h265);
     }
 
     /// 只用来验证注入透传的音频播放目标。

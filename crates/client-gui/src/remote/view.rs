@@ -231,6 +231,10 @@ pub struct ViewPrefs {
     pub audio_volume: u8,
     /// 首次会话操作提示是否已关闭。
     pub session_hint_dismissed: bool,
+    /// 控制端：是否优先请求 H.265/HEVC（会话开始时读取）。
+    pub prefer_h265: bool,
+    /// 控制端：是否优先请求 4:4:4（文字优先；会话开始时读取）。
+    pub prefer_444: bool,
 }
 
 impl ViewPrefs {
@@ -253,6 +257,8 @@ impl ViewPrefs {
             audio_enabled: prefs.remote_audio_enabled,
             audio_volume: prefs.remote_audio_volume.min(100),
             session_hint_dismissed: prefs.remote_session_hint_dismissed,
+            prefer_h265: prefs.remote_prefer_h265,
+            prefer_444: prefs.remote_prefer_444,
         }
     }
 
@@ -273,6 +279,8 @@ impl ViewPrefs {
         prefs.remote_audio_enabled = self.audio_enabled;
         prefs.remote_audio_volume = self.audio_volume;
         prefs.remote_session_hint_dismissed = self.session_hint_dismissed;
+        prefs.remote_prefer_h265 = self.prefer_h265;
+        prefs.remote_prefer_444 = self.prefer_444;
     }
 }
 
@@ -388,6 +396,17 @@ pub struct RemoteView {
     pub quality: QualityPreset,
     /// 本会话是否已把画质下发给被控端；会话结束时复位，下一场重新下发。
     quality_sent: bool,
+    /// 控制端：是否优先请求 H.265/HEVC（**持久化镜像**，见 `GuiPrefs::remote_prefer_h265`）。
+    ///
+    /// 由会话设置弹窗改它，`GuiApp::sync_display_prefs` 每帧比对后回写 `gui.toml` 并下发引擎
+    /// （`set_controller_prefer_h265`）；引擎只在**会话开始时**读取该请求，故本场先用旧值、
+    /// 下一次连接生效。
+    pub prefer_h265: bool,
+    /// 控制端：是否优先请求 4:4:4（**持久化镜像**，见 `GuiPrefs::remote_prefer_444`）。
+    ///
+    /// 与 [`Self::prefer_h265`] 同为会话开始时的请求偏好：回写路径同上，下次连接生效；
+    /// 对端未允许 4:4:4 时由对端忽略并回退 H.265/H.264。
+    pub prefer_444: bool,
     /// 控制端**放大锐化**开关（持久化镜像，见 `GuiPrefs::remote_sharpen`）。
     ///
     /// 只影响本机上屏的 GPU 着色器（CAS-Y），不上线；`GuiApp::sync_display_prefs` 回写 `gui.toml`。
@@ -520,6 +539,9 @@ impl RemoteView {
             file_transfer_side_opened: false,
             quality: QualityPreset::default(),
             quality_sent: false,
+            // 与 `GuiPrefs` 的默认一致：优先 H.265 开、文字优先（4:4:4）关。
+            prefer_h265: true,
+            prefer_444: false,
             sharpen: true,
             sharpen_strength: nv12_renderer::CAS_SHARPEN_DEFAULT_PERCENT,
             upscale_mode: crate::prefs::UpscaleMode::default(),
@@ -589,6 +611,8 @@ impl RemoteView {
         view.audio_enabled = prefs.remote_audio_enabled;
         view.audio_volume = prefs.remote_audio_volume.min(100);
         view.session_hint_dismissed = prefs.remote_session_hint_dismissed;
+        view.prefer_h265 = prefs.remote_prefer_h265;
+        view.prefer_444 = prefs.remote_prefer_444;
         view
     }
 
@@ -665,6 +689,8 @@ impl RemoteView {
             audio_enabled: self.audio_enabled,
             audio_volume: self.audio_volume,
             session_hint_dismissed: self.session_hint_dismissed,
+            prefer_h265: self.prefer_h265,
+            prefer_444: self.prefer_444,
         }
     }
 
@@ -696,6 +722,8 @@ impl RemoteView {
         self.audio_enabled = prefs.audio_enabled;
         self.audio_volume = prefs.audio_volume.min(100);
         self.session_hint_dismissed = prefs.session_hint_dismissed;
+        self.prefer_h265 = prefs.prefer_h265;
+        self.prefer_444 = prefs.prefer_444;
     }
 
     /// 会话结束后清空纹理与输入门控状态。

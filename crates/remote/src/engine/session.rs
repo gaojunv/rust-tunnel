@@ -171,7 +171,21 @@ use tokio_util::codec::{Decoder, Encoder};
 ///
 /// 发布顺序同前：**先把携带 v15 的客户端铺开，再部署依赖它的服务端门控**
 /// （`MIN_REMOTE_CLIENT_VERSION`，见 `crates/agent/src/runner/version_gate.rs`）。
-pub const SESSION_PROTO_VERSION: u16 = 15;
+///
+/// # 版本 16
+///
+/// 在 [`SessionMessage::CodecOffer`] 末尾追加 `want_444`（控制端本会话是否请求文字优先
+/// 4:4:4）。职责拆分后编解码偏好只由控制端提出、被控端只保留「允许/上限」：控制端仍经
+/// `h265`/`h265_444` 表达是否要 HEVC，经 `want_444` 表达是否优先 4:4:4；被控端用本地
+/// `allow_444` 决定是否放行 4:4:4 路径。bincode 按声明顺序逐字段定长编码，旧端（v15）
+/// 按旧字段集解码会因字段数不符失败，故版本号必须抬，且**两端必须同为 v16**——旧端在
+/// `Hello.proto_version` 的硬相等校验处被干净拒绝（`HelloAck{accepted:false}`），不会
+/// 退化成硬断链。`Hello` / `HelloAck` / `DisplayInfo` 的字节形状**一个字都没动**（两条
+/// 机械锁守着），其它变体的字段与判别式也一字未改。
+///
+/// 发布顺序同前：**先把携带 v16 的客户端铺开，再部署依赖它的服务端门控**
+/// （`MIN_REMOTE_CLIENT_VERSION`，见 `crates/agent/src/runner/version_gate.rs`）。
+pub const SESSION_PROTO_VERSION: u16 = 16;
 
 /// 单帧载荷上限（16 MiB）。
 pub const MAX_SESSION_FRAME: usize = 16 * 1024 * 1024;
@@ -288,8 +302,9 @@ pub enum CodecId {
     /// 默认是 Main profile 4:2:0，与 H.264 共用同一条 NV12 → 着色器渲染链路，像素/补丁/QoS
     /// 逻辑不变；同等画质下通常比 H.264 少 25–50% 码率。
     ///
-    /// **可选的 4:4:4 色度**由 [`SessionMessage::CodecOffer`] 的 `h265_444` 字段单独协商（双方都开启
-    /// 「文字优先」且具备能力时，被控端改用 HEVC Format Range Extensions 4:4:4 profile 编码，
+    /// **可选的 4:4:4 色度**由 [`SessionMessage::CodecOffer`] 的 `h265_444` 与 `want_444`
+    /// 字段协商（控制端请求文字优先 4:4:4 且被控端 `allow_444` 放行、双方都具备能力时，
+    /// 被控端改用 HEVC Format Range Extensions 4:4:4 profile 编码，
     /// 线上仍标 `H265`；控制器按 SPS 自动切 AYUV 解码输出）。未协商时为 4:2:0、8-bit。
     H265,
 }
@@ -591,6 +606,12 @@ pub enum SessionMessage {
         /// 只有 `true` 时被控端才可能用 HEVC 4:4:4 profile 编码；仍以 `CodecId::H265`
         /// 传输，解码端按码流自动切换 4:4:4 输出（AYUV → RGBA）。
         h265_444: bool,
+        /// 控制器本会话是否**请求文字优先 4:4:4**（偏好由控制端提出，被控端只决定是否允许）。
+        ///
+        /// `false` 时被控端按普通优先级（HEVC 4:2:0 → H.264 → VP9）选 codec。`true` 且被控端
+        /// `allow_444` 打开时优先 HEVC 4:4:4（要求 `h265 && h265_444` 且本端有 4:4:4 编码器），
+        /// 否则回退 VP9（软件 4:4:4 兜底）；被控端不允许时完全忽略本字段、按普通规则选。
+        want_444: bool,
     },
     /// 被控端通告最终选定的 codec（被控端 → 控制器，**开始出帧之前**发）。
     ///
@@ -829,7 +850,10 @@ pub struct HostStats {
     pub gpu_disabled: bool,
     /// GPU 被禁用的原因（未禁用时为空串）。
     pub gpu_disabled_reason: String,
-    /// 是否**原生分辨率**会话（4K 编码，仅硬件 H.264 的显式选项）。
+    /// 被控端当前是否处于**原生分辨率**（4K）编码会话。
+    ///
+    /// 这是控制端显式选 [`QualityPreset::Native`] 档且被控端 `allow_native_resolution`
+    /// 允许时的**生效镜像**（仅硬件 H.264/H.265 放宽到 3840），不是配置项本身。
     pub native_resolution: bool,
     /// 当前编码宽度（像素）。
     pub encode_width: u32,

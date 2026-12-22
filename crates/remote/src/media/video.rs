@@ -44,8 +44,8 @@ pub const MAX_ENCODE_WIDTH: u32 = 1920;
 
 /// 原生分辨率（硬件 H.264）允许的最大编码宽度（像素）。
 ///
-/// **只给 Windows 硬件 H.264（NVENC / Intel·AMD 硬件 MFT）的显式选项**用（被控端
-/// `ControlledConfig::native_resolution`）：这些编码器编 4K 绰绰有余，限制来自早期
+/// **只给 Windows 硬件 H.264/H.265（NVENC / Intel·AMD 硬件 MFT）的显式选项**用（控制端选「原生」
+/// 档且被控端 `ControlledConfig::allow_native_resolution` 允许）：这些编码器编 4K 绰绰有余，限制来自早期
 /// VP9 软件解码的耗时。4K 解码在控制器侧仍更贵（DXVA 优先，但回读/上屏开销随像素
 /// 线性增长），故默认关闭。VP9 软件路径**永远**按 [`MAX_ENCODE_WIDTH`] 封顶。
 pub const NATIVE_MAX_ENCODE_WIDTH: u32 = 3840;

@@ -92,10 +92,7 @@ impl TransportEstablisher for CaptureEstablisher {
 }
 
 /// 以指定建立器构造管理器（`server_host` 固定为 `tunnel.example:8080`）。
-fn manager_with(
-    enabled: bool,
-    establisher: Arc<dyn TransportEstablisher>,
-) -> Arc<RemoteManager> {
+fn manager_with(enabled: bool, establisher: Arc<dyn TransportEstablisher>) -> Arc<RemoteManager> {
     RemoteManager::new(RemoteManagerConfig {
         server_host: "tunnel.example:8080".to_owned(),
         self_client_name: "home-nas".to_owned(),
@@ -103,7 +100,7 @@ fn manager_with(
         displays: 1,
         enabled,
         establisher,
-        native_resolution: false,
+        allow_native_resolution: false,
         encode: EncodeOptions::default(),
         share_dir: None,
         download_dir: std::path::PathBuf::from("/tmp/rt-remote-test"),
@@ -112,8 +109,9 @@ fn manager_with(
         h264_decoder_factory: None,
         h265_encoder_factory: None,
         h265_decoder_factory: None,
-        prefer_h265: true,
-        prefer_444: false,
+        controller_prefer_h265: true,
+        controller_prefer_444: false,
+        allow_444: false,
         audio_source: None,
         audio_sink: None,
         audio_enabled: false,
@@ -270,7 +268,7 @@ fn manager(enabled: bool) -> Arc<RemoteManager> {
         displays: 1,
         enabled,
         establisher: Arc::new(NeverEstablisher),
-        native_resolution: false,
+        allow_native_resolution: false,
         encode: EncodeOptions::default(),
         share_dir: None,
         download_dir: std::path::PathBuf::from("/tmp/rt-remote-test"),
@@ -279,8 +277,9 @@ fn manager(enabled: bool) -> Arc<RemoteManager> {
         h264_decoder_factory: None,
         h265_encoder_factory: None,
         h265_decoder_factory: None,
-        prefer_h265: true,
-        prefer_444: false,
+        controller_prefer_h265: true,
+        controller_prefer_444: false,
+        allow_444: false,
         audio_source: None,
         audio_sink: None,
         audio_enabled: false,
@@ -413,6 +412,39 @@ fn set_enabled_announces_and_updates_state() {
         ControlMessage::RemoteAnnounce { enabled, .. } => assert!(enabled),
         other => panic!("应为 RemoteAnnounce，实得 {other:?}"),
     }
+}
+
+/// 编解码职责拆分后的四个开关：setter/getter 往返，并同步进 `RemoteUiState`（UI 镜像）。
+/// 构造时的初始值也必须写入 UI 状态（旧字段 `prefer_h265` 默认 `true`）。
+#[test]
+fn codec_role_switches_roundtrip_and_mirror_ui() {
+    let mgr = manager(false);
+    for flag in [true, false] {
+        mgr.set_allow_native_resolution(flag);
+        mgr.set_controller_prefer_h265(flag);
+        mgr.set_controller_prefer_444(flag);
+        mgr.set_allow_444(flag);
+        assert_eq!(mgr.allow_native_resolution(), flag);
+        assert_eq!(mgr.controller_prefer_h265(), flag);
+        assert_eq!(mgr.controller_prefer_444(), flag);
+        assert_eq!(mgr.allow_444(), flag);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.allow_native_resolution, flag);
+        assert_eq!(snap.controller_prefer_h265, flag);
+        assert_eq!(snap.controller_prefer_444, flag);
+        assert_eq!(snap.allow_444, flag);
+    }
+    // 构造初始值：请求偏好 `controller_prefer_h265` 默认开、其余上限/请求默认关。
+    let mgr = manager(false);
+    assert!(mgr.controller_prefer_h265());
+    assert!(!mgr.controller_prefer_444());
+    assert!(!mgr.allow_444());
+    assert!(!mgr.allow_native_resolution());
+    let snap = mgr.snapshot();
+    assert!(snap.controller_prefer_h265);
+    assert!(!snap.controller_prefer_444);
+    assert!(!snap.allow_444);
+    assert!(!snap.allow_native_resolution);
 }
 
 /// 控制器会话的 `peer_name` 应是**展示名**，不是数字 ID。

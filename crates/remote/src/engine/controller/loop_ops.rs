@@ -12,7 +12,7 @@ use super::rate::{
     feed_bandwidth_sample, feedback_bandwidth_fields, loss_sample, transport_delta, QosSampler,
 };
 use super::{
-    apply_path_report, offer_h265_444, ControllerConfig, BYE_TIMEOUT, HANDSHAKE_TIMEOUT,
+    apply_path_report, codec_offer, ControllerConfig, BYE_TIMEOUT, HANDSHAKE_TIMEOUT,
     URGENT_BACKLOG_FRAMES, URGENT_FEEDBACK_MIN_INTERVAL,
 };
 use crate::auth::verify_ack_mac;
@@ -259,15 +259,10 @@ async fn negotiate_session(
 
     sink.on_displays(displays.clone());
 
-    // 2.5) 编解码协商：先声明本端**能解码**的 codec，被控端据此（并与自己的编码能力求交集）
-    // 回一条 `CodecSelect`。必须在任何画面帧之前到达，故紧接握手发出。
-    let offer = SessionMessage::CodecOffer {
-        h264: config.h264_decoder_factory.is_some(),
-        vp9: true,
-        h265: config.prefer_h265 && config.h265_decoder_factory.is_some(),
-        // HEVC 4:4:4 解码能力：受同一个 H.265 偏好开关约束；解码器工厂自己做真实探测。
-        h265_444: offer_h265_444(config.prefer_h265, config.h265_decoder_factory.as_ref()),
-    };
+    // 2.5) 编解码协商：先声明本端**能解码**的 codec 与本端的编码**请求**（优先 H.265 /
+    // 文字优先 4:4:4），被控端据此（并与自己的编码能力、允许开关求交集）回一条 `CodecSelect`。
+    // 必须在任何画面帧之前到达，故紧接握手发出。
+    let offer = codec_offer(config);
     match send_cancellable(writer, cancel, SessionFrame::control(offer)).await {
         Ok(()) => {}
         Err(RemoteError::Cancelled) => return Ok(None),

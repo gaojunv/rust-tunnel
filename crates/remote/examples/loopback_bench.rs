@@ -42,7 +42,8 @@
 //!
 //! - `--hz N`（默认 30）：窗口重绘频率（1..=120），与 `--fps`（引擎采集/编码上限）分开。
 //! - `--fullscreen`：客户区铺满目标显示器（4K 下约 3840×2160，无边框置顶）。
-//! - `--native`：`native_resolution = true`，编码宽度放宽到 3840（否则默认 1920）。
+//! - `--native`：被控端 `allow_native_resolution = true` 且控制端显式选「原生」档
+//!   （`SetQuality(Native)`），编码宽度放宽到 3840（否则默认 1920）。
 //! - `--switch-ms N`：`burst` 的整屏切换周期（毫秒；0 = 缺省 2 秒）。500 就是「每秒
 //!   整屏翻两次」，用来压快速应用切换。
 //!
@@ -123,11 +124,12 @@ mod bench {
         run_controlled, ControlledConfig, NullInputSink, CAPTURE_WATCHDOG,
         UNCHANGED_RESEND_INTERVAL,
     };
-    use rust_tunnel_remote::controller::{run_controller, ControllerConfig};
+    use rust_tunnel_remote::controller::{run_controller, ControllerCommand, ControllerConfig};
     use rust_tunnel_remote::latency::{self, Observer, Side, Stage, WindowReport};
     use rust_tunnel_remote::screen::{
         CaptureInfo, CapturedPatches, DecodedFrame, DecodedPatch, DecoderInfo, DisplayInfo,
-        EncodeOptions, EncoderInfo, FrameSink, GpuFrame, RawFrame, ScreenPatch, ScreenSource,
+        EncodeOptions, EncoderInfo, FrameSink, GpuFrame, QualityPreset, RawFrame, ScreenPatch,
+        ScreenSource,
     };
     use rust_tunnel_remote::session::plan_controller_handshake;
     use rust_tunnel_remote::stats::{KeyframeReason, SessionStats, SessionStatsReporter};
@@ -2859,6 +2861,14 @@ mod bench {
             closed: Mutex::new(None),
         });
 
+        // `--native`：职责拆分后被控端只保留「允许」，原生宽度还需控制端显式选「原生」档。
+        if args.native {
+            cmd_tx
+                .send(ControllerCommand::SetQuality(QualityPreset::Native))
+                .await
+                .map_err(|_| "发送原生档位命令失败".to_owned())?;
+        }
+
         let mut controller_join = tokio::spawn(run_controller(
             link.controller,
             ControllerConfig {
@@ -2876,6 +2886,7 @@ mod bench {
                     metrics: Arc::clone(&ctrl_metrics),
                 })),
                 prefer_h265: args.codec == "h265",
+                prefer_444: false,
                 audio: None,
                 audio_enabled: false,
                 reliable: None,
@@ -2899,7 +2910,7 @@ mod bench {
                     scale: 1.0,
                     max_fps: args.fps,
                 },
-                native_resolution: args.native,
+                allow_native_resolution: args.native,
                 capture_watchdog: CAPTURE_WATCHDOG,
                 unchanged_resend: UNCHANGED_RESEND_INTERVAL,
                 stats: SessionStatsReporter::new(ctld_stats_tx),
@@ -2921,8 +2932,7 @@ mod bench {
                 } else {
                     None
                 },
-                prefer_h265: args.codec == "h265",
-                prefer_444: false,
+                allow_444: false,
                 lock_on_disconnect: Arc::new(AtomicBool::new(false)),
                 audio: None,
                 audio_allowed: Arc::new(AtomicBool::new(true)),

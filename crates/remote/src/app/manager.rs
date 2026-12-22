@@ -32,31 +32,31 @@ mod io;
 mod session;
 mod state;
 
-pub use state::{
-    ActiveSessionInfo, RemoteManagerConfig, RemoteUiState, SessionRole, SessionState,
-    SessionSummary, DEFAULT_FRAME_RATE,
-};
-pub(crate) use state::SessionReadings;
 use crate::approval::{ApprovalPolicy, APPROVAL_TIMEOUT, APPROVAL_WAIT_TIMEOUT};
 use crate::audio::AudioPlaybackStats;
 use crate::auth::PendingSessions;
 use crate::controller::ControllerCommand;
 use crate::error::{RemoteError, RemoteResult};
 use crate::file::FileService;
+#[cfg(test)]
+use crate::input_buffer::InputBuffer;
 use crate::screen::{
     Clipboard, FrameSink, InputEvent, InputSink, NullFrameSink, QualityPreset, ScreenSource,
 };
 use io::pump_outbound;
 use rust_tunnel_common::protocol::{ControlMessage, RemoteMode, RemoteParams};
 use rust_tunnel_common::remote_bridge::RemoteBridge;
-use state::{
-    FrameSinkFactory, Inner, MAX_PENDING_CONNECTS, PendingConnectRequest, PlatformHandles,
-    Projection, ShareDir, ESTABLISH_TIMEOUT,
+pub(crate) use state::SessionReadings;
+#[cfg(test)]
+use state::{now_ms, ActiveHandle, SessionSlot};
+pub use state::{
+    ActiveSessionInfo, RemoteManagerConfig, RemoteUiState, SessionRole, SessionState,
+    SessionSummary, DEFAULT_FRAME_RATE,
 };
-#[cfg(test)]
-use crate::input_buffer::InputBuffer;
-#[cfg(test)]
-use state::{ActiveHandle, SessionSlot, now_ms};
+use state::{
+    FrameSinkFactory, Inner, PendingConnectRequest, PlatformHandles, Projection, ShareDir,
+    ESTABLISH_TIMEOUT, MAX_PENDING_CONNECTS,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,20 +101,27 @@ pub struct RemoteManager {
     share: Option<ShareDir>,
     /// 自引用弱指针（供同步方法 `spawn` 使用）。
     self_weak: Weak<RemoteManager>,
-    /// 被控端是否允许原生分辨率（4K）编码。
+    /// 被控端是否**允许对端请求原生分辨率**（4K）编码。
     ///
     /// 用原子而不是 `Inner` 锁：由 GUI 的 UI 线程在会话进行中随时调用，会话任务只在**开始**
-    /// 时读一次；没必要为一次读抢内部锁。改动只影响下一次会话（编码宽度在协商后固定）。
-    native_resolution: AtomicBool,
-    /// 被控端/控制器是否**优先选择 H.265/HEVC**。
+    /// 时读一次；没必要为一次读抢内部锁。改动只影响下一次会话（编码宽度由控制端选「原生」档
+    /// 请求、本开关允许时才放宽，见 `handle_set_quality`）。
+    allow_native_resolution: AtomicBool,
+    /// **控制端**是否**请求优先选择 H.265/HEVC**。
     ///
-    /// 与 [`Self::native_resolution`] 同构：GUI 的 UI 线程随时可改，会话任务只在**开始**时读
-    /// 一次；改动只影响下一次会话（codec 在协商后固定）。
-    prefer_h265: AtomicBool,
-    /// 被控端是否**优先 4:4:4（VP9 profile 1）**编码。
+    /// 与 [`Self::allow_native_resolution`] 同构：GUI 的 UI 线程随时可改，会话任务只在**开始**
+    /// 时读一次；改动只影响下一次会话（请求经 `CodecOffer` 上线，codec 在协商后固定）。
+    controller_prefer_h265: AtomicBool,
+    /// **控制端**是否**请求文字优先 4:4:4**。
     ///
-    /// 与 [`Self::prefer_h265`] 同构；优先级高于它（见 [`Self::set_prefer_444`]）。
-    prefer_444: AtomicBool,
+    /// 与 [`Self::controller_prefer_h265`] 同构；请求经 `CodecOffer.want_444` 上线，是否放行
+    /// 由被控端的 [`Self::allow_444`] 决定。
+    controller_prefer_444: AtomicBool,
+    /// 被控端是否**允许对端请求 4:4:4**（文字优先）。
+    ///
+    /// 与 [`Self::allow_native_resolution`] 同构：被控端只保留允许/上限，关闭时忽略控制端的
+    /// `want_444` 请求；只在会话**开始**时读一次。
+    allow_444: AtomicBool,
     /// 控制端会话开始时是否请求转发声音（用户偏好）。
     ///
     /// 工具条的扬声器开关与设置页共享这一位：开关同时作用于**当前会话**（发
@@ -133,7 +140,7 @@ pub struct RemoteManager {
     auto_lock_on_disconnect: Arc<AtomicBool>,
     /// 是否允许会话内路径迁移（中继 → P2P 打洞）。
     ///
-    /// 与 [`Self::native_resolution`] 同构：会话任务只在**开始**时读一次（迁移运行时在数据面
+    /// 与 [`Self::allow_native_resolution`] 同构：会话任务只在**开始**时读一次（迁移运行时在数据面
     /// 建立后构造），运行中修改只影响下一次会话。
     punch_migration: AtomicBool,
     /// 用户偏好里的「允许被远程控制」开关（不含「仅控制端」模式压制）。
@@ -325,6 +332,11 @@ impl RemoteManager {
             quality: QualityPreset::default(),
             frame_rate: DEFAULT_FRAME_RATE,
             approval_policy: cfg.approval_policy,
+            // 编解码职责拆分后的四个开关：前两个是控制端请求，后两个是被控端允许/上限。
+            controller_prefer_h265: cfg.controller_prefer_h265,
+            controller_prefer_444: cfg.controller_prefer_444,
+            allow_444: cfg.allow_444,
+            allow_native_resolution: cfg.allow_native_resolution,
             ..RemoteUiState::default()
         };
         let (ui_tx, _rx) = watch::channel(ui);
@@ -337,9 +349,10 @@ impl RemoteManager {
         let rt = tokio::runtime::Handle::try_current().ok();
         let out_pump = rt.as_ref().map(|_| Arc::new(Notify::new()));
         let rt_field = rt.clone();
-        let native_resolution = cfg.native_resolution;
-        let prefer_h265 = cfg.prefer_h265;
-        let prefer_444 = cfg.prefer_444;
+        let allow_native_resolution = cfg.allow_native_resolution;
+        let controller_prefer_h265 = cfg.controller_prefer_h265;
+        let controller_prefer_444 = cfg.controller_prefer_444;
+        let allow_444 = cfg.allow_444;
         let audio_enabled_pref = cfg.audio_enabled;
         let punch_migration = cfg.punch_migration;
         let pref_enabled = cfg.enabled;
@@ -366,9 +379,10 @@ impl RemoteManager {
             self_weak: weak.clone(),
             rt: rt_field,
             auto_lock_on_disconnect: Arc::new(AtomicBool::new(false)),
-            native_resolution: AtomicBool::new(native_resolution),
-            prefer_h265: AtomicBool::new(prefer_h265),
-            prefer_444: AtomicBool::new(prefer_444),
+            allow_native_resolution: AtomicBool::new(allow_native_resolution),
+            controller_prefer_h265: AtomicBool::new(controller_prefer_h265),
+            controller_prefer_444: AtomicBool::new(controller_prefer_444),
+            allow_444: AtomicBool::new(allow_444),
             audio_enabled_pref: AtomicBool::new(audio_enabled_pref),
             punch_migration: AtomicBool::new(punch_migration),
             pref_enabled: AtomicBool::new(pref_enabled),
@@ -658,47 +672,68 @@ impl RemoteManager {
         }
     }
 
-    /// 设置被控端是否允许**原生分辨率（4K）**编码（默认开启）。
+    /// 设置被控端是否**允许对端请求原生分辨率（4K）**编码（默认关闭）。
     ///
-    /// 只对**下一次**会话生效：编码宽度上限在会话开始、codec 协商完成后确定，运行中的会话
-    /// 不重建编码器（重建会强制 IDR）。对端只支持 VP9 时该开关被忽略（仍按 1920 编码）。
-    pub fn set_native_resolution(&self, on: bool) {
-        self.native_resolution.store(on, Ordering::Relaxed);
+    /// 只对**下一次**会话生效：被控端只保留「允许/上限」——控制端经 `SetQuality` 显式选
+    /// 「原生」档**且**本开关打开时才放宽编码宽度上限到 3840（仅硬件 H.264/H.265；VP9 路径
+    /// 仍按 1920）。运行中的会话用开始时的快照，不重建编码器（重建会强制 IDR）。
+    pub fn set_allow_native_resolution(&self, on: bool) {
+        self.allow_native_resolution.store(on, Ordering::Relaxed);
+        self.update_ui(|s| s.allow_native_resolution = on);
     }
 
-    /// 当前的原生分辨率偏好（UI 镜像；服务安装时把它写进 `host.toml`）。
+    /// 当前「允许对端请求原生分辨率」上限（UI 镜像；服务安装时把它写进 `host.toml`）。
     #[must_use]
-    pub fn native_resolution(&self) -> bool {
-        self.native_resolution.load(Ordering::Relaxed)
+    pub fn allow_native_resolution(&self) -> bool {
+        self.allow_native_resolution.load(Ordering::Relaxed)
     }
 
-    /// 设置是否**优先选择 H.265/HEVC**（默认开启）。
+    /// 设置**控制端**是否**请求优先选择 H.265/HEVC**（默认开启）。
     ///
-    /// 只对**下一次**会话生效：codec 在会话开始、协商完成后确定。任一侧不具备 H.265 能力时
-    /// 该开关不改变结果（自动回退 H.264，再回退 VP9）。
-    pub fn set_prefer_h265(&self, on: bool) {
-        self.prefer_h265.store(on, Ordering::Relaxed);
+    /// 只对**下一次**会话生效：请求经 `CodecOffer.h265` / `h265_444` 上线，codec 在会话开始、
+    /// 协商完成后固定。任一侧不具备 H.265 能力或环境变量禁用时该开关不改变结果（自动回退
+    /// H.264，再回退 VP9）。
+    pub fn set_controller_prefer_h265(&self, on: bool) {
+        self.controller_prefer_h265.store(on, Ordering::Relaxed);
+        self.update_ui(|s| s.controller_prefer_h265 = on);
     }
 
-    /// 当前的 H.265 优先偏好（UI 镜像）。
+    /// 当前「控制端请求优先 H.265」偏好（UI 镜像）。
     #[must_use]
-    pub fn prefer_h265(&self) -> bool {
-        self.prefer_h265.load(Ordering::Relaxed)
+    pub fn controller_prefer_h265(&self) -> bool {
+        self.controller_prefer_h265.load(Ordering::Relaxed)
     }
 
-    /// 设置是否**优先 4:4:4（VP9 profile 1）**（默认关闭）。
+    /// 设置**控制端**是否**请求文字优先 4:4:4**（默认关闭）。
     ///
-    /// 只对**下一次**会话生效：codec 在会话开始、协商完成后确定。优先级**高于**
-    /// [`Self::set_prefer_h265`]：开启后即使双方都支持 H.264/H.265 也优先选 VP9（色度不
-    /// 子采样，文字彩边最少）；控制器不支持 VP9 时按原规则回落 H.264/H.265，不会把会话逼死。
-    pub fn set_prefer_444(&self, on: bool) {
-        self.prefer_444.store(on, Ordering::Relaxed);
+    /// 只对**下一次**会话生效：请求经 `CodecOffer.want_444` 上线，被控端仅在其
+    /// [`Self::allow_444`] 打开时才采纳——优先 HEVC 4:4:4 硬件编码（需双方 H.265 能力与 4:4:4
+    /// 声明），否则回退 VP9 profile 1 软件 4:4:4；被控端不允许或能力不足时按普通规则回落
+    /// H.265/H.264/VP9，不会把会话逼死。
+    pub fn set_controller_prefer_444(&self, on: bool) {
+        self.controller_prefer_444.store(on, Ordering::Relaxed);
+        self.update_ui(|s| s.controller_prefer_444 = on);
     }
 
-    /// 当前的 4:4:4 优先偏好（UI 镜像；服务安装时把它写进 `host.toml`）。
+    /// 当前「控制端请求文字优先 4:4:4」偏好（UI 镜像）。
     #[must_use]
-    pub fn prefer_444(&self) -> bool {
-        self.prefer_444.load(Ordering::Relaxed)
+    pub fn controller_prefer_444(&self) -> bool {
+        self.controller_prefer_444.load(Ordering::Relaxed)
+    }
+
+    /// 设置被控端是否**允许对端请求 4:4:4（文字优先）**（默认关闭）。
+    ///
+    /// 只对**下一次**会话生效：关闭时完全忽略控制端的 `CodecOffer.want_444`，照常按普通优先级
+    /// 协商 H.265/H.264/VP9；打开后才允许对端请求 4:4:4 编码路径（HEVC 4:4:4 或 VP9 4:4:4）。
+    pub fn set_allow_444(&self, on: bool) {
+        self.allow_444.store(on, Ordering::Relaxed);
+        self.update_ui(|s| s.allow_444 = on);
+    }
+
+    /// 当前「允许对端请求 4:4:4」上限（UI 镜像；服务安装时把它写进 `host.toml`）。
+    #[must_use]
+    pub fn allow_444(&self) -> bool {
+        self.allow_444.load(Ordering::Relaxed)
     }
 
     /// 设置是否允许**会话内路径迁移**（中继 → P2P 打洞，默认开启）。

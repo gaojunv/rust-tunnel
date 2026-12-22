@@ -146,8 +146,8 @@ pub fn default_download_dir() -> PathBuf {
 
 /// [`load_host_config`] 的返回值：配置本体 + 实例专用开关。
 ///
-/// 不用元组：`approval` / `auto_lock` / `native_resolution` / 延迟日志两个开关都是「文件名 →
-/// 语义」的映射，位置元组一长就会在调用点摆错顺序。
+/// 不用元组：`approval` / `auto_lock` / `allow_native_resolution` / `allow_444` / 延迟日志两个
+/// 开关都是「文件名 → 语义」的映射，位置元组一长就会在调用点摆错顺序。
 #[expect(
     clippy::struct_excessive_bools,
     reason = "字段与 host.toml 的键一一对应，按配置文件形状建模"
@@ -159,12 +159,10 @@ pub struct HostSettings {
     pub approval: ApprovalPolicy,
     /// 会话结束后是否自动锁定屏幕。
     pub auto_lock: bool,
-    /// 是否允许原生分辨率（4K）编码。
-    pub native_resolution: bool,
-    /// 是否优先协商 H.265/HEVC（双方都支持时）。
-    pub prefer_h265: bool,
-    /// 是否优先 4:4:4（VP9 profile 1）；优先级高于 `prefer_h265`。
-    pub prefer_444: bool,
+    /// 被控端上限：是否允许对端请求原生分辨率（4K）编码。
+    pub allow_native_resolution: bool,
+    /// 被控端上限：是否允许对端请求 4:4:4（文字优先）。
+    pub allow_444: bool,
     /// 是否允许向对端转发系统声音（`host.toml` 缺省 `true`）。
     pub audio: bool,
     /// 是否输出分阶段延迟诊断日志（默认关闭）。
@@ -218,9 +216,8 @@ pub fn load_host_config(path: &Path) -> anyhow::Result<HostSettings> {
         config,
         approval: extras.approval.unwrap_or_default(),
         auto_lock: extras.auto_lock,
-        native_resolution: extras.native_resolution.unwrap_or(true),
-        prefer_h265: extras.prefer_h265.unwrap_or(true),
-        prefer_444: extras.prefer_444.unwrap_or(false),
+        allow_native_resolution: extras.allow_native_resolution.unwrap_or(true),
+        allow_444: extras.allow_444.unwrap_or(true),
         audio: extras.audio.unwrap_or(true),
         latency_log: extras.latency_log,
         latency_log_frames: extras.latency_log_frames,
@@ -236,28 +233,24 @@ struct HostExtras {
     /// 会话结束后是否自动锁定屏幕；缺省 `false`。
     #[serde(default)]
     auto_lock: bool,
-    /// 是否允许**原生分辨率**（4K）编码；缺省 **`true`**。
+    /// 被控端上限：是否允许对端请求**原生分辨率**（4K）编码；缺省 **`true`**。
     ///
     /// 以前实例硬编码 `false`（编码宽度固定 1920），4K 桌面在采集层就被缩到 1080p，
     /// 文字细节在编码前就丢了——这是无人值守会话「字永远糊」的根因。现在与 GUI 一致
-    /// 默认开启：只有协商到硬件 H.264 且 `Default` 桌面（WGC/DXGI）时才真的编 4K，
-    /// BitBlt 帧仍按 1920 封顶。要回到旧行为写 `native_resolution = false` 即可。
-    #[serde(default)]
-    native_resolution: Option<bool>,
-    /// 是否优先协商 H.265/HEVC；缺省 **`true`**。
+    /// 默认开启：只有控制端显式选「原生」画质档、协商到硬件 H.264/H.265 且 `Default`
+    /// 桌面（WGC/DXGI）时才真的编 4K，BitBlt 帧仍按 1920 封顶。旧键 `native_resolution`
+    /// 经 serde alias 读入（要回到旧行为写 `allow_native_resolution = false`）。
+    #[serde(default, alias = "native_resolution")]
+    allow_native_resolution: Option<bool>,
+    /// 被控端上限：是否允许对端请求 **4:4:4**（文字优先）；缺省 **`true`**。
     ///
-    /// 与 GUI 的 `remote_prefer_h265` 同义：双方硬件都支持时才真的走 H.265，任一侧缺
-    /// 能力或设置了 `RUST_TUNNEL_DISABLE_H265` 都自动回退 H.264/VP9。由 GUI「安装并启用」
-    /// 把当前选择原样带进来。
-    #[serde(default)]
-    prefer_h265: Option<bool>,
-    /// 是否优先 **4:4:4**；缺省 **`false`**。
-    ///
-    /// 与 GUI 的 `remote_prefer_444` 同义：双方都具备 HEVC 4:4:4 硬件编解码时优先 NVENC
-    /// 4:4:4（色度不子采样、不占 CPU），否则回退 VP9 profile 1 软件 4:4:4。优先级高于
-    /// [`Self::prefer_h265`]。由 GUI「安装并启用」把当前选择原样带进来。
-    #[serde(default)]
-    prefer_444: Option<bool>,
+    /// 旧键 `prefer_444` 经 serde alias 读入；旧语义是「优先 4:4:4」（缺省 false），新版拆成
+    /// 控制端请求偏好（`GuiPrefs::remote_prefer_444`）与本机上限——关闭后对端的 4:4:4 请求
+    /// 一律忽略并回退 H.265/H.264。由 GUI「安装并启用」把当前上限原样带进来。
+    #[serde(default, alias = "prefer_444")]
+    allow_444: Option<bool>,
+    // 旧键 `prefer_h265`（被控端优先 H.265）已删除：H.265 改为控制端请求 + 双方能力协商；
+    // host.toml 里残留的旧键由 serde 默认行为忽略（本结构未 deny_unknown_fields）。
     /// 是否允许向对端转发系统声音；缺省 **`true`**。
     ///
     /// 只控制「被控端是否打开 loopback 设备」；控制端是否请求由对端决定。
@@ -409,9 +402,8 @@ pub fn run(opts: &InstanceOptions) -> anyhow::Result<()> {
         config,
         approval,
         auto_lock,
-        native_resolution,
-        prefer_h265,
-        prefer_444,
+        allow_native_resolution,
+        allow_444,
         audio,
         latency_log,
         latency_log_frames,
@@ -433,9 +425,8 @@ pub fn run(opts: &InstanceOptions) -> anyhow::Result<()> {
         share = %opts.share_dir.display(),
         download = %opts.download_dir.display(),
         auto_lock,
-        native_resolution,
-        prefer_h265,
-        prefer_444,
+        allow_native_resolution,
+        allow_444,
         audio,
         latency_log,
         latency_log_frames,
@@ -450,9 +441,8 @@ pub fn run(opts: &InstanceOptions) -> anyhow::Result<()> {
         config,
         approval,
         auto_lock,
-        native_resolution,
-        prefer_h265,
-        prefer_444,
+        allow_native_resolution,
+        allow_444,
         audio,
         opts,
         Arc::clone(&exit),
@@ -473,9 +463,8 @@ pub(crate) fn spawn_instance_runtime(
     config: ClientConfig,
     approval: ApprovalPolicy,
     auto_lock: bool,
-    native_resolution: bool,
-    prefer_h265: bool,
-    prefer_444: bool,
+    allow_native_resolution: bool,
+    allow_444: bool,
     audio: bool,
     opts: &InstanceOptions,
     exit: Arc<AtomicBool>,
@@ -520,15 +509,16 @@ pub(crate) fn spawn_instance_runtime(
                     enabled: true,
                     approval_policy: approval,
                     auto_lock_on_disconnect: auto_lock,
-                    // 与 GUI 一致：允许原生分辨率（缺省开，`host.toml` 可关）。只有
-                    // `Default` 桌面（WGC/DXGI + 硬件 H.264）时引擎才真的编 4K；安全桌面
-                    // 的 BitBlt 帧由 `win_hybrid::clamp_bitblt_frame` 先缩到 1920。
-                    native_resolution,
-                    // 优先 H.265（`host.toml` 缺省 true）。环境变量禁用由 `factories()`
-                    // 处理（`RUST_TUNNEL_DISABLE_H265` 会让 h265 编码器工厂保持 None）。
-                    prefer_h265,
-                    // 文字优先（`host.toml` 缺省 false）：HEVC 4:4:4 硬件优先，否则 VP9 4:4:4。
-                    prefer_444,
+                    // 被控端上限（`host.toml` 缺省开，可关）：仅当控制端显式选「原生」画质档、
+                    // 且协商到硬件 H.264/H.265 时才真的编 4K；安全桌面的 BitBlt 帧由
+                    // `win_hybrid::clamp_bitblt_frame` 先缩到 1920。
+                    allow_native_resolution,
+                    // 实例不发起会话：控制端请求偏好（H.265 / 4:4:4）永远用不到，留默认关闭。
+                    controller_prefer_h265: false,
+                    controller_prefer_444: false,
+                    // 被控端上限（`host.toml` 缺省开）：关闭后忽略对端的 4:4:4 请求并回退
+                    // H.265/H.264。
+                    allow_444,
                     // 实例不发起会话，只在控制端请求迁移时配合；恒开启（提交点之前失败无害）。
                     punch_migration: true,
                     platform_mode: PlatformMode::Instance,
@@ -675,5 +665,44 @@ mod tests {
             instance_log_path(Path::new("host.toml")),
             PathBuf::from(".").join("instance.log")
         );
+    }
+
+    /// `host.toml` 只保留**被控端上限**：新键 `allow_native_resolution` / `allow_444` 可读，
+    /// 旧键 `native_resolution` / `prefer_444` 经 serde alias 兼容，已删除的 `prefer_h265`
+    /// 被静默忽略（旧配置不应因此报错起不来）；缺键时由 `load_host_config` 落到默认 `true`。
+    #[test]
+    fn host_extras_reads_allow_limits_and_tolerates_legacy_keys() {
+        let fresh: HostExtras =
+            toml::from_str("allow_native_resolution = false\nallow_444 = false\n").unwrap();
+        assert_eq!(
+            fresh.allow_native_resolution,
+            Some(false),
+            "新键 allow_native_resolution 应被读入"
+        );
+        assert_eq!(fresh.allow_444, Some(false), "新键 allow_444 应被读入");
+
+        let legacy: HostExtras = toml::from_str(
+            "native_resolution = false\nprefer_444 = false\nprefer_h265 = true\nauto_lock = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.allow_native_resolution,
+            Some(false),
+            "旧键 native_resolution 应经 alias 映射到 allow_native_resolution"
+        );
+        assert_eq!(
+            legacy.allow_444,
+            Some(false),
+            "旧键 prefer_444 应经 alias 映射到 allow_444"
+        );
+        assert!(
+            legacy.auto_lock,
+            "其余字段照旧读入（不因旧键存在而解析失败）"
+        );
+
+        // 缺键（`None`）由 `load_host_config` 统一落到 `unwrap_or(true)`。
+        let empty: HostExtras = toml::from_str("").unwrap();
+        assert_eq!(empty.allow_native_resolution, None);
+        assert_eq!(empty.allow_444, None);
     }
 }

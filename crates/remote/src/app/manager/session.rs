@@ -1,13 +1,13 @@
 //! 会话编排：受理/确认/建立数据面、控制器与被控端会话任务、超时守卫与会话收尾。
 
-use super::RemoteManager;
 use super::control::rejection;
 use super::io::pump_session_stats;
 use super::state::{
-    ActiveHandle, ActiveSessionInfo, PendingGrant, PendingRequest, Projection,
+    now_ms, ActiveHandle, ActiveSessionInfo, PendingGrant, PendingRequest, Projection,
     ReleaseCaptureOnDrop, SessionReadings, SessionRole, SessionSlot, SessionState,
-    COMMAND_CAPACITY, now_ms,
+    COMMAND_CAPACITY,
 };
+use super::RemoteManager;
 use crate::approval::{ApprovalPolicy, PendingApproval};
 use crate::auth::PendingSession;
 use crate::controlled::{
@@ -586,7 +586,9 @@ impl RemoteManager {
             stats,
             h264_decoder_factory: self.cfg.h264_decoder_factory.clone(),
             h265_decoder_factory: self.cfg.h265_decoder_factory.clone(),
-            prefer_h265: self.prefer_h265.load(Ordering::Relaxed),
+            // 控制端请求偏好：会话开始时读入，经 `CodecOffer` 上线；是否采纳由对端决定。
+            prefer_h265: self.controller_prefer_h265.load(Ordering::Relaxed),
+            prefer_444: self.controller_prefer_444.load(Ordering::Relaxed),
             audio: self.cfg.audio_sink.clone(),
             audio_enabled: self.audio_enabled_pref.load(Ordering::Relaxed),
             reliable,
@@ -913,14 +915,14 @@ impl RemoteManager {
             mode,
             pending,
             encode: self.cfg.encode,
-            native_resolution: self.native_resolution.load(Ordering::Relaxed),
+            // 被控端只保留允许/上限：偏好由控制端请求（`CodecOffer`）决定。
+            allow_native_resolution: self.allow_native_resolution.load(Ordering::Relaxed),
             capture_watchdog: CAPTURE_WATCHDOG,
             unchanged_resend: UNCHANGED_RESEND_INTERVAL,
             stats,
             h264_encoder_factory: self.cfg.h264_encoder_factory.clone(),
             h265_encoder_factory: self.cfg.h265_encoder_factory.clone(),
-            prefer_h265: self.prefer_h265.load(Ordering::Relaxed),
-            prefer_444: self.prefer_444.load(Ordering::Relaxed),
+            allow_444: self.allow_444.load(Ordering::Relaxed),
             lock_on_disconnect: Arc::clone(&self.auto_lock_on_disconnect),
             audio: self.cfg.audio_source.clone(),
             audio_allowed: Arc::clone(&self.cfg.audio_allowed),

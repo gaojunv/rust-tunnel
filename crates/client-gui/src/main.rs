@@ -471,7 +471,8 @@ impl GuiApp {
                 self.show_theme_button(ui);
             });
     }
-    /// 把工具条里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 / 工具条自动隐藏 / 帧率上限）回写 `gui.toml`。
+    /// 把工具条 / 会话设置里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
+    /// 工具条自动隐藏 / 帧率上限 / 控制端编码偏好）回写 `gui.toml`。
     ///
     /// 这些字段在 [`remote::RemoteView`] 上是运行时镜像——改动发生在 deferred viewport 的回调里
     /// （与 `update` 不在同一时刻），只能靠每帧比对把差异落盘。`save` 只在确有变化时才写。
@@ -500,6 +501,17 @@ impl GuiApp {
         if changed {
             if let Err(e) = prefs::save(&self.prefs) {
                 tracing::warn!("GUI 偏好保存失败：{e}");
+            }
+            // 会话设置里的控制端编码偏好（优先 H.265 / 文字优先 4:4:4）同样只在这里收编：
+            // 落盘的同时下发给引擎，与设置页同一口径（H.265 仍与环境变量禁用合成生效值），
+            // 引擎在**下一次会话**开始时读取。`changed` 每帧最多命中一次且收编后归位，
+            // 不会每帧重复写盘或重复下发。
+            if let Some(manager) = self.app_state.remote() {
+                manager.set_controller_prefer_h265(remote::effective_prefer_h265(
+                    self.prefs.remote_prefer_h265,
+                    remote::h265_disabled_by_env(),
+                ));
+                manager.set_controller_prefer_444(self.prefs.remote_prefer_444);
             }
         }
         let target = remote::ViewPrefs::from_prefs(&self.prefs);
@@ -838,12 +850,14 @@ struct ManagerOptions {
     approval_policy: ApprovalPolicy,
     /// 被控端会话结束后是否自动锁定屏幕（GUI 取自 `GuiPrefs`，实例取自 `host.toml`）。
     auto_lock_on_disconnect: bool,
-    /// 被控端是否允许原生分辨率（4K）编码（仅硬件 H.264/H.265 生效）。
-    native_resolution: bool,
-    /// 是否优先协商 H.265/HEVC（双方都支持时）；不可用则自动回退 H.264/VP9。
-    prefer_h265: bool,
-    /// 是否优先 4:4:4（VP9 profile 1）；优先级高于 `prefer_h265`。
-    prefer_444: bool,
+    /// 被控端是否允许对端请求原生分辨率（4K）编码（仅硬件 H.264/H.265 生效）。
+    allow_native_resolution: bool,
+    /// 控制端：是否优先协商 H.265/HEVC（会话开始时读取）；不可用则自动回退 H.264/VP9。
+    controller_prefer_h265: bool,
+    /// 控制端：是否优先请求 4:4:4（文字优先）；优先级高于 `controller_prefer_h265`。
+    controller_prefer_444: bool,
+    /// 被控端：是否允许对端请求 4:4:4（关闭后对端请求被忽略，回退 H.265/H.264）。
+    allow_444: bool,
     /// 中继会话是否自动尝试升级到 P2P 打洞（协议 v12 会话内路径迁移）。
     ///
     /// GUI 取自偏好；无人值守实例恒 `true`（它不发起会话，只在对端请求时配合）。
@@ -901,7 +915,7 @@ fn build_remote_manager(
         enabled: opts.enabled,
         approval_policy: opts.approval_policy,
         establisher,
-        native_resolution: opts.native_resolution,
+        allow_native_resolution: opts.allow_native_resolution,
         encode: EncodeOptions::default(),
         share_dir: opts.share_dir,
         download_dir: opts.download_dir,
@@ -910,10 +924,12 @@ fn build_remote_manager(
         h264_decoder_factory,
         h265_encoder_factory,
         h265_decoder_factory,
-        // 偏好与工厂就位后即按 H.265 优先协商；任一侧缺能力或环境变量禁用则回退 H.264/VP9。
-        prefer_h265: opts.prefer_h265,
-        // 文字优先：开启后 HEVC 4:4:4 硬件优先，否则 VP9（4:4:4）；压过 4:2:0 的 H.264/普通 H.265。
-        prefer_444: opts.prefer_444,
+        // 控制端请求（会话开始时读取）：H.265 优先；任一侧缺能力或环境变量禁用则回退 H.264/VP9。
+        controller_prefer_h265: opts.controller_prefer_h265,
+        // 控制端请求（会话开始时读取）：文字优先请求 4:4:4；对端未允许/能力不足时自动回退。
+        controller_prefer_444: opts.controller_prefer_444,
+        // 被控端上限：关闭后忽略对端的 4:4:4 请求，照常协商 H.265/H.264。
+        allow_444: opts.allow_444,
         // 音频：Windows 上同时注入采集源与播放器；其它平台为空（引擎会向对端上报不可用）。
         // 是否真的开始转发由控制端 `SetAudioEnabled` 驱动，构造这里不打开设备。
         audio_source: audio.source,
@@ -945,9 +961,10 @@ fn gui_manager_options(
     enabled: bool,
     approval_policy: ApprovalPolicy,
     auto_lock_on_disconnect: bool,
-    native_resolution: bool,
-    prefer_h265: bool,
-    prefer_444: bool,
+    allow_native_resolution: bool,
+    controller_prefer_h265: bool,
+    controller_prefer_444: bool,
+    allow_444: bool,
     punch_migration: bool,
     audio_enabled: bool,
     audio_allowed: bool,
@@ -957,9 +974,10 @@ fn gui_manager_options(
         enabled,
         approval_policy,
         auto_lock_on_disconnect,
-        native_resolution,
-        prefer_h265,
-        prefer_444,
+        allow_native_resolution,
+        controller_prefer_h265,
+        controller_prefer_444,
+        allow_444,
         punch_migration,
         platform_mode: remote::PlatformMode::Gui,
         share_dir: Some(remote::share_dir()),
@@ -987,9 +1005,10 @@ fn spawn_runtime(
     initial_allow_remote: bool,
     initial_approval: ApprovalPolicy,
     initial_auto_lock: bool,
-    initial_native_resolution: bool,
-    initial_prefer_h265: bool,
-    initial_prefer_444: bool,
+    initial_allow_native_resolution: bool,
+    initial_controller_prefer_h265: bool,
+    initial_controller_prefer_444: bool,
+    initial_allow_444: bool,
     initial_punch_migration: bool,
     initial_audio_enabled: bool,
     initial_audio_allowed: bool,
@@ -1095,9 +1114,10 @@ fn spawn_runtime(
                     initial_allow_remote,
                     initial_approval,
                     initial_auto_lock,
-                    initial_native_resolution,
-                    initial_prefer_h265,
-                    initial_prefer_444,
+                    initial_allow_native_resolution,
+                    initial_controller_prefer_h265,
+                    initial_controller_prefer_444,
+                    initial_allow_444,
                     initial_punch_migration,
                     initial_audio_enabled,
                     initial_audio_allowed,
@@ -1959,11 +1979,14 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             prefs.allow_remote,
             prefs.remote_approval,
             prefs.remote_auto_lock_on_disconnect,
-            prefs.remote_native_resolution,
-            // H.265 偏好与环境变量禁用合成生效值：环境变量优先（现场排障开关）。
+            // 被控端上限：是否允许对端请求原生分辨率（4K）。
+            prefs.remote_allow_native_resolution,
+            // 控制端请求：H.265 偏好与环境变量禁用合成生效值（现场排障开关优先）。
             remote::effective_prefer_h265(prefs.remote_prefer_h265, remote::h265_disabled_by_env()),
-            // 文字优先（4:4:4）：开启后协商优先选 HEVC 4:4:4（硬件）或 VP9（4:4:4）。
+            // 控制端请求：文字优先（4:4:4）；对端未允许时由对端忽略并回退。
             prefs.remote_prefer_444,
+            // 被控端上限：是否允许对端请求 4:4:4。
+            prefs.remote_allow_444,
             prefs.remote_p2p_upgrade,
             prefs.remote_audio_enabled,
             prefs.remote_audio_allowed,

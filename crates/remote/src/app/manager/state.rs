@@ -7,9 +7,7 @@ use crate::codec::{VideoDecoderFactory, VideoEncoderFactory};
 use crate::controller::ControllerCommand;
 use crate::file::FileService;
 use crate::input_buffer::InputBuffer;
-use crate::screen::{
-    EncodeOptions, FileEntry, FrameSink, InputSink, QualityPreset, ScreenSource,
-};
+use crate::screen::{EncodeOptions, FileEntry, FrameSink, InputSink, QualityPreset, ScreenSource};
 use crate::session::{CodecId, HostStats, SessionEnd};
 use crate::stats::TransportStats;
 use crate::transfer::TransferProgress;
@@ -325,6 +323,15 @@ pub struct RemoteUiState {
     /// 会话进行中改它也立即生效（[`crate::manager::RemoteManager::set_auto_lock_on_disconnect`] 写的是原子位，
     /// 被控端会话收尾守卫实时读取）。
     pub auto_lock_on_disconnect: bool,
+    /// **控制端**是否**请求优先 H.265/HEVC**（用户偏好；会话开始时读入 `CodecOffer`）。
+    pub controller_prefer_h265: bool,
+    /// **控制端**是否**请求文字优先 4:4:4**（用户偏好；会话开始时读入 `CodecOffer.want_444`）。
+    pub controller_prefer_444: bool,
+    /// 被控端是否**允许对端请求 4:4:4**（上限开关；会话开始时读入 `ControlledConfig.allow_444`）。
+    pub allow_444: bool,
+    /// 被控端是否**允许对端请求原生分辨率**（4K；上限开关；会话开始时读入
+    /// `ControlledConfig.allow_native_resolution`）。
+    pub allow_native_resolution: bool,
     /// 待本机确认的接入请求（UI 弹窗数据；无则为 `None`）。
     pub pending_approval: Option<PendingApproval>,
     /// 已信任的对端客户端名：命中后不再弹窗、直接接受。
@@ -468,7 +475,8 @@ impl RemoteUiState {
 /// [`crate::manager::RemoteManager`] 的构造参数。
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "这些是彼此独立的用户/平台开关（原生分辨率、H.265、4:4:4、音频），合并不是一个布尔位"
+    reason = "这些是彼此独立的用户/平台开关（被控端上限：允许原生分辨率、允许 4:4:4；控制端请求：\
+              H.265、4:4:4；以及音频等），合并不是一个布尔位"
 )]
 pub struct RemoteManagerConfig {
     /// 本机连接的服务端 `host:port`（用于补齐留空的 `rendezvous_host`）。
@@ -483,12 +491,13 @@ pub struct RemoteManagerConfig {
     pub enabled: bool,
     /// 数据面建立器。
     pub establisher: Arc<dyn TransportEstablisher>,
-    /// 是否允许**原生分辨率**（4K）编码（默认 `false`）。
+    /// 被控端是否**允许对端请求原生分辨率**（4K）编码（默认 `false`）。
     ///
-    /// 仅在被控端协商到**硬件 H.264** 时生效：编码宽度上限从 1920 放宽到 3840，档位码率
-    /// 翻倍（封顶 30 Mbps）。VP9 路径不受影响。运行中修改经
-    /// [`crate::manager::RemoteManager::set_native_resolution`]，只对**下一次会话**生效。
-    pub native_resolution: bool,
+    /// 被控端只保留「允许/上限」：控制端经 `SetQuality` 显式选 [`QualityPreset::Native`] 档且
+    /// 本开关打开时才生效（仅硬件 H.264/H.265）：编码宽度上限从 1920 放宽到 3840，档位码率按
+    /// 显示器面积放大（封顶 60 Mbps）；VP9 与其它档位仍按 1920 封顶。运行中修改经
+    /// [`crate::manager::RemoteManager::set_allow_native_resolution`]，只对**下一次会话**生效。
+    pub allow_native_resolution: bool,
     /// 屏幕编码参数。
     pub encode: EncodeOptions,
     /// 被控端对外共享的目录；`None` = 本端不接受任何文件请求。
@@ -507,24 +516,33 @@ pub struct RemoteManagerConfig {
     pub h264_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
     /// 可选的 H.265/HEVC 编码器工厂（被控端用）。
     ///
-    /// `None` = 本端没有 H.265 编码器。仅当 [`Self::prefer_h265`] 为真且控制器也声明 H.265 时
-    /// 才会被协商选中。
+    /// `None` = 本端没有 H.265 编码器，协商时不会选 H.265。是否选它由**控制端**的请求
+    /// （`CodecOffer.h265`）决定；被控端只提供编码能力（另需 [`Self::allow_444`] 才放行 4:4:4）。
     pub h265_encoder_factory: Option<Arc<dyn VideoEncoderFactory>>,
     /// 可选的 H.265/HEVC 解码器工厂（控制器用）。
     ///
     /// `None` = 本端不能解 H.265，协商时不会向被控端声明 H.265 能力。
     pub h265_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
-    /// 是否**优先选择 H.265/HEVC**（默认 `true`，由 GUI 层决定）。
+    /// **控制端**是否**请求优先 H.265/HEVC**（默认 `true`，由 GUI 层决定）。
     ///
-    /// 运行中修改经 [`crate::manager::RemoteManager::set_prefer_h265`]，只对**下一次会话**生效。
-    pub prefer_h265: bool,
-    /// 是否**优先 4:4:4（VP9 profile 1）**（默认 `false`，由 GUI 层决定）。
+    /// 这是控制端的请求偏好：本端作为控制器发起会话时经 `CodecOffer.h265` / `h265_444` 上线；
+    /// 被控端只按自己的编码能力与上限决定是否接受。运行中修改经
+    /// [`crate::manager::RemoteManager::set_controller_prefer_h265`]，只对**下一次会话**生效。
+    pub controller_prefer_h265: bool,
+    /// **控制端**是否**请求文字优先 4:4:4**（默认 `false`，由 GUI 层决定）。
     ///
-    /// 开启后即使控制器也支持 H.264/H.265，被控端仍优先协商 VP9——VP9 的 I444 色度不子采样，
-    /// ClearType 文字的彩边最少；代价是软件编码、CPU 占用更高。优先级**高于**
-    /// [`Self::prefer_h265`]。运行中修改经 [`crate::manager::RemoteManager::set_prefer_444`]，只对**下一次会话**
-    /// 生效。
-    pub prefer_444: bool,
+    /// 控制端的请求偏好：经 `CodecOffer.want_444` 上线。被控端仅在自己 [`Self::allow_444`]
+    /// 打开时才理会：优先 HEVC 4:4:4 硬件编码（还需控制端声明 H.265 与 4:4:4 能力），否则回退
+    /// VP9 profile 1 软件 4:4:4（ClearType 文字彩边最少，代价是软件编码 CPU 占用更高）；
+    /// 被控端不允许或能力不足时按普通优先级回退 H.265/H.264/VP9。运行中修改经
+    /// [`crate::manager::RemoteManager::set_controller_prefer_444`]，只对**下一次会话**生效。
+    pub controller_prefer_444: bool,
+    /// 被控端是否**允许对端请求 4:4:4**（文字优先；默认 `false`）。
+    ///
+    /// 被控端只保留「允许/上限」：关闭时完全忽略控制端的 `CodecOffer.want_444`，照常按普通
+    /// 优先级协商 H.265/H.264/VP9；打开后控制端请求 4:4:4 才会被采纳。运行中修改经
+    /// [`crate::manager::RemoteManager::set_allow_444`]，只对**下一次会话**生效。
+    pub allow_444: bool,
     /// 可选的音频采集源（被控端用；Windows GUI/实例注入，其它平台为 `None`）。
     pub audio_source: Option<Arc<dyn AudioSource>>,
     /// 可选的音频播放目标（控制端用；`None` = 本端不请求对端采集声音）。

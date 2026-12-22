@@ -27,7 +27,7 @@ pub enum SettingsPage {
     /// 连接：服务器地址 / 客户端名 / token 与传输安全。
     #[default]
     Connection,
-    /// 远程编码：被控端的画质与分辨率偏好。
+    /// 远程控制：控制端编码偏好 + 被控端允许的上限（编码 / 连接 / 音频 / 诊断）。
     Remote,
     /// 无人值守被控端（Windows 服务）。
     Service,
@@ -356,49 +356,30 @@ fn status_tone(message: &str) -> Tone {
     }
 }
 
-/// 「远程」组：被控端编码、连接路径、声音与诊断选项。返回偏好是否变化（调用方负责落盘）。
+/// 「远程」组：控制端编码偏好、被控端策略、连接路径、声音与诊断选项。返回偏好是否变化
+/// （调用方负责落盘）。
 ///
 /// 每个子主题一张卡（图标头 + 开关行 + 细分割线）：原先一列长表单里六段大段说明文字
 /// 把主开关埋到了屏幕外；拆卡 + 把说明压进副标题后，一屏能扫完「有什么可调」。
 ///
-/// 原生分辨率的语义有意保守：**只对硬件 H.264/H.265 生效**（VP9 软件解码 4K 在控制器侧
-/// 37–58 ms/帧），且只影响**下一次**会话（运行中的会话不重建编码器、不插 IDR）。
+/// 编码偏好按**角色**分卡：控制端「本机远程其他设备时向对端请求什么」与被控端「本机被
+/// 远程控制时允许对端请求什么」是两套语义，混在一张卡里会让人以为两边都得开。所有编码
+/// 开关都只影响**下一次**会话（引擎在会话建立时读取；运行中的会话不重建编码器、不插 IDR）。
 #[expect(
     clippy::too_many_lines,
-    reason = "四组开关共用同一个 changed 标志与 tracing 风格；拆成四个函数只会把参数列表拉长"
+    reason = "五组开关共用同一个 changed 标志与 tracing 风格；拆成五个函数只会把参数列表拉长"
 )]
 fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteManager>>) -> bool {
     let p = palette(ui.style());
     let mut changed = false;
 
-    // ── 画面与编码 ────────────────────────────────────────────────────────
+    // ── 画面与编码（控制端） ──────────────────────────────────────────────
     widgets::card_titled_icon(
         ui,
         Icon::Monitor,
-        "画面与编码",
-        Some("本机作为被控端时生效；运行中修改在下次会话生效"),
+        "画面与编码（控制端）",
+        Some("本机远程其他设备时向对端请求的编码偏好；运行中修改在下次会话生效"),
         |ui| {
-            let mut on = prefs.remote_native_resolution;
-            if widgets::switch_row(
-                ui,
-                "原生分辨率（4K 不缩放到 1080p）",
-                Some(
-                    "仅硬件 H.264/H.265 生效：显示宽度 >1920 时按原生像素编码，码率上限翻倍\
-                     （封顶 30 Mbps）；对端只支持 VP9 时仍按 1080p。",
-                ),
-                &mut on,
-            ) {
-                prefs.remote_native_resolution = on;
-                if let Some(manager) = manager {
-                    manager.set_native_resolution(on);
-                }
-                tracing::info!("原生分辨率（4K）：{}", if on { "开" } else { "关" });
-                changed = true;
-            }
-            ui.add_space(2.0);
-            widgets::divider(ui);
-            ui.add_space(2.0);
-
             // 优先 H.265/HEVC：双方都支持时省 25–50% 码率；任一侧缺能力则自动回退。
             let mut h265_on = prefs.remote_prefer_h265;
             if widgets::switch_row(
@@ -412,33 +393,96 @@ fn remote_page(ui: &mut Ui, prefs: &mut GuiPrefs, manager: Option<&Arc<RemoteMan
             ) {
                 prefs.remote_prefer_h265 = h265_on;
                 if let Some(manager) = manager {
-                    manager.set_prefer_h265(h265_on);
+                    // 环境变量禁用仍优先：与启动装配处同一口径（`effective_prefer_h265`）。
+                    manager.set_controller_prefer_h265(crate::remote::effective_prefer_h265(
+                        h265_on,
+                        crate::remote::h265_disabled_by_env(),
+                    ));
                 }
-                tracing::info!("优先 H.265/HEVC：{}", if h265_on { "开" } else { "关" });
+                tracing::info!(
+                    "控制端优先 H.265/HEVC：{}",
+                    if h265_on { "开" } else { "关" }
+                );
                 changed = true;
             }
             ui.add_space(2.0);
             widgets::divider(ui);
             ui.add_space(2.0);
 
-            // 文字优先（4:4:4）：双方都具备 HEVC 4:4:4 硬件能力时优先 NVENC 4:4:4，
-            // 否则回退 VP9 profile 1；优先级高于普通 H.265/H.264。
+            // 文字优先（4:4:4）：请求对端用 4:4:4 编码（HEVC 4:4:4 硬件优先，否则 VP9）；
+            // 对端未允许 4:4:4 时由对端忽略并自动回退。
             let mut prefer_444 = prefs.remote_prefer_444;
             if widgets::switch_row(
                 ui,
                 "文字优先（4:4:4）",
                 Some(
-                    "色度不子采样，ClearType 文字彩边最少。双方都具备 HEVC 4:4:4 硬件编解码时\
-                     走 NVENC 硬件 4:4:4（不占 CPU）；否则回退 VP9 软件 4:4:4（CPU 占用更高，\
-                     4K 不建议）。优先级高于 H.265，控制器不支持时回落 H.264/H.265。",
+                    "请求对端用 4:4:4 编码（HEVC 4:4:4 硬件优先，否则 VP9 软件 4:4:4）。\
+                     对端未允许 4:4:4 时自动回退；下次会话生效。",
                 ),
                 &mut prefer_444,
             ) {
                 prefs.remote_prefer_444 = prefer_444;
                 if let Some(manager) = manager {
-                    manager.set_prefer_444(prefer_444);
+                    manager.set_controller_prefer_444(prefer_444);
                 }
-                tracing::info!("文字优先（4:4:4）:{}", if prefer_444 { "开" } else { "关" });
+                tracing::info!(
+                    "控制端文字优先（4:4:4）：{}",
+                    if prefer_444 { "开" } else { "关" }
+                );
+                changed = true;
+            }
+        },
+    );
+    ui.add_space(10.0);
+
+    // ── 被控端策略 ────────────────────────────────────────────────────────
+    widgets::card_titled_icon(
+        ui,
+        Icon::Shield,
+        "被控端策略",
+        Some("本机被远程控制时允许对端请求什么"),
+        |ui| {
+            // 允许对端请求原生分辨率（4K）：仅硬件 H.264/H.265 且控制端显式选「原生」档时生效。
+            let mut allow_native = prefs.remote_allow_native_resolution;
+            if widgets::switch_row(
+                ui,
+                "允许对端请求原生分辨率（4K）",
+                Some(
+                    "仅硬件 H.264/H.265 且控制端显式选择『原生』画质档时生效；\
+                     对端只支持 VP9 仍按 1080p。",
+                ),
+                &mut allow_native,
+            ) {
+                prefs.remote_allow_native_resolution = allow_native;
+                if let Some(manager) = manager {
+                    manager.set_allow_native_resolution(allow_native);
+                }
+                tracing::info!(
+                    "允许对端请求原生分辨率（4K）：{}",
+                    if allow_native { "开" } else { "关" }
+                );
+                changed = true;
+            }
+            ui.add_space(2.0);
+            widgets::divider(ui);
+            ui.add_space(2.0);
+
+            // 允许对端请求 4:4:4：关闭后对端的 4:4:4 请求被忽略，回退 H.265/H.264。
+            let mut allow_444 = prefs.remote_allow_444;
+            if widgets::switch_row(
+                ui,
+                "允许对端请求 4:4:4（文字优先）",
+                Some("关闭后对端的 4:4:4 请求会被忽略并回退 H.265/H.264。"),
+                &mut allow_444,
+            ) {
+                prefs.remote_allow_444 = allow_444;
+                if let Some(manager) = manager {
+                    manager.set_allow_444(allow_444);
+                }
+                tracing::info!(
+                    "允许对端请求 4:4:4：{}",
+                    if allow_444 { "开" } else { "关" }
+                );
                 changed = true;
             }
         },
@@ -692,26 +736,21 @@ fn service_page(
                     let auto_lock = app_state
                         .remote()
                         .is_some_and(|manager| manager.auto_lock_on_disconnect());
-                    // 原生分辨率是**被控端本机**偏好：装服务时原样带进 host.toml，否则
-                    // 用户在设置里关掉它、装完的实例却仍然编 4K（或反过来）。
-                    let native = app_state
+                    // 被控端上限是**本机偏好**：装服务时原样带进 host.toml，否则用户在设置里
+                    // 关掉它、装完的实例却仍然允许对端请求 4K（或反过来）。
+                    let allow_native_resolution = app_state
                         .remote()
-                        .is_some_and(|manager| manager.native_resolution());
-                    // H.265 优先级同样是被控端本机偏好：装服务时原样带进 host.toml。
-                    let prefer_h265 = app_state
+                        .is_some_and(|manager| manager.allow_native_resolution());
+                    // 是否允许对端请求 4:4:4 同理：原样带进 host.toml，由实例按该上限协商。
+                    let allow_444 = app_state
                         .remote()
-                        .is_some_and(|manager| manager.prefer_h265());
-                    // 4:4:4（VP9）优先也是被控端本机偏好：优先级高于 H.265，同样带进 host.toml。
-                    let prefer_444 = app_state
-                        .remote()
-                        .is_some_and(|manager| manager.prefer_444());
+                        .is_some_and(|manager| manager.allow_444());
                     HostSeed::from_config(
                         &config,
                         approval,
                         auto_lock,
-                        native,
-                        prefer_h265,
-                        prefer_444,
+                        allow_native_resolution,
+                        allow_444,
                         prefs.remote_audio_allowed,
                         prefs.remote_latency_log,
                         prefs.remote_latency_log_frames,

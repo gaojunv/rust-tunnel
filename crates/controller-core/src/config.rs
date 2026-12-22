@@ -51,11 +51,12 @@ pub struct ControllerConfig {
     pub h264_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
     /// 可选的 H.265/HEVC 解码器工厂（控制器用）。
     ///
-    /// `None` = 本端不能解 H.265。只有本字段与 [`Self::prefer_h265`] 同时成立时协商才会选 H.265。
+    /// `None` = 本端不能解 H.265。只有本字段与 [`Self::prefer_h265`] 同时成立时才协商 H.265。
     pub h265_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
-    /// 是否**优先选择 H.265/HEVC**（默认 `true`）。
+    /// 控制端是否**请求优先 H.265/HEVC**（默认 `true`）。
     ///
-    /// 注入了解码器工厂且对端也声明 H.265 时才生效，否则按 `H.265 → H.264 → VP9` 自动回退。
+    /// 这是控制端的请求偏好（会话开始时读入 `CodecOffer`）：注入了解码器工厂且对端也声明
+    /// H.265 时才生效，否则按 `H.265 → H.264 → VP9` 自动回退。
     pub prefer_h265: bool,
     /// 可选的音频播放目标（控制端用）。
     ///
@@ -124,14 +125,14 @@ impl ControllerConfig {
 
     /// 注入 H.265/HEVC 解码器工厂（控制器用）。
     ///
-    /// 是否真的选 H.265 还受 [`Self::prefer_h265`] 与对端能力约束。
+    /// 是否真的请求 H.265 还受 [`Self::prefer_h265`] 与对端能力约束。
     #[must_use]
     pub fn with_h265_decoder(mut self, factory: Arc<dyn VideoDecoderFactory>) -> Self {
         self.h265_decoder_factory = Some(factory);
         self
     }
 
-    /// 覆盖「优先 H.265」偏好（默认 `true`）。
+    /// 覆盖「控制端请求优先 H.265」偏好（默认 `true`）。
     #[must_use]
     pub fn with_prefer_h265(mut self, prefer: bool) -> Self {
         self.prefer_h265 = prefer;
@@ -216,7 +217,7 @@ impl Default for ControllerConfig {
             tls_server_name: None,
             log_level: DEFAULT_LOG_LEVEL.to_owned(),
             download_dir: std::env::temp_dir(),
-            // 未注入工厂 = 只能解 VP9；H.265 偏好与桌面端一致默认开启。
+            // 未注入工厂 = 只能解 VP9；控制端「请求优先 H.265」与桌面端一致默认开启。
             h264_decoder_factory: None,
             h265_decoder_factory: None,
             prefer_h265: true,
@@ -354,7 +355,7 @@ mod tests {
         assert!(cfg.tls_insecure);
         assert!(cfg.tls_server_name.is_none());
         assert!(!cfg.download_dir.as_os_str().is_empty());
-        // 默认未注入任何硬解工厂，但 H.265 偏好与桌面端一致默认开启。
+        // 默认未注入任何硬解工厂，但控制端「请求优先 H.265」与桌面端一致默认开启。
         assert!(cfg.h264_decoder_factory.is_none());
         assert!(cfg.h265_decoder_factory.is_none());
         assert!(cfg.prefer_h265);

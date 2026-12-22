@@ -13,10 +13,10 @@ const FROZEN_HELLO_BYTES: &[u8] = &[
     9, 0, 0, 0, 0, 0, 0, 0, b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1', b'1',
     // nonce [1, 2, 3, 4]
     4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, // hmac [7; 32]
-    32, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, // x25519_pub [9; 32]
-    32, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
-    9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    32, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, // x25519_pub [9; 32]
+    32, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9,
 ];
 const FROZEN_HELLO_ACK_BYTES: &[u8] = &[
     // 判别式 HelloAck = 1
@@ -26,10 +26,10 @@ const FROZEN_HELLO_ACK_BYTES: &[u8] = &[
     // displays = [DisplayInfo { id: 0, width: 1920, height: 1080, name: "main", primary: true }]
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 7, 0, 0, 56, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, b'm',
     b'a', b'i', b'n', 1, // x25519_pub [8; 32]
-    32, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
-    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, // hmac_ack [6; 32]
-    32, 0, 0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    32, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, // hmac_ack [6; 32]
+    32, 0, 0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6,
 ];
 
 fn codec_roundtrip(message: SessionMessage, lane: Lane) -> SessionFrame {
@@ -164,18 +164,21 @@ fn codec_offer_and_select_roundtrip() {
             vp9: true,
             h265: true,
             h265_444: false,
+            want_444: true,
         },
         SessionMessage::CodecOffer {
             h264: true,
             vp9: true,
             h265: false,
             h265_444: false,
+            want_444: false,
         },
         SessionMessage::CodecOffer {
             h264: false,
             vp9: true,
             h265: false,
             h265_444: true,
+            want_444: true,
         },
     ] {
         let got = codec_roundtrip(message.clone(), Lane::Control);
@@ -484,6 +487,7 @@ fn all_session_variants_roundtrip() {
                 vp9: true,
                 h265: true,
                 h265_444: false,
+                want_444: false,
             },
             Lane::Control,
         ),
@@ -493,6 +497,7 @@ fn all_session_variants_roundtrip() {
                 vp9: true,
                 h265: false,
                 h265_444: false,
+                want_444: false,
             },
             Lane::Control,
         ),
@@ -502,6 +507,7 @@ fn all_session_variants_roundtrip() {
                 vp9: true,
                 h265: false,
                 h265_444: false,
+                want_444: false,
             },
             Lane::Control,
         ),
@@ -875,6 +881,7 @@ fn discriminant_golden() {
                 vp9: true,
                 h265: true,
                 h265_444: false,
+                want_444: false,
             },
             23,
         ),

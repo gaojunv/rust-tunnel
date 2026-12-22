@@ -198,8 +198,8 @@ use crate::migrate::{
     MigrateMachine, MigrateRuntime,
 };
 use crate::outbound::{
-    link_closed, send_file_errors, writer_loop, BYE_TIMEOUT, EncodeBudget, IdrTracker,
-    OutboundQueues,
+    link_closed, send_file_errors, writer_loop, EncodeBudget, IdrTracker, OutboundQueues,
+    BYE_TIMEOUT,
 };
 use crate::qos::{Feedback, QosAction, QosDecision, RateController};
 use crate::screen::{
@@ -234,15 +234,30 @@ use tracing::{debug, info, warn};
     reason = "子模块按职责拆分后在此统一重导出，主循环与 tests 继续沿用拆分前的名称路径"
 )]
 use audio::*;
-#[allow(clippy::wildcard_imports, reason = "同上：子模块统一重导出供主循环与 tests 使用")]
+#[allow(
+    clippy::wildcard_imports,
+    reason = "同上：子模块统一重导出供主循环与 tests 使用"
+)]
 use capture::*;
-#[allow(clippy::wildcard_imports, reason = "同上：子模块统一重导出供主循环与 tests 使用")]
+#[allow(
+    clippy::wildcard_imports,
+    reason = "同上：子模块统一重导出供主循环与 tests 使用"
+)]
 use encode::*;
-#[allow(clippy::wildcard_imports, reason = "同上：子模块统一重导出供主循环与 tests 使用")]
+#[allow(
+    clippy::wildcard_imports,
+    reason = "同上：子模块统一重导出供主循环与 tests 使用"
+)]
 use handshake::*;
-#[allow(clippy::wildcard_imports, reason = "同上：子模块统一重导出供主循环与 tests 使用")]
+#[allow(
+    clippy::wildcard_imports,
+    reason = "同上：子模块统一重导出供主循环与 tests 使用"
+)]
 use patch::*;
-#[allow(clippy::wildcard_imports, reason = "同上：子模块统一重导出供主循环与 tests 使用")]
+#[allow(
+    clippy::wildcard_imports,
+    reason = "同上：子模块统一重导出供主循环与 tests 使用"
+)]
 use rate::*;
 
 /// 是否启用远程控制画面的网络流量限制。
@@ -499,13 +514,15 @@ pub struct ControlledConfig {
     /// 自阶段 3 起它是档位**上限**，不是实际生效值——实际值由 QoS 闭环
     /// （[`crate::qos::RateController`]）在上限之下浮动，见 [`crate::screen::EncodeRates`]。
     pub encode: EncodeOptions,
-    /// 是否允许**原生分辨率**（4K）编码（默认 `false`）。
+    /// 是否**允许对端请求原生分辨率**（4K）编码（默认 `false`）。
     ///
-    /// 仅在协商到**硬件 H.264** 时生效：编码宽度上限从 [`MAX_ENCODE_WIDTH`]（1920）
-    /// 放宽到 [`NATIVE_MAX_ENCODE_WIDTH`]（3840），档位码率经
-    /// [`crate::screen::native_bitrate_ceiling`] 按显示器面积放大（封顶 60 Mbps）；VP9 路径不受影响。
-    /// 这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
-    pub native_resolution: bool,
+    /// 被控端只保留「允许/上限」：是否真的要 4K 由**控制端**经 `SetQuality` 显式选
+    /// [`QualityPreset::Native`] 档决定（切档时 `config.allow_native_resolution && 档位 == Native`
+    /// 才放宽）；本开关关闭时即使控制端选了原生档也按 [`MAX_ENCODE_WIDTH`]（1920）封顶。仅硬件 H.264/H.265 生效：允许且控制端选了原生档时，
+    /// 编码宽度上限从 [`MAX_ENCODE_WIDTH`]（1920）放宽到 [`NATIVE_MAX_ENCODE_WIDTH`]（3840），
+    /// 档位码率经 [`crate::screen::native_bitrate_ceiling`] 按显示器面积放大（封顶 60 Mbps）；
+    /// VP9 路径不受影响。这一项只在**会话开始**时读入配置快照，运行中改管理器开关只影响下一次会话。
+    pub allow_native_resolution: bool,
     /// 在途采集的看门狗时限（见 [`CAPTURE_WATCHDOG`]）。
     ///
     /// 做成字段而非直接读常量，是为了让测试用极短的值验证「采集 panic/挂死之后仍能恢复」，
@@ -529,21 +546,19 @@ pub struct ControlledConfig {
     pub h264_encoder_factory: Option<Arc<dyn VideoEncoderFactory>>,
     /// 可选的 H.265/HEVC 编码器工厂（通常由 `crates/win-video` 注入）。
     ///
-    /// `None` = 本端没有 H.265 编码器。是否**优先**选它由 [`Self::prefer_h265`] 决定；即便如此
-    /// 也要求控制器声明 `CodecOffer.h265 == true`。
+    /// `None` = 本端没有 H.265 编码器，协商时不会选 H.265。是否选它由**控制端**的请求决定
+    /// （`CodecOffer.h265 == true`），被控端只提供能力；要选 HEVC 4:4:4 还要求控制端声明
+    /// `h265_444`、本端允许 [`Self::allow_444`] 且本工厂支持 4:4:4。
     pub h265_encoder_factory: Option<Arc<dyn VideoEncoderFactory>>,
-    /// 是否**优先选择 H.265/HEVC**（默认 `true`）。`false` 时即使双方都支持也回退 H.264。
+    /// 是否**允许对端请求 4:4:4（文字优先）**（默认 `false`）。
     ///
-    /// 这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
-    pub prefer_h265: bool,
-    /// 是否**优先 4:4:4**（默认 `false`，文字优先）。
-    ///
-    /// 开启后优先文字清晰度：双方都具备 HEVC 4:4:4 硬件能力（`CodecOffer.h265_444` 且本端
-    /// H.265 工厂支持 4:4:4）时选 HEVC 4:4:4 硬件编码；否则回退 VP9 profile 1 软件 4:4:4
-    /// （I444 色度不子采样，ClearType 文字的彩边最少）。优先级**高于**普通 H.265/H.264——
-    /// 文字清晰度的诉求比码率更硬。控制器不提供 VP9/4:4:4 时按原规则回落 H.264/H.265，不会
-    /// 把会话逼死。这一项只在**会话开始**时读取，运行中改它只影响下一次会话。
-    pub prefer_444: bool,
+    /// 被控端只保留「允许/上限」：是否文字优先由控制端经 `CodecOffer.want_444` 请求，本开关
+    /// 关闭时该请求被忽略，按普通优先级选 H.265/H.264/VP9。允许且控制端请求时：双方都具备
+    /// HEVC 4:4:4 硬件能力（`CodecOffer.h265 && h265_444` 且本端工厂支持 4:4:4）选 HEVC 4:4:4；
+    /// 否则回退 VP9 profile 1 软件 4:4:4（I444 色度不子采样，ClearType 文字的彩边最少）。
+    /// 优先级**高于**普通 H.265/H.264——文字清晰度的诉求比码率更硬；控制器不提供 VP9 时按普通
+    /// 规则回落，不会把会话逼死。这一项只在**会话开始**时读入配置快照，运行中改管理器开关只影响下一次会话。
+    pub allow_444: bool,
     /// 会话结束后是否**自动锁定本机屏幕**。
     ///
     /// 由收尾守卫（[`AutoLockOnExit`]）在会话结束时**实时读取**，故用户在会话进行中打开设置
@@ -704,7 +719,7 @@ pub(crate) async fn run_controlled_inner(
     // codec 写进 `codec_state`，主循环下一拍据此切换采集/补丁/宽度（见 [`EncodeFallback`]）。
     let codec_state = Arc::new(AtomicU8::new(codec_to_u8(codec)));
     // H.264 只有「协商选中 H.265、控制器声明 h264、且本端确实注入了工厂」时才作为中间一级。
-    let h264_fallback = if codec == CodecId::H265 && offer.is_some_and(|(h264, _, _, _)| h264) {
+    let h264_fallback = if codec == CodecId::H265 && offer.is_some_and(|(h264, _, _, _, _)| h264) {
         config.h264_encoder_factory.clone()
     } else {
         None

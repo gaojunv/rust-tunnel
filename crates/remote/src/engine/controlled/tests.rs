@@ -1,10 +1,8 @@
 use super::*;
-use crate::outbound::*;
-use std::fmt::Write as _;
-use tokio::io::AsyncWriteExt as _;
 use crate::auth::{PendingSession, PendingSessions};
 use crate::crypto::{derive_session_keys, Cipher};
 use crate::error::RemoteResult;
+use crate::outbound::*;
 use crate::screen::{
     CapturedPatches, Clipboard, DisplayInfo, EncodeOptions, EncodeRates, GpuFrame, InputEvent,
     InputSink, KeyEvent, MouseButton, RawFrame, ScreenPatch, ScreenSource,
@@ -16,11 +14,13 @@ use crate::session::{
 use crate::transfer::{TransferEvent, TransferHub};
 use crate::transport::BoxDuplex;
 use rust_tunnel_common::protocol::RemoteMode;
+use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -285,14 +285,13 @@ fn config_with(
         mode,
         pending,
         encode: EncodeOptions::default(),
-        native_resolution: false,
+        allow_native_resolution: false,
         capture_watchdog,
         unchanged_resend: UNCHANGED_RESEND_INTERVAL,
         stats: SessionStatsReporter::noop(),
         h264_encoder_factory: None,
         h265_encoder_factory: None,
-        prefer_h265: true,
-        prefer_444: false,
+        allow_444: false,
         lock_on_disconnect: Arc::new(AtomicBool::new(false)),
         audio: None,
         audio_allowed: Arc::new(AtomicBool::new(true)),
@@ -461,19 +460,19 @@ fn pending_with(token: &str) -> Arc<PendingSessions> {
     pending
 }
 
-/// 普通（4:2:0）协商矩阵：H.265 优先（受 `prefer_h265` 与本端能力约束），其次 H.264，最后 VP9。
+/// 普通（4:2:0）协商矩阵：是否优先 H.265 由**控制端请求**（`offer.h265`）表达，
+/// 被控端只按本端编码能力接受；其次 H.264，最后 VP9。
 ///
-/// `offer` 是 `(h264, vp9, h265, h265_444)`；这里没有 4:4:4 能力/偏好（`prefer_444=false`）。
+/// `offer` 是 `(h264, vp9, h265, h265_444, want_444)`；这里没有 4:4:4（`want_444=false`）。
 #[test]
 fn choose_codec_prefers_h265_then_h264_then_vp9() {
-    // 全支持 + 偏好 H.265 + 本端有 H.265 编码器 → H.265。
+    // 全支持 + 控制端请求 H.265 + 本端有 H.265 编码器 → H.265。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, false)),
+            Some((true, true, true, false, false)),
             true,
             true,
             false,
-            true,
             false
         ),
         CodecChoice::plain(CodecId::H265)
@@ -481,32 +480,7 @@ fn choose_codec_prefers_h265_then_h264_then_vp9() {
     // 本端没有 H.265 编码器 → 退回 H.264（H.264 编码器与对端声明都在）。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, false)),
-            true,
-            false,
-            false,
-            true,
-            false
-        ),
-        CodecChoice::plain(CodecId::H264)
-    );
-    // 对端没声明 H.265 → H.264。
-    assert_eq!(
-        choose_codec(
-            Some((true, true, false, false)),
-            true,
-            true,
-            false,
-            true,
-            false
-        ),
-        CodecChoice::plain(CodecId::H264)
-    );
-    // 偏好关闭（即便双方都有 H.265）→ H.264。
-    assert_eq!(
-        choose_codec(
-            Some((true, true, true, false)),
-            true,
+            Some((true, true, true, false, false)),
             true,
             false,
             false,
@@ -514,25 +488,45 @@ fn choose_codec_prefers_h265_then_h264_then_vp9() {
         ),
         CodecChoice::plain(CodecId::H264)
     );
-    // 只有 H.265 能力、偏好关闭、本端无 H.264 编码器 → VP9。
+    // 控制端没请求/没声明 H.265 → H.264。
     assert_eq!(
         choose_codec(
-            Some((false, true, true, false)),
-            false,
+            Some((true, true, false, false, false)),
+            true,
             true,
             false,
+            false
+        ),
+        CodecChoice::plain(CodecId::H264)
+    );
+    // 控制端没请求 H.265（`offer.h265=false`，即便 `h265_444` 位为真）→ 不选 H.265，回 H.264。
+    assert_eq!(
+        choose_codec(
+            Some((true, true, false, true, false)),
+            true,
+            true,
+            false,
+            false
+        ),
+        CodecChoice::plain(CodecId::H264)
+    );
+    // 只有 H.265 能力、控制端没请求 H.265、本端无 H.264 编码器 → VP9。
+    assert_eq!(
+        choose_codec(
+            Some((false, true, false, false, false)),
+            false,
+            true,
             false,
             false
         ),
         CodecChoice::plain(CodecId::Vp9)
     );
-    // 只有 H.265 编码器、对端只声明 H.265，但偏好关闭 → VP9（不降级选 H.264）。
+    // 对端只声明 H.264、控制端没请求 H.265，本端无 H.264 编码器 → VP9（不降级）。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, false)),
+            Some((true, true, false, false, false)),
             false,
             true,
-            false,
             false,
             false
         ),
@@ -541,11 +535,10 @@ fn choose_codec_prefers_h265_then_h264_then_vp9() {
     // 本端没有 H.264 编码器：即便对端支持也不能选 H.264。
     assert_eq!(
         choose_codec(
-            Some((true, true, false, false)),
+            Some((true, true, false, false, false)),
             false,
             false,
             false,
-            true,
             false
         ),
         CodecChoice::plain(CodecId::Vp9)
@@ -553,44 +546,48 @@ fn choose_codec_prefers_h265_then_h264_then_vp9() {
     // 对端不支持 H.264：本端有编码器也不选。
     assert_eq!(
         choose_codec(
-            Some((false, true, false, false)),
+            Some((false, true, false, false, false)),
             true,
             false,
             false,
-            true,
             false
         ),
         CodecChoice::plain(CodecId::Vp9)
     );
     // 超时/关闭（None）一律回退 VP9。
     assert_eq!(
-        choose_codec(None, true, true, true, true, false),
+        choose_codec(None, true, true, true, false),
         CodecChoice::plain(CodecId::Vp9)
     );
     assert_eq!(
-        choose_codec(None, false, false, false, false, false),
+        choose_codec(None, false, false, false, false),
         CodecChoice::plain(CodecId::Vp9)
     );
 }
 
-/// 4:4:4 优先：有 HEVC 4:4:4 硬件能力时优先它，否则维持原规则（VP9 软件 4:4:4）。
+/// 文字优先（4:4:4）：控制端请求（`want_444`）且被控端允许（`allow_444`）时才启用；
+/// 有 HEVC 4:4:4 硬件能力时优先它，否则回退 VP9 软件 4:4:4。HEVC 必须由控制端同时
+/// 声明（`h265`），否则不选 HEVC 4:4:4。
+#[expect(
+    clippy::too_many_lines,
+    reason = "4:4:4 协商真值表逐条断言（请求/允许/能力/VP9 组合），拆开反而要重复同一套构造"
+)]
 #[test]
 fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
     let h265_444 = CodecChoice {
         codec: CodecId::H265,
         h265_444: true,
     };
-    // 双方都有 HEVC 4:4:4（控制器声明 + 本端有 4:4:4 编码器）且偏好 H.265：
-    // 选 H.265 4:4:4，压过软件 VP9 与 4:2:0 H.264/H.265。
+    // 控制端请求 4:4:4 + 被控端允许 + 双方都有 HEVC 4:4:4：选 H.265 4:4:4，压过软件 VP9
+    // 与 4:2:0 H.264/H.265。
     assert_eq!(
-        choose_codec(Some((true, true, true, true)), true, true, true, true, true),
+        choose_codec(Some((true, true, true, true, true)), true, true, true, true),
         h265_444
     );
     // 控制器不提供 VP9：仍选 H.265 4:4:4。
     assert_eq!(
         choose_codec(
-            Some((true, false, true, true)),
-            true,
+            Some((true, false, true, true, true)),
             true,
             true,
             true,
@@ -598,23 +595,10 @@ fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
         ),
         h265_444
     );
-    // 控制器声明 4:4:4，但本端没有 4:4:4 编码器 → 保持原行为选 VP9（软件 4:4:4 兜底）。
+    // 控制器声明 4:4:4，但本端没有 4:4:4 编码器 → 回退 VP9（软件 4:4:4 兜底）。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, true)),
-            true,
-            true,
-            false,
-            true,
-            true
-        ),
-        CodecChoice::plain(CodecId::Vp9)
-    );
-    // 本端偏好关闭 H.265（`prefer_h265=false`）：不选 HEVC 4:4:4，回 VP9。
-    assert_eq!(
-        choose_codec(
-            Some((true, true, true, true)),
-            true,
+            Some((true, true, true, true, true)),
             true,
             true,
             false,
@@ -622,11 +606,21 @@ fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
         ),
         CodecChoice::plain(CodecId::Vp9)
     );
-    // 控制器没声明 4:4:4 能力：`prefer_444` 仍按原规则选 VP9（文字优先）。
+    // 控制端没请求 H.265（`h265=false`，`h265_444=false`）：不能选 HEVC 4:4:4，回 VP9。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, false)),
+            Some((true, true, false, false, true)),
             true,
+            true,
+            true,
+            true
+        ),
+        CodecChoice::plain(CodecId::Vp9)
+    );
+    // 控制器没声明 4:4:4 能力：`want_444` 仍按原规则选 VP9（文字优先）。
+    assert_eq!(
+        choose_codec(
+            Some((true, true, true, false, true)),
             true,
             true,
             true,
@@ -637,45 +631,53 @@ fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
     // 只有 H.264 可用时同样选 VP9。
     assert_eq!(
         choose_codec(
-            Some((true, true, false, false)),
+            Some((true, true, false, false, true)),
             true,
             false,
             false,
-            true,
             true
         ),
         CodecChoice::plain(CodecId::Vp9)
     );
-    // 控制器不提供 VP9 且没声明 H.265：`prefer_444` 按原规则回落 H.264——
+    // 控制器不提供 VP9 且没声明 H.265：`want_444` 按原规则回落 H.264——
     // 4:4:4 是偏好不是硬要求，不能把会话逼死。
     assert_eq!(
         choose_codec(
-            Some((true, false, false, false)),
+            Some((true, false, false, false, true)),
             true,
             true,
             false,
-            true,
             true
         ),
         CodecChoice::plain(CodecId::H264)
     );
-    // 控制器不提供 VP9 且本端只有 H.265 编码器、偏好 H.265 → H.265（4:2:0）。
+    // 控制器不提供 VP9 且本端只有 H.265 编码器、没有 4:4:4 编码器 → H.265（4:2:0）。
     assert_eq!(
         choose_codec(
-            Some((false, false, true, false)),
+            Some((false, false, true, true, true)),
             false,
             true,
             false,
+            true
+        ),
+        CodecChoice::plain(CodecId::H265)
+    );
+    // 控制端没请求 4:4:4（`want_444 = false`）同一 offer 回到普通 H.265（4:2:0）：VP9 不被优先。
+    assert_eq!(
+        choose_codec(
+            Some((true, true, true, true, false)),
+            true,
+            true,
             true,
             true
         ),
         CodecChoice::plain(CodecId::H265)
     );
-    // 关闭 4:4:4（`prefer_444 = false`）同一 offer 回到普通 H.265（4:2:0），行为与原来完全一致。
+    // 被控端不允许 4:4:4（`allow_444 = false`）：即便控制端请求且能力齐全也回普通 H.265；
+    // 没有 H.265 编码器时回 H.264。
     assert_eq!(
         choose_codec(
-            Some((true, true, true, true)),
-            true,
+            Some((true, true, true, true, true)),
             true,
             true,
             true,
@@ -683,9 +685,31 @@ fn choose_codec_prefer_444_prefers_h265_444_then_vp9() {
         ),
         CodecChoice::plain(CodecId::H265)
     );
+    assert_eq!(
+        choose_codec(
+            Some((true, true, true, true, true)),
+            true,
+            false,
+            true,
+            false
+        ),
+        CodecChoice::plain(CodecId::H264)
+    );
+    // 控制端请求 4:4:4 但本端不具备 VP9 且没有可用 HEVC（`h265=false`）→ 回退 H.264，
+    // 不把会话逼死。
+    assert_eq!(
+        choose_codec(
+            Some((true, false, false, false, true)),
+            true,
+            true,
+            false,
+            true
+        ),
+        CodecChoice::plain(CodecId::H264)
+    );
     // 超时/关闭同样回退 VP9（默认 codec）。
     assert_eq!(
-        choose_codec(None, true, true, true, true, true),
+        choose_codec(None, true, true, true, true),
         CodecChoice::plain(CodecId::Vp9)
     );
 }
@@ -696,11 +720,10 @@ fn choose_codec_requires_both_sides_to_support_h264() {
     // 对端不支持 H.265 + 本端只有 H.264 → H.264。
     assert_eq!(
         choose_codec(
-            Some((true, true, false, false)),
+            Some((true, true, false, false, false)),
             true,
             false,
             false,
-            true,
             false
         ),
         CodecChoice::plain(CodecId::H264)
@@ -820,6 +843,7 @@ async fn codec_offer_is_read_and_heartbeat_answered_during_negotiation() {
             vp9: true,
             h265: false,
             h265_444: false,
+            want_444: true,
         }))
         .await
         .expect("发 offer");
@@ -833,11 +857,13 @@ async fn codec_offer_is_read_and_heartbeat_answered_during_negotiation() {
             vp9,
             h265,
             h265_444,
+            want_444,
         } => {
             assert!(
                 h264 && vp9 && !h265 && !h265_444,
                 "应原样带回控制器的能力声明"
             );
+            assert!(want_444, "应原样带回控制器的 4:4:4 请求偏好");
         }
         _ => panic!("应收到 CodecOffer"),
     }
@@ -1120,6 +1146,7 @@ async fn controller_peer_handshake_with(
                 vp9,
                 h265: false,
                 h265_444: false,
+                want_444: false,
             }))
             .await
             .expect("发送 CodecOffer 应成功");
@@ -2815,11 +2842,7 @@ async fn unchanged_gpu_frames_are_resent_when_interval_is_zero() {
 )]
 #[tokio::test(start_paused = true)]
 async fn idle_backoff_lengthens_keepalive_and_change_or_input_wakes_it() {
-    async fn expect_frame(
-        out_rx: &mut mpsc::Receiver<SessionFrame>,
-        keyframe: bool,
-        why: &str,
-    ) {
+    async fn expect_frame(out_rx: &mut mpsc::Receiver<SessionFrame>, keyframe: bool, why: &str) {
         let (flags, ..) = next_video(out_rx).await;
         assert_eq!(flags & VIDEO_FLAG_KEYFRAME != 0, keyframe, "{why}");
     }
@@ -3614,8 +3637,7 @@ fn build_region_updates_compress_rects_and_keep_coordinates() {
             },
         ],
     };
-    let messages =
-        build_region_updates(&mut compressor, 3, &patches, 7_000).expect("应在预算内");
+    let messages = build_region_updates(&mut compressor, 3, &patches, 7_000).expect("应在预算内");
     assert_eq!(messages.len(), 1, "小补丁应装进同一条消息");
     let msg = messages.into_iter().next().expect("一条消息");
     let SessionMessage::RegionUpdate {
@@ -4244,6 +4266,78 @@ fn native_resolution_scales_only_the_bitrate_ceiling() {
     assert_eq!(native_bitrate_permille(Some((3840, 2160)), true), 4000);
     assert_eq!(native_bitrate_permille(Some((1920, 1080)), true), 1000);
     assert_eq!(native_bitrate_permille(Some((3840, 2160)), false), 1000);
+}
+
+/// `SetQuality` 换档时原生宽度只在「被控端允许 + 控制端显式选 `Native` 档」同时成立时
+/// 放宽到 3840；未允许、选了其它档位或 VP9 路径都维持 1920（被控端只保留允许/上限）。
+#[test]
+fn set_quality_native_requires_allow_and_native_preset() {
+    // 允许 + 显式选「原生」档 + 硬件 H.264 → 3840。
+    assert_eq!(
+        apply_set_quality(true, CodecId::H264, QualityPreset::Native),
+        (NATIVE_MAX_ENCODE_WIDTH, true)
+    );
+    // 未允许：即便控制端选「原生」档也维持 1920。
+    assert_eq!(
+        apply_set_quality(false, CodecId::H264, QualityPreset::Native),
+        (MAX_ENCODE_WIDTH, false)
+    );
+    // 允许但控制端选其它档位（Balanced）→ 仍 1920，被控端不得自作主张放宽。
+    assert_eq!(
+        apply_set_quality(true, CodecId::H264, QualityPreset::Balanced),
+        (MAX_ENCODE_WIDTH, false)
+    );
+    // 允许 + 「原生」档但协商到 VP9（软件路径不受影响）→ 仍 1920。
+    assert_eq!(
+        apply_set_quality(true, CodecId::Vp9, QualityPreset::Native),
+        (MAX_ENCODE_WIDTH, false)
+    );
+}
+
+/// 调一次 [`handle_set_quality`]，返回新的 `(max_encode_width, native_active)`。
+fn apply_set_quality(
+    allow_native_resolution: bool,
+    codec: CodecId,
+    preset: QualityPreset,
+) -> (u32, bool) {
+    let mut cfg = config(pending_with("TOK"), RemoteMode::Control);
+    cfg.allow_native_resolution = allow_native_resolution;
+    let screen: Arc<dyn ScreenSource> = Arc::new(PatchyScreen::quiet());
+    let mut max_encode_width = MAX_ENCODE_WIDTH;
+    let mut native_active = false;
+    let max_encode_width_shared = AtomicU32::new(max_encode_width);
+    let mut rate = RateController::new(EncodeOptions::default());
+    let mut encode = rate.current();
+    let (queues, _rx) = OutboundQueues::new();
+    let mut screen_mode = PatchMode::new();
+    let mut patch_staging = PatchStaging::new();
+    let mut force_keyframe = false;
+    let (tick_tx, _tick_rx) = mpsc::channel(1);
+    let mut capture_tick = CapturePacer::spawn(tick_tx);
+    let mut next_capture_at = tokio::time::Instant::now();
+    let displays = screen.displays();
+    let display_id = displays.first().map_or(0, |d| d.id);
+    handle_set_quality(
+        preset,
+        &cfg,
+        codec,
+        &mut max_encode_width,
+        &mut native_active,
+        &screen,
+        &max_encode_width_shared,
+        &mut rate,
+        None,
+        &mut encode,
+        &queues,
+        &mut screen_mode,
+        &mut patch_staging,
+        &mut force_keyframe,
+        &mut capture_tick,
+        &mut next_capture_at,
+        &displays,
+        display_id,
+    );
+    (max_encode_width, native_active)
 }
 
 /// 内容上限的面积倍数：1080p = 1000‰，4K = 4000‰，与编码尺寸同口径。
@@ -4930,9 +5024,7 @@ async fn patch_mode_disabled_always_sends_full_frames() {
     let recovered = tokio::time::timeout(WAIT, async {
         loop {
             match next_message(&mut peer_reader).await {
-                SessionMessage::VideoPacket { flags, .. }
-                    if flags & VIDEO_FLAG_KEYFRAME != 0 =>
-                {
+                SessionMessage::VideoPacket { flags, .. } if flags & VIDEO_FLAG_KEYFRAME != 0 => {
                     return;
                 }
                 SessionMessage::RegionUpdate { .. } => {
@@ -5045,6 +5137,8 @@ async fn native_quality_ceiling_with_qos_downshifts_under_congestion() {
     let log: EncodeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let mut cfg = config(pending_with("TOK"), RemoteMode::Control);
+    // 职责拆分：原生宽度还要被控端允许（控制端下方的 `SetQuality{Native}` 是显式请求）。
+    cfg.allow_native_resolution = true;
     cfg.h264_encoder_factory = Some(Arc::new(FakeH264EncoderFactory {
         log: Some(Arc::clone(&log)),
     }));
@@ -5118,8 +5212,7 @@ async fn native_quality_ceiling_with_qos_downshifts_under_congestion() {
             .expect("发送 QoS 反馈应成功");
         tokio::time::timeout(WAIT, async {
             loop {
-                if let SessionMessage::VideoPacket { .. } = next_message(&mut peer_reader).await
-                {
+                if let SessionMessage::VideoPacket { .. } = next_message(&mut peer_reader).await {
                     return;
                 }
             }
@@ -5141,8 +5234,10 @@ async fn native_quality_ceiling_with_qos_downshifts_under_congestion() {
             assert!(fps <= 60, "生效帧率不得超过原生档上限（实得 {fps}）");
         }
         assert!(
-            recent.iter().any(|&(bitrate, fps, _)| (bitrate, fps)
-                != (crate::screen::NATIVE_MAX_BITRATE_KBPS, 60)),
+            recent
+                .iter()
+                .any(|&(bitrate, fps, _)| (bitrate, fps)
+                    != (crate::screen::NATIVE_MAX_BITRATE_KBPS, 60)),
             "启用网络流量限制后 QoS 反馈必须压低码率或帧率（实得 {recent:?}）"
         );
     }
@@ -5591,10 +5686,7 @@ impl AudioSource for FakeAudioSource {
         Ok(())
     }
 
-    fn read_packet(
-        &self,
-        stop: &AtomicBool,
-    ) -> RemoteResult<Option<crate::audio::EncodedAudio>> {
+    fn read_packet(&self, stop: &AtomicBool) -> RemoteResult<Option<crate::audio::EncodedAudio>> {
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -6366,9 +6458,7 @@ async fn next_frame(out_rx: &mut mpsc::Receiver<SessionFrame>) -> SessionMessage
 }
 
 /// 从出站队列取一个视频包，返回 `(flags, width, height, capture_ts_us, data)`。
-async fn next_packet(
-    out_rx: &mut mpsc::Receiver<SessionFrame>,
-) -> (u8, u32, u32, u64, Vec<u8>) {
+async fn next_packet(out_rx: &mut mpsc::Receiver<SessionFrame>) -> (u8, u32, u32, u64, Vec<u8>) {
     loop {
         if let SessionMessage::VideoPacket {
             flags,

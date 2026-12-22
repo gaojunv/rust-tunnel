@@ -195,35 +195,47 @@ pub struct GuiPrefs {
     /// 档位是**上限**；网络流量限制关闭时始终按档位上限编码。会话建立时自动下发一次。
     #[serde(default)]
     pub remote_quality: QualityPreset,
-    /// 被控端是否使用**原生分辨率**（不缩放到 1920 宽）编码。**默认开启**。
+    /// 被控端是否**允许对端请求原生分辨率（4K）**编码。**默认开启**。
     ///
-    /// 只在协商到**硬件 H.264** 时生效：编码宽度上限从 1920 放宽到 3840（显示宽度 ≤1920
-    /// 时不产生任何变化），档位码率翻倍（封顶 30 Mbps）。代价是控制器的解码/上屏压力与
-    /// 上行峰值随像素增长——但 4K 桌面缩到 1920 再上屏，任何码率都换不回文字细节，这是
-    /// 现场「字看不清」的直接原因。VP9 路径不受影响。运行中修改只对下一次会话生效。
+    /// 这是被控端的**上限**，不是控制端的请求：只有对端会话里显式选「原生」画质档且
+    /// `allow_native_resolution == true` 时才按原生像素编码；仍在协商到**硬件 H.264/H.265**
+    /// 时生效。编码宽度上限从 1920 放宽到 3840（显示宽度 ≤1920 时不产生任何变化），档位码率
+    /// 翻倍（封顶 30 Mbps）。代价是对端解码/上屏压力与上行峰值随像素增长——但 4K 桌面缩到
+    /// 1920 再上屏，任何码率都换不回文字细节，这是现场「字看不清」的直接原因。VP9 路径不受
+    /// 影响。运行中修改只对下一次会话生效。
     ///
-    /// 旧配置由 [`migrate_native_resolution`] 一次性改为开启。
-    #[serde(default = "default_true")]
-    pub remote_native_resolution: bool,
-    /// [`GuiPrefs::remote_native_resolution`] 的默认值迁移标记（只跑一次）。
+    /// 旧配置键 `remote_native_resolution` 经 serde alias 读入；旧默认 `false` 由
+    /// [`migrate_native_resolution`] 一次性改为开启。
+    #[serde(default = "default_true", alias = "remote_native_resolution")]
+    pub remote_allow_native_resolution: bool,
+    /// [`GuiPrefs::remote_allow_native_resolution`] 的默认值迁移标记（只跑一次）。
+    ///
+    /// 键名保留旧名：老 `gui.toml` 里已有它，换了名字等于迁移重新跑一遍。
     #[serde(default)]
     pub remote_native_resolution_migrated: bool,
-    /// 是否**优先协商 H.265/HEVC**（双方都支持时）。**默认开启**。
+    /// **控制端**：是否**优先 H.265/HEVC**（会话开始时向对端请求；双方都支持时）。**默认开启**。
     ///
     /// 只有双方硬件/系统扩展都具备时才真的走 H.265；任一侧缺能力、或设置了
     /// `RUST_TUNNEL_DISABLE_H265`（任意非空值）都自动回退 H.264/VP9。运行中修改只对
-    /// **下一次会话**生效（引擎在会话建立时读一次）。
+    /// **下一次会话**生效（引擎在会话建立时读一次）。被控端不再有对应开关：是否接受由对端
+    /// 请求与自身能力共同决定。
     #[serde(default = "default_true")]
     pub remote_prefer_h265: bool,
-    /// 是否**优先 4:4:4** 编码（默认关闭）。
+    /// **控制端**：是否**文字优先（4:4:4）**向对端请求 4:4:4 编码（默认关闭）。
     ///
     /// 开启后优先文字清晰度（色度不子采样）：双方都具备 HEVC 4:4:4 硬件能力时用 NVENC
     /// 4:4:4（不占 CPU）；否则回退 VP9 profile 1（软件编码、CPU 占用更高，4K 不建议）。
-    /// 优先级高于 [`GuiPrefs::remote_prefer_h265`]。被控端决定编码选择，控制器侧同时
-    /// 声明自己的 HEVC 4:4:4 解码能力；运行中修改只对**下一次会话**生效（引擎在会话建立时
-    /// 读一次）。
+    /// 对端未允许 4:4:4（[`GuiPrefs::remote_allow_444`] 关闭）或能力不足时自动回退
+    /// H.265/H.264。请求优先级高于 [`GuiPrefs::remote_prefer_h265`]。运行中修改只对
+    /// **下一次会话**生效（引擎在会话建立时读一次）。
     #[serde(default)]
     pub remote_prefer_444: bool,
+    /// **被控端**：是否允许对端请求 4:4:4 编码（文字优先）。**默认开启**。
+    ///
+    /// 这是本机被远程控制时的**上限**：关闭后对端 `CodecOffer.want_444` 一律忽略并回退
+    /// H.265/H.264（对端仍按自己的偏好发起请求，无需两端同开）。运行中修改只对下一次会话生效。
+    #[serde(default = "default_true")]
+    pub remote_allow_444: bool,
     /// 控制端上屏的**放大锐化**（CAS，只作用于亮度平面；仅在画面被放大时生效）。
     ///
     /// **默认开启**：1080p 远端在 4K 屏全屏时是 2× 放大，GPU 双线性插值会把文字明显抹糊。
@@ -318,12 +330,14 @@ impl Default for GuiPrefs {
             remote_frame_rate: default_remote_frame_rate(),
             remote_quality: QualityPreset::default(),
             // 与字段上的 `#[serde(default = "default_true")]` 保持一致（理由见那里）。
-            remote_native_resolution: true,
+            remote_allow_native_resolution: true,
             remote_native_resolution_migrated: false,
             // 与字段上的 `#[serde(default = "default_true")]` 保持一致。
             remote_prefer_h265: true,
             // `#[serde(default)]` 即 `false`：默认走 H.264 硬件编码（GPU 色度修复路径）。
             remote_prefer_444: false,
+            // 与字段上的 `#[serde(default = "default_true")]` 保持一致（被控端默认允许对端请求 4:4:4）。
+            remote_allow_444: true,
             // 与字段上的 `#[serde(default = "default_true")]` 保持一致（放大时默认锐化）。
             remote_sharpen: true,
             // 与字段上的 `#[serde(default = "default_sharpen_strength")]` 保持一致。
@@ -400,7 +414,8 @@ pub fn migrate_toolbar_autohide(prefs: &mut GuiPrefs) -> bool {
     true
 }
 
-/// 一次性迁移：把 `remote_native_resolution` 的旧默认 `false` 改为 `true`。
+/// 一次性迁移：把 `remote_allow_native_resolution`（旧键 `remote_native_resolution`）的旧默认
+/// `false` 改为 `true`。
 ///
 /// **为什么可以改写用户的配置**：旧默认是「不缩放的代价（解码/上行）由用户显式承担」，
 /// 结果是 4K 桌面被缩到 1920 再上屏——文字细节在编码前就丢了，任何码率都救不回来。
@@ -415,7 +430,7 @@ pub fn migrate_native_resolution(prefs: &mut GuiPrefs) -> bool {
         return false;
     }
     prefs.remote_native_resolution_migrated = true;
-    prefs.remote_native_resolution = true;
+    prefs.remote_allow_native_resolution = true;
     true
 }
 
@@ -634,33 +649,47 @@ mod tests {
         assert_eq!(reparsed.remote_frame_rate, 60);
     }
 
-    /// 原生分辨率默认**开启**（4K/2K 桌面不再缩到 1920），且显式关闭后能 TOML 往返保留。
+    /// 被控端「允许对端请求原生分辨率（4K）」默认**开启**（4K/2K 桌面不再缩到 1920），
+    /// 旧键 `remote_native_resolution` 仍能读入，显式关闭后能 TOML 往返保留。
     #[test]
-    fn native_resolution_defaults_on_and_survives_roundtrip() {
+    fn allow_native_resolution_defaults_on_and_survives_roundtrip() {
         assert!(
-            GuiPrefs::default().remote_native_resolution,
-            "全新安装应默认按原生分辨率编码（缩到 1920 会让文字细节在编码前丢失）"
+            GuiPrefs::default().remote_allow_native_resolution,
+            "全新安装应默认允许对端请求原生分辨率（缩到 1920 会让文字细节在编码前丢失）"
         );
         // 缺键的旧配置也落到 true（serde default = default_true）。
         let prefs: GuiPrefs = toml::from_str("theme = \"system\"\n").unwrap();
-        assert!(prefs.remote_native_resolution, "旧配置缺该键应默认开启");
-        // 往返保留用户选择（显式关掉）。
+        assert!(
+            prefs.remote_allow_native_resolution,
+            "旧配置缺该键应默认开启"
+        );
+        // 旧键（重命名前落盘的 gui.toml）经 serde alias 读入同一字段。
+        let legacy: GuiPrefs = toml::from_str("remote_native_resolution = false\n").unwrap();
+        assert!(
+            !legacy.remote_allow_native_resolution,
+            "旧键 remote_native_resolution 应映射到 remote_allow_native_resolution"
+        );
+        // 往返保留用户选择（显式关掉），且落盘键名用新键。
         let saved = toml::to_string(&GuiPrefs {
-            remote_native_resolution: false,
+            remote_allow_native_resolution: false,
             remote_native_resolution_migrated: true,
             ..GuiPrefs::default()
         })
         .unwrap();
+        assert!(
+            saved.contains("remote_allow_native_resolution = false"),
+            "应写出新键名：{saved}"
+        );
         let reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
-        assert!(!reparsed.remote_native_resolution);
+        assert!(!reparsed.remote_allow_native_resolution);
     }
 
-    /// 优先 H.265 默认**开启**，缺键的旧配置也落到开启，用户显式关掉后能 TOML 往返保留。
+    /// 控制端「优先 H.265」默认**开启**，缺键的旧配置也落到开启，用户显式关掉后能 TOML 往返保留。
     #[test]
     fn prefer_h265_defaults_on_and_survives_roundtrip() {
         assert!(
             GuiPrefs::default().remote_prefer_h265,
-            "全新安装应默认优先 H.265（双方都支持时省 25–50% 码率）"
+            "全新安装的控制端应默认优先 H.265（双方都支持时省 25–50% 码率）"
         );
         // 缺键的旧配置也落到 true（serde default = default_true）。
         let prefs: GuiPrefs = toml::from_str("theme = \"system\"\n").unwrap();
@@ -675,12 +704,12 @@ mod tests {
         assert!(!reparsed.remote_prefer_h265);
     }
 
-    /// 4:4:4（VP9）优先默认**关闭**，缺键的旧配置也落到关闭，用户显式打开后能 TOML 往返保留。
+    /// 控制端「文字优先（4:4:4）」默认**关闭**，缺键的旧配置也落到关闭，用户显式打开后能 TOML 往返保留。
     #[test]
     fn prefer_444_defaults_off_and_survives_roundtrip() {
         assert!(
             !GuiPrefs::default().remote_prefer_444,
-            "全新安装应默认关闭（默认走 H.264 硬件编码）"
+            "全新安装的控制端应默认不请求 4:4:4（默认走 H.264 硬件编码）"
         );
         // 缺键的旧配置也落到 false（serde default = false）。
         let prefs: GuiPrefs = toml::from_str("theme = \"system\"\n").unwrap();
@@ -693,6 +722,65 @@ mod tests {
         .unwrap();
         let reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
         assert!(reparsed.remote_prefer_444);
+    }
+
+    /// 被控端「允许对端请求 4:4:4」默认**开启**，缺键的旧配置也落到开启，用户显式关掉后能 TOML 往返保留。
+    #[test]
+    fn allow_444_defaults_on_and_survives_roundtrip() {
+        assert!(
+            GuiPrefs::default().remote_allow_444,
+            "全新安装的被控端应默认允许对端请求 4:4:4（实际是否走由对端偏好与能力决定）"
+        );
+        // 缺键的旧配置也落到 true（serde default = default_true）。
+        let prefs: GuiPrefs = toml::from_str("theme = \"system\"\n").unwrap();
+        assert!(prefs.remote_allow_444, "旧配置缺该键应默认开启");
+        // 往返保留用户选择（显式关掉）。
+        let saved = toml::to_string(&GuiPrefs {
+            remote_allow_444: false,
+            ..GuiPrefs::default()
+        })
+        .unwrap();
+        let reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
+        assert!(!reparsed.remote_allow_444);
+    }
+
+    /// 控制端编码偏好在会话视图镜像里的往返：`RemoteView::from_prefs` 播种 → `view_prefs()`
+    /// 取出 → `write_to_prefs` 写回；新视图默认值与 `GuiPrefs::default()` 必须一致（否则首次
+    /// 开会话就会触发 `sync_display_prefs` 的「收编」把用户偏好改掉）。
+    #[test]
+    fn view_prefs_roundtrips_controller_codec_requests() {
+        let mut prefs = GuiPrefs {
+            remote_prefer_h265: false,
+            remote_prefer_444: true,
+            ..GuiPrefs::default()
+        };
+        let view = crate::remote::RemoteView::from_prefs(&prefs, None);
+        let mirror = view.view_prefs();
+        assert!(!mirror.prefer_h265, "优先 H.265 关闭应镜像到视图");
+        assert!(mirror.prefer_444, "文字优先（4:4:4）开启应镜像到视图");
+        assert_eq!(
+            mirror,
+            crate::remote::ViewPrefs::from_prefs(&prefs),
+            "视图镜像必须等于从偏好现算的那份"
+        );
+
+        // 空视图（`RemoteView::new`）的镜像必须与默认偏好一致。
+        let default_mirror = crate::remote::RemoteView::new().view_prefs();
+        assert_eq!(
+            default_mirror,
+            crate::remote::ViewPrefs::from_prefs(&GuiPrefs::default()),
+            "新视图默认镜像不得偏离 GuiPrefs 默认值"
+        );
+        assert!(default_mirror.prefer_h265, "默认优先 H.265");
+        assert!(!default_mirror.prefer_444, "默认不请求 4:4:4");
+
+        // 用户在会话设置里翻转两个开关后，镜像写回能原样收编进偏好。
+        let mut flipped = mirror;
+        flipped.prefer_h265 = true;
+        flipped.prefer_444 = false;
+        flipped.write_to_prefs(&mut prefs);
+        assert!(prefs.remote_prefer_h265, "翻转后的 H.265 开关应写回偏好");
+        assert!(!prefs.remote_prefer_444, "翻转后的 4:4:4 开关应写回偏好");
     }
 
     /// 放大锐化默认**开启**（1080p 远端在 4K 全屏是 2× 放大），缺键的旧配置也落到开启，
@@ -773,25 +861,32 @@ mod tests {
         );
     }
 
-    /// 原生分辨率迁移只跑一次：旧配置（键为 false、无迁移标志）被改成 true 并落标志，
-    /// 之后用户再显式关掉不会被改回去。
+    /// 原生分辨率迁移只跑一次：旧配置（旧键 `remote_native_resolution = false`、无迁移标志）被
+    /// 改成 true 并落标志，之后用户再显式关掉不会被改回去。
     #[test]
     fn native_resolution_migration_runs_once() {
-        // 模拟旧配置：显式 false 且没有迁移标志。
+        // 模拟旧配置：显式 false 且没有迁移标志（旧键名经 serde alias 读入）。
         let mut prefs: GuiPrefs = toml::from_str(
             "remote_native_resolution = false\nremote_toolbar_autohide_migrated = true\n",
         )
         .unwrap();
         assert!(!prefs.remote_native_resolution_migrated);
+        assert!(
+            !prefs.remote_allow_native_resolution,
+            "旧键必须是「允许」字段的输入"
+        );
         assert!(migrate_native_resolution(&mut prefs), "首次应发生迁移");
-        assert!(prefs.remote_native_resolution, "迁移应改为开启");
+        assert!(prefs.remote_allow_native_resolution, "迁移应改为开启");
 
         // 用户随后关掉并落盘；再次加载不得被迁移覆盖。
-        prefs.remote_native_resolution = false;
+        prefs.remote_allow_native_resolution = false;
         let saved = toml::to_string(&prefs).unwrap();
         let mut reparsed: GuiPrefs = toml::from_str(&saved).unwrap();
         assert!(!migrate_native_resolution(&mut reparsed), "已迁移不得重跑");
-        assert!(!reparsed.remote_native_resolution, "用户显式选择必须保留");
+        assert!(
+            !reparsed.remote_allow_native_resolution,
+            "用户显式选择必须保留"
+        );
     }
 
     /// 断线自动重连的缺省：**两条路径必须一致**——`Default::default()`（全新安装）与
