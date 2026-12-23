@@ -301,7 +301,7 @@ pub struct GuiPrefs {
     /// 已信任的对端客户端名（持久保存；命中后接入免确认弹窗）。
     ///
     /// 以客户端名为键（`RemoteSessionIncoming` 只带 `from_name`、不带对方 ID），服务端改名后
-    /// 旧条目会自然失效。用户可在「远程 → 本机被控 → 已信任的对端」里逐条移除或全部清除；
+    /// 旧条目会自然失效。用户可在「设置 → 远程 → 本机被控 → 已信任对端」里逐条移除或全部清除；
     /// 启动时由 `run_app` 种回引擎（见 `RemoteManager::trust_peer`）。
     #[serde(default)]
     pub remote_trusted_peers: Vec<String>,

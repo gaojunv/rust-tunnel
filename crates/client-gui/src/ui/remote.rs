@@ -1,12 +1,12 @@
-//! 「远程」页（v2 · 02 §3）：**无顶部 Tab，同屏单列三段**——进行中的会话 → 本机被控 →
-//! 在线设备（区块顺序 = [`REMOTE_SECTION_ORDER`]，单测锁）。
+//! 「远程」页（v2 · 02 §3）：**无顶部 Tab，同屏单列两段**——进行中的会话 → 在线设备
+//! （区块顺序 = [`REMOTE_SECTION_ORDER`]，单测锁）。
 //!
-//! 为什么取消 Tab：v2 蓝图已是单列；「本机被控」是**状态**不是工作区，藏在第二个 Tab 里
-//! 等于被控时还要切页才看得到开关；最小窗 720 时 A=420，两段纵向滚动的代价远小于来回切
-//! Tab + 每 Tab 各自空状态。
+//! 「本机被控」不在这里：它是**设置**（接入总开关 / 接入确认 / 自动锁屏 / 已信任对端），
+//! 2026-12-24 起整体迁到「设置 › 远程」顶部卡片；本模块仍提供 [`local_control_notices`] /
+//! [`local_control_rows`] 两个渲染件供设置页复用，页头只留一个「被控设置」入口按钮跳过去。
 //!
 //! 画面 / 输入捕获 / 剪贴板 / 文件面板 / 统计角标都在独立会话窗口（3C）；本页只留：
-//! 会话 chips、本机被控的 4 行操作态开关 + 已信任对端、在线设备列表（设备行 72）。
+//! 会话 chips、在线设备列表（设备行 72）。
 //! 被控横幅（[`controlled_banner`]）由 `GuiApp` 在纸面最上方跨 5 页调用，本页不再重复画。
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -68,20 +68,18 @@ fn lock(view: &Arc<Mutex<RemoteView>>) -> MutexGuard<'_, RemoteView> {
 /// 首屏滚动锚点（`RUST_TUNNEL_GUI_REMOTE_TAB` 的语义：不再是 Tab 选择，而是定位参数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteAnchor {
-    /// 滚到「本机被控」区块标题（`remote` / `local`）。
-    LocalControl,
     /// 滚到「在线设备」区块标题（`other`）。
     Devices,
 }
 
 /// 环境变量文本 → 滚动锚点（纯函数，便于单测）。
 ///
-/// `other` → 在线设备；`remote`（旧值）/`local` → 本机被控；其余/缺省 → `None`（滚顶）。
+/// `other` → 在线设备；其余/缺省 → `None`（滚顶）。`remote` / `local` 是旧值（本机被控还在
+/// 本页时用来定位那一段）——本机被控已迁到「设置 › 远程」，这两个值不再定位任何区块。
 #[must_use]
 pub fn parse_remote_anchor(value: Option<&str>) -> Option<RemoteAnchor> {
     match value.map(str::trim) {
         Some("other") => Some(RemoteAnchor::Devices),
-        Some("remote" | "local") => Some(RemoteAnchor::LocalControl),
         _ => None,
     }
 }
@@ -111,37 +109,41 @@ pub struct PeerHighlights<'a> {
 /// 「远程」页的用户操作结果，由 `GuiApp` 同步到引擎与偏好文件。
 #[derive(Default)]
 pub struct RemoteTabActions {
+    /// 用户点了页头的「被控设置」：跳到 设置 › 远程（本机被控卡片在那里）。
+    pub open_local_settings: bool,
+    /// 用户点了某个在线客户端的收藏星标（`Some(client_name)`）。
+    pub toggle_favorite: Option<String>,
+    /// 用户对某个在线客户端发起了连接（任意模式）；`client_name` 用于记录最近连接。
+    pub connected_peer: Option<String>,
+}
+
+/// 本机被控（设置 › 远程 顶部卡片）的用户操作结果，由 `GuiApp` 应用并落盘。
+///
+/// 这组是**操作态**开关（要同步引擎与托盘勾选，不只是写 `prefs`），所以单独成结构体，
+/// 由 `SettingsOutcome::local_control` 带出设置页。
+#[derive(Default)]
+pub struct LocalControlActions {
     /// 用户切换了「允许被远程控制」开关（`Some` 表示有变化）。
     pub allow_remote: Option<bool>,
     /// 用户切换了接入确认策略（`Some` 表示有变化）。
     pub approval_policy: Option<ApprovalPolicy>,
     /// 用户切换了「会话结束后自动锁定本机屏幕」（`Some` 表示有变化）。
     pub auto_lock_on_disconnect: Option<bool>,
-    /// 用户点了某个在线客户端的收藏星标（`Some(client_name)`）。
-    pub toggle_favorite: Option<String>,
-    /// 用户对某个在线客户端发起了连接（任意模式）；`client_name` 用于记录最近连接。
-    pub connected_peer: Option<String>,
     /// macOS 授权后点「立即重启」：`GuiApp` 重新拉起自身并退出当前进程。
     pub restart_app: bool,
 }
 
-/// 单列三段的固定顺序（02 §3.2 / §8.1：会话 → 本机被控 → 在线设备）。
+/// 单列两段的固定顺序（本机被控已迁到 设置 › 远程）：进行中的会话 → 在线设备。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteSection {
     /// 进行中的会话。
     Sessions,
-    /// 本机被控。
-    LocalControl,
     /// 在线设备。
     Devices,
 }
 
-/// 区块顺序常量（单测锁：不设顶部 Tab，三段固定顺序）。
-const REMOTE_SECTION_ORDER: [RemoteSection; 3] = [
-    RemoteSection::Sessions,
-    RemoteSection::LocalControl,
-    RemoteSection::Devices,
-];
+/// 区块顺序常量（单测锁：不设顶部 Tab，两段固定顺序）。
+const REMOTE_SECTION_ORDER: [RemoteSection; 2] = [RemoteSection::Sessions, RemoteSection::Devices];
 
 /// 页头右侧的控制通道状态徽标（02 §3.2：ok「控制通道已连接」/ warn「控制通道未连接」）。
 fn header_badge(ui: &mut Ui, state: &RemoteUiState) {
@@ -167,11 +169,7 @@ fn section_header(
         Vec2::new(width, 26.0),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(theme::font_h2())
-                    .color(p.text_1),
-            );
+            ui.label(RichText::new(title).font(theme::font_h2()).color(p.text_1));
             if let Some((text, tip)) = pill {
                 ui.add_space(2.0);
                 let (fg, bg) = widgets::tone_colors(&p, Tone::Neutral);
@@ -195,17 +193,11 @@ pub fn show(
     manager: Option<&Arc<RemoteManager>>,
     page: &mut RemotePage,
     highlights: PeerHighlights<'_>,
-    app_state: &Arc<AppState>,
 ) -> RemoteTabActions {
     let Some(manager) = manager else {
-        widgets::page_header(
-            ui,
-            "远程",
-            "本机被控、接入策略与在线设备",
-            |ui| {
-                widgets::badge(ui, "控制通道未连接", Tone::Warn, Some(Icon::Pulse));
-            },
-        );
+        widgets::page_header(ui, "远程", "在线设备与进行中的会话", |ui| {
+            widgets::badge(ui, "控制通道未连接", Tone::Warn, Some(Icon::Pulse));
+        });
         widgets::empty_state(
             ui,
             Icon::Monitor,
@@ -217,23 +209,27 @@ pub fn show(
     let state = manager.snapshot();
     let mut actions = RemoteTabActions::default();
 
-    widgets::page_header(
-        ui,
-        "远程",
-        "本机被控、接入策略与在线设备",
-        |ui| {
-            header_badge(ui, &state);
-        },
-    );
+    widgets::page_header(ui, "远程", "在线设备与进行中的会话", |ui| {
+        // right_to_left：先加的在最右 → 徽标贴右，「被控设置」入口按钮在它左侧。
+        header_badge(ui, &state);
+        if widgets::button_sized(
+            ui,
+            "被控设置",
+            Some(Icon::Shield),
+            ButtonKind::Secondary,
+            28.0,
+            12.5,
+        )
+        .on_hover_text("允许被远程控制、接入确认、自动锁屏与已信任对端（设置 › 远程）")
+        .clicked()
+        {
+            actions.open_local_settings = true;
+        }
+    });
 
     // 条件：控制通道离线（列表陈旧，必须明说）。
     if !state.connected {
-        widgets::info_bar(
-            ui,
-            Tone::Warn,
-            None,
-            "控制通道未连接，设备列表可能已过期",
-        );
+        widgets::info_bar(ui, Tone::Warn, None, "控制通道未连接，设备列表可能已过期");
         ui.add_space(8.0);
     }
     // 保留「最近错误」反馈（连接被拒 / 对端离线 / 审批超时）：v2 §3.2 蓝图未列这一行，
@@ -248,10 +244,9 @@ pub fn show(
         // 重连退避提示（与独立会话窗口的重连条同源；窗口隐藏时这里是唯一可见入口）。
         show_reconnect(ui, sessions, manager);
 
-        let mut local_rect = None;
         let mut devices_rect = None;
-        // 单列三段：直接按 `REMOTE_SECTION_ORDER` 遍历（顺序 = 会话 → 本机被控 → 在线设备，
-        // 单测锁）；每段之间 28px 间距（02 §2.1 区块间距）。
+        // 单列两段：直接按 `REMOTE_SECTION_ORDER` 遍历（顺序 = 会话 → 在线设备，单测锁）；
+        // 每段之间 28px 间距（02 §2.1 区块间距）。
         for section in REMOTE_SECTION_ORDER {
             match section {
                 RemoteSection::Sessions => {
@@ -259,16 +254,6 @@ pub fn show(
                         sessions_section(ui, sessions, manager, &state);
                         ui.add_space(28.0);
                     }
-                }
-                RemoteSection::LocalControl => {
-                    local_rect = Some(local_control_section(
-                        ui,
-                        &state,
-                        &mut actions,
-                        manager,
-                        app_state,
-                    ));
-                    ui.add_space(28.0);
                 }
                 RemoteSection::Devices => {
                     devices_rect = Some(devices_section(
@@ -284,13 +269,9 @@ pub fn show(
             }
         }
 
-        // 首屏滚动锚点：消费一次（`RUST_TUNNEL_GUI_REMOTE_TAB`）。
-        if let Some(anchor) = page.anchor.take() {
-            let target = match anchor {
-                RemoteAnchor::LocalControl => local_rect,
-                RemoteAnchor::Devices => devices_rect,
-            };
-            if let Some(rect) = target {
+        // 首屏滚动锚点：消费一次（`RUST_TUNNEL_GUI_REMOTE_TAB=other`）。
+        if page.anchor.take().is_some() {
+            if let Some(rect) = devices_rect {
                 ui.scroll_to_rect(rect, Some(Align::TOP));
             }
         }
@@ -316,7 +297,10 @@ fn sessions_section(
     section_header(
         ui,
         "进行中的会话",
-        Some((count_text.as_str(), Some("Ctrl+Tab 切换会话 · Ctrl+1…9 直达"))),
+        Some((
+            count_text.as_str(),
+            Some("Ctrl+Tab 切换会话 · Ctrl+1…9 直达"),
+        )),
         |ui| {
             if controller_count >= 2 {
                 if widgets::button_sized(ui, "全部显示", None, ButtonKind::Secondary, 28.0, 12.5)
@@ -342,16 +326,16 @@ fn sessions_section(
     });
 }
 
-/// 区块 2：本机被控（常驻）——服务接管 / macOS 权限 InfoBar（条件）+ 4 行组卡。
-fn local_control_section(
+/// 本机被控卡片上方的条件提示（服务接管 / macOS 权限）——由「设置 › 远程」顶部调用。
+///
+/// 返回是否画了内容（调用方据此决定追加 8px 间距）。权限条里的「立即重启」写进
+/// `actions.restart_app`，由 `GuiApp` 统一处理。
+pub fn local_control_notices(
     ui: &mut Ui,
-    state: &RemoteUiState,
-    actions: &mut RemoteTabActions,
-    manager: &Arc<RemoteManager>,
     app_state: &Arc<AppState>,
-) -> Rect {
-    let title_rect = section_header(ui, "本机被控", None, |_ui| {});
-
+    actions: &mut LocalControlActions,
+) -> bool {
+    let mut any = false;
     // 服务实例承载本机被控身份：本窗口的开关只影响本窗口（当前不生效），直接说明现状与去处。
     if app_state.service_owner().is_service() {
         widgets::info_bar(
@@ -359,65 +343,77 @@ fn local_control_section(
             Tone::Warn,
             None,
             "无人值守服务正在承载本机被控（按 host.toml 处理）；本窗口仅作控制端在线，\
-             可在「在线设备」远程其他机器。",
+             可在「远程」页的在线设备里远程其他机器。",
         );
-        ui.add_space(8.0);
+        any = true;
     }
     if show_permissions(ui, actions) {
-        ui.add_space(8.0);
+        if any {
+            ui.add_space(8.0);
+        }
+        any = true;
     }
+    any
+}
 
-    // 组卡（padding 0）：4 行，行 56，行间 divider 满宽。
-    theme::group_frame(ui.style()).show(ui, |ui| {
-        // ① 允许被远程控制（被控总开关，整行可点）。
-        let mut enabled = state.enabled;
-        if widgets::switch_row(
-            ui,
-            "允许被远程控制",
-            Some("开启后本机屏幕与输入可被持有效 token 的对端接管"),
-            &mut enabled,
-        ) {
-            actions.allow_remote = Some(enabled);
+/// 本机被控的 4 行设置（「设置 › 远程」顶部「本机被控」卡片的卡体；卡片容器 / 标题由
+/// [`crate::ui::settings`] 提供）：允许被远程控制 / 接入前需要确认 / 会话结束后自动锁定本机
+/// 屏幕 / 已信任对端。
+///
+/// 行内分隔线与设置页其它卡片一致（满宽 `divider`），行高 56；已信任对端沿用 44 行列表。
+pub fn local_control_rows(
+    ui: &mut Ui,
+    state: &RemoteUiState,
+    manager: &Arc<RemoteManager>,
+    actions: &mut LocalControlActions,
+) {
+    // ① 允许被远程控制（被控总开关，整行可点）。
+    let mut enabled = state.enabled;
+    if widgets::switch_row(
+        ui,
+        "允许被远程控制",
+        Some("开启后本机屏幕与输入可被持有效 token 的对端接管"),
+        &mut enabled,
+    ) {
+        actions.allow_remote = Some(enabled);
+    }
+    widgets::divider(ui);
+
+    // ② 接入前需要确认（segmented 2：需要确认 / 自动接受，右列 220）。
+    let note = match state.approval_policy {
+        ApprovalPolicy::Confirm => "每次接入都会弹窗，由你决定是否放行。",
+        ApprovalPolicy::Auto => {
+            "自动接受：任何在线客户端都能直接接管本机，不再向你询问（风险最高）。"
         }
-        widgets::divider(ui);
-
-        // ② 接入前需要确认（segmented 2：需要确认 / 自动接受，右列 220）。
-        let note = match state.approval_policy {
-            ApprovalPolicy::Confirm => "每次接入都会弹窗，由你决定是否放行。",
-            ApprovalPolicy::Auto => {
-                "自动接受：任何在线客户端都能直接接管本机，不再向你询问（风险最高）。"
-            }
-        };
-        widgets::settings_row(ui, "接入前需要确认", Some(note), |ui| {
-            if let Some(policy) = widgets::segmented(
-                ui,
-                state.approval_policy,
-                &[
-                    (ApprovalPolicy::Confirm, "需要确认"),
-                    (ApprovalPolicy::Auto, "自动接受"),
-                ],
-            ) {
-                actions.approval_policy = Some(policy);
-            }
-        });
-        widgets::divider(ui);
-
-        // ③ 会话结束后自动锁屏（默认关闭；纯文件传输会话不触发）。
-        let mut auto_lock = state.auto_lock_on_disconnect;
-        if widgets::switch_row(
+    };
+    widgets::settings_row(ui, "接入前需要确认", Some(note), |ui| {
+        if let Some(policy) = widgets::segmented(
             ui,
-            "会话结束后自动锁定本机屏幕",
-            Some("被控会话结束（含网络断开）后锁定本机屏幕；仅文件传输会话不触发。"),
-            &mut auto_lock,
+            state.approval_policy,
+            &[
+                (ApprovalPolicy::Confirm, "需要确认"),
+                (ApprovalPolicy::Auto, "自动接受"),
+            ],
         ) {
-            actions.auto_lock_on_disconnect = Some(auto_lock);
+            actions.approval_policy = Some(policy);
         }
-        widgets::divider(ui);
-
-        // ④ 已信任对端（列表行 44；空 → 12 `text_3`「暂无已信任对端」）。
-        trusted_peers_row(ui, state, manager);
     });
-    title_rect
+    widgets::divider(ui);
+
+    // ③ 会话结束后自动锁屏（默认关闭；纯文件传输会话不触发）。
+    let mut auto_lock = state.auto_lock_on_disconnect;
+    if widgets::switch_row(
+        ui,
+        "会话结束后自动锁定本机屏幕",
+        Some("被控会话结束（含网络断开）后锁定本机屏幕；仅文件传输会话不触发。"),
+        &mut auto_lock,
+    ) {
+        actions.auto_lock_on_disconnect = Some(auto_lock);
+    }
+    widgets::divider(ui);
+
+    // ④ 已信任对端（列表行 44；空 → 12 `text_3`「暂无已信任对端」）。
+    trusted_peers_row(ui, state, manager);
 }
 
 /// 已信任对端：逐条可移除、可一键全清；空时显示 12 `text_3`「暂无已信任对端」。
@@ -463,15 +459,8 @@ fn trusted_peers_row(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMan
             );
             widgets::right_row_sized(ui, 34.0, |ui| {
                 ui.add_space(20.0);
-                if widgets::button_sized(
-                    ui,
-                    "全部清除",
-                    None,
-                    ButtonKind::Secondary,
-                    28.0,
-                    12.5,
-                )
-                .clicked()
+                if widgets::button_sized(ui, "全部清除", None, ButtonKind::Secondary, 28.0, 12.5)
+                    .clicked()
                 {
                     manager.clear_trusted();
                 }
@@ -503,7 +492,11 @@ fn trusted_peers_row(ui: &mut Ui, state: &RemoteUiState, manager: &Arc<RemoteMan
             Pos2::new(rect.right() - 20.0 - 12.0, rect.center().y),
             Vec2::splat(28.0),
         );
-        let resp = ui.interact(hit, ui.id().with(("untrust", name.as_str())), Sense::click());
+        let resp = ui.interact(
+            hit,
+            ui.id().with(("untrust", name.as_str())),
+            Sense::click(),
+        );
         if resp.hovered() {
             ui.painter().rect_filled(
                 Rect::from_center_size(hit.center(), Vec2::splat(24.0)),
@@ -556,12 +549,7 @@ fn devices_section(
     actions: &mut RemoteTabActions,
 ) -> Rect {
     let count_text = format!("{} 台在线", state.peers.len());
-    let title_rect = section_header(
-        ui,
-        "在线设备",
-        Some((count_text.as_str(), None)),
-        |_ui| {},
-    );
+    let title_rect = section_header(ui, "在线设备", Some((count_text.as_str(), None)), |_ui| {});
 
     // 搜索框：34 高，宽 min(A, 360)，左对齐；占位符与「清除」保留。
     let search_w = ui.available_width().min(360.0);
@@ -667,7 +655,7 @@ fn devices_section(
 /// 平台权限提示（缺失时给出「去授权」按钮，避免被控时静默黑屏）；返回是否画了提示。
 ///
 /// macOS 上授权后必须重启进程才生效，故缺失权限时额外给一个「立即重启」按钮（其它平台不显示）。
-fn show_permissions(ui: &mut Ui, actions: &mut RemoteTabActions) -> bool {
+fn show_permissions(ui: &mut Ui, actions: &mut LocalControlActions) -> bool {
     let perms = remote::permissions();
     if !perms.supported || perms.all_granted() {
         return false;
@@ -818,9 +806,7 @@ pub fn controlled_banner(ui: &mut Ui, manager: Option<&Arc<RemoteManager>>) {
                     |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(title)
-                                    .font(theme::font_h3())
-                                    .color(p.text_1),
+                                RichText::new(title).font(theme::font_h3()).color(p.text_1),
                             )
                             .truncate(),
                         );
@@ -978,10 +964,7 @@ fn remaining_fraction(deadline_ms: u64) -> f32 {
 
 /// 自动拒绝倒计时进度条：4px 圆角轨道 + 随剩余时间收缩的填充。
 fn countdown_bar(ui: &mut Ui, fraction: f32, color: Color32, track: Color32) {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 4.0),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
     let radius = CornerRadius::same(2);
     ui.painter().rect_filled(rect, radius, track);
     let width = rect.width() * fraction.clamp(0.0, 1.0);
@@ -1038,8 +1021,7 @@ pub fn approval_modal(
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(12), p.accent_soft);
                     icons::paint(
@@ -1071,12 +1053,7 @@ pub fn approval_modal(
                 let urgent = remaining <= 10;
                 let accent = if urgent { p.err } else { p.warn };
                 ui.horizontal(|ui| {
-                    icons::icon(
-                        ui,
-                        Icon::Clock,
-                        13.0,
-                        if urgent { p.err } else { p.text_2 },
-                    );
+                    icons::icon(ui, Icon::Clock, 13.0, if urgent { p.err } else { p.text_2 });
                     ui.label(
                         RichText::new(format!("{remaining} 秒后自动拒绝"))
                             .font(theme::font_num_s())
@@ -1103,8 +1080,8 @@ pub fn approval_modal(
         widgets::switch_row(ui, "信任该对端（以后免确认）", None, remember);
         ui.label(
             RichText::new(
-                "勾选后该对端会被记住并持久保存，下次接入不再弹窗；可随时在「远程 → 本机被控 → \
-                 已信任对端」中移除。请只信任你自己的设备。",
+                "勾选后该对端会被记住并持久保存，下次接入不再弹窗；可随时在「设置 → 远程 → \
+                 本机被控 → 已信任对端」中移除。请只信任你自己的设备。",
             )
             .font(theme::font_caption())
             .color(p.text_2),
@@ -1216,33 +1193,27 @@ mod tests {
         peers.iter().map(|p| p.client_name.as_str()).collect()
     }
 
-    /// 不设顶部 Tab：同屏单列三段，顺序固定 = 会话 → 本机被控 → 在线设备（02 §8.1）。
+    /// 不设顶部 Tab：同屏单列两段，顺序固定 = 进行中的会话 → 在线设备；本机被控已迁到
+    /// 设置 › 远程，不再出现在本页区块里。
     #[test]
     fn remote_sections_are_single_column() {
         assert_eq!(
             REMOTE_SECTION_ORDER,
-            [
-                RemoteSection::Sessions,
-                RemoteSection::LocalControl,
-                RemoteSection::Devices
-            ],
-            "远程页区块顺序必须固定为 进行中的会话 → 本机被控 → 在线设备"
+            [RemoteSection::Sessions, RemoteSection::Devices],
+            "远程页区块顺序必须固定为 进行中的会话 → 在线设备（本机被控在 设置 › 远程）"
         );
     }
 
-    /// `RUST_TUNNEL_GUI_REMOTE_TAB` 现在是首屏滚动锚点（02 §3.1）：`other` → 在线设备，
-    /// `remote`（旧值）/`local` → 本机被控，缺省/乱写 → 不滚动。
+    /// `RUST_TUNNEL_GUI_REMOTE_TAB` 现在是首屏滚动锚点（02 §3.1）：`other` → 在线设备；
+    /// `remote` / `local` 是旧值（本机被控已迁走），与缺省/乱写一样 → 不滚动。
     #[test]
     fn remote_anchor_parses_legacy_values() {
-        assert_eq!(parse_remote_anchor(Some("other")), Some(RemoteAnchor::Devices));
         assert_eq!(
-            parse_remote_anchor(Some("remote")),
-            Some(RemoteAnchor::LocalControl)
+            parse_remote_anchor(Some("other")),
+            Some(RemoteAnchor::Devices)
         );
-        assert_eq!(
-            parse_remote_anchor(Some(" local ")),
-            Some(RemoteAnchor::LocalControl)
-        );
+        assert_eq!(parse_remote_anchor(Some("remote")), None);
+        assert_eq!(parse_remote_anchor(Some(" local ")), None);
         assert_eq!(parse_remote_anchor(None), None);
         assert_eq!(parse_remote_anchor(Some("nonsense")), None);
     }

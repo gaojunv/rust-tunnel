@@ -1,7 +1,7 @@
 //! 设置页（v2 · 02 §2）：页头 + 纸面内子导航（200）+ 表单列（`min(A−224, 720)`，左对齐）。
 //!
 //! 五个分类把**不同后果**的设置分开：通用（偏好 + 只读信息）、连接（改了会重连）、远程
-//! （影响下一次会话的编码策略）、无人值守（安装 SYSTEM 服务）、更新（替换本机 exe）。
+//! （本机被控操作态 + 影响下一次会话的编码策略）、无人值守（安装 SYSTEM 服务）、更新（替换本机 exe）。
 //! 每分类独立滚动记忆（`id_salt(("settings_page", label))`），切分类不回顶。
 //!
 //! 两档响应式（02 §2.1）：可用宽 A ≥ 660 双栏（子导航 200 + gap 24 + 表单）；A < 660 子导航
@@ -111,7 +111,7 @@ impl SettingsPage {
         match self {
             Self::General => "外观与关于：主题、强调色来源、版本与路径",
             Self::Connection => "服务器地址、客户端身份与传输安全",
-            Self::Remote => "控制端编码偏好与被控端策略",
+            Self::Remote => "本机被控、编码偏好与接入策略",
             Self::Service => "LocalSystem 服务 · 覆盖登录界面与提权窗口",
             Self::Update => "客户端自更新",
         }
@@ -146,6 +146,8 @@ pub struct SettingsOutcome {
     pub update_action: Option<crate::ui::update::UpdateAction>,
     /// 界面级动作（重算样式）。
     pub nav: Option<SettingsNav>,
+    /// 本机被控（设置 › 远程 顶部卡片）的操作态动作：由 `main` 同步引擎 / 托盘并落盘。
+    pub local_control: super::remote::LocalControlActions,
 }
 
 #[allow(
@@ -277,9 +279,7 @@ pub fn show(
                 .iter()
                 .map(|item| (*item, item.label()))
                 .collect();
-            if let Some(next) =
-                widgets::underline_tabs(ui, "settings_top_tabs", *page, &options)
-            {
+            if let Some(next) = widgets::underline_tabs(ui, "settings_top_tabs", *page, &options) {
                 *page = next;
             }
             ui.add_space(12.0);
@@ -336,7 +336,9 @@ fn scroll_content(
             }
             SettingsPage::Connection => connection_page(ui, state, app_state),
             SettingsPage::Remote => {
-                outcome.prefs_changed |= remote_page(ui, prefs, manager);
+                let changed =
+                    remote_page(ui, prefs, manager, app_state, &mut outcome.local_control);
+                outcome.prefs_changed |= changed;
             }
             SettingsPage::Service => service_page(ui, prefs, app_state, service),
             SettingsPage::Update => {
@@ -374,7 +376,8 @@ fn category_item(ui: &mut Ui, item: SettingsPage, selected: bool) -> Response {
             Pos2::new(rect.left() + 6.0, rect.center().y - 9.0),
             Vec2::new(2.0, 18.0),
         );
-        ui.painter().rect_filled(bar, CornerRadius::same(1), p.accent);
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), p.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, corner, p.hover);
     }
@@ -531,12 +534,7 @@ fn general_page(
             let path = config_store::default_path().display().to_string();
             let color = palette(ui.style()).text_1;
             ui.add(
-                egui::Label::new(
-                    RichText::new(path)
-                        .font(theme::font_num_s())
-                        .color(color),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(path).font(theme::font_num_s()).color(color)).wrap(),
             );
         });
     });
@@ -698,20 +696,62 @@ fn status_tone(message: &str) -> Tone {
     }
 }
 
-/// 「远程」组（02 §2.4，5 张卡）：控制端编码偏好、被控端策略、连接路径、音频与诊断。
-/// 返回偏好是否变化（调用方负责落盘）。
+/// 「远程」组（6 张卡）：本机被控（操作态，从「远程」页迁入）+ 控制端编码偏好、被控端策略、
+/// 连接路径、音频与诊断。返回偏好是否变化（调用方负责落盘）。
+///
+/// 「本机被控」放第一张：它管「别的设备能不能连进来」，是被控侧最常改的开关；其余五张是
+/// 控制端/被控端的偏好。操作态动作（允许被控 / 接入确认 / 自动锁屏 / 权限后重启）写进
+/// `local_actions`，由 `main` 应用并同步引擎与托盘（不改 `changed`——那条路只负责 `prefs::save`）。
 ///
 /// 所有编码偏好只影响**下一次**会话（引擎在会话建立时读取；运行中的会话不重建编码器）。
 #[expect(
     clippy::too_many_lines,
-    reason = "五组开关共用同一个 changed 标志与 tracing 风格；拆成五个函数只会把参数列表拉长"
+    reason = "六组开关共用同一个 changed 标志与 tracing 风格；拆成六个函数只会把参数列表拉长"
 )]
 fn remote_page(
     ui: &mut Ui,
     prefs: &mut GuiPrefs,
     manager: Option<&Arc<RemoteManager>>,
+    app_state: &Arc<AppState>,
+    local_actions: &mut super::remote::LocalControlActions,
 ) -> bool {
     let mut changed = false;
+
+    // ── 本机被控（操作态；原「远程」页同名区块，2026-12-24 迁入设置） ─────────
+    if let Some(manager) = manager {
+        if super::remote::local_control_notices(ui, app_state, local_actions) {
+            ui.add_space(8.0);
+        }
+        let state = manager.snapshot();
+        widgets::settings_group_card(
+            ui,
+            Some(Icon::Shield),
+            "本机被控",
+            Some("其他设备远程控制这台电脑：接入总开关、确认方式、自动锁屏与信任名单"),
+            |ui| {
+                super::remote::local_control_rows(ui, &state, manager, local_actions);
+            },
+        );
+    } else {
+        // 引擎未就绪（启动中 / 远程不可用）：不画半套开关，明说现状。
+        widgets::settings_group_card(
+            ui,
+            Some(Icon::Shield),
+            "本机被控",
+            Some("其他设备远程控制这台电脑：接入总开关、确认方式、自动锁屏与信任名单"),
+            |ui| {
+                padded(ui, |ui| {
+                    let p = palette(ui.style());
+                    ui.label(
+                        RichText::new("远程控制引擎尚未就绪，暂时无法读取或修改被控设置。")
+                            .font(theme::font_caption())
+                            .color(p.text_2),
+                    );
+                });
+            },
+        );
+    }
+    ui.add_space(CARD_GAP);
 
     // ── 画面与编码（控制端） ──────────────────────────────────────────────
     widgets::settings_group_card(
@@ -826,11 +866,7 @@ fn remote_page(
                 );
                 changed = true;
             }
-            // 卡底说明数据同源（02 §2.4：**不加跳转按钮**）：操作态开关在「远程」页的本机被控。
-            card_caption(
-                ui,
-                "「允许被远程控制」「接入确认」「自动锁屏」是操作态开关，在「远程」页的本机被控里切换——两处读写同一份设置。",
-            );
+            // 操作态开关（允许被控 / 接入确认 / 自动锁屏）就在本页顶部「本机被控」，不再提示跨页。
             card_caption(ui, "以上编码偏好下次连接生效");
         },
     );
@@ -1237,10 +1273,8 @@ fn service_page(
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(risk_body()).size(12.0).color(p.text_2),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(risk_body()).size(12.0).color(p.text_2))
+                                .wrap(),
                         );
                     });
             });

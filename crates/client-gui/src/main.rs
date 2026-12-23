@@ -83,9 +83,9 @@ fn initial_settings_page() -> ui::settings::SettingsPage {
     }
 }
 
-/// 「远程」页初始状态；`RUST_TUNNEL_GUI_REMOTE_TAB=remote|other` 是首屏**滚动锚点**
-/// （02 §3.1：取消顶部 Tab 后语义从「选 Tab」改为「定位区块」；`other` → 在线设备，
-/// `remote`/`local` → 本机被控，缺省滚顶），仅供截图评审。
+/// 「远程」页初始状态；`RUST_TUNNEL_GUI_REMOTE_TAB=other` 是首屏**滚动锚点**
+/// （02 §3.1：取消顶部 Tab 后语义从「选 Tab」改为「定位区块」；`other` → 在线设备，缺省滚顶）。
+/// `remote`/`local` 是旧值：本机被控已迁到「设置 › 远程」，这两个值不再定位任何区块。仅供截图评审。
 fn initial_remote_page() -> ui::remote::RemotePage {
     ui::remote::RemotePage {
         search: String::new(),
@@ -146,7 +146,7 @@ struct GuiApp {
     status_history: ui::status::StatusHistory,
     /// 设置页当前选中的二级分组。
     settings_page: ui::settings::SettingsPage,
-    /// 「远程」页当前选中的 Tab（本机被控 / 连接到其他设备），跨帧保持。
+    /// 「远程」页的跨帧 UI 状态（在线设备搜索词 + 一次性滚动锚点）。
     remote_page: ui::remote::RemotePage,
     /// 上一帧渲染的页签下标（检测切页以触发 120ms 内容区 fade）。
     last_shown_tab: usize,
@@ -540,10 +540,7 @@ impl GuiApp {
             prefs::ThemePref::Light => ui::icons::Icon::Sun,
             prefs::ThemePref::Dark => ui::icons::Icon::Moon,
         };
-        let tip = format!(
-            "主题：{}（当前生效：{effective}）· 点击切换",
-            cur.label()
-        );
+        let tip = format!("主题：{}（当前生效：{effective}）· 点击切换", cur.label());
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let mut action = ui::widgets::TitleBarAction::None;
         egui::TopBottomPanel::top("app_title_bar")
@@ -938,6 +935,7 @@ impl eframe::App for GuiApp {
         }
 
         let mut remote_actions = ui::remote::RemoteTabActions::default();
+        let mut local_control = ui::remote::LocalControlActions::default();
         let mut update_action: Option<ui::update::UpdateAction> = None;
         let mut settings_nav: Option<ui::settings::SettingsNav> = None;
         let settings = &mut self.settings;
@@ -971,7 +969,6 @@ impl eframe::App for GuiApp {
                                 favorites: &prefs_mut.remote_favorite_peers,
                                 recent: &prefs_mut.remote_recent_peers,
                             },
-                            app_state,
                         );
                     }
                     3 => {
@@ -994,7 +991,9 @@ impl eframe::App for GuiApp {
                         if outcome.update_action.is_some() {
                             update_action = outcome.update_action;
                         }
-                        // 主题 / 强调色 / 跳页由 `main` 统一应用（设置页不碰全局样式与页签）。
+                        // 本机被控（设置 › 远程 顶部卡片）的操作态动作：统一由 `main` 应用。
+                        local_control = outcome.local_control;
+                        // 主题 / 强调色由 `main` 统一应用（设置页不碰全局样式）。
                         settings_nav = outcome.nav;
                     }
                     4 => ui::logs::show(ui, &app_state.log_buffer, logs_state),
@@ -1023,11 +1022,16 @@ impl eframe::App for GuiApp {
                 egui::Stroke::new(1.0_f32, p.divider),
             );
         }
-        if let Some(on) = remote_actions.allow_remote {
+        // 「远程」页页头的「被控设置」入口：跳 设置 › 远程（本机被控卡片所在页）。
+        if remote_actions.open_local_settings {
+            self.selected_tab = 3;
+            self.settings_page = ui::settings::SettingsPage::Remote;
+        }
+        // 本机被控（设置 › 远程 顶部卡片）的操作态动作：同步引擎 / 托盘并落盘。
+        if let Some(on) = local_control.allow_remote {
             self.apply_allow_remote(on);
         }
-        // 设置页带回来的界面级动作：主题 / 强调色变化要重算全局样式（v2 去掉了「前往远程页」
-        // 的跳转按钮：本机被控的操作态开关已常驻远程页，两处读写同一份设置）。
+        // 设置页带回来的界面级动作：主题 / 强调色变化要重算全局样式。
         if let Some(nav) = settings_nav {
             match nav {
                 ui::settings::SettingsNav::Restyle => {
@@ -1037,10 +1041,10 @@ impl eframe::App for GuiApp {
             // 样式在本帧已经画完之后才换：立刻重绘一帧，别让用户看到一帧旧配色。
             ctx.request_repaint();
         }
-        if let Some(policy) = remote_actions.approval_policy {
+        if let Some(policy) = local_control.approval_policy {
             self.apply_approval_policy(policy);
         }
-        if let Some(on) = remote_actions.auto_lock_on_disconnect {
+        if let Some(on) = local_control.auto_lock_on_disconnect {
             self.apply_auto_lock_on_disconnect(on);
         }
         if let Some(peer) = remote_actions.toggle_favorite.take() {
@@ -1057,7 +1061,7 @@ impl eframe::App for GuiApp {
         }
         // macOS 授权后的「立即重启」：以原参数拉起新进程后退出当前进程。拉起失败只记日志、
         // 不置 should_exit——当前窗口保持可用，用户还能手动退出再打开。
-        if remote_actions.restart_app {
+        if local_control.restart_app {
             match relaunch_current_app() {
                 Ok(()) => {
                     tracing::info!("授权后立即重启应用");
