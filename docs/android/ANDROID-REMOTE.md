@@ -714,3 +714,33 @@ debug Rust 的基线数据无效（首轮误用 debug APK 只有 ~7–30 fps）�
   300–400 ms。要真 4K120 全帧率需更低解码耗时（更小分辨率/码率或不同解码器）或允许有界丢帧。
 - 验证：`rust-tunnel-remote --lib` 650 passed / 2 ignored；`rust-tunnel-android-video --lib` 36 passed；
   `clippy -D warnings`、`rustfmt --check` 通过。
+
+## 2026-12-23：Android 解码等待放宽 + 帧率变更不再拆解码器（4K60 HEVC 偶发掉帧）
+
+真机（小米 M367FC 2272×3408@120Hz，Android 17，平板 `quality=原生`、`frame_rate=60`、`prefer_h265=true`）
+远程播放 B 站 4K60 掉帧测试视频（被控端 3840×2160 HEVC 60fps）。
+
+- **A（旧版）**：`c2.xring.hevc.decoder` 4K HEVC 9.6 ms/帧；`CREDIT_WAIT=20ms` + `OUTPUT_WAIT_US=20ms`
+  把解码长尾/渲染慢一拍判成「无信用/没输出」丢帧：MediaCodec `Drop` 3–7 帧/39 s；改帧率设置触发
+  「目标帧率变更，重建解码器」等 IDR（e2e 184 ms、丢 1 帧）。
+- **改动（最终）**：
+  - `android-video/surface.rs`：渲染信用保持 **1**（严格单缓冲），`CREDIT_WAIT` 20 → **100 ms**
+    （挂死兜底，正常由 `Condvar` 事件唤醒；渲染慢时等而不是丢帧）。
+  - `android-video/ffi.rs`：`OUTPUT_WAIT_US` 20 → **100 ms**（只抬上限，正常帧出图即返回）。
+  - `android-video/ffi.rs::set_frame_rate`：删除 `fps_changed_reset` 拆机路径，只更新 PTS 步长
+    （`operating-rate` 下次重建生效），不再因切帧率档位冻结等 IDR。
+- **踩坑（B 试验，已回退）**：曾把 `CREDIT_CAPACITY` 设为 2（双缓冲允许解码领先一帧）换零丢帧，
+  MediaCodec Drop 虽然也清零，但真机 4K60 稳态到帧从 59 掉到 57–58、逐秒波动 51–60、e2e 均值
+  +3 ms（`SurfaceTexture.updateTexImage` 可能覆盖已排队旧帧 + 多一帧在途）。改为单缓冲 + 100 ms 等待（C）。
+- **实测对比**（稳态播放秒；A=旧版 22 s，B=信用 2 为 55 s，C=最终单缓冲 40 s）：
+
+| 指标 | A 旧版 | B 信用=2 | C 最终（信用=1 + 100 ms） |
+|---|---|---|---|
+| 到帧 packets/s | 56–61（均 59.0） | 49–59（均 57.5，波动大） | **55–60（多数 59–60）** |
+| MediaCodec `Drop` | 7 帧/39 s | 0 帧/55 s | **0 帧/35 s（7 个 5 s 窗全 0）** |
+| 等待关键帧丢帧 | 1 | 0 | 0 |
+| 解码器重建 | 1（帧率变更） | 0 | 0 |
+| `dec` 均值 | 9.65 ms | 8.95 ms | 8.8–9.0 ms |
+| e2e 均值 | 34.7 ms | 37.4–39.1 ms | 32–39 ms（高码率段 38–45） |
+
+- 验证：`cargo test -p rust-tunnel-android-video --lib` 37 passed；APK 安装真机重测。

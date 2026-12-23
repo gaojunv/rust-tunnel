@@ -65,7 +65,11 @@ const DEQUEUE_TIMEOUT_US: i64 = 10_000;
 /// 延迟 p50 ≈ 9 ms，抖动时轻松超过 10 ms，超时即返回 `Ok(None)`（这帧不上屏，画面平白
 /// 多积一帧）。它和「排空」是两件事：单帧输入只对应单帧输出，拿到一帧后再按 10 ms 去
 /// 确认「没有更多」会让每一帧白等一个完整超时周期。
-const OUTPUT_WAIT_US: i64 = 20_000;
+///
+/// 上限取 100 ms（仅抬高上限，**不增加正常帧延迟**：出图即返回）：真机 4K HEVC 60fps 实测
+/// 偶发 15–68 ms 长尾，20 ms 会把这种慢帧直接判成「没输出」丢掉一拍；真正的驱动挂死由
+/// 控制器慢解码看门狗 / 冻结自愈兜底（重试由上层重建解码器完成）。
+const OUTPUT_WAIT_US: i64 = 100_000;
 /// 输入缓冲不可用时最多重试的次数（每次等待 [`DEQUEUE_TIMEOUT_US`]）。
 const MAX_INPUT_ATTEMPTS: u32 = 10;
 /// `max-input-size`：4 MiB，覆盖 4K IDR（单帧预算约 2 MiB）。
@@ -479,11 +483,9 @@ pub(crate) struct MediaCodecEngine {
     row_stride: Option<usize>,
     /// 输出切片高度（缺省回退到紧凑高度）。
     slice_height: Option<usize>,
-    /// 目标帧率（来自控制器 `SetFrameRate`；决定 `operating-rate` 与输入 PTS 步长）。
+    /// 目标帧率（来自控制器 `SetFrameRate`；决定输入 PTS 步长，`operating-rate` 在下一次
+    /// 创建/重建解码器时按它填写）。
     fps: u32,
-    /// 帧率在解码器运行期间变化、已拆掉旧实例：下一次 `decode` 直接返回错误，交给
-    /// 控制器既有的「解码器失败 → 等关键帧重建」路径用新帧率重新 configure。
-    fps_changed_reset: bool,
     /// 下一个输入缓冲的展示时间戳（单调递增）。
     next_pts_us: u64,
     /// 上次 `decode` 的子阶段耗时。
@@ -518,7 +520,6 @@ impl MediaCodecEngine {
             row_stride: None,
             slice_height: None,
             fps: 60,
-            fps_changed_reset: false,
             next_pts_us: 0,
             timings: DecodeTimings::default(),
             surface,
@@ -528,20 +529,15 @@ impl MediaCodecEngine {
         }
     }
 
-    /// 更新目标帧率（MediaCodec `operating-rate` 与输入 PTS 步长）。
+    /// 更新目标帧率（输入 PTS 步长；`operating-rate` 在下一次 configure/重建时生效）。
     ///
-    /// 解码器已在运行时帧率变化意味着旧实例按旧档位配置：拆掉它并置重置标志，下一次
-    /// `decode` 返回错误让控制器走「等下一张关键帧重建」路径（新实例按新帧率 configure）。
+    /// **不拆解码器**：旧实现在运行期帧率变化时 `teardown` 并让下一次 `decode` 返回错误，
+    /// 走控制器「解码失败 → 重建解码器 + 请求关键帧」路径——改一次帧率档位画面要冻结到
+    /// 下一张 IDR 到达（真机 4K HEVC 实测 e2e 184 ms、丢 1 帧）。`operating-rate` 只是给
+    /// 解码器的性能档位提示，运行期沿用旧值不影响解码正确性；下一次自然重建（几何变化/
+    /// 解码器故障）会用新帧率重新 configure。
     pub(crate) fn set_frame_rate(&mut self, fps: u32) {
-        let fps = fps.clamp(1, 240);
-        if fps == self.fps {
-            return;
-        }
-        self.fps = fps;
-        if !self.codec.is_null() {
-            self.teardown();
-            self.fps_changed_reset = true;
-        }
+        self.fps = fps.clamp(1, 240);
     }
 
     /// 输入 PTS 的步长（微秒）：按目标帧率递增，保证 `pts` 单调且节奏与真实帧率一致。
@@ -588,14 +584,6 @@ impl MediaCodecEngine {
     /// 尚未 `configure`、码流非法、输出模式/窗口变化、或 MediaCodec 处理失败时返回错误。
     pub(crate) fn decode(&mut self, data: &[u8]) -> RemoteResult<Option<DecodedVideoFrame>> {
         self.timings = DecodeTimings::default();
-        if self.fps_changed_reset {
-            self.fps_changed_reset = false;
-            return Err(RemoteError::Encode(format!(
-                "{} 目标帧率变更，重建解码器（operating-rate={}）",
-                self.syntax.label(),
-                self.fps
-            )));
-        }
         if data.is_empty() {
             return Ok(None);
         }
