@@ -661,7 +661,16 @@ fn first_free(used: impl IntoIterator<Item = bool>) -> Option<usize> {
 /// 等待切片的毫秒数：至少 1 ms（`WaitForSingleObject` 的 0 是「只查一次」），
 /// 超出 `u32` 的大切片饱和到 `u32::MAX`。
 fn wait_slice_ms(slice: Duration) -> u32 {
-    let millis = slice.as_millis().max(1);
+    // 向上取整：`as_millis()` 向下截断会让 12 ms 截止时间只剩 11 ms（`now + 12ms` 后立刻
+    // 求剩余时间必然略小于 12 ms），集合边界上的慢帧因此被提前判超时。向上取整最多多等
+    // 不足 1 ms，且不会把 0 变成 0（至少 1 ms）。
+    let raw = slice.as_millis();
+    let has_sub_ms = !slice.subsec_nanos().is_multiple_of(1_000_000);
+    let millis = if raw == 0 {
+        1
+    } else {
+        raw.saturating_add(u128::from(has_sub_ms))
+    };
     u32::try_from(millis).unwrap_or(u32::MAX)
 }
 
@@ -4675,8 +4684,11 @@ mod tests {
     fn async_wait_slice_clamps_milliseconds() {
         assert_eq!(wait_slice_ms(std::time::Duration::ZERO), 1);
         assert_eq!(wait_slice_ms(std::time::Duration::from_micros(1)), 1);
-        assert_eq!(wait_slice_ms(ASYNC_WAIT_SLICE), 2);
         assert_eq!(wait_slice_ms(std::time::Duration::from_millis(7)), 7);
+        // 向上取整：略小于 12 ms 的剩余时间不能退化成 11 ms。
+        assert_eq!(wait_slice_ms(std::time::Duration::from_micros(11_999)), 12);
+        assert_eq!(wait_slice_ms(std::time::Duration::from_nanos(1_000_001)), 2);
+        assert_eq!(wait_slice_ms(ASYNC_WAIT_SLICE), 2);
         assert_eq!(
             wait_slice_ms(std::time::Duration::from_secs(u64::from(u32::MAX))),
             u32::MAX

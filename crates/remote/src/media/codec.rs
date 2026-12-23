@@ -131,6 +131,22 @@ pub trait VideoEncoderApi: Send {
         false
     }
 
+    /// 本编码器是否支持**事件推送输出**：提交帧后由常驻编码线程等待驱动完成事件，输出一就绪
+    /// 就立刻经事件通道推回编码任务，而不是由编排侧按帧限时 `deferred_collect` 拉取。
+    ///
+    /// 默认 `false`（所有现有同步/旧 deferred 实现走原有路径，行为不变）。为 `true` 时必须
+    /// 同时满足 [`Self::supports_deferred_output`] 的契约，并且：
+    /// - `deferred_submit` 非阻塞；
+    /// - 提交后按提交顺序一帧一输出，输出通过 `deferred_collect` 阻塞等待即可取回（等待上限
+    ///   是驱动挂死保护，不是逐帧延迟预算）；
+    /// - `deferred_pending` 准确反映尚未取走的输出数。
+    ///
+    /// 被控端在每次创建编码器成功后读取一次；为 `true` 时其后的 GPU 帧走推送模式，直到
+    /// 几何变化/编码失败重建编码器重新判定。
+    fn supports_push_output(&self) -> bool {
+        false
+    }
+
     /// deferred 模式下已提交、尚未被 [`Self::deferred_collect`] 取走的输出数（含已就绪未取）。
     ///
     /// 用于收尾/重建前的排空判定（`0` = 没有挂起输出）。默认 `0`。

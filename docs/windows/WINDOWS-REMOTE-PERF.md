@@ -309,3 +309,147 @@ cargo build --release -p rust-tunnel-remote --example loopback_bench --target x8
   `async_switch_parsing` 单测同步覆盖默认开启/显式关闭/非法值（非法值按开启处理）。
 - 客户端四个发布 crate（`client` / `client-gui` / `win-platform` / `win-service`）同步抬到
   **0.36.0**；数据面 v16（0.35.0 发布时为 v15，两端需同为 0.36.0 才能会话）。
+
+## 7. 2026-12-23：4K60 快速变动画面五段延迟与波动实测
+
+### 7.1 测试方法与新增工具
+
+- 压测场景：`loopback_bench --scenario motion`（新增）——全屏 4K 高速滚动高熵纹理
+  （32×32 随机色块 + 对角渐变 + 逐像素颗粒；37 px/帧横移、23 px/帧纵移 → 60 Hz 下每秒
+  2220 / 1380 px），每帧整屏像素全部变化。`--fullscreen --native --hz 60 --fps 60`。
+- 链路与编解码：本机回环（单向 1 ms 延迟、不限带宽、无丢包/停顿）；WGC-GPU 采集 3840×2160
+  （零拷贝纹理）→ NVENC H.265 原生 4K（Native 档，目标 45 Mbps）→ MF DXVA 解码。
+- 机器：RTX 5070 Ti（3840×2160@60）+ Core Ultra 7 265K，Windows 桌面。
+- 阶段表新增「均值 / 抖动σ」列（`print_stage_table`）；`RUST_TUNNEL_LATENCY_LOG=2` 配合
+  `--log` 可输出逐帧 `controlled` / `controlled_wire` / `controller` 三段明细（稳态统计
+  即由逐帧日志解析，跳过前 4 s 冷启动；两次 20 s 重复 + 一次 30 s 非日志运行交叉校验）。
+- 统计口径：下表稳态为 4 s 后的 906~925 帧；`e2e` 为整数毫秒（日志口径），其余阶段为微秒
+  样本（展示为毫秒）。**本压测不含 GUI `present` 上屏/VSync 与真实输入注入**；解码为
+  MF DXVA 输出 NV12 的 CPU 回读（`DXVA 回读 p95 ≈ 6 ms`），不同于真实客户端的
+  GpuShared 零拷贝路径。
+
+### 7.2 稳态各阶段延迟与波动（4 s 后，单位 ms）
+
+| 阶段 | 均值 | 抖动σ | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| cap_wait（采集调度等待） | 0.02 | 0.02 | 0.02 | 0.03 | 0.06 | 0.32 |
+| cap（采集） | 1.24 | 0.71 | 0.89 | 2.74 | 3.38 | 5.58 |
+| enc_q（采集→编码） | 0.06 | 0.43 | 0.03 | 0.06 | 0.09 | 11.68 |
+| enc（编码，含异步收集） | 9.00 | 2.29 | 9.24 | 11.68 | 12.49 | 27.09 |
+| out_q（出站队列） | 0.00 | 0.01 | 0.00 | 0.00 | 0.01 | 0.20 |
+| write（分片写出） | 0.23 | 0.09 | 0.22 | 0.36 | 0.55 | 1.50 |
+| recv_q（收包→解码） | 0.10 | 0.85 | 0.00 | 0.01 | 3.47 | 10.30 |
+| dec（解码 + DXVA 回读） | 8.35 | 0.95 | 8.30 | 9.96 | 10.87 | 12.96 |
+| e2e（采集→解码完成） | 20.19 | 2.84 | 20.00 | 23.00 | 33.00 | 40.00 |
+
+- 第二次 20 s 重复：cap 0.91 / 2.83 / 4.09（p50/p95/p99）、enc 9.23 / 11.67 / 12.47（mean 8.93，
+  σ 2.26，max 27.07）、write 0.21 / 0.34 / 0.48、dec 7.90 / 9.53 / 10.22（mean 7.94，σ 0.89，
+  max 12.41）、e2e mean 19.80 / σ 2.64 / p50 20 / p95 23 / p99 31 / max 40；两次一致。
+- `send_q`（采集完成→写任务取走，含 enc_q+enc+out_q 的重叠口径）p50 9.32–9.34、p95 11.78–11.83、
+  p99 12.98–17.83、max 27.2–28.7 ms，与 enc 基本一致，说明编码是唯一主耗时。
+- 非重叠链路中位数：cap_wait 0.02 + cap 0.89 + enc_q 0.03 + enc 9.24 + write 0.22 +
+  传输/收包 ≈1.1 + dec 8.30 ≈ 19.8 ms ≈ e2e p50 20 ms。
+- 稳态 30 s 非日志运行：27 个稳态秒内 e2e p50 17–21（均值 19.5）、p95 20–31（均值 22.3）、
+  p99 20–38（均值 23.3）、逐秒 max 21–41；其中 2/27 秒 max>30 ms（38 / 41 ms）、4/27 秒 >25 ms。
+  解码逐秒 p50 7–8、max 9–12 ms；帧间隔无 ≥500 ms。
+
+### 7.3 波动来源
+
+- **编码偶发单帧尖峰**：稳态约每 2–4 秒出现一次 enc 25–27 ms（常态 9 ms，约 +16.7 ms ≈ 一个
+  60 Hz 帧周期）；该帧触发 e2e 36–41 ms，且下一帧因管线相位顺延 e2e 31–34 ms（`recv_q`
+  升至 ~9–10 ms）。其余阶段尾部很小：cap ≤5.6 ms、write ≤1.5 ms、dec ≤13 ms。
+  第一轮 16 s 稳态 6 次、第二轮 16 s 稳态 12 帧 e2e>28 ms（约 1.5–2% 帧），与 30 s 运行
+  2/27 秒的尖峰密度一致。来源集中在 NVENC 异步输出/GPU 调度，未观察到队列积压
+  （out_q≈0、enc_q p99 <0.15 ms）。
+- **采集 `cap` 尾部 3–4 ms**：60 Hz 合成器相位与采集 tick 不同步，p50 0.9 ms、尾部
+  3–4 ms，未出现 >6 ms 的稳态采集卡顿。
+- **冷启动（前 4 s，独立于稳态）**：首帧 IDR ~350 KB；随后高熵 P 帧因初始 QP/码控尚未
+  收敛出现 4.37 MB、2.97 MB、1.68 MB、1.35 MB 的突发大帧（约 1 s 内 9.6 MB），
+  编码 13–21 ms、write 9–17 ms、解码 15–41 ms；e2e 最坏 126–195 ms（不同轮次），
+  首秒仅出 4–7 帧，帧间隔 max 332–677 ms（≥100 ms 3–5 次、无 ≥500 ms）。约 2 s 后
+  回落到 70–140 KB/帧、~42–43 Mbps。整场 30 s 汇总因此为 e2e p50 19 / p95 22 / p99 31 /
+  max 126 ms（均值 19.57、σ 5.66），其中 p99/max 主要被冷启动拉高。
+
+### 7.4 吞吐与限制
+
+- 窗口重绘实测 60.8–61.0 Hz，但编码/收帧稳定在 **56–58 fps**（稳态均值约 57 fps，约 95%），
+  非日志 30 s 整场 53.0 fps（含冷启动）；丢帧 0、IDR 1 张 / 30 s、无补丁模式。
+- 与 1080p（H.265 4K→1080p 回环）对比：4K 编码 p50 9.24 vs 4.65 ms、解码 p50 8.3 vs 2.8–3.1 ms、
+  e2e p50 20 vs 10 ms；4K 下解码 DXVA 回读与编码是主要成本，采集/传输/队列仍 <1.5 ms。
+- 待优化项（本轮仅测量，未改动生产代码）：① 冷启动码控收敛前的大帧突发与第二 IDR
+  （初始 QP 过高/码控未预热）；② 稳态每 2–4 秒一次的编码 26 ms 尖峰（NVENC 异步输出/
+  GPU 调度，+1 帧周期）；③ 60 fps 采集 tick 与 60 Hz 合成相位错位导致 ~5% 拍未取到新帧
+  （57 fps 而非 60 fps）；④ 真实客户端零拷贝上屏/GUI present 阶段的延迟未在本压测覆盖。
+
+## 8. 2026-12-23：编码输出改事件推送模型（消除 26 ms 稳态尖峰）
+
+### 8.1 根因
+
+第 7 节实测的 26 ms 稳态编码尖峰由两段叠加：
+
+1. **等待预算被取整缩短**：`wait_slice_ms` 用 `as_millis()` 向下取整，`deadline = now + 12ms`
+   后立刻算 `remaining` 必略小于 12 ms → 实际只等 11 ms；稳态 collect 尾部 10.8–12.75 ms
+   正好踩线触发超时。
+2. **超时后的恢复放大**：超时后帧留在编码器；下一拍的工作项先提交新帧，再把旧帧 + 新帧
+   一起收完才回执，旧帧被压后约 8–9 ms（新帧的收集耗时），`enc_us` 记成 26–27 ms、
+   e2e 36–41 ms，新帧也被连带推迟。
+
+### 8.2 改动
+
+- **接口**（`remote/media/codec.rs`）：`VideoEncoderApi` 新增 `supports_push_output()`
+  （默认 `false`；NVENC 适配器在异步启用时返回 `true`）。
+- **编码线程 actor**（`remote/engine/controlled/encode.rs`）：
+  - `rt-encode` 指令分 `Work`（旧同步/旧 deferred/创建重建，oneshot 回执）与
+    `PushSubmit { ticket, frame, idr, rates }` / `PushDrain`；推送结果经无界事件通道
+    `PushEvent { generation, kind: Packet{ticket, packet, encode_us} | Error | Drained }` 推回。
+  - `PushSubmit`：`apply_online_rates` → `deferred_submit` → **无逐帧预算/超时**，阻塞
+    `deferred_collect(500ms 仅防挂死)` 到 `deferred_pending()==0`，输出一就绪立刻推
+    `Packet`；整体 3 s 无输出按驱动故障错误事件处理。每次提交后收干净再处理下一条指令，
+    任一时刻至多一帧在飞。
+  - 新创建的编码器在 `Work` 首帧强制 `CollectPlan::All`，避免推送首帧残留。
+- **编码任务**（`encode.rs` `encode_loop`）：改为 `tokio::select!` 同时消费采集任务与
+  推送事件，`Packet` 到达即按 `ticket`/FIFO 配对 `FrameMeta` 调 `EmitState::handle` 写出，
+  不再等下一采集拍；新增 `PUSH_MAX_IN_FLIGHT=2` 与出站队列槽位预留（`out.capacity()`
+  必须大于在飞帧数），超限按编码前跳过并保留关键帧/强制编码请求；`PushEvent::Error`
+  沿用「丢弃挂起帧 → 保留请求 → 下一帧重建」；新增 `drain_push` 作为重建/配置变化/
+  退出前的排空屏障；看门狗改为在飞帧超 3 s 重启 actor（事件带 generation，旧线程迟到
+  事件被忽略）。旧的同步/旧 deferred 路径逐位不变。
+- **win-video**（`nvenc/encoder.rs`）：`wait_slice_ms` 改向上取整（12 ms 不再变 11 ms，
+  补单测）。`libseg` 下 `rt-encode` 线程沿用既有 `NvencEncoder` 异步 API，无需改驱动调用。
+- **适配器**（`client-gui/remote/win_video.rs`、`loopback_bench.rs`）：`NvencAdapter` /
+  `NvencBenchAdapter` 声明 `supports_push_output()`；GPU 缩放环、直通纹理 hold 的释放仍
+  在 `deferred_collect` 弹出时完成，生命周期不变。
+
+### 8.3 实测（RTX 5070 Ti 4K60 `motion` H.265 native，WGC-GPU，1 ms 回环，≥5 s 稳态）
+
+逐帧日志（`RUST_TUNNEL_LATENCY_LOG=2`，20 s，848 稳态帧）各阶段与第 7 节旧模型对比：
+
+| 阶段 (ms) | 新：均值 / σ / p50 / p95 / p99 / max | 旧（第 7 节）p50 / p99 / max |
+|---|---|---|
+| cap | 1.36 / 0.79 / 1.02 / 2.94 / 4.13 / 5.93 | 0.89 / 3.38 / 5.58 |
+| enc_q | 0.05 / 0.13 / 0.04 / 0.09 / 0.20 / 3.61 | 0.03 / 0.09 / 11.68 |
+| enc | **7.33 / 1.37 / 7.08 / 10.17 / 11.63 / 13.29** | 9.24 / 12.49 / **27.09** |
+| write | 0.21 / 0.12 / 0.19 / 0.36 / 0.63 / 2.07 | 0.22 / 0.55 / 1.50 |
+| recv_q | 0.02 / 0.15 / 0.01 / 0.01 / 0.03 / 3.42 | 0.00 / 3.47 / 10.30 |
+| dec | 6.88 / 0.79 / 6.73 / 8.39 / 9.41 / 10.74 | 8.30 / 10.87 / 12.96 |
+| e2e | **17.38 / 2.07 / 17.00 / 21.00 / 23.00 / 30.00** | 20.00 / 33.00 / 40.00 |
+
+- 稳态 **enc 最大 13.29 ms，26–27 ms 尖峰完全消失**（两轮 20 s 逐帧均无 >15 ms 编码）；
+  e2e p99 33→23 ms、σ 2.84→2.07 ms；稳态 >28 ms 的帧仅 2/848。
+- 非日志 30 s 两轮（≥5 s，逐秒）：e2e p50 14–20、p95 16–23、p99 18–25、逐秒 max 19–27，
+  **两轮均 0 秒 max>28 ms**；稳态平均 **59.2–59.3 fps**（旧 57.0 fps）；整场汇总 e2e
+  p99 23 / 26 ms（旧 31 ms），丢帧 0、IDR 1 张、无会话异常。
+- 冷启动（前 4–5 s）仍是初始码控大帧突发：e2e 最坏 183–194 ms、前 4 s 内仍有
+  3–4 帧长尾，与本轮推送模型无关，留待后续「码控/QP 预热」专项处理。
+- 回退路径（`RUST_TUNNEL_NVENC_ASYNC=0 RUST_TUNNEL_DEFERRED_ENCODE=0`）6 s 运行正常，
+  旧同步路径无回归。
+
+### 8.4 验证
+
+| 项目 | 结果 |
+|---|---|
+| `cargo test -p rust-tunnel-remote --lib --target x86_64-pc-windows-gnu` | **695 passed / 0 failed / 3 ignored**（含新增 3 项推送模型单测：立即出包、错误重建并保留 IDR、几何变化排空顺序） |
+| `cargo test -p rust-tunnel-win-video --lib` | 215 passed / 0 failed / 5 ignored |
+| `cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui` | 328 passed / 0 failed / 4 ignored |
+| clippy `-D warnings`（remote lib+tests、win-video lib、client-gui bin、loopback_bench example） | 通过 |
+| `rustfmt --check`（本轮改动文件） | 通过 |

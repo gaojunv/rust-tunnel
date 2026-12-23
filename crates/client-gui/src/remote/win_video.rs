@@ -1988,6 +1988,11 @@ impl VideoEncoderApi for NvencAdapter {
         self.encoder.is_async_enabled()
     }
 
+    /// 异步引擎可用时同时支持事件推送：提交后由 `rt-encode` 线程等完成事件并逐包推回。
+    fn supports_push_output(&self) -> bool {
+        self.encoder.is_async_enabled()
+    }
+
     fn deferred_frame_wait_budget(&self) -> Duration {
         deferred_frame_wait_budget_from_env()
     }

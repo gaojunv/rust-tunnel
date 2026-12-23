@@ -7596,3 +7596,350 @@ async fn encode_watchdog_timeout_abandons_deferred_metas_and_rearms_keyframe() {
         log.events
     );
 }
+
+/// 推送模式 mock 编码器共享状态。
+#[derive(Debug, Default)]
+struct PushMockState {
+    events: Vec<String>,
+    submitted: Vec<(Vec<u8>, bool)>,
+    creates: usize,
+    /// 下一次 `deferred_submit` 失败（验证推送错误事件 → 重建并保留关键帧请求）。
+    fail_next_submit: bool,
+    collects: usize,
+}
+
+/// 假推送编码器工厂：声明 `supports_deferred_output` + `supports_push_output`，输出在
+/// `deferred_collect` 被调用时立刻可取（模拟完成事件已置位）。
+#[derive(Debug)]
+struct PushMockFactory {
+    shared: Arc<Mutex<PushMockState>>,
+}
+
+impl PushMockFactory {
+    fn new() -> (Arc<Self>, Arc<Mutex<PushMockState>>) {
+        let shared = Arc::new(Mutex::new(PushMockState::default()));
+        (
+            Arc::new(Self {
+                shared: Arc::clone(&shared),
+            }),
+            shared,
+        )
+    }
+}
+
+impl VideoEncoderFactory for PushMockFactory {
+    fn codec(&self) -> CodecId {
+        CodecId::H264
+    }
+
+    fn create(
+        &self,
+        width: u32,
+        height: u32,
+        target_bitrate_kbps: u32,
+        max_fps: u8,
+    ) -> RemoteResult<Box<dyn VideoEncoderApi>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .creates += 1;
+        Ok(Box::new(PushMockEncoder {
+            width,
+            height,
+            bitrate: target_bitrate_kbps,
+            fps: u32::from(max_fps),
+            shared: Arc::clone(&self.shared),
+            in_flight: VecDeque::new(),
+        }))
+    }
+}
+
+/// 推送模式 mock 编码器：提交即入在飞队列，`deferred_collect` 立刻弹出最老一帧。
+struct PushMockEncoder {
+    width: u32,
+    height: u32,
+    bitrate: u32,
+    fps: u32,
+    shared: Arc<Mutex<PushMockState>>,
+    in_flight: VecDeque<(Vec<u8>, bool)>,
+}
+
+impl VideoEncoderApi for PushMockEncoder {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        self.bitrate
+    }
+
+    fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> RemoteResult<()> {
+        self.bitrate = kbps;
+        Ok(())
+    }
+
+    fn set_fps(&mut self, fps: u8) -> RemoteResult<()> {
+        self.fps = u32::from(fps);
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        rgba: &[u8],
+        _src_width: u32,
+        _src_height: u32,
+        force_keyframe: bool,
+    ) -> RemoteResult<EncodedVideo> {
+        let tag = rgba.iter().fold(0u32, |acc, &byte| {
+            acc.wrapping_mul(31).wrapping_add(u32::from(byte))
+        });
+        let mut data = vec![0, 0, 0, 1];
+        data.extend_from_slice(&tag.to_be_bytes());
+        Ok(EncodedVideo {
+            data,
+            keyframe: force_keyframe,
+        })
+    }
+
+    fn supports_deferred_output(&self) -> bool {
+        true
+    }
+
+    fn supports_push_output(&self) -> bool {
+        true
+    }
+
+    fn deferred_pending(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    fn deferred_submit(&mut self, frame: &RawFrame, force_keyframe: bool) -> RemoteResult<()> {
+        let data = deferred_frame_tag(frame);
+        {
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.fail_next_submit {
+                state.fail_next_submit = false;
+                state.events.push("submit-fail".to_owned());
+                return Err(RemoteError::Encode("mock 推送提交失败".to_owned()));
+            }
+            state.events.push("submit".to_owned());
+            state.submitted.push((data.clone(), force_keyframe));
+        }
+        self.in_flight.push_back((data, force_keyframe));
+        Ok(())
+    }
+
+    fn deferred_collect(&mut self, _timeout: Duration) -> RemoteResult<DeferredCollect> {
+        let Some((data, keyframe)) = self.in_flight.pop_front() else {
+            return Ok(DeferredCollect::Pending);
+        };
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .collects += 1;
+        Ok(DeferredCollect::Ready(EncodedVideo { data, keyframe }))
+    }
+}
+
+/// **推送模型核心**：提交一帧后不等下一帧/不关任务队列，输出就必须立刻推回并写出；
+/// 事件循环用 `select!` 在等待采集任务的同时消费推送事件。
+#[tokio::test]
+async fn push_encode_emits_packet_without_followup_frame() {
+    let (factory, state) = PushMockFactory::new();
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+    let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(8);
+    let cancel = CancellationToken::new();
+    let task = spawn_encode(
+        CodecId::H264,
+        factory,
+        no_fallback(CodecId::H264),
+        out_tx,
+        job_rx,
+        cancel,
+    );
+    let rates = EncodeRates::ceiling(EncodeOptions::default());
+    let frame0 = shaded(0, 64, 48, 10);
+    let tag0 = deferred_frame_tag(&frame0);
+    job_tx
+        .send(deferred_job(frame0, true, 1000, rates))
+        .await
+        .expect("投递首帧");
+    assert!(matches!(
+        next_frame(&mut out_rx).await,
+        SessionMessage::ScreenConfig {
+            width: 64,
+            height: 48,
+            ..
+        }
+    ));
+    // 还没投第二帧：推送路径必须在首帧编码完成时立刻发出来（旧 deferred 预算为 0 会挂到下一帧）。
+    let (flags, width, height, capture_ts_us, data) = next_packet(&mut out_rx).await;
+    assert_eq!((width, height, capture_ts_us), (64, 48, 1000));
+    assert_eq!(data, tag0);
+    assert_ne!(flags & VIDEO_FLAG_KEYFRAME, 0);
+
+    // 再连续投两帧，各自编码完成即出包，顺序/元数据按提交配对。
+    for (i, shade) in [(1u64, 11u8), (2, 12)] {
+        let frame = shaded(0, 64, 48, shade);
+        let tag = deferred_frame_tag(&frame);
+        job_tx
+            .send(deferred_job(frame, false, 1000 + i, rates))
+            .await
+            .expect("投递后续帧");
+        let (flags, width, height, capture_ts_us, data) = next_packet(&mut out_rx).await;
+        assert_eq!((width, height, capture_ts_us), (64, 48, 1000 + i));
+        assert_eq!(data, tag);
+        assert_eq!(flags & VIDEO_FLAG_KEYFRAME, 0);
+    }
+    drop(job_tx);
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("编码任务应退出")
+        .expect("编码任务不应 panic");
+    let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(st.creates, 1, "同几何不应重建编码器");
+    assert_eq!(st.submitted.len(), 3);
+    assert_eq!(st.collects, 3, "三帧输出均应在各自提交轮次被推送取走");
+}
+
+/// 推送错误事件：编码失败 → 放弃挂起元数据、保留关键帧请求、下一帧重建编码器并以 IDR 出包。
+#[tokio::test]
+async fn push_encode_error_rebuilds_and_rearms_keyframe() {
+    let (factory, state) = PushMockFactory::new();
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+    let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(8);
+    let cancel = CancellationToken::new();
+    let task = spawn_encode(
+        CodecId::H264,
+        factory,
+        no_fallback(CodecId::H264),
+        out_tx,
+        job_rx,
+        cancel,
+    );
+    let rates = EncodeRates::ceiling(EncodeOptions::default());
+    let frame0 = shaded(0, 64, 48, 20);
+    job_tx
+        .send(deferred_job(frame0, true, 2000, rates))
+        .await
+        .expect("投递首帧");
+    assert!(matches!(
+        next_frame(&mut out_rx).await,
+        SessionMessage::ScreenConfig { .. }
+    ));
+    let (_, _, _, ts0, data0) = next_packet(&mut out_rx).await;
+    assert_eq!(ts0, 2000);
+    assert_eq!(data0, deferred_frame_tag(&shaded(0, 64, 48, 20)));
+
+    state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fail_next_submit = true;
+    // 这一帧要求 IDR 但提交失败：请求必须保留到重建后的下一帧。
+    let frame1 = shaded(0, 64, 48, 21);
+    job_tx
+        .send(deferred_job(frame1, true, 2100, rates))
+        .await
+        .expect("投递失败帧");
+    // 等推送错误事件回到编码任务（真实场景下一采集拍自然隔开 16.7 ms）。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frame2 = shaded(0, 64, 48, 22);
+    let tag2 = deferred_frame_tag(&frame2);
+    job_tx
+        .send(deferred_job(frame2, false, 2200, rates))
+        .await
+        .expect("投递重建帧");
+    let (flags, _, _, ts, data) = next_packet(&mut out_rx).await;
+    assert_eq!(ts, 2200, "失败帧不应出包，下一帧必须带重建后的 IDR");
+    assert_eq!(data, tag2);
+    assert_ne!(
+        flags & VIDEO_FLAG_KEYFRAME,
+        0,
+        "重建首帧必须兑现保留的 IDR 请求"
+    );
+    drop(job_tx);
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("编码任务应退出")
+        .expect("编码任务不应 panic");
+    let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(st.creates, 2, "推送提交错误后必须重建编码器");
+    assert!(st.events.iter().any(|event| event == "submit-fail"));
+    assert_eq!(st.submitted.len(), 2, "失败帧未入编码，两帧成功提交");
+}
+
+/// 推送模式下几何变化：旧几何输出必须先于新 `ScreenConfig` 发出，随后新编码器按新尺寸
+/// 重建并推送首帧。
+#[tokio::test]
+async fn push_encode_drains_old_geometry_before_new_screen_config() {
+    let (factory, state) = PushMockFactory::new();
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+    let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(8);
+    let cancel = CancellationToken::new();
+    let task = spawn_encode(
+        CodecId::H264,
+        factory,
+        no_fallback(CodecId::H264),
+        out_tx,
+        job_rx,
+        cancel,
+    );
+    let rates = EncodeRates::ceiling(EncodeOptions::default());
+    let frame0 = shaded(0, 64, 48, 30);
+    let tag0 = deferred_frame_tag(&frame0);
+    let frame1 = shaded(0, 32, 24, 31);
+    let tag1 = deferred_frame_tag(&frame1);
+    job_tx
+        .send(deferred_job(frame0, true, 3000, rates))
+        .await
+        .expect("投递首帧");
+    job_tx
+        .send(deferred_job(frame1, false, 3100, rates))
+        .await
+        .expect("投递几何变化帧");
+
+    // 事件顺序：64x48 配置 → 旧帧包 → 32x24 配置 → 新帧包。
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        match next_frame(&mut out_rx).await {
+            SessionMessage::ScreenConfig { width, height, .. } => {
+                seen.push(format!("cfg:{width}x{height}"));
+            }
+            SessionMessage::VideoPacket {
+                width,
+                height,
+                capture_ts_us,
+                data,
+                ..
+            } => {
+                seen.push(format!("pkt:{width}x{height}:{capture_ts_us}"));
+                if capture_ts_us == 3000 {
+                    assert_eq!(data, tag0);
+                } else {
+                    assert_eq!(data, tag1);
+                }
+            }
+            other => panic!("未预期的消息: {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "cfg:64x48".to_owned(),
+            "pkt:64x48:3000".to_owned(),
+            "cfg:32x24".to_owned(),
+            "pkt:32x24:3100".to_owned()
+        ]
+    );
+    drop(job_tx);
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("编码任务应退出")
+        .expect("编码任务不应 panic");
+    let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(st.creates, 2, "几何变化必须重建编码器");
+}
