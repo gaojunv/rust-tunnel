@@ -68,8 +68,9 @@
 //! `NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT > 0` 且 `nvEncRegisterAsyncEvent` 注册 win32
 //! 手动重置事件池成功才启用异步。
 //!
-//! **默认关闭，需显式 `RUST_TUNNEL_NVENC_ASYNC=1`/`on`/`true` 才启用**（同步路径吞吐与
-//! 异步相当：4K120 回环 112 fps vs 117 fps、单帧编码 4.8 vs 3.9 ms，见 §9.12）。
+//! **默认开启（2026-12-23 起）**：同步路径吞吐相当，但异步配合客户端的限时收集预算
+//! （`VideoEncoderApi::deferred_frame_wait_budget`，默认 12 ms）可在不增加延迟的前提下
+//! 保留帧间重叠的吞吐优势；`RUST_TUNNEL_NVENC_ASYNC=0`/`off`/`false` 可强制同步路径。
 //!
 //! **完成事件卡死根因与修复（2026-12-20 晚）**：旧实现让所有在飞帧**共用一个**手动重置
 //! 事件，并在收集循环里每 ≤2 ms **提前**调用 `nvEncLockBitstream(doNotWait=1)` 探测输出。
@@ -597,23 +598,25 @@ fn content_adapt_enabled() -> bool {
 /// 异步编码开关环境变量：`0`/`off`/`false` 强制同步路径（缺省/空/其他值启用异步）。
 const ASYNC_ENV: &str = "RUST_TUNNEL_NVENC_ASYNC";
 
-/// 解析异步编码开关（缺省/空/其他值启用；`0`/`off`/`false` 关闭，容忍空白与大小写）。
+/// 解析异步编码开关（缺省/空/其他值启用；仅显式 `0`/`off`/`false` 关闭，容忍空白与
+/// 大小写）。
 fn parse_async_switch(raw: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         raw.map(str::trim),
         Some(value)
-            if value == "1"
-                || value.eq_ignore_ascii_case("on")
-                || value.eq_ignore_ascii_case("true")
+            if value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
     )
 }
 
 /// 本次进程是否希望启用 NVENC 异步编码（仍以驱动能力与事件注册成功为准）。
 ///
-/// **默认关闭**（见模块文档「异步编码流水」）：异步会话此前因「完成事件置位前提前
-/// 非阻塞 lock」导致 4K H.265 在飞帧永久卡死（已修复：每输出槽独立事件 + 先等事件
-/// 置位再 lock）；同步路径实测耗时与吞吐相当，故默认仍走同步，显式
-/// `RUST_TUNNEL_NVENC_ASYNC=1` 才启用异步。
+/// **默认开启**（见模块文档「异步编码流水」）：早期曾因「完成事件置位前提前非阻塞
+/// lock」导致 4K H.265 在飞帧永久卡死，现已修复（每输出槽独立事件 + 先等事件置位再
+/// lock）。异步配合被控端的限时收集预算可在几乎不增延迟的情况下保留吞吐优势，故默认
+/// 启用；故障时环境变量 `RUST_TUNNEL_NVENC_ASYNC=0` 可强制回退同步路径。任何初始化失败
+/// 仍会粘性回退同步，不返回错误。
 fn async_preference() -> bool {
     parse_async_switch(std::env::var(ASYNC_ENV).ok().as_deref())
 }
@@ -1987,9 +1990,10 @@ impl<'a> NvencEncoder<'a> {
     /// NVIDIA 设备。
     ///
     /// 缺省尝试启用 NVENC 异步编码（`enableEncodeAsync = 1` + 完成事件 + 3 输入槽/
-    /// 3 bitstream 池，见模块文档）；默认同步，环境变量 `RUST_TUNNEL_NVENC_ASYNC=1` 开启异步，异步初始化
-    /// 任一步失败时**粘性回退同步路径**（只 warn 一次，不返回错误）。同步 API
-    /// （[`Self::encode`] / [`Self::encode_into`] / [`Self::encode_texture`] 等）行为不变。
+    /// 3 bitstream 池，见模块文档）；默认开启，环境变量 `RUST_TUNNEL_NVENC_ASYNC=0`
+    /// 可强制同步路径，异步初始化任一步失败时**粘性回退同步路径**（只 warn 一次，不
+    /// 返回错误）。同步 API（[`Self::encode`] / [`Self::encode_into`] /
+    /// [`Self::encode_texture`] 等）行为不变。
     ///
     /// # Errors
     /// 参数越界、驱动拒绝会话/初始化、D3D11 纹理创建或资源注册失败时返回
@@ -4625,16 +4629,16 @@ mod tests {
         );
     }
 
-    /// 异步开关解析：**缺省/空/非法值一律关闭**（默认同步）；只有显式 1/on/true 才启用
-    /// （容忍空白与大小写）。
+    /// 异步开关解析：**缺省/空/非法值一律启用**（默认异步）；仅显式 `0`/`off`/`false`
+    /// 关闭（容忍空白与大小写）。
     #[test]
     fn async_switch_parsing() {
-        assert!(!parse_async_switch(None));
-        assert!(!parse_async_switch(Some("")));
+        assert!(parse_async_switch(None));
+        assert!(parse_async_switch(Some("")));
         assert!(parse_async_switch(Some("1")));
         assert!(parse_async_switch(Some(" on ")));
         assert!(parse_async_switch(Some("TRUE")));
-        assert!(!parse_async_switch(Some("maybe")));
+        assert!(parse_async_switch(Some("maybe")));
         assert!(!parse_async_switch(Some("0")));
         assert!(!parse_async_switch(Some(" 0 ")));
         assert!(!parse_async_switch(Some("off")));
@@ -4904,7 +4908,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_async_pipeline_encodes_six_frames_on_real_hardware() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭了异步流水（=0/off/false）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -5067,7 +5071,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_async_texture_passthrough_defers_unmap_until_collected() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭了异步流水（=0/off/false）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -5142,7 +5146,7 @@ mod async_runtime_tests {
     #[test]
     fn nvenc_sync_api_still_works_on_async_session() {
         if !parse_async_switch(std::env::var("RUST_TUNNEL_NVENC_ASYNC").ok().as_deref()) {
-            eprintln!("跳过：异步流水默认关闭（需 RUST_TUNNEL_NVENC_ASYNC=1 显式开启）");
+            eprintln!("跳过：RUST_TUNNEL_NVENC_ASYNC 显式关闭了异步流水（=0/off/false）");
             return;
         }
         let Some(mut encoder) = open_encoder(true) else {
@@ -5365,7 +5369,7 @@ mod async_runtime_tests {
         );
     }
 
-    /// 真机压力回归（`#[ignore]`，需真 NVIDIA 卡 + `RUST_TUNNEL_NVENC_ASYNC=1`）：
+    /// 真机压力回归（`#[ignore]`，需真 NVIDIA 卡；`RUST_TUNNEL_NVENC_ASYNC=0` 可切同步对照）：
     /// 4K H.265 高熵大帧 + 每 ~7 帧一次在线码率/帧率重配置的异步流水。
     ///
     /// 旧实现（所有在飞帧共用一个完成事件 + 收集循环每 ≤2 ms **提前**调用
@@ -5375,11 +5379,11 @@ mod async_runtime_tests {
     /// 修复后（每输出槽独立事件 + 先等事件置位再 lock）同一负载全程零超时。
     ///
     /// ```text
-    /// RUST_TUNNEL_NVENC_ASYNC=1 cargo test -p rust-tunnel-win-video --lib \
+    /// cargo test -p rust-tunnel-win-video --lib \
     ///     nvenc_async_4k_h265_reconfig_stress -- --ignored --nocapture
     /// ```
     #[test]
-    #[ignore = "真机压力回归：4K H.265 异步 + 高频在线重配置，需 RUST_TUNNEL_NVENC_ASYNC=1 --ignored 手动跑"]
+    #[ignore = "真机压力回归：4K H.265 异步 + 高频在线重配置，需真 NVIDIA 卡 --ignored 手动跑"]
     fn nvenc_async_4k_h265_reconfig_stress_on_real_hardware() {
         const W: u32 = 3840;
         const H: u32 = 2160;

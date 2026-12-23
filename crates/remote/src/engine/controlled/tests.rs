@@ -6262,14 +6262,22 @@ struct DeferredMockState {
 #[derive(Debug)]
 struct DeferredMockFactory {
     shared: Arc<Mutex<DeferredMockState>>,
+    /// 编码器声明的本拍内收集预算（见 `VideoEncoderApi::deferred_frame_wait_budget`）。
+    /// 缺省 0 保持旧流水语义；低延迟用例传非零值验证「同一拍内收集当前帧」。
+    wait_budget: Duration,
 }
 
 impl DeferredMockFactory {
     fn new() -> (Arc<Self>, Arc<Mutex<DeferredMockState>>) {
+        Self::with_wait_budget(Duration::ZERO)
+    }
+
+    fn with_wait_budget(wait_budget: Duration) -> (Arc<Self>, Arc<Mutex<DeferredMockState>>) {
         let shared = Arc::new(Mutex::new(DeferredMockState::default()));
         (
             Arc::new(Self {
                 shared: Arc::clone(&shared),
+                wait_budget,
             }),
             shared,
         )
@@ -6301,6 +6309,7 @@ impl VideoEncoderFactory for DeferredMockFactory {
             bitrate: target_bitrate_kbps,
             fps: u32::from(max_fps),
             shared: Arc::clone(&self.shared),
+            wait_budget: self.wait_budget,
             ready: VecDeque::new(),
             in_flight: VecDeque::new(),
         }))
@@ -6315,6 +6324,7 @@ struct DeferredMockEncoder {
     bitrate: u32,
     fps: u32,
     shared: Arc<Mutex<DeferredMockState>>,
+    wait_budget: Duration,
     ready: VecDeque<(Vec<u8>, bool)>,
     in_flight: VecDeque<(Vec<u8>, bool)>,
 }
@@ -6373,6 +6383,10 @@ impl VideoEncoderApi for DeferredMockEncoder {
 
     fn supports_deferred_output(&self) -> bool {
         true
+    }
+
+    fn deferred_frame_wait_budget(&self) -> Duration {
+        self.wait_budget
     }
 
     fn deferred_pending(&self) -> usize {
@@ -6551,6 +6565,60 @@ async fn deferred_encode_pipeline_pairs_outputs_with_frame_metadata_and_flushes_
         expected_tags,
         "提交顺序与内容必须与输入帧一致"
     );
+}
+
+/// 低延迟 deferred 收集：编码器声明了本拍内预算时，**同一拍就收回当前帧输出**，
+/// 不再等下一帧的提交（否则每帧白等一个采集周期）；顺序、时间戳与关键帧标志仍按提交配对。
+#[tokio::test]
+async fn deferred_encode_low_latency_budget_collects_current_frame_in_same_round() {
+    let (factory, state) = DeferredMockFactory::with_wait_budget(Duration::from_millis(50));
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(8);
+    let (job_tx, job_rx) = mpsc::channel::<EncodeJob>(8);
+    let cancel = CancellationToken::new();
+    let task = spawn_encode(
+        CodecId::H264,
+        factory,
+        no_fallback(CodecId::H264),
+        out_tx,
+        job_rx,
+        cancel,
+    );
+    let rates = EncodeRates::ceiling(EncodeOptions::default());
+    let first = shaded(0, 64, 48, 21);
+    let second = shaded(0, 64, 48, 22);
+    let first_tag = deferred_frame_tag(&first);
+    let second_tag = deferred_frame_tag(&second);
+
+    job_tx
+        .send(deferred_job(first, true, 1, rates))
+        .await
+        .expect("投递首帧");
+    assert!(matches!(
+        next_frame(&mut out_rx).await,
+        SessionMessage::ScreenConfig { .. }
+    ));
+    // 不关闭任务队列、也不再提交下一帧：首帧输出必须在同一拍内到达。
+    let (flags, _, _, ts, data) = next_packet(&mut out_rx).await;
+    assert_eq!(flags & VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_KEYFRAME);
+    assert_eq!(ts, 1);
+    assert_eq!(data, first_tag);
+
+    job_tx
+        .send(deferred_job(second, false, 2, rates))
+        .await
+        .expect("投递第二帧");
+    let (flags, _, _, ts, data) = next_packet(&mut out_rx).await;
+    assert_eq!(flags & VIDEO_FLAG_KEYFRAME, 0);
+    assert_eq!(ts, 2);
+    assert_eq!(data, second_tag);
+
+    drop(job_tx);
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("编码任务应退出")
+        .expect("编码任务不应 panic");
+    let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(st.submitted.len(), 2);
 }
 
 /// deferred 模式去重跳过：跳过帧不提交、不消费元数据，但会把上一帧挂起的输出排空发出去

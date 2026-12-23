@@ -71,14 +71,21 @@ fn fetch(uv: vec2<f32>) -> vec3<f32> {
 }
 
 // 采样 R'G'B'（全范围 gamma 编码）；缩小时按覆盖面积做 4 tap 近似盒式预滤波，避免文字发虚/闪烁。
+// `foot <= 1.2`（1:1 原尺寸或放大显示——远程桌面最常见的情况）时盒式权重恒为 0：
+// 旧实现无条件算 4 个额外采样再 mix，等于每个像素 5 次纹理读取；提前返回只采 1 次，
+// 4K 全屏上屏的采样带宽/着色器耗时显著下降。
 fn sample_rgb(uv: vec2<f32>, foot: f32) -> vec3<f32> {
+    let base = fetch(uv);
+    if (foot <= 1.2) {
+        return base;
+    }
     let dims = vec2<f32>(textureDimensions(tex));
     let step = foot * 0.25 / dims;
     let boxed = (fetch(uv + vec2<f32>(-step.x, -step.y))
         + fetch(uv + vec2<f32>(step.x, -step.y))
         + fetch(uv + vec2<f32>(-step.x, step.y))
         + fetch(uv + vec2<f32>(step.x, step.y))) * 0.25;
-    return mix(fetch(uv), boxed, smoothstep(1.2, 2.0, foot));
+    return mix(base, boxed, smoothstep(1.2, 2.0, foot));
 }
 
 // 0-1 sRGB gamma → 0-1 线性（与 egui.wgsl 的 linear_from_gamma_rgb 同一条曲线）。

@@ -248,44 +248,14 @@ impl CaptureSource for WgcSource {
     fn capture_texture_with_change(
         &mut self,
     ) -> Result<(CapturedTexture, ChangeReport), WinVideoError> {
-        self.capture_texture_with_dirty()
+        self.capture_texture_inner(false)
             .map(|(texture, report, _)| (texture, report))
     }
 
     fn capture_texture_with_dirty(
         &mut self,
     ) -> Result<(CapturedTexture, ChangeReport, Option<DirtyGrid>), WinVideoError> {
-        let timeout = self.capture_timeout();
-        let deadline = Instant::now() + timeout;
-        // 与 CPU 路径同一策略：先排空，只拷最新一帧（更旧的帧已在
-        // `drain_latest_frame` 里 Close 归还缓冲）；没有就绪帧时等事件。
-        if let Some(frame) = self.wait_next_frame(deadline)? {
-            let result = self.copy_surface(&frame);
-            // 最新帧处理完也要归还缓冲（失败只影响归还时机，不影响已拷贝数据）。
-            close_frame(&frame);
-            let captured = result?;
-            self.last_new_frame_at = Instant::now();
-            // **像素级**变化检测：WGC 在基本静止的桌面上仍按合成器节奏产新帧
-            // （实测 120 次采集 119 次有新帧），所以「有新帧」不等于「有变化」。
-            // 同时拿到脏格点网格，供上层决定是否走补丁模式。
-            let (report, grid) = self.change.changed_with_grid(&self.d3d, &captured);
-            self.last_texture = Some(captured.clone());
-            return Ok((captured, report, grid));
-        }
-        // 超时：直接复用上一张纹理，**不做 CopyResource**（画面没变，拷贝纯属浪费）。
-        // 返回「无变化」让上层跳过编码/发送；旧语义（恒为「有变化」）由默认实现保留。
-        match &self.last_texture {
-            // 复用上一帧时**不能**给网格：它是上一拍的内容，补丁模式拿它去覆盖控制器
-            // 画面会让两侧错位。返回 `None` 让上层走全帧。
-            Some(texture) => {
-                self.check_not_stalled()?;
-                self.no_new_frame = self.no_new_frame.saturating_add(1);
-                Ok((texture.clone(), ChangeReport::unchanged(), None))
-            }
-            None => Err(WinVideoError::DisplayStalled(format!(
-                "WGC: {timeout:?} 内没有收到首帧（GPU 纹理；显示器关闭/断开或捕获会话不可用）"
-            ))),
-        }
+        self.capture_texture_inner(true)
     }
 
     fn device(&self) -> Option<Arc<d3d11::D3d11>> {
@@ -316,6 +286,49 @@ impl Drop for WgcSource {
 }
 
 impl WgcSource {
+    /// 采集一帧纹理并做像素级变化检测；`need_grid` 为 `false`（视频模式）时跳过脏格点
+    /// 网格的填充与 57.6 KB `cells` 克隆，只算「变没变 + 变化面积」。
+    fn capture_texture_inner(
+        &mut self,
+        need_grid: bool,
+    ) -> Result<(CapturedTexture, ChangeReport, Option<DirtyGrid>), WinVideoError> {
+        let timeout = self.capture_timeout();
+        let deadline = Instant::now() + timeout;
+        // 与 CPU 路径同一策略：先排空，只拷最新一帧（更旧的帧已在
+        // `drain_latest_frame` 里 Close 归还缓冲）；没有就绪帧时等事件。
+        if let Some(frame) = self.wait_next_frame(deadline)? {
+            let result = self.copy_surface(&frame);
+            // 最新帧处理完也要归还缓冲（失败只影响归还时机，不影响已拷贝数据）。
+            close_frame(&frame);
+            let captured = result?;
+            self.last_new_frame_at = Instant::now();
+            // **像素级**变化检测：WGC 在基本静止的桌面上仍按合成器节奏产新帧
+            // （实测 120 次采集 119 次有新帧），所以「有新帧」不等于「有变化」。
+            // 视频模式只要报告（不建网格），补丁模式才要脏格点网格。
+            let (report, grid) = if need_grid {
+                self.change.changed_with_grid(&self.d3d, &captured)
+            } else {
+                (self.change.changed(&self.d3d, &captured), None)
+            };
+            self.last_texture = Some(captured.clone());
+            return Ok((captured, report, grid));
+        }
+        // 超时：直接复用上一张纹理，**不做 CopyResource**（画面没变，拷贝纯属浪费）。
+        // 返回「无变化」让上层跳过编码/发送；旧语义（恒为「有变化」）由默认实现保留。
+        match &self.last_texture {
+            // 复用上一帧时**不能**给网格：它是上一拍的内容，补丁模式拿它去覆盖控制器
+            // 画面会让两侧错位。返回 `None` 让上层走全帧。
+            Some(texture) => {
+                self.check_not_stalled()?;
+                self.no_new_frame = self.no_new_frame.saturating_add(1);
+                Ok((texture.clone(), ChangeReport::unchanged(), None))
+            }
+            None => Err(WinVideoError::DisplayStalled(format!(
+                "WGC: {timeout:?} 内没有收到首帧（GPU 纹理；显示器关闭/断开或捕获会话不可用）"
+            ))),
+        }
+    }
+
     /// 连续 [`STALE_FRAME_TIMEOUT`] 没有新帧则报 [`WinVideoError::DisplayStalled`]。
     ///
     /// 报错后调用方会丢弃本采集源并重新 `open_best`；显示器恢复后新会话即可重新产帧。
@@ -720,6 +733,32 @@ mod tests {
     use std::collections::VecDeque;
     use std::time::Duration;
     use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+    /// 廉价几何校验 [`crate::capture::monitor_rect`] 与完整枚举结果一致；无效句柄返回 `None`。
+    #[test]
+    fn monitor_rect_agrees_with_full_enumeration() {
+        let Ok(monitors) = crate::capture::enumerate_monitors() else {
+            eprintln!("跳过：当前会话枚举不到显示器");
+            return;
+        };
+        for monitor in &monitors {
+            let rect = crate::capture::monitor_rect(monitor.hmonitor.0 as isize);
+            assert_eq!(
+                rect,
+                Some((monitor.left, monitor.top, monitor.width, monitor.height)),
+                "monitor_rect 必须与 MonitorInfo 几何一致"
+            );
+        }
+        assert!(
+            crate::capture::monitor_rect(0).is_none(),
+            "空句柄应返回 None"
+        );
+        let invalid = isize::try_from(0x7000_0000_usize).unwrap_or(isize::MAX);
+        assert!(
+            crate::capture::monitor_rect(invalid).is_none(),
+            "无效句柄应返回 None 而不是 panic"
+        );
+    }
 
     /// 停滞阈值边界：阈值之前照常复用上一帧，达到阈值即判停滞。
     #[test]

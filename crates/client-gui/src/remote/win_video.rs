@@ -81,6 +81,14 @@ use super::XcapScreen;
 /// 改分辨率来说足够短，又足以让绝大多数帧走零枚举的快路径。
 const SOURCE_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 
+/// 全量重枚举的兜底间隔（`xcap::Monitor::all()` + `capture::enumerate_monitors()`）。
+///
+/// 2 秒一次的常规校验走缓存的 `HMONITOR` + `GetMonitorInfoW`（微秒级，见
+/// [`capture::monitor_rect`]）；只有几何/句柄对不上（显示器插拔、改分辨率、拓扑变化）或
+/// 距上次全量枚举超过本间隔时才做昂贵的全量枚举。此前每 2 秒都全量枚举，在 4K60 压测里
+/// 表现为采集阶段每 2 秒一次的 16 ms 尖峰（cap max≈16 ms / p99 明显高于 p95）。
+const SOURCE_FULL_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// 采集源重建失败后的首次退避时长（之后指数翻倍，封顶 [`REOPEN_BACKOFF_MAX`]）。
 ///
 /// 显示器关屏期间每次 `open_best` 都要等首帧超时（2 秒）才失败；不设退避的话每拍
@@ -140,6 +148,22 @@ struct CachedSource {
     geometry: Geometry,
     /// 最近一次完成枚举/几何校验的时刻（缓存有效期从这里算）。
     checked_at: Instant,
+    /// 最近一次全量枚举（xcap + win-video `enumerate_monitors`）的时刻。
+    ///
+    /// 常规 2 秒校验只用缓存的 `hmonitor` 调 `GetMonitorInfoW`；本时刻用于兜底触发全量
+    /// 重枚举（见 [`SOURCE_FULL_RECHECK_INTERVAL`]）。
+    full_checked_at: Instant,
+    /// 打开采集源时的 `HMONITOR`（win-video 的 `MonitorInfo::hmonitor` 指针值）。
+    ///
+    /// 常规校验用它做 `GetMonitorInfoW`：句柄失效（返回 `None`）或矩形变化时回退全量枚举。
+    hmonitor: isize,
+    /// 打开采集源时 win-video `enumerate_monitors` 给出的显示器矩形（与 `GetMonitorInfoW`
+    /// 同一个 Win32 API / DPI 上下文，因此可与 `monitor_rect` 直接比较）。
+    ///
+    /// **不能拿上面的 `geometry` 比**：`geometry` 来自 `xcap::Monitor` 的像素口径；在未声明
+    /// DPI 感知等场景下 xcap 与 Win32 的缩放口径可能不同，误判成「几何变化」会在每 2 秒
+    /// 校验时回退全量枚举（实测该路径一次可卡 150 ms+，表现为采集周期尖峰）。
+    hardware_rect: (i32, i32, u32, u32),
     /// 上次汇入 [`WinVideoScreen::no_new_frame`] 的源内计数。
     ///
     /// [`CaptureSource::stats`] 只反映**当前这个采集源实例**的累计值，采集源重建后
@@ -753,6 +777,20 @@ impl WinVideoScreen {
         sources: &mut HashMap<u32, CachedSource>,
         display_id: u32,
     ) -> Result<(), SourceError> {
+        // 廉价校验：缓存源还在、距上次全量枚举未超兜底间隔时，用缓存的 HMONITOR 问一次
+        // `GetMonitorInfoW` 即可确认显示器仍在且几何未变（微秒级），避免每次 2 秒校验都调
+        // 昂贵的 `xcap::Monitor::all()` + 逐字段几何读取 + `enumerate_monitors()`。句柄失效
+        // 或矩形变化则落到下面的完整枚举。
+        if let Some(cached) = sources.get_mut(&display_id) {
+            if cached.full_checked_at.elapsed() < SOURCE_FULL_RECHECK_INTERVAL {
+                if let Some(rect) = capture::monitor_rect(cached.hmonitor) {
+                    if cached.hardware_rect == rect {
+                        cached.checked_at = Instant::now();
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let monitors = xcap::Monitor::all()
             .map_err(|err| SourceError::DisplayLost(format!("枚举显示器失败: {err}")))?;
         // 目标显示器必须仍在枚举结果里：找不到就是被关屏/拔掉了。**不能**拿第一台
@@ -782,16 +820,27 @@ impl WinVideoScreen {
                 .map_err(|err| SourceError::DisplayLost(format!("读取显示器高度失败: {err}")))?,
         };
 
-        // 缓存几何未变：采集源继续可用，只把有效期往后推。
+        let hardware = capture::enumerate_monitors()
+            .map_err(|err| SourceError::DisplayLost(format!("枚举硬件显示器失败: {err}")))?;
+        // 缓存几何未变：采集源继续可用，只把有效期往后推（同时刷新 HMONITOR 与全量校验
+        // 水位，重插后句柄更换也能立刻跟上）。
         if let Some(cached) = sources.get_mut(&display_id) {
             if cached.geometry == geometry {
                 cached.checked_at = Instant::now();
+                cached.full_checked_at = Instant::now();
+                if let Some(target) = hardware.iter().find(|candidate| {
+                    candidate.left == geometry.left
+                        && candidate.top == geometry.top
+                        && candidate.width == geometry.width
+                        && candidate.height == geometry.height
+                }) {
+                    cached.hmonitor = target.hmonitor.0 as isize;
+                    cached.hardware_rect = (target.left, target.top, target.width, target.height);
+                }
                 return Ok(());
             }
         }
 
-        let hardware = capture::enumerate_monitors()
-            .map_err(|err| SourceError::DisplayLost(format!("枚举硬件显示器失败: {err}")))?;
         // 两个枚举都来自 EnumDisplayMonitors，顺序一致；几何匹配优先，
         // 顺序索引兜底（DPI 感知模式不同可能让坐标取整略有差异）。
         let target = hardware
@@ -825,6 +874,9 @@ impl WinVideoScreen {
                 source,
                 geometry,
                 checked_at: Instant::now(),
+                full_checked_at: Instant::now(),
+                hmonitor: target.hmonitor.0 as isize,
+                hardware_rect: (target.left, target.top, target.width, target.height),
                 reported_no_new_frame: 0,
             },
         );
@@ -1830,6 +1882,35 @@ fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra_to_rgba(rgba)
 }
 
+/// NVENC 低延迟收集预算的默认值（毫秒）：4K 编码实测 5–8 ms，12 ms 足够常规帧在本拍
+/// 内交出输出（省掉一整个采集周期），又不至于让慢帧/驱动抖动无限期占住编码循环。
+const DEFAULT_DEFERRED_WAIT_MS: u64 = 12;
+/// 预算上限（毫秒）：再大就超过 60 fps 帧间隔，会把解码/发送节拍拖成长尾。
+const MAX_DEFERRED_WAIT_MS: u64 = 50;
+
+/// 解析 `RUST_TUNNEL_DEFERRED_WAIT_MS`（0 = 关闭低延迟收集、回到流水模式；缺省 12 ms）。
+fn parse_deferred_wait_ms(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim) {
+        Some(value) if !value.is_empty() => value
+            .parse::<u64>()
+            .map_or(DEFAULT_DEFERRED_WAIT_MS, |ms| ms.min(MAX_DEFERRED_WAIT_MS)),
+        _ => DEFAULT_DEFERRED_WAIT_MS,
+    }
+}
+
+/// 进程内只读一次的低延迟收集预算（见 `VideoEncoderApi::deferred_frame_wait_budget`）。
+pub(crate) fn deferred_frame_wait_budget_from_env() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = parse_deferred_wait_ms(
+            std::env::var("RUST_TUNNEL_DEFERRED_WAIT_MS")
+                .ok()
+                .as_deref(),
+        );
+        Duration::from_millis(ms)
+    })
+}
+
 impl VideoEncoderApi for NvencAdapter {
     fn dimensions(&self) -> (u32, u32) {
         self.encoder.size()
@@ -1905,6 +1986,10 @@ impl VideoEncoderApi for NvencAdapter {
     /// `submit_*_async`（同步编码进 Ready 队列）+ `collect_*` 原样支持（只是没有帧间重叠）。
     fn supports_deferred_output(&self) -> bool {
         self.encoder.is_async_enabled()
+    }
+
+    fn deferred_frame_wait_budget(&self) -> Duration {
+        deferred_frame_wait_budget_from_env()
     }
 
     fn deferred_pending(&self) -> usize {
@@ -3572,6 +3657,97 @@ mod tests {
         mft_backend_name, Backend, H264EncoderFactory, SoftwareH264EncoderFactory,
     };
     use rust_tunnel_win_video::d3d11::{VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA};
+
+    /// 真机对照：采集源 2 秒周期校验的全量枚举路径 vs 缓存的 `HMONITOR` +
+    /// `GetMonitorInfoW` 廉价路径（[`super::WinVideoScreen::try_refresh_cached_source`]）。
+    ///
+    /// 运行方式（需交互式桌面 + GPU）：
+    /// `cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui --target x86_64-pc-windows-gnu capture_recheck_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "真机采集源校验开销对照：需交互式桌面与 GPU"]
+    fn capture_recheck_cost_is_removed_by_cheap_monitor_check() {
+        use rust_tunnel_remote::ScreenSource;
+        use std::time::Instant;
+
+        // 每个路径重复的轮数（取均值压低计时噪声）。
+        const ROUNDS: u32 = 50;
+        let screen = super::WinVideoScreen::new();
+        let displays = screen.displays();
+        let Some(display) = displays.first() else {
+            eprintln!("跳过：未枚举到显示器");
+            return;
+        };
+        let id = display.id;
+        // 预热：打开采集源并拿到第一帧（后续只需缓存里有一个有效采集源）。
+        let mut warmed = false;
+        for _ in 0..20 {
+            if screen.capture_gpu(id).is_ok() {
+                warmed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !warmed {
+            eprintln!("跳过：当前桌面无法完成 GPU 采集");
+            return;
+        }
+        // 旧路径每次 2 秒校验的开销：xcap 枚举 + 逐字段读几何 + win-video 枚举。
+        let t = Instant::now();
+        for _ in 0..ROUNDS {
+            let monitors = xcap::Monitor::all().unwrap_or_default();
+            for monitor in &monitors {
+                let _ = (
+                    monitor.id(),
+                    monitor.x(),
+                    monitor.y(),
+                    monitor.width(),
+                    monitor.height(),
+                );
+            }
+            let _ = super::capture::enumerate_monitors();
+        }
+        let old_us = t.elapsed().as_micros() / u128::from(ROUNDS);
+        // 新路径：锁内用缓存 HMONITOR 调 GetMonitorInfoW（每次走廉价早退分支）。
+        let new_us = {
+            let Ok(mut guard) = screen.sources.lock() else {
+                eprintln!("跳过：采集源锁中毒");
+                return;
+            };
+            if !guard.contains_key(&id) {
+                eprintln!("跳过：采集源在测量前已失效");
+                return;
+            }
+            let t = Instant::now();
+            for _ in 0..ROUNDS {
+                if let Err(err) = screen.try_refresh_cached_source(&mut guard, id) {
+                    panic!("缓存存在且显示器未变时应走廉价校验成功：{err}");
+                }
+            }
+            t.elapsed().as_micros() / u128::from(ROUNDS)
+        };
+        screen.release_capture();
+        eprintln!(
+            "2 秒周期校验单次开销：旧全量枚举 {old_us} us → 新廉价校验 {new_us} us（加速 {}x）",
+            old_us.max(1) / new_us.max(1)
+        );
+        assert!(
+            new_us < old_us.max(1),
+            "廉价校验应快于全量枚举（旧 {old_us} us / 新 {new_us} us）"
+        );
+    }
+
+    /// 低延迟 deferred 收集预算解析：缺省 12 ms、显式 0 关闭、超上限钳到 50 ms、脏值回默认。
+    #[test]
+    fn deferred_wait_budget_parsing_is_bounded() {
+        use super::parse_deferred_wait_ms;
+        assert_eq!(parse_deferred_wait_ms(None), 12);
+        assert_eq!(parse_deferred_wait_ms(Some("")), 12);
+        assert_eq!(parse_deferred_wait_ms(Some("0")), 0);
+        assert_eq!(parse_deferred_wait_ms(Some("8")), 8);
+        assert_eq!(parse_deferred_wait_ms(Some(" 16 ")), 16);
+        assert_eq!(parse_deferred_wait_ms(Some("999")), 50);
+        assert_eq!(parse_deferred_wait_ms(Some("abc")), 12);
+    }
 
     /// 采集侧上限的钳制表：只接受 `[1920, 3840]`、结果恒为偶数。
     ///

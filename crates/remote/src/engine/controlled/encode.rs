@@ -345,7 +345,10 @@ impl EncodeFallback {
         clippy::should_implement_trait,
         reason = "签名带 current 参数，不是 Iterator::next 的语义"
     )]
-    pub(super) fn next(&mut self, current: CodecId) -> Option<(CodecId, Arc<dyn VideoEncoderFactory>)> {
+    pub(super) fn next(
+        &mut self,
+        current: CodecId,
+    ) -> Option<(CodecId, Arc<dyn VideoEncoderFactory>)> {
         match current {
             CodecId::H265 => match self.h264.take() {
                 Some(factory) => Some((CodecId::H264, factory)),
@@ -794,7 +797,10 @@ pub(super) async fn flush_deferred(
 }
 
 /// 把码率/帧率在线重配置到 `rates`（与编码器当前值不同才调用 `set_bitrate`/`set_fps`）。
-pub(super) fn apply_online_rates(enc: &mut dyn VideoEncoderApi, rates: &EncodeRates) -> RemoteResult<()> {
+pub(super) fn apply_online_rates(
+    enc: &mut dyn VideoEncoderApi,
+    rates: &EncodeRates,
+) -> RemoteResult<()> {
     if enc.bitrate_kbps() != rates.bitrate_kbps {
         enc.set_bitrate(rates.bitrate_kbps)?;
     }
@@ -1047,18 +1053,42 @@ pub(super) fn encode_worker_item(
     match collect {
         CollectPlan::None => {}
         CollectPlan::One => {
+            // 低延迟收集预算：编码器若能在本拍内交出输出（NVENC 事件驱动，典型 3–8 ms），
+            // 提交后立即限时收集，输出不再拖到下一拍（省掉整整一个采集周期）。预算为 0
+            // 时完全保持旧语义（测试桩与未声明预算的编码器行为逐位不变）。
+            let budget = enc.deferred_frame_wait_budget();
+            let deadline = (!budget.is_zero()).then(|| Instant::now() + budget);
             if had_pending {
-                match enc.deferred_collect(DEFERRED_COLLECT_TIMEOUT)? {
-                    DeferredCollect::Ready(packet) => outputs.push(packet),
-                    DeferredCollect::Pending => {}
+                let wait = deadline.map_or(DEFERRED_COLLECT_TIMEOUT, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                if !wait.is_zero() {
+                    match enc.deferred_collect(wait)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => {}
+                    }
                 }
             }
-            // 非阻塞补收：同步产出的输出（引擎同步回退 / 缩放直通）或已完成的在飞帧
-            // 可以在本轮一并取走，不额外等待。
-            for _ in 0..DEFERRED_TOPOFF_MAX_ROUNDS {
-                match enc.deferred_collect(Duration::ZERO)? {
-                    DeferredCollect::Ready(packet) => outputs.push(packet),
-                    DeferredCollect::Pending => break,
+            if let Some(deadline) = deadline {
+                // 把最老挂起帧与本帧一并收走：每轮都用剩余预算等最老一帧，直到队列空
+                // 或预算耗尽（超时返回 Pending，帧原样留在编码器里，下一拍再收）。
+                while enc.deferred_pending() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match enc.deferred_collect(remaining)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => break,
+                    }
+                }
+            } else if had_pending {
+                // 旧语义（预算为 0）：非阻塞补收同步产出的输出或已完成的在飞帧。
+                for _ in 0..DEFERRED_TOPOFF_MAX_ROUNDS {
+                    match enc.deferred_collect(Duration::ZERO)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => break,
+                    }
                 }
             }
         }
@@ -1576,7 +1606,10 @@ pub(super) async fn encode_loop(
         };
         // deferred 流水：有更早的挂起帧才在本轮等它输出；没有（首帧）则只提交，留给下一帧
         // 的提交与它重叠。
-        let collect = if deferred_active && !pending_metas.is_empty() {
+        // deferred 流水：有更早的挂起帧、本帧要创建编码器（创建后才知道是否 deferred，交给
+        // worker 按实际模式决定）或编码器声明了本拍内收集预算时才在本轮收集；预算为 0 且
+        // 无挂起帧（首帧）保持旧行为「只提交」。
+        let collect = if deferred_active || !encoder_live {
             CollectPlan::One
         } else {
             CollectPlan::None

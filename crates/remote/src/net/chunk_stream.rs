@@ -1348,20 +1348,36 @@ enum Step {
     Abort,
 }
 
-fn encode_chunk_into(header: &ChunkHeader, payload: &[u8], buf: &mut Vec<u8>) {
-    buf.clear();
+/// 一次写任务批量取出的分片上限。
+///
+/// 旧实现每个 1200 B 分片单独 `write_all + flush`：一个 4K P 帧（20–150 KB）要几十到上百次
+/// 异步写 / 系统调用与锁往返。批量后每次最多拼 8 片（≈9.6 KB）一次写出，写次数降约 8×，
+/// 同时把最坏抢占等待压在「至多 8 片」的串行化时间（5 Mbps 上约 15 ms、40 Mbps 上约 2 ms），
+/// 不会让控制/输入 chunk 排在一整帧之后。
+const MAX_BATCH_CHUNKS: usize = 8;
+
+/// 把一片追加到批量缓冲（由 [`pop_step`] 在循环外先清空）。
+fn append_chunk_into(header: &ChunkHeader, payload: &[u8], buf: &mut Vec<u8>) {
     buf.extend_from_slice(&header.encode());
     buf.extend_from_slice(payload);
 }
 
 /// 从共享状态取下一步工作并更新每 lane 帧计数（持锁调用）。
+///
+/// 返回 `Step::Chunk` 时 `buf` 中可能是多片连续 chunk（至多 [`MAX_BATCH_CHUNKS`] 片）：
+/// 调度器按 lane 优先级逐片挑选并追加，因此同一批内仍严格保持「Control > Audio > Video」
+/// 的抢占顺序，只是把多次底层写合并成一次。
 fn pop_step(st: &mut State, buf: &mut Vec<u8>) -> Step {
     if let Some(raw) = st.raw_queue.pop_front() {
         return Step::Raw(raw);
     }
+    buf.clear();
     if st.drop_requested {
         // 会话收尾：只补发最高优先级的 Control（Bye），其余媒体积压直接丢弃。
-        while let Some(chunk) = st.sched.next_chunk() {
+        while buf.len() < MAX_BATCH_CHUNKS * MAX_DATAGRAM_BYTES {
+            let Some(chunk) = st.sched.next_chunk() else {
+                break;
+            };
             let header = chunk.header;
             let lane_idx = usize::from(header.lane.as_u8());
             if header.chunk_idx.saturating_add(1) == header.chunk_count {
@@ -1370,20 +1386,32 @@ fn pop_step(st: &mut State, buf: &mut Vec<u8>) -> Step {
                 }
             }
             if header.lane == ChunkLane::Control {
-                encode_chunk_into(&header, &chunk.payload, buf);
-                return Step::Chunk;
+                append_chunk_into(&header, &chunk.payload, buf);
             }
         }
-    } else if let Some(chunk) = st.sched.next_chunk() {
-        let header = chunk.header;
-        let lane_idx = usize::from(header.lane.as_u8());
-        if header.chunk_idx.saturating_add(1) == header.chunk_count {
-            if let Some(slot) = st.lane_frames.get_mut(lane_idx) {
-                *slot = slot.saturating_sub(1);
-            }
+        if !buf.is_empty() {
+            return Step::Chunk;
         }
-        encode_chunk_into(&header, &chunk.payload, buf);
-        return Step::Chunk;
+    } else {
+        for _ in 0..MAX_BATCH_CHUNKS {
+            let Some(chunk) = st.sched.next_chunk() else {
+                break;
+            };
+            let header = chunk.header;
+            let lane_idx = usize::from(header.lane.as_u8());
+            if header.chunk_idx.saturating_add(1) == header.chunk_count {
+                if let Some(slot) = st.lane_frames.get_mut(lane_idx) {
+                    *slot = slot.saturating_sub(1);
+                }
+            }
+            // 不可变借用 `chunk` 与 `&mut buf` 不冲突；`next_chunk` 返回的 `&Chunk` 在下一轮
+            // 调用前使用完毕（NLL），循环内的借用不会跨迭代保留。
+            let (header, payload) = (chunk.header, &chunk.payload);
+            append_chunk_into(&header, payload, buf);
+        }
+        if !buf.is_empty() {
+            return Step::Chunk;
+        }
     }
     if st.drop_requested || st.drain_shutdown {
         Step::Shutdown
@@ -1399,7 +1427,7 @@ async fn sender_task(mut write_half: WriteHalf<BoxDuplex>, shared: Arc<Shared>, 
     } else {
         None
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(MAX_DATAGRAM_BYTES);
+    let mut buf: Vec<u8> = Vec::with_capacity(MAX_BATCH_CHUNKS * MAX_DATAGRAM_BYTES);
     loop {
         let mut wake_w: Option<Waker> = None;
         let mut drain_send: Option<u64> = None;

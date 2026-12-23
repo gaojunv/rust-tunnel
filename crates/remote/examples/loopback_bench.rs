@@ -106,7 +106,7 @@ fn main() {
 #[cfg(windows)]
 mod bench {
     use std::any::Any;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::io;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -118,7 +118,8 @@ mod bench {
     use rust_tunnel_remote::auth::{PendingSession, PendingSessions};
     use rust_tunnel_remote::clock::now_us;
     use rust_tunnel_remote::codec::{
-        DecodeTimings, VideoDecoderApi, VideoDecoderFactory, VideoEncoderApi, VideoEncoderFactory,
+        DecodeTimings, DeferredCollect, VideoDecoderApi, VideoDecoderFactory, VideoEncoderApi,
+        VideoEncoderFactory,
     };
     use rust_tunnel_remote::controlled::{
         run_controlled, ControlledConfig, NullInputSink, CAPTURE_WATCHDOG,
@@ -150,6 +151,7 @@ mod bench {
         EncodedPacket, EncoderConfig, InputFormat, NvencApi, NvencEncoder,
     };
     use rust_tunnel_win_video::pixels::{bgra_to_rgba, scale_bgra_to_rgba, scale_rgba_box};
+    use rust_tunnel_win_video::scale::{TextureScaler, OUTPUT_RING};
     use rust_tunnel_win_video::WinVideoError;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -1655,15 +1657,52 @@ mod bench {
                 encoder,
                 fps: u32::from(max_fps.max(1)),
                 metrics: Arc::clone(&self.metrics),
+                scaler: None,
+                scaler_failed: false,
+                zero_copy_disabled: false,
+                pending: VecDeque::new(),
+                collect_failures: 0,
             }))
         }
     }
 
-    /// [`NvencEncoder`] 的 remote 适配器。
+    /// deferred 流水等待队列项（对齐真实客户端 `NvencAdapter::PendingOut`）。
+    enum BenchPending {
+        /// 异步提交、尚未收出的帧：`submitted` 用于收出时统计编码耗时。
+        Async {
+            _gpu_hold: Option<Arc<dyn GpuFrame>>,
+            scaled_slot: Option<u8>,
+            submitted: Instant,
+        },
+        /// 已收出的输出（同步产出或提前收下），立即可取。
+        Ready(EncodedVideo),
+    }
+
+    /// NVENC 低延迟收集预算（毫秒，默认 12；`RUST_TUNNEL_DEFERRED_WAIT_MS=0` 回到流水模式）。
+    fn bench_deferred_wait_budget() -> Duration {
+        static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            let ms = std::env::var("RUST_TUNNEL_DEFERRED_WAIT_MS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map_or(12, |ms| ms.min(50));
+            Duration::from_millis(ms)
+        })
+    }
+
+    /// [`NvencEncoder`] 的 remote 适配器（与客户端 `NvencAdapter` 同路径：GPU 缩放直通 +
+    /// NVENC 异步两段式流水，低延迟收集预算声明为 12 ms）。
     struct NvencBenchAdapter {
         encoder: NvencEncoder<'static>,
         fps: u32,
         metrics: Arc<CtldMetrics>,
+        /// 4K→编码尺寸 GPU 缩放器（VideoProcessor 输出环）。
+        scaler: Option<TextureScaler>,
+        scaler_failed: bool,
+        zero_copy_disabled: bool,
+        /// deferred 流水等待队列（FIFO，与引擎异步队列一一对应）。
+        pending: VecDeque<BenchPending>,
+        collect_failures: u32,
     }
 
     impl NvencBenchAdapter {
@@ -1673,6 +1712,135 @@ mod bench {
                 packet.keyframe,
                 packet.data.len(),
             );
+        }
+
+        /// 收出后统一记录编码耗时并转成 [`EncodedVideo`]。
+        fn finish(&self, started: Instant, packet: EncodedPacket) -> EncodedVideo {
+            self.record(started, &packet);
+            EncodedVideo {
+                data: packet.data,
+                keyframe: packet.keyframe,
+            }
+        }
+
+        fn scaler(&mut self) -> Option<&mut TextureScaler> {
+            if self.scaler.is_none() && !self.scaler_failed {
+                match TextureScaler::new_pooled(Arc::clone(self.encoder.device()), OUTPUT_RING) {
+                    Ok(scaler) => self.scaler = Some(scaler),
+                    Err(err) => {
+                        self.scaler_failed = true;
+                        eprintln!("压测 GPU 缩放器创建失败（回退回读）: {err}");
+                    }
+                }
+            }
+            self.scaler.as_mut()
+        }
+
+        /// 把最老一帧异步输出收成 `Ready`（保持队列顺序）。
+        fn collect_oldest_into_queue(&mut self, timeout: Duration) -> RemoteResult<()> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let collected = if remaining.is_zero() {
+                    self.encoder.try_collect()
+                } else {
+                    self.encoder.collect_one(remaining)
+                };
+                match collected {
+                    Ok(Some(packet)) => {
+                        let Some(position) = self
+                            .pending
+                            .iter()
+                            .position(|out| matches!(out, BenchPending::Async { .. }))
+                        else {
+                            return Err(RemoteError::Encode(
+                                "NVENC 异步输出与挂起队列失配".to_owned(),
+                            ));
+                        };
+                        let submitted = match self.pending.get(position) {
+                            Some(BenchPending::Async { submitted, .. }) => *submitted,
+                            _ => Instant::now(),
+                        };
+                        let video = self.finish(submitted, packet);
+                        if let Some(entry) = self.pending.get_mut(position) {
+                            *entry = BenchPending::Ready(video);
+                        }
+                        self.collect_failures = 0;
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        if self.encoder.in_flight() == 0 {
+                            return Err(RemoteError::Encode(
+                                "NVENC 异步输出丢失（引擎队列为空）".to_owned(),
+                            ));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(RemoteError::Encode("等待 NVENC 异步输出超时".to_owned()));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return Err(RemoteError::Encode(format!("NVENC 异步收集失败: {err}")));
+                        }
+                    }
+                }
+            }
+        }
+
+        /// 复用缩放输出环 slot 前确保旧帧已收出（同客户端语义）。
+        fn ensure_slot_reusable(&mut self, slot: u8, timeout: Duration) -> RemoteResult<()> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let still_pending = self.pending.iter().any(|out| {
+                    matches!(
+                        out,
+                        BenchPending::Async { scaled_slot: Some(used), .. } if *used == slot
+                    )
+                });
+                if !still_pending {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(RemoteError::Encode(format!(
+                        "等待 NVENC 释放缩放 slot {slot} 超时"
+                    )));
+                }
+                self.collect_oldest_into_queue(remaining)?;
+            }
+        }
+
+        /// 回退 CPU 路径：把 GPU 纹理读回成编码尺寸 BGRA 后异步入引擎。
+        fn submit_readback_deferred(
+            &mut self,
+            texture: &capture::CapturedTexture,
+            force_keyframe: bool,
+        ) -> RemoteResult<()> {
+            let (w, h, bgra) = texture
+                .read_bgra()
+                .map_err(|err| RemoteError::Encode(format!("GPU 回读失败: {err}")))?;
+            let (dw, dh) = self.encoder.size();
+            let data = if (w, h) == (dw, dh) {
+                bgra
+            } else {
+                let scaled = scale_bgra_to_rgba(&bgra, w, h, dw, dh)
+                    .map_err(|err| RemoteError::Encode(format!("回读下采样失败: {err}")))?;
+                let mut out = scaled;
+                for px in out.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                out
+            };
+            self.encoder
+                .submit_bgra_async(&data, force_keyframe)
+                .map_err(|err| RemoteError::Encode(format!("NVENC 异步提交失败: {err}")))?;
+            self.pending.push_back(BenchPending::Async {
+                _gpu_hold: None,
+                scaled_slot: None,
+                submitted: Instant::now(),
+            });
+            Ok(())
         }
     }
 
@@ -1764,8 +1932,35 @@ mod bench {
                 .ok_or_else(|| RemoteError::Encode("收到无法识别的 GPU 帧".to_owned()))?;
             let texture = &gpu_frame.texture;
             let same_device = self.encoder.is_same_device(&texture.device);
+            let source = (texture.width, texture.height);
             let target = self.encoder.size();
-            let packet = if same_device && (texture.width, texture.height) == target {
+            // 同设备 + 尺寸不等：先 GPU 缩放到编码尺寸再纹理直通（不再 4K 回读 + CPU 缩放）。
+            let scaled_packet = if same_device && source != target && !self.zero_copy_disabled {
+                let scaled = self
+                    .scaler()
+                    .map(|scaler| scaler.scale_next(&texture.texture, source, target));
+                match scaled {
+                    Some(Ok((scaled_texture, _slot))) => {
+                        match self.encoder.encode_texture(&scaled_texture, force_keyframe) {
+                            Ok(packet) => Some(packet),
+                            Err(err) => {
+                                eprintln!("GPU 缩放直通同步编码失败（本帧回读）: {err}");
+                                None
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        eprintln!("GPU 缩放失败（回读本帧）: {err}");
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let packet = if let Some(packet) = scaled_packet {
+                packet
+            } else if same_device && source == target {
                 self.encoder
                     .encode_texture(&texture.texture, force_keyframe)
                     .map_err(|err| RemoteError::Encode(format!("NVENC 纹理直通失败: {err}")))?
@@ -1774,7 +1969,7 @@ mod bench {
                     .read_bgra()
                     .map_err(|err| RemoteError::Encode(format!("GPU 回读失败: {err}")))?;
                 let (dw, dh) = target;
-                let mut data = if (w, h) == (dw, dh) {
+                let data = if (w, h) == (dw, dh) {
                     bgra
                 } else {
                     let scaled = scale_bgra_to_rgba(&bgra, w, h, dw, dh)
@@ -1785,17 +1980,145 @@ mod bench {
                     }
                     out
                 };
-                // `data` 现在是 BGRA（同尺寸时的 bgra 已是 BGRA）。
-                let _ = &mut data;
                 self.encoder
                     .encode_bgra(&data, force_keyframe)
                     .map_err(|err| RemoteError::Encode(format!("NVENC 编码失败: {err}")))?
             };
-            self.record(started, &packet);
-            Ok(EncodedVideo {
-                data: packet.data,
-                keyframe: packet.keyframe,
-            })
+            Ok(self.finish(started, packet))
+        }
+
+        fn supports_deferred_output(&self) -> bool {
+            self.encoder.is_async_enabled()
+        }
+
+        fn deferred_frame_wait_budget(&self) -> Duration {
+            bench_deferred_wait_budget()
+        }
+
+        fn deferred_pending(&self) -> usize {
+            self.pending.len()
+        }
+
+        fn deferred_submit(&mut self, frame: &RawFrame, force_keyframe: bool) -> RemoteResult<()> {
+            let Some(gpu_frame) = frame
+                .gpu
+                .as_deref()
+                .and_then(|gpu| gpu.as_any().downcast_ref::<BenchGpuFrame>())
+            else {
+                return Err(RemoteError::Encode(
+                    "NVENC 压测异步提交只支持 GPU 帧".to_owned(),
+                ));
+            };
+            let texture = &gpu_frame.texture;
+            let same_device = self.encoder.is_same_device(&texture.device);
+            let source = (texture.width, texture.height);
+            let target = self.encoder.size();
+            if same_device && source != target && !self.zero_copy_disabled {
+                let planned = self
+                    .scaler()
+                    .map(|scaler| scaler.plan_next_slot(&texture.texture, source, target));
+                let reusable = match planned {
+                    Some(Ok(Some(slot))) => {
+                        match self.ensure_slot_reusable(slot, Duration::from_millis(500)) {
+                            Ok(()) => Some(slot),
+                            Err(err) => {
+                                eprintln!("缩放 slot {slot} 暂不可复用（本帧回读）: {err}");
+                                None
+                            }
+                        }
+                    }
+                    Some(Ok(None)) | None => None,
+                    Some(Err(err)) => {
+                        self.zero_copy_disabled = true;
+                        eprintln!("GPU 缩放失败，回退回读: {err}");
+                        None
+                    }
+                };
+                if let Some(slot) = reusable {
+                    let scaled = self
+                        .scaler()
+                        .map(|scaler| scaler.scale_next(&texture.texture, source, target));
+                    if let Some(Ok((scaled_texture, actual))) = scaled {
+                        if actual == slot {
+                            match self
+                                .encoder
+                                .submit_texture_async(&scaled_texture, force_keyframe)
+                            {
+                                Ok(_) => {
+                                    self.pending.push_back(BenchPending::Async {
+                                        _gpu_hold: None,
+                                        scaled_slot: Some(slot),
+                                        submitted: Instant::now(),
+                                    });
+                                    return Ok(());
+                                }
+                                Err(err) => {
+                                    eprintln!("GPU 缩放直通异步提交失败（本帧回读）: {err}");
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if same_device && source == target && !self.zero_copy_disabled {
+                match self
+                    .encoder
+                    .submit_texture_async(&texture.texture, force_keyframe)
+                {
+                    Ok(_) => {
+                        self.pending.push_back(BenchPending::Async {
+                            _gpu_hold: frame.gpu.as_ref().map(Arc::clone),
+                            scaled_slot: None,
+                            submitted: Instant::now(),
+                        });
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        eprintln!("NVENC 纹理直通异步提交失败（本帧回读）: {err}");
+                    }
+                }
+            }
+            self.submit_readback_deferred(texture, force_keyframe)
+        }
+
+        fn deferred_collect(&mut self, timeout: Duration) -> RemoteResult<DeferredCollect> {
+            match self.pending.front() {
+                None => return Ok(DeferredCollect::Pending),
+                Some(BenchPending::Ready(_)) => {
+                    let Some(BenchPending::Ready(video)) = self.pending.pop_front() else {
+                        return Ok(DeferredCollect::Pending);
+                    };
+                    return Ok(DeferredCollect::Ready(video));
+                }
+                Some(BenchPending::Async { .. }) => {}
+            }
+            let collected = if timeout.is_zero() {
+                self.encoder.try_collect()
+            } else {
+                self.encoder.collect_one(timeout)
+            };
+            match collected {
+                Ok(Some(packet)) => {
+                    let submitted = match self.pending.pop_front() {
+                        Some(BenchPending::Async { submitted, .. }) => submitted,
+                        _ => Instant::now(),
+                    };
+                    self.collect_failures = 0;
+                    Ok(DeferredCollect::Ready(self.finish(submitted, packet)))
+                }
+                Ok(None) if self.encoder.in_flight() == 0 => Err(RemoteError::Encode(
+                    "NVENC 异步输出丢失（引擎队列为空）".to_owned(),
+                )),
+                Ok(None) => Ok(DeferredCollect::Pending),
+                Err(err) => {
+                    self.collect_failures = self.collect_failures.saturating_add(1);
+                    if self.collect_failures >= 3 {
+                        self.collect_failures = 0;
+                        Err(RemoteError::Encode(format!("NVENC 异步收集失败: {err}")))
+                    } else {
+                        Ok(DeferredCollect::Pending)
+                    }
+                }
+            }
         }
     }
 

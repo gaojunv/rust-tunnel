@@ -42,6 +42,8 @@ pub mod capture;
 /// 编码标准（H.264 / H.265），不依赖 Windows API。
 pub mod codec;
 #[cfg(windows)]
+mod copy_pool;
+#[cfg(windows)]
 pub mod d3d11;
 #[cfg(windows)]
 pub mod decode;

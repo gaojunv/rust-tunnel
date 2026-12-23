@@ -83,7 +83,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 
 /// 首帧等待上限。WGC 的 frame pool 与 DXGI 的 duplication 都需要一点时间才
@@ -684,6 +684,34 @@ unsafe extern "system" fn enum_monitor_proc(
         }
     }
     BOOL(1)
+}
+
+/// 查询一个显示器句柄当前的虚拟桌面矩形 `(left, top, width, height)`。
+///
+/// **热路径的廉价校验**：`GetMonitorInfoW` 是常数时间系统调用（微秒级），比重新
+/// `EnumDisplayMonitors` + `xcap::Monitor::all()`（老机器上可达十几毫秒）便宜三个数量级。
+/// 调用方把 [`MonitorInfo::hmonitor`] 缓存在采集源上，周期性地用它确认显示器仍在且几何
+/// 未变；句柄失效（显示器拔掉/重插）或矩形变化返回 `None`/不同值，由调用方走完整重枚举。
+#[must_use]
+pub fn monitor_rect(hmonitor: isize) -> Option<(i32, i32, u32, u32)> {
+    if hmonitor == 0 {
+        return None;
+    }
+    let handle = HMONITOR(hmonitor as *mut core::ffi::c_void);
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).ok()?,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `handle` 由调用方从先前的枚举得到；`info` 是合法 MONITORINFO 且 cbSize
+    // 已填，函数只写该结构。
+    let ok = unsafe { GetMonitorInfoW(handle, &raw mut info) };
+    if !ok.as_bool() {
+        return None;
+    }
+    let rc = info.rcMonitor;
+    let width = u32::try_from(rc.right - rc.left).ok()?;
+    let height = u32::try_from(rc.bottom - rc.top).ok()?;
+    (width > 0 && height > 0).then_some((rc.left, rc.top, width, height))
 }
 
 /// 解码 UTF-16 设备名（去掉结尾的 NUL）。

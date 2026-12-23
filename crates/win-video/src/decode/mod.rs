@@ -1440,6 +1440,10 @@ fn convert_packed_ayuv(
     clippy::uninit_vec,
     reason = "先用 with_capacity 分配、由 copy_rows 写满全部字节后才读取（源范围已校验）"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "NV12 打包的校验/两平面拷贝/平面布局分支是一条连续的紧包转换，拆开会打断范围校验的上下文"
+)]
 fn pack_nv12(
     y: &[u8],
     y_pitch: usize,
@@ -1487,10 +1491,9 @@ fn pack_nv12(
     }
     let chroma_height = height / 2;
     let mut out_y: Vec<u8> = Vec::with_capacity(pixels);
-    // SAFETY: 下面 `copy_rows` 会写满 `pixels` 个字节；源范围已校验，
+    // SAFETY: 下面会写满 `pixels` 个字节（两个分支都调用行拷贝/逐行填充）；源范围已校验，
     // 行拷贝不会越界或 panic。
     unsafe { out_y.set_len(pixels) };
-    copy_rows(y, y_pitch, x, top, width, &mut out_y);
 
     let mut out_uv: Vec<u8> = Vec::with_capacity(pixels / 2);
     match chroma {
@@ -1511,11 +1514,32 @@ fn pack_nv12(
             }
             // SAFETY: 同 `out_y`：范围校验通过，拷贝写满 `pixels / 2`。
             unsafe { out_uv.set_len(pixels / 2) };
-            if chroma_height > 0 {
-                copy_rows(uv, pitch, x, uv_top, width, &mut out_uv);
+            // Y + UV 合并为**一次**线程池任务：一次唤醒覆盖两个平面（旧的逐平面拷贝要各付
+            // 一次分发/唤醒，UV 平面行数只有一半、并行度也吃不满）。
+            let workers = crate::worker_count(pixels, height + chroma_height);
+            if workers > 1 {
+                crate::copy_pool::parallel_copy_nv12(
+                    y,
+                    y_pitch,
+                    uv,
+                    pitch,
+                    x,
+                    top,
+                    width,
+                    height,
+                    &mut out_y,
+                    &mut out_uv,
+                    workers,
+                );
+            } else {
+                copy_rows(y, y_pitch, x, top, width, &mut out_y);
+                if chroma_height > 0 {
+                    copy_rows(uv, pitch, x, uv_top, width, &mut out_uv);
+                }
             }
         }
         ChromaPlanes::Planar { u, v, pitch } => {
+            copy_rows(y, y_pitch, x, top, width, &mut out_y);
             let chroma_x = x / 2;
             let chroma_width = width / 2;
             for row in 0..chroma_height {
@@ -1558,25 +1582,7 @@ fn copy_rows(src: &[u8], src_pitch: usize, x: usize, top_row: usize, width: usiz
     } else {
         1
     };
-    if workers <= 1 || rows < workers * 2 {
-        for (row, line) in dst.chunks_exact_mut(width).enumerate() {
-            let start = (top_row + row) * src_pitch + x;
-            line.copy_from_slice(&src[start..start + width]);
-        }
-        return;
-    }
-    let rows_per = rows.div_ceil(workers);
-    std::thread::scope(|scope| {
-        for (index, chunk) in dst.chunks_mut(rows_per * width).enumerate() {
-            let first_row = top_row + index * rows_per;
-            scope.spawn(move || {
-                for (row, line) in chunk.chunks_exact_mut(width).enumerate() {
-                    let start = (first_row + row) * src_pitch + x;
-                    line.copy_from_slice(&src[start..start + width]);
-                }
-            });
-        }
-    });
+    crate::copy_pool::parallel_copy_rows(src, src_pitch, x, top_row, width, dst, workers);
 }
 
 /// 把一帧紧包 NV12 转成自顶向下 RGBA8（CPU 回退路径，供 GUI 使用）。
