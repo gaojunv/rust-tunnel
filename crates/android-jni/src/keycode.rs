@@ -49,6 +49,8 @@ pub(crate) mod keycode {
     pub(crate) const SPACE: u32 = 14;
     /// Insert。
     pub(crate) const INSERT: u32 = 15;
+    /// Caps Lock（大小写锁定）。
+    pub(crate) const CAPS_LOCK: u32 = 16;
     /// F1（F1..=F12 是连续区间 20..=31）。
     pub(crate) const F1: u32 = 20;
     /// Ctrl。
@@ -183,6 +185,8 @@ pub(crate) mod android_keycode {
     pub(crate) const ESCAPE: i32 = 111;
     /// Delete（向后删除）。
     pub(crate) const FORWARD_DEL: i32 = 112;
+    /// Caps Lock（`KeyEvent.KEYCODE_CAPS_LOCK`）。
+    pub(crate) const CAPS_LOCK: i32 = 115;
     /// 左 Ctrl。
     pub(crate) const CTRL_LEFT: i32 = 113;
     /// 右 Ctrl。
@@ -258,6 +262,7 @@ pub(crate) fn map_android_key(code: i32) -> Option<u32> {
         ak::PAGE_DOWN => kc::PAGE_DOWN,
         ak::SPACE => kc::SPACE,
         ak::INSERT => kc::INSERT,
+        ak::CAPS_LOCK => kc::CAPS_LOCK,
         ak::SHIFT_LEFT | ak::SHIFT_RIGHT => kc::SHIFT,
         ak::CTRL_LEFT | ak::CTRL_RIGHT => kc::CTRL,
         ak::ALT_LEFT | ak::ALT_RIGHT => kc::ALT,
@@ -388,6 +393,11 @@ mod tests {
         assert_eq!(
             map_android_key(android_keycode::GRAVE),
             Some(keycode::BACKTICK)
+        );
+        // Caps Lock 有协议键位码（16），物理键盘的 Caps 键可以透传到被控端。
+        assert_eq!(
+            map_android_key(android_keycode::CAPS_LOCK),
+            Some(keycode::CAPS_LOCK)
         );
     }
 

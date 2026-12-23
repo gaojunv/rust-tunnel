@@ -466,3 +466,214 @@ fn zero_copy_wgpu_dx12_import_and_render_real_gpu() {
         ),
     }
 }
+
+/// **真机 GPU 基准（`#[ignore]`）**：4K 全屏单次采样（常用 1:1 / 放大路径）相比旧版
+/// 无条件 4 次额外采样（缩小时盒式预滤波）节省的 GPU 时间。
+///
+/// 运行：`cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui --target x86_64-pc-windows-gnu zero_copy_shader_branch_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "真机 GPU 性能观察（4K 离屏渲染），手动运行"]
+fn zero_copy_shader_branch_benchmark_real_gpu() {
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+    const PASSES_PER_SUBMIT: usize = 20;
+
+    fn build(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        shader_src: &str,
+    ) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bench_shader"),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bench_layout"),
+            bind_group_layouts: &[layout],
+            push_constant_ranges: &[],
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bench_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_gamma_target"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        })
+    }
+
+    fn measure(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &wgpu::RenderPipeline,
+        bind_group: &wgpu::BindGroup,
+        target_view: &wgpu::TextureView,
+    ) -> Duration {
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench_encoder"),
+            });
+            for _ in 0..PASSES_PER_SUBMIT {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bench_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let cmd = encoder.finish();
+            let started = Instant::now();
+            queue.submit(Some(cmd));
+            let _ = device.poll(wgpu::Maintain::Wait);
+            best = best.min(started.elapsed());
+        }
+        best
+    }
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..wgpu::InstanceDescriptor::default()
+    });
+    let Some(adapter) = instance
+        .enumerate_adapters(wgpu::Backends::DX12)
+        .into_iter()
+        .find(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12)
+    else {
+        panic!("没有可用的 DX12 适配器");
+    };
+    let adapter_name = adapter.get_info().name;
+    let (device, queue) = block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("shader_bench"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    ))
+    .expect("request_device 失败");
+
+    let source = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench_source"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench_target"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("bench_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..wgpu::SamplerDescriptor::default()
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("bench_bg"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&source_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+
+    let new_shader = crate::remote::zero_copy_renderer::ZERO_COPY_SHADER;
+    assert!(
+        new_shader.contains("if (foot <= 1.2) {"),
+        "基准依赖新着色器的提前返回分支"
+    );
+    let old_shader = new_shader.replace("if (foot <= 1.2) {", "if (foot < -1.0) {");
+    let new_pipeline = build(&device, &layout, new_shader);
+    let old_pipeline = build(&device, &layout, &old_shader);
+
+    // 预热（管线编译/驱动缓存）。
+    let _ = measure(&device, &queue, &new_pipeline, &bind_group, &target_view);
+    let old = measure(&device, &queue, &old_pipeline, &bind_group, &target_view);
+    let new = measure(&device, &queue, &new_pipeline, &bind_group, &target_view);
+    let per_old_us = old.as_secs_f64() * 1e6 / PASSES_PER_SUBMIT as f64;
+    let per_new_us = new.as_secs_f64() * 1e6 / PASSES_PER_SUBMIT as f64;
+    let saved = (1.0 - per_new_us / per_old_us) * 100.0;
+    println!(
+        "4K 离屏上屏 {PASSES_PER_SUBMIT} 遍（{adapter_name}）：旧 5 采样 {per_old_us:.1} us/帧 → 新 1 采样 {per_new_us:.1} us/帧（节省 {saved:.1}%）"
+    );
+    assert!(
+        per_new_us < per_old_us,
+        "提前返回分支应快于无条件 4-tap（旧 {per_old_us:.1} us 新 {per_new_us:.1} us）"
+    );
+}

@@ -345,7 +345,10 @@ impl EncodeFallback {
         clippy::should_implement_trait,
         reason = "签名带 current 参数，不是 Iterator::next 的语义"
     )]
-    pub(super) fn next(&mut self, current: CodecId) -> Option<(CodecId, Arc<dyn VideoEncoderFactory>)> {
+    pub(super) fn next(
+        &mut self,
+        current: CodecId,
+    ) -> Option<(CodecId, Arc<dyn VideoEncoderFactory>)> {
         match current {
             CodecId::H265 => match self.h264.take() {
                 Some(factory) => Some((CodecId::H264, factory)),
@@ -416,6 +419,16 @@ pub(super) const DEFERRED_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(5
 /// 并强制 IDR，会话无需重连即可恢复出帧。
 pub(super) const ENCODE_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// 推送模式下编码线程等待单个输出就绪时传给 `deferred_collect` 的阻塞上限。
+///
+/// **不是延迟预算**：正常输出 8–15 ms 内由 NVENC 完成事件唤醒；这里只是防止驱动挂死后
+/// 线程永久阻塞（编码任务另有 [`ENCODE_REPLY_TIMEOUT`] 看门狗）。
+pub(super) const PUSH_COLLECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 推送模式下允许同时在飞（已提交未发出）的最大帧数：超过就在编码前跳过本轮可选帧，
+/// 防止采集/提交快于编码时在事件通道里堆积延迟。
+pub(super) const PUSH_MAX_IN_FLIGHT: usize = 2;
+
 /// 解析排障开关的取值：`Some("0")` / `Some("false")`（不分大小写）关闭 deferred 流水，
 /// 未设置或其它取值保持启用。
 pub(super) fn deferred_env_value_enabled(value: Option<&str>) -> bool {
@@ -460,6 +473,8 @@ pub(super) struct FrameMeta {
     pub(super) forced_encode: bool,
     /// 提交（开始编码）的时刻：输出就绪时据此算编码耗时并写延迟窗口。
     pub(super) submitted_at: Instant,
+    /// 推送模式票据（提交时由编码任务分配，输出事件据此校验 FIFO 配对；非推送模式为 0）。
+    pub(super) ticket: u64,
     /// 已承诺 IDR 的在途守卫：输出真正的非空关键帧交给画面队列时 `handoff`，否则随元数据
     /// 丢弃/空包自动销账。
     pub(super) idr_in_flight: Option<IdrInFlight>,
@@ -493,10 +508,16 @@ impl EmitState<'_> {
     /// 处理一帧配好元数据的输出：空包保留请求不发送；非空包按元数据构造 `VideoPacket`。
     ///
     /// 返回 `false` = 会话收尾（取消或写任务已退出），调用方应结束编码任务。
-    pub(super) async fn handle(&mut self, mut meta: FrameMeta, packet: EncodedVideo) -> bool {
-        let encode_elapsed = meta.submitted_at.elapsed();
-        let encode_ms = u64::try_from(encode_elapsed.as_millis()).unwrap_or(u64::MAX);
-        let encode_micros = u64::try_from(encode_elapsed.as_micros()).unwrap_or(u64::MAX);
+    pub(super) async fn handle(
+        &mut self,
+        mut meta: FrameMeta,
+        packet: EncodedVideo,
+        encode_us_override: Option<u64>,
+    ) -> bool {
+        let encode_micros = encode_us_override.unwrap_or_else(|| {
+            u64::try_from(meta.submitted_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+        });
+        let encode_ms = encode_micros / 1000;
         if latency::enabled() {
             latency::record(self.latency_window, Stage::Encode, encode_micros);
         }
@@ -784,7 +805,7 @@ pub(super) async fn flush_deferred(
             pending_keyframe,
             pending_encode,
         };
-        if !emit.handle(meta, packet).await {
+        if !emit.handle(meta, packet, None).await {
             return FlushOutcome::Stop;
         }
     }
@@ -793,8 +814,186 @@ pub(super) async fn flush_deferred(
     FlushOutcome::Drained
 }
 
+/// 推送模式排空：发 `PushDrain` 屏障命令，把事件通道里先到的 `Packet` 按 FIFO 配对发送，
+/// 直到 `Drained`（或错误/超时）。语义同 [`flush_deferred`]，供所有「重建/配置变化/退出前」
+/// 的排空点统一调用。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "与 flush_deferred 相同的输出路径状态集合，外加推送事件接收端；打包结构体只会多一层借用间接"
+)]
+pub(super) async fn drain_push(
+    worker: &mut EncodeWorker,
+    events_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PushEvent>,
+    encode_reply_timeout: Option<Duration>,
+    out: &mpsc::Sender<SessionFrame>,
+    cancel: &CancellationToken,
+    pending_metas: &mut VecDeque<FrameMeta>,
+    window: &mut EncodeStatsWindow,
+    seq: &mut u64,
+    last_keyframe_us: &Arc<AtomicU64>,
+    encode_budget: &Arc<EncodeBudget>,
+    send_meter: &Arc<ScreenSendMeter>,
+    base_frame_sent: &Arc<AtomicBool>,
+    latency_window: &Arc<std::sync::Mutex<LatencyWindow>>,
+    pending_keyframe: &mut bool,
+    pending_encode: &mut bool,
+) -> FlushOutcome {
+    if pending_metas.is_empty() {
+        return FlushOutcome::Drained;
+    }
+    if !worker.send_push_drain() {
+        abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+        let _ = worker.restart();
+        return FlushOutcome::Failed;
+    }
+    let deadline = encode_reply_timeout.map(|limit| tokio::time::Instant::now() + limit);
+    loop {
+        let received = if let Some(deadline) = deadline {
+            let Ok(received) = tokio::time::timeout_at(deadline, events_rx.recv()).await else {
+                warn!(
+                    remaining = pending_metas.len(),
+                    "推送排空超时（编码线程疑似挂死在驱动调用里），丢弃挂起帧并重启编码线程"
+                );
+                abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+                let _ = worker.restart();
+                return FlushOutcome::Failed;
+            };
+            received
+        } else {
+            events_rx.recv().await
+        };
+        let Some(event) = received else {
+            abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+            let _ = worker.restart();
+            return FlushOutcome::Failed;
+        };
+        if event.generation != worker.generation {
+            continue;
+        }
+        match event.kind {
+            PushEventKind::Packet {
+                ticket,
+                packet,
+                encode_us,
+            } => {
+                let Some(meta) = pending_metas.pop_front() else {
+                    warn!(ticket, "推送排空收到无对应提交帧的输出，丢弃");
+                    continue;
+                };
+                if meta.ticket != ticket {
+                    warn!(
+                        expected = meta.ticket,
+                        got = ticket,
+                        "推送输出票据与挂起元数据不匹配"
+                    );
+                }
+                let mut emit = EmitState {
+                    out,
+                    cancel,
+                    window,
+                    seq,
+                    last_keyframe_us,
+                    encode_budget,
+                    send_meter,
+                    base_frame_sent,
+                    latency_window,
+                    pending_keyframe,
+                    pending_encode,
+                };
+                if !emit.handle(meta, packet, Some(encode_us)).await {
+                    return FlushOutcome::Stop;
+                }
+            }
+            PushEventKind::Error { error } => {
+                warn!(error = %error, "推送排空时编码线程报错，丢弃挂起帧");
+                abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+                return FlushOutcome::Failed;
+            }
+            PushEventKind::Drained => {
+                if pending_metas.is_empty() {
+                    return FlushOutcome::Drained;
+                }
+                warn!(
+                    remaining = pending_metas.len(),
+                    "推送排空完成但仍有挂起元数据，按失败处理"
+                );
+                abandon_pending_metas(pending_metas, pending_keyframe, pending_encode);
+                return FlushOutcome::Failed;
+            }
+        }
+    }
+}
+
+/// 统一排空入口：推送模式走 [`drain_push`]，旧 deferred 路径走 [`flush_deferred`]。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "两个排空实现的并集参数；避免每个调用点各自写一遍 push_active 分支"
+)]
+pub(super) async fn flush_encoder(
+    worker: &mut EncodeWorker,
+    events_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PushEvent>,
+    push_active: bool,
+    encode_reply_timeout: Option<Duration>,
+    out: &mpsc::Sender<SessionFrame>,
+    cancel: &CancellationToken,
+    pending_metas: &mut VecDeque<FrameMeta>,
+    window: &mut EncodeStatsWindow,
+    seq: &mut u64,
+    last_keyframe_us: &Arc<AtomicU64>,
+    encode_budget: &Arc<EncodeBudget>,
+    send_meter: &Arc<ScreenSendMeter>,
+    base_frame_sent: &Arc<AtomicBool>,
+    latency_window: &Arc<std::sync::Mutex<LatencyWindow>>,
+    pending_keyframe: &mut bool,
+    pending_encode: &mut bool,
+    flush_rates: EncodeRates,
+) -> FlushOutcome {
+    if push_active {
+        drain_push(
+            worker,
+            events_rx,
+            encode_reply_timeout,
+            out,
+            cancel,
+            pending_metas,
+            window,
+            seq,
+            last_keyframe_us,
+            encode_budget,
+            send_meter,
+            base_frame_sent,
+            latency_window,
+            pending_keyframe,
+            pending_encode,
+        )
+        .await
+    } else {
+        flush_deferred(
+            worker,
+            encode_reply_timeout,
+            out,
+            cancel,
+            pending_metas,
+            window,
+            seq,
+            last_keyframe_us,
+            encode_budget,
+            send_meter,
+            base_frame_sent,
+            latency_window,
+            pending_keyframe,
+            pending_encode,
+            flush_rates,
+        )
+        .await
+    }
+}
+
 /// 把码率/帧率在线重配置到 `rates`（与编码器当前值不同才调用 `set_bitrate`/`set_fps`）。
-pub(super) fn apply_online_rates(enc: &mut dyn VideoEncoderApi, rates: &EncodeRates) -> RemoteResult<()> {
+pub(super) fn apply_online_rates(
+    enc: &mut dyn VideoEncoderApi,
+    rates: &EncodeRates,
+) -> RemoteResult<()> {
     if enc.bitrate_kbps() != rates.bitrate_kbps {
         enc.set_bitrate(rates.bitrate_kbps)?;
     }
@@ -807,21 +1006,28 @@ pub(super) fn apply_online_rates(enc: &mut dyn VideoEncoderApi, rates: &EncodeRa
 /// 每会话常驻编码线程（`rt-encode`）的句柄（见模块文档）。
 ///
 /// 线程独占 [`encode_worker`] 的全部阻塞调用（创建编码器、在线重配置、编码/提交/收集）；
-/// 编码任务经标准库通道投递 [`EncodeWork`]，每项工作自带一个 oneshot 回执。看门狗判定某次
-/// 回执超时（线程挂死在驱动调用里，见 [`ENCODE_REPLY_TIMEOUT`]）时调用 [`Self::restart`]：
-/// 旧线程受控分离（阻塞调用返回后回执无接收者/通道已关闭即自行退出），换一条新线程继续
-/// 下一项工作；旧线程的迟到回执随旧 oneshot 一起作废，绝不可能送进新循环。
+/// 编码任务经标准库通道发送 [`EncodeCommand`]：旧同步/旧 deferred 路径与编码器创建用
+/// [`EncodeCommand::Work`]（oneshot 回执），推送模式用 [`EncodeCommand::PushSubmit`]（无逐帧回执，
+/// 输出经事件通道 [`PushEvent`] 推回）。看门狗判定线程挂死（超过 [`ENCODE_REPLY_TIMEOUT`]）
+/// 时调用 [`Self::restart`]：旧线程受控分离，新线程带递增的 `generation`，旧线程迟到的事件
+/// 因代号不匹配被编码任务丢弃。
 pub(super) struct EncodeWorker {
-    /// 工作投递端；`None` = 线程缺失（创建失败，或重启前的占位）。
-    pub(super) tx: Option<std::sync::mpsc::Sender<EncodeWork>>,
+    /// 指令投递端；`None` = 线程缺失（创建失败，或重启前的占位）。
+    pub(super) tx: Option<std::sync::mpsc::Sender<EncodeCommand>>,
+    /// 推送事件发送端（所有代线程共用同一通道；事件带 `generation`）。
+    pub(super) events_tx: tokio::sync::mpsc::UnboundedSender<PushEvent>,
+    /// 当前编码线程代号（每次重启递增）。
+    pub(super) generation: u64,
     pub(super) handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EncodeWorker {
     /// 启动会话的编码线程（创建失败时返回 `tx = None` 的句柄，由调用方结束编码任务）。
-    pub(super) fn spawn() -> Self {
+    pub(super) fn spawn(events_tx: tokio::sync::mpsc::UnboundedSender<PushEvent>) -> Self {
         let mut worker = Self {
             tx: None,
+            events_tx,
+            generation: 0,
             handle: None,
         };
         if !worker.restart() {
@@ -835,16 +1041,43 @@ impl EncodeWorker {
         self.tx.is_some()
     }
 
-    /// 投递一项编码工作。返回 `false` = 线程缺失或通道已断开（调用方应结束编码任务）。
+    /// 投递一项旧路径编码工作（创建/旧 deferred/同步回执）。返回 `false` = 线程缺失或通道断开。
     pub(super) fn send(&self, work: EncodeWork) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send(work).is_ok())
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(EncodeCommand::Work(work)).is_ok())
+    }
+
+    /// 推送模式提交一帧（不等待输出）。返回 `false` = 线程缺失或通道断开。
+    pub(super) fn send_push_submit(
+        &self,
+        ticket: u64,
+        frame: RawFrame,
+        idr: bool,
+        rates: EncodeRates,
+    ) -> bool {
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.send(EncodeCommand::PushSubmit {
+                ticket,
+                frame,
+                idr,
+                rates,
+            })
+            .is_ok()
+        })
+    }
+
+    /// 推送模式排空屏障。返回 `false` = 线程缺失或通道断开。
+    pub(super) fn send_push_drain(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(EncodeCommand::PushDrain).is_ok())
     }
 
     /// 放弃当前线程（受控分离）并换一条新线程；线程创建失败返回 `false`。
     ///
-    /// 用于看门狗判定回执超时（线程可能挂死在驱动调用里）或通道已断开。先关旧通道
-    /// （`tx = None`）：旧线程完成当前阻塞调用后因回执无接收者/通道关闭自行退出；即使它
-    /// 侥幸回传，也送不到新循环（新循环的每项工作都有自己的 oneshot）。
+    /// 用于看门狗判定线程挂死或通道已断开。先关旧通道（`tx = None`）：旧线程完成当前
+    /// 阻塞调用后因通道关闭自行退出；新线程代号递增，旧线程迟到的事件会被编码任务忽略。
     pub(super) fn restart(&mut self) -> bool {
         self.tx = None;
         if let Some(handle) = self.handle.take() {
@@ -852,10 +1085,13 @@ impl EncodeWorker {
                 let _ = handle.join();
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel::<EncodeWork>();
+        let (tx, rx) = std::sync::mpsc::channel::<EncodeCommand>();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let events_tx = self.events_tx.clone();
         match std::thread::Builder::new()
             .name("rt-encode".into())
-            .spawn(move || encode_worker(&rx))
+            .spawn(move || encode_worker(&rx, &events_tx, generation))
         {
             Ok(handle) => {
                 self.tx = Some(tx);
@@ -932,91 +1168,284 @@ pub(super) struct EncodeReply {
     pub(super) intra_refresh: bool,
     /// 原样送回原始帧（未随工作项提交帧时为 `None`）。
     pub(super) frame: Option<RawFrame>,
+    /// 本编码器是否启用推送输出（`supports_push_output()`；创建后据此切到推送模式）。
+    pub(super) push: bool,
 }
 
-/// 常驻编码线程 `rt-encode` 的主体：独占编码器实例，逐项执行 [`EncodeWork`]。
+/// `rt-encode` 线程的指令：推送模式用 `PushSubmit`（无逐帧回执，输出经 [`PushEvent`] 推回），
+/// 旧同步/旧 deferred 路径以及编码器创建/重建继续走 `Work`。
+pub(super) enum EncodeCommand {
+    /// 旧路径：创建/重建 + 可选在线重配置 + 编码/收集一次，结果用 oneshot 回执。
+    Work(EncodeWork),
+    /// 推送模式提交一帧：不等待输出，编码完成后经事件通道推送 `Packet`。
+    PushSubmit {
+        /// 推送票据（与编码任务侧 `FrameMeta.ticket` 一一对应）。
+        ticket: u64,
+        /// 原始帧。
+        frame: RawFrame,
+        /// 是否强制 IDR。
+        idr: bool,
+        /// 生效编码参数。
+        rates: EncodeRates,
+    },
+    /// 推送模式排空屏障：此前所有已提交输出都会先作为 `Packet` 推出，然后回 `Drained`。
+    PushDrain,
+}
+
+/// 推送模式编码线程推回的事件（与 `generation` 一起用于丢弃重启前旧线程的迟到事件）。
+pub(super) struct PushEvent {
+    /// 产生事件的编码线程代号（每次 `EncodeWorker::restart` 递增）。
+    pub(super) generation: u64,
+    /// 事件本体。
+    pub(super) kind: PushEventKind,
+}
+
+/// 推送事件本体。
+pub(super) enum PushEventKind {
+    /// 一帧编码完成。
+    Packet {
+        /// 提交时分配的票据。
+        ticket: u64,
+        /// 编码包。
+        packet: EncodedVideo,
+        /// 编码线程实测的提交→取回耗时（微秒），用于延迟统计。
+        encode_us: u64,
+    },
+    /// 编码/提交/收集失败：编码器已被丢弃，下一帧按重建处理。
+    Error {
+        /// 错误原因。
+        error: RemoteError,
+    },
+    /// 排空屏障完成（此前所有 `Packet` 已按序推入同一通道）。
+    Drained,
+}
+
+/// 常驻编码线程 `rt-encode` 的主体：独占编码器实例，顺序执行 [`EncodeCommand`]。
 ///
-/// 编码器创建与编码都是阻塞调用（NVENC/MFT/libvpx），全在这里执行；线程内**不做**任何时间
-/// 决策（去重、保活退避、背压、在线重配置判定都在 tokio 侧的 [`encode_loop`]），故 `start_paused`
-/// 虚拟时钟下语义不变。
-///
-/// deferred 模式（编码器 `supports_deferred_output() == true`）在**创建时**确定、随实例生命
-/// 周期固定：一次工作里先提交新帧、再取回上一帧的输出（或按 `collect` 排空）。运行期编码器
-/// 内部粘性回退同步时，两段式协议仍按原样工作（只是没有帧间重叠），不丢帧、不错序。
+/// - 旧路径（[`EncodeCommand::Work`]）：创建/重建 + 编码/收集一次，oneshot 回执；同步与旧
+///   deferred 语义完全不变。新创建的编码器若声明 [`VideoEncoderApi::supports_push_output`]，
+///   该次创建工作里的首帧强制按 `CollectPlan::All` 收干净（避免推送模式首帧残留在飞）。
+/// - 推送路径（[`EncodeCommand::PushSubmit`]）：提交后阻塞等待 NVENC 完成事件、一取到输出就
+///   经事件通道推回；没有逐帧等待预算与超时，只用 [`ENCODE_REPLY_TIMEOUT`] 作驱动挂死保护。
+///   每次提交后都把 `deferred_pending()` 收到 0 才处理下一条指令，因此任一时刻至多一帧在飞。
 ///
 /// 平台编码器可能 panic：用 `catch_unwind` 捕获并转成 [`RemoteError::Platform`]，同时丢弃
 /// 编码器（内部状态不可信）——线程本身存活，下一帧按重建路径处理。
-pub(super) fn encode_worker(rx: &std::sync::mpsc::Receiver<EncodeWork>) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "编码线程的创建/旧工作/推送提交/排空四个分支共享同一份编码器状态与重建语义，拆开只会把状态传来传去"
+)]
+pub(super) fn encode_worker(
+    rx: &std::sync::mpsc::Receiver<EncodeCommand>,
+    events_tx: &tokio::sync::mpsc::UnboundedSender<PushEvent>,
+    generation: u64,
+) {
     let mut encoder: Option<Box<dyn VideoEncoderApi>> = None;
     let mut deferred = false;
+    let mut push = false;
     let mut intra_refresh = false;
-    while let Ok(work) = rx.recv() {
-        let EncodeWork {
-            create,
-            rates,
-            frame,
-            idr,
-            collect,
-            reply,
-        } = work;
-        let mut created = None;
-        if let Some(spec) = create {
-            encoder = None;
-            deferred = false;
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                spec.factory
-                    .create(spec.width, spec.height, spec.bitrate_kbps, spec.fps)
-            }));
-            match attempt {
-                Ok(Ok(enc)) => {
-                    created = Some(Ok(enc.info()));
-                    deferred = deferred_encode_env_enabled() && enc.supports_deferred_output();
-                    intra_refresh = enc.intra_refresh_active();
-                    encoder = Some(enc);
-                }
-                Ok(Err(err)) => created = Some(Err(err)),
-                Err(_) => {
-                    created = Some(Err(RemoteError::Platform("编码器创建 panic".to_owned())));
-                }
-            }
-        }
-        let mut outputs = Vec::new();
-        let mut error = None;
-        if let Some(enc) = encoder.as_mut() {
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                encode_worker_item(enc.as_mut(), deferred, &rates, frame.as_ref(), idr, collect)
-            }));
-            match attempt {
-                Ok(Ok(collected)) => outputs = collected,
-                Ok(Err(err)) => {
-                    // 编码/在线重配置/提交/收集失败：编码器内部状态不可信，就地释放；编排侧
-                    // 看到错误后会把 `encoder_live` 置 false，下一帧带 `create` 重建。
-                    error = Some(err);
+    while let Ok(command) = rx.recv() {
+        match command {
+            EncodeCommand::Work(work) => {
+                let EncodeWork {
+                    create,
+                    rates,
+                    frame,
+                    idr,
+                    collect,
+                    reply,
+                } = work;
+                let mut created = None;
+                if let Some(spec) = create {
                     encoder = None;
                     deferred = false;
-                    intra_refresh = false;
+                    push = false;
+                    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        spec.factory
+                            .create(spec.width, spec.height, spec.bitrate_kbps, spec.fps)
+                    }));
+                    match attempt {
+                        Ok(Ok(enc)) => {
+                            created = Some(Ok(enc.info()));
+                            deferred =
+                                deferred_encode_env_enabled() && enc.supports_deferred_output();
+                            push = deferred && enc.supports_push_output();
+                            intra_refresh = enc.intra_refresh_active();
+                            encoder = Some(enc);
+                        }
+                        Ok(Err(err)) => created = Some(Err(err)),
+                        Err(_) => {
+                            created =
+                                Some(Err(RemoteError::Platform("编码器创建 panic".to_owned())));
+                        }
+                    }
                 }
-                Err(_) => {
-                    error = Some(RemoteError::Platform("画面编码 panic".to_owned()));
-                    encoder = None;
-                    deferred = false;
-                    intra_refresh = false;
+                // 推送编码器在 `Work` 路径里只可能出现在创建/重建这一帧：必须把本帧输出一次
+                // 收干净，不能让挂起输出留到后续 `PushSubmit`（那里一帧一票、按单输出约定）。
+                let collect = if push && frame.is_some() {
+                    CollectPlan::All
+                } else {
+                    collect
+                };
+                let mut outputs = Vec::new();
+                let mut error = None;
+                if let Some(enc) = encoder.as_mut() {
+                    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        encode_worker_item(
+                            enc.as_mut(),
+                            deferred,
+                            &rates,
+                            frame.as_ref(),
+                            idr,
+                            collect,
+                        )
+                    }));
+                    match attempt {
+                        Ok(Ok(collected)) => outputs = collected,
+                        Ok(Err(err)) => {
+                            // 编码/在线重配置/提交/收集失败：编码器内部状态不可信，就地释放；
+                            // 编排侧看到错误后会把 `encoder_live` 置 false，下一帧带 `create` 重建。
+                            error = Some(err);
+                            encoder = None;
+                            deferred = false;
+                            push = false;
+                            intra_refresh = false;
+                        }
+                        Err(_) => {
+                            error = Some(RemoteError::Platform("画面编码 panic".to_owned()));
+                            encoder = None;
+                            deferred = false;
+                            push = false;
+                            intra_refresh = false;
+                        }
+                    }
+                }
+                if reply
+                    .send(EncodeReply {
+                        created,
+                        outputs,
+                        deferred,
+                        error,
+                        intra_refresh,
+                        frame,
+                        push,
+                    })
+                    .is_err()
+                {
+                    // 编排侧已退出（取消/任务被中止）：丢弃结果并结束线程。
+                    break;
                 }
             }
-        }
-        if reply
-            .send(EncodeReply {
-                created,
-                outputs,
-                deferred,
-                error,
-                intra_refresh,
+            EncodeCommand::PushSubmit {
+                ticket,
                 frame,
-            })
-            .is_err()
-        {
-            // 编排侧已退出（取消/任务被中止）：丢弃结果并结束线程。
-            break;
+                idr,
+                rates,
+            } => {
+                let Some(enc) = encoder.as_mut() else {
+                    let _ = events_tx.send(PushEvent {
+                        generation,
+                        kind: PushEventKind::Error {
+                            error: RemoteError::Encode("推送提交时编码器不存在".to_owned()),
+                        },
+                    });
+                    continue;
+                };
+                if !push {
+                    let _ = events_tx.send(PushEvent {
+                        generation,
+                        kind: PushEventKind::Error {
+                            error: RemoteError::Encode(
+                                "编码器未启用推送输出，却收到推送提交".to_owned(),
+                            ),
+                        },
+                    });
+                    continue;
+                }
+                let started = Instant::now();
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> RemoteResult<EncodedVideo> {
+                        apply_online_rates(enc.as_mut(), &rates)?;
+                        if enc.deferred_pending() != 0 {
+                            return Err(RemoteError::Encode(
+                                "推送提交前仍有未取走的旧输出".to_owned(),
+                            ));
+                        }
+                        enc.deferred_submit(&frame, idr)?;
+                        let mut packets = Vec::new();
+                        loop {
+                            if enc.deferred_pending() == 0 {
+                                break;
+                            }
+                            if started.elapsed() >= ENCODE_REPLY_TIMEOUT {
+                                return Err(RemoteError::Encode(format!(
+                                    "NVENC 推送等待输出超时（{ENCODE_REPLY_TIMEOUT:?} 内未取回）"
+                                )));
+                            }
+                            match enc.deferred_collect(PUSH_COLLECT_TIMEOUT)? {
+                                DeferredCollect::Ready(packet) => packets.push(packet),
+                                // 暂未就绪：驱动挂死保护以内继续等（适配器已带上限等待）。
+                                DeferredCollect::Pending => {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                            }
+                        }
+                        if packets.len() != 1 {
+                            return Err(RemoteError::Encode(format!(
+                                "NVENC 推送提交期望 1 个输出，实得 {} 个",
+                                packets.len()
+                            )));
+                        }
+                        let Some(packet) = packets.pop() else {
+                            return Err(RemoteError::Encode("NVENC 推送提交未产出输出".to_owned()));
+                        };
+                        Ok(packet)
+                    },
+                ));
+                let encode_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match attempt {
+                    Ok(Ok(packet)) => {
+                        let _ = events_tx.send(PushEvent {
+                            generation,
+                            kind: PushEventKind::Packet {
+                                ticket,
+                                packet,
+                                encode_us,
+                            },
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        encoder = None;
+                        deferred = false;
+                        push = false;
+                        intra_refresh = false;
+                        let _ = events_tx.send(PushEvent {
+                            generation,
+                            kind: PushEventKind::Error { error: err },
+                        });
+                    }
+                    Err(_) => {
+                        encoder = None;
+                        deferred = false;
+                        push = false;
+                        intra_refresh = false;
+                        let _ = events_tx.send(PushEvent {
+                            generation,
+                            kind: PushEventKind::Error {
+                                error: RemoteError::Platform("画面编码 panic".to_owned()),
+                            },
+                        });
+                    }
+                }
+            }
+            EncodeCommand::PushDrain => {
+                // 推送路径每次 `PushSubmit` 都已在处理下一条指令前把输出收完推走；`Drain`
+                // 只是事件通道上的顺序屏障：此刻此前所有 `Packet` 都已入队，直接补 `Drained`。
+                let _ = events_tx.send(PushEvent {
+                    generation,
+                    kind: PushEventKind::Drained,
+                });
+            }
         }
     }
 }
@@ -1047,18 +1476,42 @@ pub(super) fn encode_worker_item(
     match collect {
         CollectPlan::None => {}
         CollectPlan::One => {
+            // 低延迟收集预算：编码器若能在本拍内交出输出（NVENC 事件驱动，典型 3–8 ms），
+            // 提交后立即限时收集，输出不再拖到下一拍（省掉整整一个采集周期）。预算为 0
+            // 时完全保持旧语义（测试桩与未声明预算的编码器行为逐位不变）。
+            let budget = enc.deferred_frame_wait_budget();
+            let deadline = (!budget.is_zero()).then(|| Instant::now() + budget);
             if had_pending {
-                match enc.deferred_collect(DEFERRED_COLLECT_TIMEOUT)? {
-                    DeferredCollect::Ready(packet) => outputs.push(packet),
-                    DeferredCollect::Pending => {}
+                let wait = deadline.map_or(DEFERRED_COLLECT_TIMEOUT, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                if !wait.is_zero() {
+                    match enc.deferred_collect(wait)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => {}
+                    }
                 }
             }
-            // 非阻塞补收：同步产出的输出（引擎同步回退 / 缩放直通）或已完成的在飞帧
-            // 可以在本轮一并取走，不额外等待。
-            for _ in 0..DEFERRED_TOPOFF_MAX_ROUNDS {
-                match enc.deferred_collect(Duration::ZERO)? {
-                    DeferredCollect::Ready(packet) => outputs.push(packet),
-                    DeferredCollect::Pending => break,
+            if let Some(deadline) = deadline {
+                // 把最老挂起帧与本帧一并收走：每轮都用剩余预算等最老一帧，直到队列空
+                // 或预算耗尽（超时返回 Pending，帧原样留在编码器里，下一拍再收）。
+                while enc.deferred_pending() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match enc.deferred_collect(remaining)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => break,
+                    }
+                }
+            } else if had_pending {
+                // 旧语义（预算为 0）：非阻塞补收同步产出的输出或已完成的在飞帧。
+                for _ in 0..DEFERRED_TOPOFF_MAX_ROUNDS {
+                    match enc.deferred_collect(Duration::ZERO)? {
+                        DeferredCollect::Ready(packet) => outputs.push(packet),
+                        DeferredCollect::Pending => break,
+                    }
                 }
             }
         }
@@ -1171,7 +1624,8 @@ pub(super) async fn encode_loop(
     // 实例与阻塞编码调用都留在它上面，不再每帧 `spawn_blocking`。工作项经标准库通道单向
     // 投递，结果用每帧一个 oneshot 回传（同一时刻只 await 一个，顺序天然 FIFO）；回执超时
     // 由看门狗重启线程（见上方「编码线程看门狗」）。
-    let mut worker = EncodeWorker::spawn();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<PushEvent>();
+    let mut worker = EncodeWorker::spawn(events_tx);
     if !worker.is_alive() {
         return;
     }
@@ -1212,8 +1666,117 @@ pub(super) async fn encode_loop(
     let mut pending_metas: VecDeque<FrameMeta> = VecDeque::new();
     // 最近一次成功提交/编码的生效码率/帧率：deferred 模式下判断是否需要在线重配置（先排空再改）。
     let mut applied_rates: Option<EncodeRates> = None;
+    // 当前编码器是否走事件推送模式（`supports_push_output()`；创建后由回执判定）。
+    let mut push_active = false;
+    // 推送票据：每次 `PushSubmit` 递增，与 `FrameMeta.ticket` 一一对应。
+    let mut next_ticket: u64 = 0;
 
-    'encode: while let Some(job) = rx.recv().await {
+    'encode: loop {
+        let job = tokio::select! {
+            biased;
+            event = events_rx.recv(), if push_active => {
+                let Some(event) = event else {
+                    warn!("编码线程事件通道关闭（疑似线程退出），重启编码线程");
+                    abandon_pending_metas(&mut pending_metas, &mut pending_keyframe, &mut pending_encode);
+                    encoder_live = false;
+                    push_active = false;
+                    deferred_active = false;
+                    prev_rgba = None;
+                    sent_dims = None;
+                    applied_rates = None;
+                    if !worker.restart() {
+                        break 'encode;
+                    }
+                    continue 'encode;
+                };
+                if event.generation != worker.generation {
+                    continue 'encode;
+                }
+                match event.kind {
+                    PushEventKind::Packet {
+                        ticket,
+                        packet,
+                        encode_us,
+                    } => {
+                        let Some(meta) = pending_metas.pop_front() else {
+                            warn!(ticket, "推送输出无对应挂起元数据，丢弃");
+                            continue 'encode;
+                        };
+                        if meta.ticket != ticket {
+                            warn!(
+                                expected = meta.ticket,
+                                got = ticket,
+                                "推送输出票据与挂起元数据不匹配"
+                            );
+                        }
+                        let mut emit = EmitState {
+                            out: &out,
+                            cancel: &cancel,
+                            window: &mut window,
+                            seq: &mut seq,
+                            last_keyframe_us: &last_keyframe_us,
+                            encode_budget: &encode_budget,
+                            send_meter: &send_meter,
+                            base_frame_sent: &base_frame_sent,
+                            latency_window: &latency_window,
+                            pending_keyframe: &mut pending_keyframe,
+                            pending_encode: &mut pending_encode,
+                        };
+                        if !emit.handle(meta, packet, Some(encode_us)).await {
+                            break 'encode;
+                        }
+                    }
+                    PushEventKind::Error { error } => {
+                        warn!(error = %error, "画面编码失败（推送），重建编码器");
+                        abandon_pending_metas(
+                            &mut pending_metas,
+                            &mut pending_keyframe,
+                            &mut pending_encode,
+                        );
+                        encoder_live = false;
+                        push_active = false;
+                        deferred_active = false;
+                        prev_rgba = None;
+                        sent_dims = None;
+                        applied_rates = None;
+                    }
+                    PushEventKind::Drained => {}
+                }
+                continue 'encode;
+            }
+            received = rx.recv() => {
+                let Some(job) = received else {
+                    break 'encode;
+                };
+                job
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)), if push_active && !pending_metas.is_empty() => {
+                let stalled = pending_metas
+                    .front()
+                    .is_some_and(|meta| meta.submitted_at.elapsed() >= ENCODE_REPLY_TIMEOUT);
+                if stalled {
+                    warn!(
+                        pending = pending_metas.len(),
+                        "推送编码超过看门狗时限未出帧（疑似驱动调用挂死），放弃在飞帧并重启编码线程"
+                    );
+                    abandon_pending_metas(
+                        &mut pending_metas,
+                        &mut pending_keyframe,
+                        &mut pending_encode,
+                    );
+                    encoder_live = false;
+                    push_active = false;
+                    deferred_active = false;
+                    prev_rgba = None;
+                    sent_dims = None;
+                    applied_rates = None;
+                    if !worker.restart() {
+                        break 'encode;
+                    }
+                }
+                continue 'encode;
+            }
+        };
         if cancel.is_cancelled() {
             break;
         }
@@ -1278,6 +1841,7 @@ pub(super) async fn encode_loop(
         // 升级在会话内只发生一次。
         if is_gpu && encoder_reset.swap(false, Ordering::Relaxed) {
             encoder_live = false;
+            push_active = false;
             prev_rgba = None;
             pending_keyframe = true;
         }
@@ -1305,8 +1869,10 @@ pub(super) async fn encode_loop(
         // 之前（否则对端会先按新尺寸配置解码器、再收到旧尺寸的包）。
         if screen_config_changed && deferred_active && encoder_live && !pending_metas.is_empty() {
             let flush_rates = applied_rates.unwrap_or(rates);
-            match flush_deferred(
+            match flush_encoder(
                 &mut worker,
+                &mut events_rx,
+                push_active,
                 encode_reply_timeout,
                 &out,
                 &cancel,
@@ -1329,6 +1895,7 @@ pub(super) async fn encode_loop(
                 FlushOutcome::Failed => {
                     // 排空时编码器出错并已释放：按编码失败处理（下一帧重建并重发配置）。
                     encoder_live = false;
+                    push_active = false;
                     deferred_active = false;
                     prev_rgba = None;
                     sent_dims = None;
@@ -1354,6 +1921,7 @@ pub(super) async fn encode_loop(
         }
         if geometry_changed {
             encoder_live = false;
+            push_active = false;
             prev_rgba = None;
             encoder_dims = Some((width, height));
         }
@@ -1407,8 +1975,10 @@ pub(super) async fn encode_loop(
             // 任何帧的元数据（只按 FIFO 配对已提交帧自己的输出）。
             if deferred_active && encoder_live && !pending_metas.is_empty() {
                 let flush_rates = applied_rates.unwrap_or(rates);
-                match flush_deferred(
+                match flush_encoder(
                     &mut worker,
+                    &mut events_rx,
+                    push_active,
                     encode_reply_timeout,
                     &out,
                     &cancel,
@@ -1430,6 +2000,7 @@ pub(super) async fn encode_loop(
                     FlushOutcome::Stop => break,
                     FlushOutcome::Failed => {
                         encoder_live = false;
+                        push_active = false;
                         deferred_active = false;
                         prev_rgba = None;
                         sent_dims = None;
@@ -1442,11 +2013,22 @@ pub(super) async fn encode_loop(
         // 背压出口在**编码之前**：出站队列满就跳过这一帧。绝不能改成「编码后丢弃」。
         // 被跳过的关键帧请求必须留下（`pending_keyframe`），否则控制器的恢复请求会蒸发；
         // 「只需编码一次」的请求同理（`pending_encode`）。
-        if out.capacity() == 0 {
+        // 推送模式下已提交未发出的帧（`pending_metas`）迟早要各占一个出站队列槽位，
+        // 必须提前预留，否则「编码前跳过」的背压闸门会被绕过。
+        let push_in_flight = if push_active { pending_metas.len() } else { 0 };
+        if out.capacity() == 0
+            || (push_active
+                && (out.capacity() <= push_in_flight || push_in_flight >= PUSH_MAX_IN_FLIGHT))
+        {
             pending_keyframe |= idr;
             pending_encode |= force_encode && !idr;
             window.out_queue_skips = window.out_queue_skips.saturating_add(1);
-            debug!("出站队列已满，跳过本轮编码（编码前丢帧，不破坏参考链）");
+            debug!(
+                push_active,
+                push_in_flight,
+                out_capacity = out.capacity(),
+                "出站队列已满或在飞帧已满，跳过本轮编码（编码前丢帧，不破坏参考链）"
+            );
             continue;
         }
         // 链路预算（令牌桶，见 [`EncodeBudget`]）：整屏重绘的突发帧在 QP 地板下每帧
@@ -1501,8 +2083,10 @@ pub(super) async fn encode_loop(
                 }))
         {
             let flush_rates = applied_rates.unwrap_or(rates);
-            match flush_deferred(
+            match flush_encoder(
                 &mut worker,
+                &mut events_rx,
+                push_active,
                 encode_reply_timeout,
                 &out,
                 &cancel,
@@ -1525,6 +2109,7 @@ pub(super) async fn encode_loop(
                 FlushOutcome::Failed => {
                     // 排空时编码器出错并已释放：按编码失败处理（下一帧重建）。
                     encoder_live = false;
+                    push_active = false;
                     deferred_active = false;
                     prev_rgba = None;
                     sent_dims = None;
@@ -1572,11 +2157,55 @@ pub(super) async fn encode_loop(
             idr,
             forced_encode,
             submitted_at: started,
+            ticket: 0,
             idr_in_flight: None,
         };
+        // 推送模式：提交后立即返回，输出由编码线程在完成事件置位后经事件通道推回；
+        // 没有逐帧等待预算/超时，本循环回到顶部继续接收下一采集帧或推送事件。
+        if push_active {
+            let ticket = next_ticket;
+            next_ticket = next_ticket.wrapping_add(1);
+            meta.ticket = ticket;
+            meta.idr_in_flight = idr_in_flight.take();
+            last_encode = Some(Instant::now());
+            prev_rgba = if is_gpu {
+                None
+            } else {
+                // CPU 回退帧送出后拿不回原始缓冲：拷一份保留去重基准（GPU 主路径不拷）。
+                Some(frame.rgba.clone())
+            };
+            applied_rates = Some(frame_rates);
+            pending_keyframe = false;
+            pending_encode = false;
+            if !worker.send_push_submit(ticket, frame, idr, frame_rates) {
+                warn!("编码线程已退出（推送提交失败），重启编码线程");
+                abandon_pending_metas(
+                    &mut pending_metas,
+                    &mut pending_keyframe,
+                    &mut pending_encode,
+                );
+                encoder_live = false;
+                push_active = false;
+                deferred_active = false;
+                prev_rgba = None;
+                sent_dims = None;
+                applied_rates = None;
+                pending_keyframe |= idr;
+                pending_encode |= force_encode && !idr;
+                if !worker.restart() {
+                    break;
+                }
+                continue;
+            }
+            pending_metas.push_back(meta);
+            continue;
+        }
         // deferred 流水：有更早的挂起帧才在本轮等它输出；没有（首帧）则只提交，留给下一帧
         // 的提交与它重叠。
-        let collect = if deferred_active && !pending_metas.is_empty() {
+        // deferred 流水：有更早的挂起帧、本帧要创建编码器（创建后才知道是否 deferred，交给
+        // worker 按实际模式决定）或编码器声明了本拍内收集预算时才在本轮收集；预算为 0 且
+        // 无挂起帧（首帧）保持旧行为「只提交」。
+        let collect = if deferred_active || !encoder_live {
             CollectPlan::One
         } else {
             CollectPlan::None
@@ -1613,6 +2242,7 @@ pub(super) async fn encode_loop(
                     );
                 }
                 encoder_live = false;
+                push_active = false;
                 deferred_active = false;
                 prev_rgba = None;
                 sent_dims = None;
@@ -1641,6 +2271,7 @@ pub(super) async fn encode_loop(
                     &mut pending_encode,
                 );
                 encoder_live = false;
+                push_active = false;
                 deferred_active = false;
                 prev_rgba = None;
                 sent_dims = None;
@@ -1663,8 +2294,13 @@ pub(super) async fn encode_loop(
             error,
             intra_refresh,
             frame,
+            push,
         } = reply;
         deferred_active = deferred;
+        push_active = push;
+        if push {
+            debug!("编码器启用事件推送输出（rt-encode 完成事件置位即推回，无逐帧等待预算）");
+        }
         window.intra_refresh_active = intra_refresh;
         if let Some(created) = created {
             match created {
@@ -1728,6 +2364,7 @@ pub(super) async fn encode_loop(
                 );
             }
             encoder_live = false;
+            push_active = false;
             deferred_active = false;
             prev_rgba = None;
             sent_dims = None;
@@ -1740,6 +2377,7 @@ pub(super) async fn encode_loop(
         let Some(raw_frame) = frame else {
             warn!("编码线程未返回原始帧，重建编码器");
             encoder_live = false;
+            push_active = false;
             prev_rgba = None;
             pending_keyframe |= idr;
             pending_encode |= force_encode && !idr;
@@ -1781,7 +2419,7 @@ pub(super) async fn encode_loop(
                     pending_keyframe: &mut pending_keyframe,
                     pending_encode: &mut pending_encode,
                 };
-                if !emit.handle(collected, packet).await {
+                if !emit.handle(collected, packet, None).await {
                     break 'encode;
                 }
             }
@@ -1790,6 +2428,7 @@ pub(super) async fn encode_loop(
             let Some(packet) = outputs.into_iter().next() else {
                 warn!("编码线程未返回编码结果，重建编码器");
                 encoder_live = false;
+                push_active = false;
                 prev_rgba = None;
                 pending_keyframe |= idr;
                 pending_encode |= force_encode && !idr;
@@ -1821,7 +2460,7 @@ pub(super) async fn encode_loop(
                 pending_keyframe: &mut pending_keyframe,
                 pending_encode: &mut pending_encode,
             };
-            if !emit.handle(meta, packet).await {
+            if !emit.handle(meta, packet, None).await {
                 break;
             }
         }
@@ -1836,8 +2475,10 @@ pub(super) async fn encode_loop(
         });
         let flushed = tokio::time::timeout(
             DEFERRED_EXIT_FLUSH_TIMEOUT,
-            flush_deferred(
+            flush_encoder(
                 &mut worker,
+                &mut events_rx,
+                push_active,
                 encode_reply_timeout,
                 &out,
                 &cancel,

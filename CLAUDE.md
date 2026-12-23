@@ -172,7 +172,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
 
 **v5（输入键位码）的发布顺序：两端必须同为 v5**（v4 的 `SetFrameRate` 也要求两端同为 v4+）。`SetFrameRate` 只用于「控制端在会话窗口里选 30/60」，被控端据此在线重配置采集节拍与编码器 fps（**不重建、不插 IDR**），QoS 仍可在上限之下降到 `min_fps`（15）；v5 则改了键盘输入的编码语义（可打印键从 Unicode 文本改成完整键位码，见下面「远程控制的输入语义」）。v4 ↔ v5 在握手阶段被 `Hello.proto_version` 硬相等校验干净拒绝（`HelloAck{accepted:false}`），不会退化成 bincode 硬断链；但这意味着**新旧 GUI 客户端之间不能互相远程控制**，所以必须等全部客户端升到 v5 再部署依赖它的版本。`Hello`/`HelloAck`/`DisplayInfo` 的字节形状仍冻结（`FROZEN_HELLO_BYTES` 里的 `proto_version = 3` 是**形状锁**、不是当前版本，别去改它）。阶段 5 的服务端门控 `MIN_REMOTE_CLIENT_VERSION` 抬升仍按原计划走两步：先铺客户端、再部署新服务端并把门控抬到 `(0,12,0)`。**注意客户端上报的是 `CARGO_PKG_VERSION`**，而客户端发布 workflow（`release-client.yml` / `release-client-gui-windows.yml` / `release-client-gui-macos.yml`）的 `VERSION` 只取 git tag、不写回 `Cargo.toml`——所以 `crates/client`/`crates/client-gui` 的版本号要手工抬（本次已抬到 0.12.0）。
 
-**远程控制的输入语义（v5）**：控制端**不再转发 `egui::Event::Text`**——可打印键（字母/数字/标点）改为发送完整键位码（按下+抬起配对），由被控端映射成 Windows VK / macOS CGKeyCode / Linux keysym 注入，最终字符由**被控端**的键盘布局与输入法决定（这正是远端切中文输入法能出中文、且不再被控制端布局带偏的原因）。`egui_key_to_code` 用逻辑键（`Event::Key.key` 的 logical-or-physical fallback）而不是 `physical_key`；上档标点（`:`/`+`/`!` 等）映射到同一物理键、Shift 由修饰键事件单独转发。`Ctrl/Cmd+C/X/V` 被 egui-winit 吞成 `Event::Copy/Cut/Paste`，`InputGate::shortcut_click` 负责把它们合成点按（修饰键已转达就只发键本身，否则临时补一对修饰键按下/抬起）。`egui_modifiers` 的 META **只来自 `m.mac_cmd`**、绝不来自 `m.command`（Windows 上 `command == ctrl`，按 `command` 置位会让每次 Ctrl 都额外按下 Win 键）。键码表分区：0..=15 特殊键、20..=31 F1..=F12、40..=43 修饰键、0x100 起字母/数字/标点、0x140 起 F13..=F24（旧表按「F1 + (n-1)」排会与修饰键撞号）。**已知限制**：winit/egui 不产生 `Win`（Windows 键）/`CapsLock`/`PrintScreen` 事件，故这些键无法透传。
+**远程控制的输入语义（v5）**：控制端**不再转发 `egui::Event::Text`**——可打印键（字母/数字/标点）改为发送完整键位码（按下+抬起配对），由被控端映射成 Windows VK / macOS CGKeyCode / Linux keysym 注入，最终字符由**被控端**的键盘布局与输入法决定（这正是远端切中文输入法能出中文、且不再被控制端布局带偏的原因）。`egui_key_to_code` 用逻辑键（`Event::Key.key` 的 logical-or-physical fallback）而不是 `physical_key`；上档标点（`:`/`+`/`!` 等）映射到同一物理键、Shift 由修饰键事件单独转发。`Ctrl/Cmd+C/X/V` 被 egui-winit 吞成 `Event::Copy/Cut/Paste`，`InputGate::shortcut_click` 负责把它们合成点按（修饰键已转达就只发键本身，否则临时补一对修饰键按下/抬起）。`egui_modifiers` 的 META **只来自 `m.mac_cmd`**、绝不来自 `m.command`（Windows 上 `command == ctrl`，按 `command` 置位会让每次 Ctrl 都额外按下 Win 键）。键码表分区：0..=16 特殊键（0 = 遗留 `TEXT`、16 = `CAPS_LOCK`）、20..=31 F1..=F12、40..=43 修饰键、0x100 起字母/数字/标点、0x140 起 F13..=F24（旧表按「F1 + (n-1)」排会与修饰键撞号）。**已知限制**：winit/egui 不产生 `Win`（Windows 键）/`CapsLock`/`PrintScreen` 事件，故这些键无法从桌面包透传（Android 控制端的 Caps Lock 走协议键位码 16）。
 
 **`crates/remote` 有 vendored 原生依赖**：VP9 4:4:4 需要 profile 1，上游 `shiguredo_libvpx` 表达不了，故 `vendor/shiguredo_libvpx/`（wrapper Apache-2.0 + 内联 libvpx BSD，与项目 MIT/Apache 相容，**无 GPL/AGPL**）打了 7 处补丁（1–3 是 4:4:4 的前提，4 是 CBR 交互级缓冲，5 是显式色彩空间/范围，**6 是运行期在线重配置码率/帧率——QoS 闭环的前提**，**7 是解码侧并行 threads + row-mt——解码原本恒为单线程**），每处带 `PATCH:` 注释写明动机，根 `Cargo.toml` 的 `[patch.crates-io]` 重定向，机械锁在 `crates/remote/tests/vendor_patches.rs`。预编译库覆盖 `aarch64-apple-darwin` / `x86_64-pc-windows-gnu` / `x86_64-unknown-linux-gnu`；**不覆盖** `x86_64-apple-darwin`（build.rs 直接 panic，已放弃该 target）与 MSVC（预编译是 mingw）。**Windows 那份预编译还是 msvcrt 味的 mingw-w64 构建**（它引用 `__imp__setjmp`，而 `_setjmp` 只在 msvcrt 的导入库里），所以那个 leg 的链接器也必须是 msvcrt 味的——runner 镜像自带的 `C:\mingw64` 是 **UCRT** 味，链不了；必须用 MSYS2 的 `mingw64` 环境。别把那条 step 简化回 `C:\mingw64`，理由写在 `release-client-gui-windows.yml` 里。`crates/server` 不依赖 `remote`，musl 静态编译不受影响。
 
@@ -294,7 +294,9 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
   `RemoteSessionIncoming` 阶段只放行 `ViewOnly`，平台层再装空注入器与无剪贴板实现。
   安装/验证/限制见 `docs/macos/MACOS-LOGIN-AGENT.md`。
 - **发布**：功能完成时把 `client`/`client-gui`/`win-platform`/`win-service` 同步抬到
-  **0.35.0**（`v0.35.0` 与 `gui-v0.35.0` 同一版本）；服务端门控无需改动（数据面仍 v15）。
+  **0.36.0**（`v0.36.0` 与 `gui-v0.36.0` 同一版本）；服务端门控无需改动。数据面 v16
+  （编解码偏好按角色拆分，0.35.0 发布时为 v15，两端需同为 0.36.0）；本版含 Windows 远程
+  五段延迟优化，NVENC 异步流水默认开启（`RUST_TUNNEL_NVENC_ASYNC=0` 可回退同步）。
 
 #### 客户端 GUI 自更新（控制通道内传输）
 

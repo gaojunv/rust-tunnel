@@ -59,6 +59,7 @@
 
 pub mod error;
 pub mod geometry;
+mod power;
 
 #[cfg(target_os = "macos")]
 mod sck;
@@ -71,6 +72,7 @@ pub use sck::MacCapture;
 pub use stub::MacCapture;
 
 pub use error::{MacCaptureError, MacCaptureResult};
+pub use power::{DisplayAwakeGuard, wake_display};
 
 /// GPU 采集帧的像素缓冲句柄（macOS 上是引用计数的 `CVPixelBuffer`）。
 ///

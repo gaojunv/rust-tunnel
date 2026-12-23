@@ -894,6 +894,27 @@ pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetPref
     }
 }
 
+/// 设置控制端是否优先请求 H.265/HEVC（关闭后只声明 H.264 + VP9；只影响下一次会话的
+/// `CodecOffer`）。
+///
+/// 写引擎的 `controller_prefer_h265`（与桌面控制端「优先 H.265」同一开关）；任一侧不具备
+/// H.265 能力时仍自动回退 H.264 / VP9。未知句柄忽略。
+///
+/// # Safety
+///
+/// 仅由 JNI 运行时按契约 §2 的 ABI 调用。
+#[no_mangle]
+pub extern "system" fn Java_com_rusttunnel_controller_NativeBridge_nativeSetPreferH265<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if let Some(slot) = lookup(handle) {
+        slot.commands.set_prefer_h265(enabled != 0);
+    }
+}
+
 /// 本机 MediaCodec 是否真的能解 HEVC 4:4:4（真实解码内置探测码流，结果进程内缓存）。
 ///
 /// 纯能力查询，不需要句柄；首次调用会创建一次 MediaCodec 并解码，建议在 IO 线程调用。

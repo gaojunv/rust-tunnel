@@ -459,6 +459,9 @@ fn keycode_ranges_do_not_collide() {
     // 可打印区间与修饰键/功能键也不重叠（编译期断言）。
     const { assert!(keycode::LETTER_A > keycode::META) };
     const { assert!(keycode::F13 > keycode::SLASH) };
+    // Caps Lock 位于特殊键段末尾（INSERT=15 之后、F1=20 之前），不撞修饰键/F 键。
+    assert_eq!(keycode::CAPS_LOCK, 16);
+    const { assert!(keycode::CAPS_LOCK > keycode::INSERT && keycode::CAPS_LOCK < keycode::F1) };
 }
 
 #[test]
@@ -468,6 +471,7 @@ fn code_to_enigo_round_trips_specials_and_f_keys() {
     assert_eq!(code_to_enigo(keycode::CTRL), Some(enigo::Key::Control));
     assert_eq!(code_to_enigo(keycode::INSERT), Some(insert_key()));
     assert!(code_to_enigo(keycode::INSERT).is_some());
+    assert_eq!(code_to_enigo(keycode::CAPS_LOCK), Some(enigo::Key::CapsLock));
     assert_eq!(code_to_enigo(keycode::F1), Some(enigo::Key::F1));
     assert_eq!(code_to_enigo(keycode::F1 + 11), Some(enigo::Key::F12));
     assert_eq!(code_to_enigo(keycode::F13), Some(enigo::Key::F13));
@@ -556,6 +560,7 @@ fn code_to_vk_maps_specials_and_f_keys() {
     assert_eq!(code_to_vk(keycode::ESCAPE), Some(0x1B));
     assert_eq!(code_to_vk(keycode::DELETE), Some(0x2E));
     assert_eq!(code_to_vk(keycode::INSERT), Some(0x2D));
+    assert_eq!(code_to_vk(keycode::CAPS_LOCK), Some(0x14));
     // 方向键不是按上下左右的「直觉顺序」排的：LEFT/UP/RIGHT/DOWN = 25/26/27/28。
     assert_eq!(code_to_vk(keycode::ARROW_LEFT), Some(0x25));
     assert_eq!(code_to_vk(keycode::ARROW_UP), Some(0x26));

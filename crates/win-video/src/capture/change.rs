@@ -180,12 +180,23 @@ impl TextureChangeTracker {
     ///
     /// 首帧、检测器尚未初始化、以及任何内部失败都返回 [`ChangeReport::changed_all`]——宁可
     /// 多编码一帧，也不能丢画面，更不能把「面积未知」当成「没变化」去压制码率。
-    #[allow(
-        dead_code,
-        reason = "保留薄包装供只需要 ChangeReport 的调用方（当前仅单测）使用"
-    )]
     pub(crate) fn changed(&mut self, device: &D3d11, frame: &CapturedTexture) -> ChangeReport {
-        self.changed_with_grid(device, frame).0
+        match &mut self.state {
+            State::Ready(detector) if detector.matches(frame) => detector.changed_only(frame),
+            State::Unavailable => ChangeReport::changed_all(),
+            _ => match ChangeDetector::new(device, frame) {
+                Ok(mut detector) => {
+                    let report = detector.changed_only(frame);
+                    self.state = State::Ready(detector);
+                    report
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "GPU 变化检测不可用，退回逐帧编码");
+                    self.state = State::Unavailable;
+                    ChangeReport::changed_all()
+                }
+            },
+        }
     }
 
     /// 判断这一帧与上一帧是否有可见差异，并同时给出**脏格点网格**。
@@ -411,13 +422,30 @@ impl ChangeDetector {
         self.input_key == (desc.Width, desc.Height, desc.Format)
     }
 
-    /// [`Self::changed_with_grid`] 的薄包装：只关心「变没变」时用它。
-    #[allow(
-        dead_code,
-        reason = "保留薄包装供只需要 ChangeReport 的调用方（当前仅单测）使用"
-    )]
+    /// 单测兼容入口：等价于 [`Self::changed_only`]。
+    #[cfg(test)]
     fn changed(&mut self, frame: &CapturedTexture) -> ChangeReport {
-        self.changed_with_grid(frame).0
+        self.changed_only(frame)
+    }
+
+    /// 只判断「变没变 + 变化面积」的快速路径：不填脏格点网格、不每帧 clone 57.6 KB
+    /// `DirtyGrid::cells`（视频模式的常规路径每帧都走这里，补丁模式才需要网格）。
+    fn changed_only(&mut self, frame: &CapturedTexture) -> ChangeReport {
+        let mut current = std::mem::take(&mut self.current);
+        let read = self.read_grid_into(frame, &mut current);
+        if read.is_err() || current.len() != grid_len() {
+            current.clear();
+            self.current = current;
+            return ChangeReport::changed_all();
+        }
+        let report = if self.previous.len() == current.len() {
+            count_differing(&self.previous, &current)
+        } else {
+            ChangeReport::changed_all()
+        };
+        std::mem::swap(&mut self.previous, &mut current);
+        self.current = current;
+        report
     }
 
     /// 判断这一帧与上一帧是否有可见差异，并统计变化面积、填出脏格点网格。
@@ -661,6 +689,43 @@ impl ChangeDetector {
 }
 
 /// 创建检测用的网格纹理（NV12，`GRID_WIDTH`×`GRID_HEIGHT`）。
+/// 统计与上一帧的差异并给出面积报告（不建网格）。
+///
+/// 与 [`ChangeDetector::compare`] 同一阈值/面积口径：Y 平面逐格点、UV 平面每字节按首个
+/// 亮度行列映射归属（只影响去重面积是否精确，不影响「有没有变」）。
+fn count_differing(previous: &[u8], current: &[u8]) -> ChangeReport {
+    let luma_len = usize::try_from(GRID_WIDTH)
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from(GRID_HEIGHT).unwrap_or(0));
+    let mut differing = 0usize;
+    for (before, now) in previous.iter().zip(current.iter()).take(luma_len) {
+        if before.abs_diff(*now) > PIXEL_DELTA {
+            differing = differing.saturating_add(1);
+        }
+    }
+    for (before, now) in previous
+        .iter()
+        .skip(luma_len)
+        .zip(current.iter().skip(luma_len))
+    {
+        if before.abs_diff(*now) > PIXEL_DELTA {
+            differing = differing.saturating_add(1);
+        }
+    }
+    if differing == 0 {
+        return ChangeReport::unchanged();
+    }
+    let permille = differing
+        .saturating_mul(1000)
+        .checked_div(current.len())
+        .unwrap_or(1000)
+        .clamp(1, 1000);
+    ChangeReport {
+        changed: true,
+        changed_permille: u16::try_from(permille).unwrap_or(1000),
+    }
+}
+
 fn create_texture(
     device: &ID3D11Device,
     usage: D3D11_USAGE,

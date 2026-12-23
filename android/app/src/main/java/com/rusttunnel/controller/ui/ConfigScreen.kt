@@ -96,6 +96,7 @@ fun ConfigScreen(
     var autoStart by remember { mutableStateOf(prefs.autoStart) }
     var autoReconnect by remember { mutableStateOf(prefs.autoReconnect) }
     var clipboardAutoSync by remember { mutableStateOf(prefs.clipboardAutoSync) }
+    var preferH265 by remember { mutableStateOf(prefs.preferH265) }
     var prefer444 by remember { mutableStateOf(prefs.prefer444) }
     var showToken by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -231,6 +232,12 @@ fun ConfigScreen(
                                 clipboardAutoSync = it
                                 prefs.clipboardAutoSync = it
                             },
+                            preferH265 = preferH265,
+                            onPreferH265Change = {
+                                preferH265 = it
+                                HostController.setPreferH265(it)
+                                if (!it) prefer444 = false
+                            },
                             prefer444 = prefer444,
                             onPrefer444Change = {
                                 prefer444 = it
@@ -302,6 +309,12 @@ fun ConfigScreen(
                         onClipboardAutoSyncChange = {
                             clipboardAutoSync = it
                             prefs.clipboardAutoSync = it
+                        },
+                        preferH265 = preferH265,
+                        onPreferH265Change = {
+                            preferH265 = it
+                            HostController.setPreferH265(it)
+                            if (!it) prefer444 = false
                         },
                         prefer444 = prefer444,
                         onPrefer444Change = {
@@ -688,6 +701,8 @@ private fun AutoStartCard(
 private fun SessionOptionsCard(
     clipboardAutoSync: Boolean,
     onClipboardAutoSyncChange: (Boolean) -> Unit,
+    preferH265: Boolean,
+    onPreferH265Change: (Boolean) -> Unit,
     prefer444: Boolean,
     onPrefer444Change: (Boolean) -> Unit,
 ) {
@@ -703,7 +718,7 @@ private fun SessionOptionsCard(
         CardHeader(
             icon = Icons.Rounded.ContentPaste,
             title = "会话",
-            subtitle = "剪贴板、远程输入辅助与文字清晰度",
+            subtitle = "剪贴板、编解码偏好与文字清晰度",
         )
         HorizontalDivider(color = LocalRt.current.hairline)
         SwitchRow(
@@ -716,8 +731,19 @@ private fun SessionOptionsCard(
         )
         HorizontalDivider(color = LocalRt.current.hairline)
         SwitchRow(
+            title = "优先 H.265（HEVC）",
+            subtitle = "开启时优先协商 H.265/HEVC，本机或被控端不支持则自动回退 H.264；" +
+                "关闭后只向被控端声明 H.264（VP9 兜底），由被控端选 H.264。只对下一次会话生效。",
+            checked = preferH265,
+            enabled = true,
+            onCheckedChange = onPreferH265Change,
+        )
+        HorizontalDivider(color = LocalRt.current.hairline)
+        SwitchRow(
             title = "文字优先 4:4:4（HEVC 硬解）",
-            subtitle = when (hevc444Supported) {
+            subtitle = if (!preferH265) {
+                "需先开启「优先 H.265（HEVC）」；关闭时只声明 H.264，不会请求 HEVC 4:4:4。"
+            } else when (hevc444Supported) {
                 true -> "本机支持 HEVC 4:4:4 硬件解码。开启后协商时向被控端声明该能力；" +
                     "被控端也开启「文字优先」时使用 HEVC 4:4:4 硬编硬解（文字不彩边、不占 CPU），" +
                     "否则仍为 VP9 4:4:4 软件编码。只对下一次会话生效。"
@@ -725,8 +751,8 @@ private fun SessionOptionsCard(
                     "被控端开启「文字优先」时仍会走 VP9 4:4:4 软件编码。"
                 null -> "正在探测本机 HEVC 4:4:4 硬件解码能力…"
             },
-            checked = prefer444 && hevc444Supported != false,
-            enabled = hevc444Supported == true,
+            checked = prefer444 && hevc444Supported != false && preferH265,
+            enabled = hevc444Supported == true && preferH265,
             onCheckedChange = onPrefer444Change,
         )
     }

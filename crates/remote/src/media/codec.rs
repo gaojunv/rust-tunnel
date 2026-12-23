@@ -131,6 +131,22 @@ pub trait VideoEncoderApi: Send {
         false
     }
 
+    /// 本编码器是否支持**事件推送输出**：提交帧后由常驻编码线程等待驱动完成事件，输出一就绪
+    /// 就立刻经事件通道推回编码任务，而不是由编排侧按帧限时 `deferred_collect` 拉取。
+    ///
+    /// 默认 `false`（所有现有同步/旧 deferred 实现走原有路径，行为不变）。为 `true` 时必须
+    /// 同时满足 [`Self::supports_deferred_output`] 的契约，并且：
+    /// - `deferred_submit` 非阻塞；
+    /// - 提交后按提交顺序一帧一输出，输出通过 `deferred_collect` 阻塞等待即可取回（等待上限
+    ///   是驱动挂死保护，不是逐帧延迟预算）；
+    /// - `deferred_pending` 准确反映尚未取走的输出数。
+    ///
+    /// 被控端在每次创建编码器成功后读取一次；为 `true` 时其后的 GPU 帧走推送模式，直到
+    /// 几何变化/编码失败重建编码器重新判定。
+    fn supports_push_output(&self) -> bool {
+        false
+    }
+
     /// deferred 模式下已提交、尚未被 [`Self::deferred_collect`] 取走的输出数（含已就绪未取）。
     ///
     /// 用于收尾/重建前的排空判定（`0` = 没有挂起输出）。默认 `0`。
@@ -171,6 +187,18 @@ pub trait VideoEncoderApi: Send {
         Err(RemoteError::Encode(
             "该编码器不支持 deferred 输出".to_owned(),
         ))
+    }
+
+    /// deferred 模式下，编排侧在**同一拍**内最多等本帧输出多久（低延迟收集预算）。
+    ///
+    /// 默认 `Duration::ZERO`：保持原有两段式流水语义——第 N 帧的输出留到第 N+1 帧的
+    /// 提交时才收集（帧间重叠换吞吐）。返回非零时（例如 NVENC 异步编码，输出在几毫秒
+    /// 内由完成事件就绪），被控端在提交本帧后**限时**收集包含本帧在内的就绪输出：
+    /// 常规帧在编码完成的瞬间就写出，不再白等一个采集周期（60 fps 下 16.7 ms、30 fps
+    /// 下 33 ms）；预算内没完成则保留为挂起帧，下一拍照旧收集，退化为流水模式，
+    /// 不丢帧、不错序。
+    fn deferred_frame_wait_budget(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// 编码器是否已启用**帧内渐进刷新**（GDR / intra-refresh）：每帧自动把一小条宏块编成

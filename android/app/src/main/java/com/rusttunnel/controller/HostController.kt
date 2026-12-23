@@ -2,6 +2,8 @@ package com.rusttunnel.controller
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.rusttunnel.controller.audio.RemoteAudioPlayer
 import com.rusttunnel.controller.model.ControllerState
 import com.rusttunnel.controller.model.PeerInfo
@@ -20,6 +22,18 @@ import kotlinx.coroutines.flow.asStateFlow
 /** 协议键位码 / 修饰键位（与 `crates/android-jni/src/keycode.rs` 逐值一致）。 */
 private const val PROTO_KEY_SHIFT = 41
 private const val PROTO_MOD_SHIFT = 1 shl 2
+private const val PROTO_KEY_CAPS_LOCK = 16
+private const val PROTO_KEY_CTRL = 40
+private const val PROTO_KEY_META = 43
+private const val PROTO_MOD_CTRL = 1 shl 1
+private const val PROTO_MOD_META = 1 shl 3
+private const val PROTO_KEY_LETTER_A = 0x100
+private const val PROTO_KEY_LETTER_C = PROTO_KEY_LETTER_A + 2
+private const val PROTO_KEY_LETTER_V = PROTO_KEY_LETTER_A + 21
+private const val PROTO_KEY_LETTER_Z = PROTO_KEY_LETTER_A + 25
+
+/** 剪贴板快捷键的等待：先让文本经控制通道到达被控端并写入系统剪贴板，再发组合键/拉取。 */
+private const val CLIPBOARD_SHORTCUT_DELAY_MS = 250L
 
 /** 异常断线自动重连：延迟序列（秒）与最大尝试次数。 */
 private val RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
@@ -134,6 +148,10 @@ object HostController {
     private val _soundEnabled = MutableStateFlow(true)
     val soundEnabled: StateFlow<Boolean> = _soundEnabled.asStateFlow()
 
+    /** 优先 H.265/HEVC（默认开）：关闭后向被控端声明的只有 H.264（+ VP9），回退选 H.264。 */
+    private val _preferH265 = MutableStateFlow(true)
+    val preferH265: StateFlow<Boolean> = _preferH265.asStateFlow()
+
     /** 文字优先 4:4:4（默认关）：开启且本机探测支持时向被控端声明 HEVC 4:4:4 解码能力。 */
     private val _prefer444 = MutableStateFlow(false)
     val prefer444: StateFlow<Boolean> = _prefer444.asStateFlow()
@@ -236,6 +254,7 @@ object HostController {
             val prefs = Prefs(appContext)
             _soundEnabled.value = prefs.audioEnabled
             _audioVolume.value = prefs.audioVolume
+            _preferH265.value = prefs.preferH265
             _prefer444.value = prefs.prefer444
             RemoteAudioPlayer.setVolume(_audioVolume.value)
         }
@@ -338,15 +357,19 @@ object HostController {
         val savedQuality = prefs.quality
         val savedFrameRate = prefs.frameRate
         val savedSound = prefs.audioEnabled
+        val savedPreferH265 = prefs.preferH265
         val savedPrefer444 = prefs.prefer444
-        // 把持久化的声音开关 / 音量 / 画质 / 帧率 / 4:4:4 开关同步给引擎：引擎在注入播放器时
-        // 默认「自动请求转发声音」，偏好必须在下一会话发出命令之前落到引擎偏好与 UI 镜像。
+        // 把持久化的声音开关 / 音量 / 画质 / 帧率 / H.265 与 4:4:4 开关同步给引擎：引擎在注入
+        // 播放器时默认「自动请求转发声音」，偏好必须在下一会话发出命令之前落到引擎偏好与 UI 镜像。
         Native.setAudioEnabled(handle, savedSound)
         Native.setQuality(handle, savedQuality)
         Native.setFrameRate(handle, savedFrameRate)
-        Native.setPrefer444(handle, savedPrefer444)
+        Native.setPreferH265(handle, savedPreferH265)
+        // 4:4:4 依赖优先 H.265：关闭 H.265 时不得再声明 HEVC 4:4:4。
+        Native.setPrefer444(handle, savedPrefer444 && savedPreferH265)
         _soundEnabled.value = savedSound
-        _prefer444.value = savedPrefer444
+        _preferH265.value = savedPreferH265
+        _prefer444.value = savedPrefer444 && savedPreferH265
         _audioVolume.value = prefs.audioVolume
         RemoteAudioPlayer.setVolume(_audioVolume.value)
         _handle.value = handle
@@ -621,6 +644,86 @@ object HostController {
         Native.sendText(handle, text)
     }
 
+    /** 剪贴板快捷键的延时发送队列（主线程 Looper，只在内存里等，不阻塞调用方）。 */
+    private val shortcutHandler = Handler(Looper.getMainLooper())
+
+    /** 焦点会话被控端的平台标识（`macos` / `windows` / `linux`…）；无会话或未知为空串。 */
+    fun focusedPeerPlatform(): String {
+        val state = _state.value
+        val session = state.focusedSession ?: return ""
+        if (session.platform.isNotBlank()) return session.platform
+        val client = session.peerClient
+        if (client.isBlank()) return ""
+        return state.peers.firstOrNull { it.clientName == client }?.platform.orEmpty()
+    }
+
+    /** 被控端是 macOS 用 ⌘（协议 META），其余平台用 Ctrl。返回 (协议键位码, 修饰键位)。 */
+    private fun primaryModifier(): Pair<Int, Int> {
+        val platform = focusedPeerPlatform().lowercase()
+        return if (platform.contains("mac") || platform.contains("darwin")) {
+            PROTO_KEY_META to PROTO_MOD_META
+        } else {
+            PROTO_KEY_CTRL to PROTO_MOD_CTRL
+        }
+    }
+
+    /**
+     * 发送一次「主修饰键 + 键」组合（macOS 为 ⌘，Windows / Linux 为 Ctrl）。
+     *
+     * 顺序：修饰按下 → 键按下 → 键抬起 → 修饰抬起；修饰键与键带同一修饰位图，与被控端
+     * `InputGate` 的按下/抬起配对约定一致（不会把修饰键留在按下状态）。
+     */
+    fun sendPrimaryShortcut(code: Int) {
+        if (!allowsRemoteInput()) return
+        val handle = _handle.value
+        if (handle == 0L) return
+        val (modKey, modBit) = primaryModifier()
+        Native.sendKey(handle, modKey, true, modBit)
+        Native.sendKey(handle, code, true, modBit)
+        Native.sendKey(handle, code, false, modBit)
+        Native.sendKey(handle, modKey, false, 0)
+    }
+
+    /**
+     * 复制远端所选：发 {⌘/Ctrl}+C，稍等再拉取远端剪贴板（`ClipboardReceived` 会把文本写进
+     * 本机剪贴板并提示）。
+     */
+    fun copyFromRemote() {
+        if (!allowsRemoteInput()) return
+        val handle = _handle.value
+        if (handle == 0L) return
+        sendPrimaryShortcut(PROTO_KEY_LETTER_C)
+        shortcutHandler.postDelayed({
+            if (_handle.value == handle) requestClipboard()
+        }, CLIPBOARD_SHORTCUT_DELAY_MS)
+    }
+
+    /** 粘贴文本到远端：先把文本写进远端剪贴板，稍等再发 {⌘/Ctrl}+V（否则会贴到旧内容）。 */
+    fun pasteToRemote(text: String) {
+        if (text.isEmpty() || !allowsRemoteInput()) return
+        val handle = _handle.value
+        if (handle == 0L) return
+        sendClipboard(text)
+        shortcutHandler.postDelayed({
+            if (_handle.value == handle) sendPrimaryShortcut(PROTO_KEY_LETTER_V)
+        }, CLIPBOARD_SHORTCUT_DELAY_MS)
+    }
+
+    /** 全选（{⌘/Ctrl}+A）。 */
+    fun selectAllOnRemote() = sendPrimaryShortcut(PROTO_KEY_LETTER_A)
+
+    /** 撤销（{⌘/Ctrl}+Z）。 */
+    fun undoOnRemote() = sendPrimaryShortcut(PROTO_KEY_LETTER_Z)
+
+    /** 切换被控端大小写锁定（Caps Lock 点按；协议键位码 16）。 */
+    fun toggleCapsLock() {
+        if (!allowsRemoteInput()) return
+        val handle = _handle.value
+        if (handle == 0L) return
+        Native.sendKey(handle, PROTO_KEY_CAPS_LOCK, true, 0)
+        Native.sendKey(handle, PROTO_KEY_CAPS_LOCK, false, 0)
+    }
+
     /** 画质档位：立即下发并持久化（下次启动宿主沿用）。 */
     fun setQuality(preset: Int) {
         val handle = _handle.value
@@ -720,15 +823,33 @@ object HostController {
         }
     }
 
-    /** 开关文字优先 4:4:4：持久化，并在宿主运行时立即作用于下一次会话的编解码协商。 */
-    fun setPrefer444(enabled: Boolean) {
+    /** 开关「优先 H.265」：持久化，并在宿主运行时立即作用于下一次会话的编解码协商。 */
+    fun setPreferH265(enabled: Boolean) {
         if (::appContext.isInitialized) {
-            Prefs(appContext).prefer444 = enabled
+            Prefs(appContext).preferH265 = enabled
         }
-        _prefer444.value = enabled
+        _preferH265.value = enabled
         val handle = _handle.value
         if (handle != 0L) {
-            Native.setPrefer444(handle, enabled)
+            Native.setPreferH265(handle, enabled)
+        }
+        // 关闭 H.265 时联动关闭 4:4:4（HEVC 4:4:4 依赖优先 H.265）。
+        if (!enabled && _prefer444.value) {
+            setPrefer444(false)
+        }
+    }
+
+    /** 开关文字优先 4:4:4：持久化，并在宿主运行时立即作用于下一次会话的编解码协商。 */
+    fun setPrefer444(enabled: Boolean) {
+        // HEVC 4:4:4 依赖优先 H.265：关闭 H.265 时不允许打开 4:4:4。
+        val effective = enabled && _preferH265.value
+        if (::appContext.isInitialized) {
+            Prefs(appContext).prefer444 = effective
+        }
+        _prefer444.value = effective
+        val handle = _handle.value
+        if (handle != 0L) {
+            Native.setPrefer444(handle, effective)
         }
     }
 

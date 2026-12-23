@@ -7,11 +7,18 @@
 //!   解码任务在创建 `MediaCodec` 时通过 [`acquire_lease`](DecoderSurface::acquire_lease)
 //!   借一份窗口引用与当前代次；`install` / `uninstall` 都会推进代次，解码任务据此
 //!   判断窗口是否被替换或卸下并重建解码器。
-//! - **信用**：初值 1。解码任务在 `releaseOutputBuffer(render=true)` 之前先
+//! - **信用**：初值 [`CREDIT_CAPACITY`]（1，严格单缓冲）。解码任务在
+//!   `releaseOutputBuffer(render=true)` 之前先
 //!   [`acquire_credit`](DecoderSurface::acquire_credit)，渲染线程在 `updateTexImage()`
 //!   之后**立刻** [`release_credit`](DecoderSurface::release_credit)。显示 Surface 丢失时
 //!   渲染线程 [`revoke_credit`](DecoderSurface::revoke_credit)，恢复时
 //!   [`reset_credit`](DecoderSurface::reset_credit)。
+//!
+//!   信用为 1：解码必须等渲染线程取走上一帧才能排下一帧，呈现与解码一一对应、节拍稳定。
+//!   试过 2（允许解码领先一帧）避免 `CREDIT_WAIT` 超时丢帧，但真机 4K HEVC 60fps A/B
+//!   显示稳态到帧率从 59 降到 57–58、波动变大、e2e 均值 +3 ms（多一帧在途，且
+//!   `SurfaceTexture.updateTexImage` 可能覆盖更早已排队的帧）。改为**保持 1 个信用 +
+//!   等待上限放宽到 100 ms**（见 [`CREDIT_WAIT`]）：渲染慢一拍时等而不是丢帧。
 //! - **开关**：[`surface_decode_enabled`] 决定输出通路是否走 Surface（默认开），
 //!   优先级：显式 [`set_surface_decode`] > 环境变量 > 系统属性 > 默认 `true`。
 //!
@@ -25,8 +32,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// 无渲染信用时解码线程单帧最多等待多久（必须 > 一个 60Hz 刷新周期，否则稳态 60fps 会误丢）。
-pub const CREDIT_WAIT: Duration = Duration::from_millis(20);
+/// 渲染信用总数（1 = 严格单缓冲：解码与渲染一一对应，节拍最稳；渲染慢时在
+/// [`CREDIT_WAIT`] 内等待而不是丢帧）。
+pub const CREDIT_CAPACITY: u32 = 1;
+
+/// 无渲染信用时解码线程单帧最多等待多久。
+///
+/// 这是**挂死兜底**而不是延迟预算：正常信用由渲染线程 `updateTexImage` 后立即归还、
+/// `Condvar` 立刻唤醒；只有渲染线程卡住/显示 Surface 丢失才等满超时。取 100 ms（约 6 个
+/// 60Hz 周期）覆盖 `eglSwapBuffers` 等 vsync + 偶发掉拍；20 ms 在真机 4K HEVC 60fps 上会
+/// 把正常抖动误判成「无信用」丢帧。
+pub const CREDIT_WAIT: Duration = Duration::from_millis(100);
 
 /// 环境变量开关名：`0/false/off/no` 强制 ByteBuffer，`1/true/on/yes` 强制 Surface。
 const ENV_SWITCH: &str = "RUST_TUNNEL_ANDROID_SURFACE_DECODE";
@@ -209,7 +225,7 @@ struct Slot {
     applied_size: Option<(u32, u32)>,
     /// 当前借出的窗口引用数（`> 0` 时渲染线程不得回收旧 `SurfaceTexture`）。
     leases: u32,
-    /// 剩余渲染信用（0 或 1）。
+    /// 剩余渲染信用（0..=[`CREDIT_CAPACITY`]）。
     credit: u32,
     /// 信用是否被渲染线程撤销（显示 Surface 丢失），`reset_credit` 清除。
     credit_revoked: bool,
@@ -224,7 +240,7 @@ pub struct DecoderSurface {
 }
 
 impl DecoderSurface {
-    /// 构造空槽位（无窗口、代次 0、信用初值 1）。
+    /// 构造空槽位（无窗口、代次 0、信用初值 [`CREDIT_CAPACITY`]）。
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -234,7 +250,7 @@ impl DecoderSurface {
                 default_size: None,
                 applied_size: None,
                 leases: 0,
-                credit: 1,
+                credit: CREDIT_CAPACITY,
                 credit_revoked: false,
             }),
             ready: Condvar::new(),
@@ -314,8 +330,9 @@ impl DecoderSurface {
         self.lock().window.is_some()
     }
 
-    /// 解码端等渲染信用：最多等 `timeout`，拿到则信用减 1 返回 `true`；
-    /// 超时或被 [`revoke_credit`](Self::revoke_credit) 撤销则返回 `false`。
+    /// 解码端等渲染信用：最多等 `timeout`（正常由渲染线程归还信用时的事件唤醒，超时只是
+    /// 挂死兜底），拿到则信用减 1 返回 `true`；超时或被
+    /// [`revoke_credit`](Self::revoke_credit) 撤销则返回 `false`。
     ///
     /// 被 `revoke_credit` / `reset_credit` / `release_credit` 唤醒后会重新检查状态：
     /// 撤销期间返回 `false`（不会拿到过期许可），`reset_credit` 后立即拿到许可。
@@ -353,18 +370,18 @@ impl DecoderSurface {
         }
     }
 
-    /// 渲染线程在 `updateTexImage()` 之后**立刻**归还信用（上限 1，饱和）。
+    /// 渲染线程在 `updateTexImage()` 之后**立刻**归还信用（上限 [`CREDIT_CAPACITY`]，饱和）。
     pub fn release_credit(&self) {
         let mut slot = self.lock();
-        slot.credit = slot.credit.saturating_add(1).min(1);
+        slot.credit = slot.credit.saturating_add(1).min(CREDIT_CAPACITY);
         drop(slot);
         self.ready.notify_one();
     }
 
-    /// 渲染线程拿到显示 Surface 时复位信用（置 1 并唤醒等待者）。
+    /// 渲染线程拿到显示 Surface 时复位信用（置满 [`CREDIT_CAPACITY`] 并唤醒等待者）。
     pub fn reset_credit(&self) {
         let mut slot = self.lock();
-        slot.credit = 1;
+        slot.credit = CREDIT_CAPACITY;
         slot.credit_revoked = false;
         drop(slot);
         self.ready.notify_all();
@@ -525,13 +542,13 @@ mod tests {
     #[test]
     fn credit_acquire_release_and_timeout() {
         let surface = DecoderSurface::new();
+        // 单缓冲：初始拿 1 个信用后耗尽，第 2 次等待超时。
         assert!(surface.acquire_credit(Duration::from_millis(5)));
-        // 信用已用尽：等到超时返回 false。
         let started = Instant::now();
         assert!(!surface.acquire_credit(Duration::from_millis(15)));
         assert!(started.elapsed() >= Duration::from_millis(10));
 
-        // 归还后可再拿；重复归还能饱和到 1。
+        // 重复归还饱和到 CREDIT_CAPACITY（1）。
         surface.release_credit();
         surface.release_credit();
         assert!(surface.acquire_credit(Duration::from_millis(5)));

@@ -116,6 +116,14 @@ impl ControllerCommands {
         Ok(())
     }
 
+    /// 设置控制端是否优先请求 H.265/HEVC（关闭后 `CodecOffer` 只声明 H.264 + VP9）。
+    ///
+    /// 与桌面控制端的「优先 H.265」同一引擎开关（`RemoteManager::set_controller_prefer_h265`），
+    /// 只对**下一次**会话生效；任一侧无 H.265 能力时仍自动回退 H.264 / VP9。
+    pub fn set_prefer_h265(&self, on: bool) {
+        self.manager.set_controller_prefer_h265(on);
+    }
+
     /// 请求被控端锁定屏幕。
     pub fn lock_screen(&self) {
         self.manager.lock_screen();
@@ -217,6 +225,16 @@ mod tests {
         let handle = c.session("missing");
         assert_eq!(handle.id(), "missing");
         assert!(!handle.is_alive());
+    }
+
+    #[test]
+    fn prefer_h265_toggles_controller_request_preference() {
+        let c = commands();
+        assert!(c.manager().controller_prefer_h265(), "默认优先 H.265");
+        c.set_prefer_h265(false);
+        assert!(!c.manager().controller_prefer_h265());
+        c.set_prefer_h265(true);
+        assert!(c.manager().controller_prefer_h265());
     }
 
     #[test]

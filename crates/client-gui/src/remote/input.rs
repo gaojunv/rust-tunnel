@@ -229,6 +229,7 @@ pub fn code_to_enigo(code: u32) -> Option<enigo::Key> {
         keycode::PAGE_DOWN => Some(Key::PageDown),
         keycode::SPACE => Some(Key::Space),
         keycode::INSERT => Some(insert_key()),
+        keycode::CAPS_LOCK => Some(Key::CapsLock),
         keycode::CTRL => Some(Key::Control),
         keycode::SHIFT => Some(Key::Shift),
         keycode::ALT => Some(Key::Alt),
@@ -282,6 +283,7 @@ pub fn code_to_vk(code: u32) -> Option<u16> {
     const VK_DOWN: u16 = 0x28;
     const VK_INSERT: u16 = 0x2D;
     const VK_DELETE: u16 = 0x2E;
+    const VK_CAPITAL: u16 = 0x14; // Caps Lock
     const VK_LWIN: u16 = 0x5B;
     const VK_F1: u16 = 0x70;
     const VK_F13: u16 = 0x7C;
@@ -302,6 +304,7 @@ pub fn code_to_vk(code: u32) -> Option<u16> {
         keycode::PAGE_DOWN => VK_NEXT,
         keycode::SPACE => VK_SPACE,
         keycode::INSERT => VK_INSERT,
+        keycode::CAPS_LOCK => VK_CAPITAL,
         keycode::CTRL => VK_CONTROL,
         keycode::SHIFT => VK_SHIFT,
         keycode::ALT => VK_MENU,

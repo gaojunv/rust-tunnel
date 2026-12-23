@@ -376,6 +376,7 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         audioVolume = audioVolume,
         sessionCount = state.sessions.size,
         sessionsOpen = switcherOpen,
+        peerPlatform = state.focusedSession?.platform.orEmpty(),
     )
     val actions = SessionBarActions(
         onQuality = { pokeChrome(); HostController.setQuality(it) },
@@ -403,6 +404,20 @@ fun SessionScreen(modifier: Modifier = Modifier) {
         onAudioVolume = { pokeChrome(); HostController.setAudioVolume(it) },
         onFiles = { pokeChrome(); showFileSwitchDialog = true },
         onSessions = { pokeChrome(); switcherOpen = !switcherOpen },
+        onCopyRemote = { pokeChrome(); HostController.copyFromRemote() },
+        onPasteRemote = {
+            pokeChrome()
+            val text = readClipboardText(context)
+            if (text == null) {
+                HostController.info("本机剪贴板为空或不是文本")
+            } else {
+                HostController.pasteToRemote(text)
+                HostController.info("已粘贴本机剪贴板（${text.length} 字）")
+            }
+        },
+        onSelectAll = { pokeChrome(); HostController.selectAllOnRemote() },
+        onUndo = { pokeChrome(); HostController.undoOnRemote() },
+        onCapsLock = { pokeChrome(); HostController.toggleCapsLock() },
     )
 
     Box(

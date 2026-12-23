@@ -155,7 +155,7 @@ SERIAL=adb-XXXXXX-YYYYYY._adb-tls-connect._tcp bash scripts/android-adb-test.sh 
 | 帧率 | 30 / 60 fps（`nativeSetFrameRate`，被控端在线重配置，不重建编码器；同上） |
 | 显示器 | 下拉选择（多显示器时；紧凑屏同样收进「画面」菜单） |
 | 键盘 | 显示 / 隐藏软键盘（被控端输入法模式：平板输入法只逐字出英文字符，按原始按键发给远端，由被控端输入法组合上屏） |
-| 剪贴板 | 下拉菜单：发送本机剪贴板到远端 / 拉取远端剪贴板到本机 |
+| 剪贴板 | 下拉菜单：发送本机剪贴板到远端 / 拉取远端剪贴板到本机；后半段是编辑快捷键——粘贴到远端（先同步本机剪贴板再发 ⌘/Ctrl+V）、复制远端所选（发 ⌘/Ctrl+C 并拉取远端剪贴板到本机）、全选（⌘/Ctrl+A）、撤销（⌘/Ctrl+Z）、切换大小写（Caps Lock）。快捷键按被控端平台自动选 ⌘（macOS）或 Ctrl（Windows/Linux） |
 | 锁屏 | 锁定远端屏幕（需二次确认；GUI 被控端锁屏后可能无法继续采集画面） |
 | 统计 | 开合统计 HUD（首屏延迟 / 实测帧率 / 码率三块指标砖 + 右对齐摘要行，可展开链路 / 被控端 / 解码详细遥测）；实测帧率 = 本秒解出的整帧 + 已应用补丁批，不是工具条设置的帧率上限（上限显示在「本端 / 解码」的「帧率上限」行） |
 | 更多 | 输入灵敏度（0.7× / 1.0× / 1.4×）、重置缩放（缩放 > 100% 时可点）、性能记录（每秒写一行 CSV 到应用外部私有目录，见 §5.4）、操作手势说明 |
@@ -225,8 +225,8 @@ DPI / 未开原生分辨率），此时触摸坐标仍按显示器尺寸换算�
 
 ### 3.6 物理键盘与软键盘
 
-- **物理键盘**：会话建立后，未映射的键交还系统，已映射的键按协议键位码直通（含修饰键
-  与长按自动重复）。中文输入由**远端 Windows 输入法**完成，平板只负责按键。
+- **物理键盘**：会话建立后，未映射的键交还系统，已映射的键按协议键位码直通（含修饰键、
+  Caps Lock 与长按自动重复）。中文输入由**远端输入法**完成，平板只负责按键。
 - **软键盘（被控端输入法）**：`RemoteTextInputView` 用明文密码变体
   （`TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`）让平板输入法关闭拼音组合与候选、逐字提交 ASCII 字符；
   这些字符按 US 布局还原成「协议键位码（+ Shift）」点按发给远端，拼音组合与候选框都在**被控端**
@@ -237,7 +237,9 @@ DPI / 未开原生分辨率），此时触摸坐标仍按显示器尺寸换算�
 
 ## 4. 已知限制
 
-- **CapsLock / NumLock / PrintScreen** 没有协议键位码，无法透传。
+- **NumLock / PrintScreen** 没有协议键位码，无法透传。**CapsLock** 已支持：物理键盘的
+  Caps 键按协议键位码 16（`keycode::CAPS_LOCK`）透传；软键盘没有 Caps 键，用工具条「剪贴板」
+  菜单里的「切换大小写（Caps Lock）」项。软键盘打大写字母本身仍按 Shift + 字母组合发送。
 - **Ctrl+Alt+Del** 无法注入（Windows 安全注意序列不允许普通注入）。
 - 触控板 / 锁定模式的相对移动是**本机虚拟光标累加**，远端 OS 不参与指针加速曲线。
 - **非 Windows 被控端未验证**（Linux / macOS 被控端尚未做真机验收）。
@@ -449,7 +451,7 @@ timestamp_iso,fps,kbps,latency_ms,path,codec,display,input_mode
 - 物理键盘：`adb shell input keyevent H E L L O` 打进了远端记事本的「另存为」
   文件名框（`hello.txt`），随后 `KEYCODE_ESCAPE` 取消；字母/符号/Esc 通路有效。
 - **Win/Meta 键被 Android 系统消费**（会打开平板应用抽屉，不会转发到远端）；
-  CapsLock / NumLock / PrintScreen / Ctrl+Alt+Del 同样无法透传（见 §4）。
+  NumLock / PrintScreen / Ctrl+Alt+Del 同样无法透传（见 §4）。
 - 触控板/锁定模式的控制条已就位；由于测试中会话被网络波动打断，物理触控板的
   悬停/左右中键/滚轮仍建议按 §5.2 手工过一遍。
 
@@ -712,3 +714,33 @@ debug Rust 的基线数据无效（首轮误用 debug APK 只有 ~7–30 fps）�
   300–400 ms。要真 4K120 全帧率需更低解码耗时（更小分辨率/码率或不同解码器）或允许有界丢帧。
 - 验证：`rust-tunnel-remote --lib` 650 passed / 2 ignored；`rust-tunnel-android-video --lib` 36 passed；
   `clippy -D warnings`、`rustfmt --check` 通过。
+
+## 2026-12-23：Android 解码等待放宽 + 帧率变更不再拆解码器（4K60 HEVC 偶发掉帧）
+
+真机（小米 M367FC 2272×3408@120Hz，Android 17，平板 `quality=原生`、`frame_rate=60`、`prefer_h265=true`）
+远程播放 B 站 4K60 掉帧测试视频（被控端 3840×2160 HEVC 60fps）。
+
+- **A（旧版）**：`c2.xring.hevc.decoder` 4K HEVC 9.6 ms/帧；`CREDIT_WAIT=20ms` + `OUTPUT_WAIT_US=20ms`
+  把解码长尾/渲染慢一拍判成「无信用/没输出」丢帧：MediaCodec `Drop` 3–7 帧/39 s；改帧率设置触发
+  「目标帧率变更，重建解码器」等 IDR（e2e 184 ms、丢 1 帧）。
+- **改动（最终）**：
+  - `android-video/surface.rs`：渲染信用保持 **1**（严格单缓冲），`CREDIT_WAIT` 20 → **100 ms**
+    （挂死兜底，正常由 `Condvar` 事件唤醒；渲染慢时等而不是丢帧）。
+  - `android-video/ffi.rs`：`OUTPUT_WAIT_US` 20 → **100 ms**（只抬上限，正常帧出图即返回）。
+  - `android-video/ffi.rs::set_frame_rate`：删除 `fps_changed_reset` 拆机路径，只更新 PTS 步长
+    （`operating-rate` 下次重建生效），不再因切帧率档位冻结等 IDR。
+- **踩坑（B 试验，已回退）**：曾把 `CREDIT_CAPACITY` 设为 2（双缓冲允许解码领先一帧）换零丢帧，
+  MediaCodec Drop 虽然也清零，但真机 4K60 稳态到帧从 59 掉到 57–58、逐秒波动 51–60、e2e 均值
+  +3 ms（`SurfaceTexture.updateTexImage` 可能覆盖已排队旧帧 + 多一帧在途）。改为单缓冲 + 100 ms 等待（C）。
+- **实测对比**（稳态播放秒；A=旧版 22 s，B=信用 2 为 55 s，C=最终单缓冲 40 s）：
+
+| 指标 | A 旧版 | B 信用=2 | C 最终（信用=1 + 100 ms） |
+|---|---|---|---|
+| 到帧 packets/s | 56–61（均 59.0） | 49–59（均 57.5，波动大） | **55–60（多数 59–60）** |
+| MediaCodec `Drop` | 7 帧/39 s | 0 帧/55 s | **0 帧/35 s（7 个 5 s 窗全 0）** |
+| 等待关键帧丢帧 | 1 | 0 | 0 |
+| 解码器重建 | 1（帧率变更） | 0 | 0 |
+| `dec` 均值 | 9.65 ms | 8.95 ms | 8.8–9.0 ms |
+| e2e 均值 | 34.7 ms | 37.4–39.1 ms | 32–39 ms（高码率段 38–45） |
+
+- 验证：`cargo test -p rust-tunnel-android-video --lib` 37 passed；APK 安装真机重测。

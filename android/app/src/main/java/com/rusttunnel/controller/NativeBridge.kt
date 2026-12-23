@@ -114,6 +114,13 @@ object NativeBridge {
     external fun nativeSetAudioEnabledFor(handle: Long, sessionId: String, enabled: Boolean)
 
     /**
+     * 设置控制端是否优先请求 H.265/HEVC（只影响下一次会话的 CodecOffer）。
+     * 关闭后 offer 只声明 H.264 + VP9，被控端回退选 H.264。
+     */
+    @JvmStatic
+    external fun nativeSetPreferH265(handle: Long, enabled: Boolean)
+
+    /**
      * 设置是否向被控端声明 HEVC 4:4:4 解码能力（只影响下一次会话的 CodecOffer）。
      * 关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0。
      */
@@ -255,6 +262,9 @@ object Native {
     /** 按会话 id 启停声音转发（不依赖引擎当前焦点；多开时把非焦点会话静音）。 */
     fun setAudioEnabledFor(handle: Long, sessionId: String, enabled: Boolean) =
         guard(Unit) { NativeBridge.nativeSetAudioEnabledFor(handle, sessionId, enabled) }
+
+    fun setPreferH265(handle: Long, enabled: Boolean) =
+        guard(Unit) { NativeBridge.nativeSetPreferH265(handle, enabled) }
 
     fun setPrefer444(handle: Long, enabled: Boolean) =
         guard(Unit) { NativeBridge.nativeSetPrefer444(handle, enabled) }

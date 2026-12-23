@@ -45,9 +45,12 @@ import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material.icons.rounded.KeyboardCapslock
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -104,6 +107,8 @@ data class SessionBarState(
     val sessionCount: Int = 1,
     /** 会话切换面板是否展开（工具条按钮高亮同步）。 */
     val sessionsOpen: Boolean = false,
+    /** 焦点会话被控端平台标识（`macos` / `windows` / `linux`…）；快捷键文案据此显示 ⌘ 或 Ctrl。 */
+    val peerPlatform: String = "",
 )
 
 /** 底部控制条的回调集合；会话页给每个动作包一层 `pokeChrome()` 以重置自动隐藏计时。 */
@@ -126,6 +131,16 @@ data class SessionBarActions(
     val onFiles: () -> Unit,
     /** 展开/收起会话切换面板（多开时工具条「会话」按钮）。 */
     val onSessions: () -> Unit = {},
+    /** 复制远端所选：发 {⌘/Ctrl}+C 并拉取远端剪贴板到本机。 */
+    val onCopyRemote: () -> Unit = {},
+    /** 粘贴本机剪贴板到远端：同步剪贴板后发 {⌘/Ctrl}+V。 */
+    val onPasteRemote: () -> Unit = {},
+    /** 全选（{⌘/Ctrl}+A）。 */
+    val onSelectAll: () -> Unit = {},
+    /** 撤销（{⌘/Ctrl}+Z）。 */
+    val onUndo: () -> Unit = {},
+    /** 切换被控端大小写锁定（Caps Lock）。 */
+    val onCapsLock: () -> Unit = {},
 )
 
 // ── 顶部状态胶囊 ────────────────────────────────────────────────────────────
@@ -539,7 +554,7 @@ private fun DockActions(bar: SessionBarState, actions: SessionBarActions) {
             onClick = actions.onToggleAudio,
         )
         DockButton(icon = Icons.Rounded.Keyboard, label = "键盘", onClick = actions.onKeyboard)
-        ClipboardMenu(actions)
+        ClipboardMenu(bar, actions)
         DockButton(icon = Icons.Rounded.FolderOpen, label = "文件", onClick = actions.onFiles)
         if (bar.sessionCount > 1) {
             // 多开才显示：会话数 == 1 时隐藏，不占工具条空间。
@@ -573,10 +588,13 @@ private fun DockDivider() {
     )
 }
 
-/** 剪贴板菜单：发送本机剪贴板 / 拉取远端剪贴板，合并为单一入口。 */
+/** 剪贴板菜单：同步本机/远端剪贴板，以及「复制 / 粘贴 / 全选 / 撤销 / 大小写」快捷键。 */
 @Composable
-private fun ClipboardMenu(actions: SessionBarActions) {
+private fun ClipboardMenu(bar: SessionBarState, actions: SessionBarActions) {
     var open by remember { mutableStateOf(false) }
+    // 与 HostController 的发送逻辑保持一致：macOS 被控端用 ⌘，其余用 Ctrl。
+    val platform = bar.peerPlatform.lowercase()
+    val mod = if (platform.contains("mac") || platform.contains("darwin")) "⌘" else "Ctrl"
     Box {
         DockButton(
             icon = Icons.Rounded.ContentPaste,
@@ -604,6 +622,47 @@ private fun ClipboardMenu(actions: SessionBarActions) {
                 onClick = {
                     open = false
                     actions.onRequestClipboard()
+                },
+            )
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            DropdownMenuItem(
+                text = { Text("粘贴到远端（$mod+V）") },
+                leadingIcon = { Icon(Icons.Rounded.ContentPaste, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onPasteRemote()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("复制远端所选（$mod+C）") },
+                leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onCopyRemote()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("全选（$mod+A）") },
+                leadingIcon = { Icon(Icons.Rounded.SelectAll, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onSelectAll()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("撤销（$mod+Z）") },
+                leadingIcon = { Icon(Icons.Rounded.Undo, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onUndo()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("切换大小写（Caps Lock）") },
+                leadingIcon = { Icon(Icons.Rounded.KeyboardCapslock, contentDescription = null) },
+                onClick = {
+                    open = false
+                    actions.onCapsLock()
                 },
             )
         }

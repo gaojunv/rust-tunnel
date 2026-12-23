@@ -672,3 +672,83 @@ async fn write_rejects_invalid_length_and_unknown_lane_stickily() {
         .expect_err("失败状态应保持");
     assert_eq!(again.kind(), io::ErrorKind::InvalidData);
 }
+
+/// ⑬ 批量写出：多分片大帧应合并为少量底层写（上限 8 片/次），而不是每片一次写。
+///
+/// 同时读侧仍逐片还原——批量只改变「一次交给底层多少字节」，不改线上 chunk 格式与顺序。
+#[tokio::test]
+async fn sender_batches_multiple_chunks_per_underlying_write() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    struct CountingIo {
+        inner: tokio::io::DuplexStream,
+        writes: Arc<AtomicUsize>,
+    }
+    impl tokio::io::AsyncRead for CountingIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for CountingIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(_)) = &poll {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+            }
+            poll
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (up, mut raw_peer) = tokio::io::duplex(256 * 1024);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counting = CountingIo {
+        inner: up,
+        writes: Arc::clone(&writes),
+    };
+    let sender = ChunkStream::new(Box::new(counting), plain_config()).expect("sender");
+    let (_sender_rd, mut sender_wr) = tokio::io::split(Box::new(sender) as BoxDuplex);
+
+    let payload = vec![0x5A_u8; 60_000];
+    let frame = session_frame(Lane::Screen, &payload);
+    let chunks = frame_chunks(payload.len());
+    assert!(chunks >= 40, "测试帧应至少切成 40 片（实得 {chunks}）");
+    sender_wr.write_all(&frame).await.expect("写大帧");
+    sender_wr.flush().await.expect("flush");
+
+    let mut body = Vec::new();
+    for _ in 0..chunks {
+        let (_hdr, raw) = read_raw_chunk(&mut raw_peer).await;
+        body.extend_from_slice(&raw[CHUNK_HEADER_LEN..]);
+    }
+    let mut expected_body = vec![Lane::Screen.as_u8()];
+    expected_body.extend_from_slice(&payload);
+    assert_eq!(body, expected_body, "线上字节必须逐片还原");
+
+    let write_calls = writes.load(Ordering::Relaxed);
+    let max_expected = chunks.div_ceil(MAX_BATCH_CHUNKS) + 2;
+    assert!(
+        write_calls <= max_expected,
+        "{chunks} 片应合并为至多 {max_expected} 次底层写（实测 {write_calls} 次）"
+    );
+    assert!(
+        write_calls * 4 < chunks,
+        "批量写应至少把写次数降到分片数的 1/4（实测 {write_calls}/{chunks}）"
+    );
+}

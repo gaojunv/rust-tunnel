@@ -46,7 +46,8 @@ Kotlin 侧：`android/app`，包名 `com.rusttunnel.controller`
 | `nativeSnapshot(handle): String` | 当前状态 JSON（字段见 §5） |
 | `nativeSetAudioEnabled(handle, enabled: Boolean)` | 请求被控端启停声音转发；`false` 同时是本地静音（停止采集并立即清空播放缓冲） |
 | `nativeSetAudioEnabledFor(handle, sessionId: String, enabled: Boolean)` | 按会话 id 启停声音转发（不依赖当前焦点；多开切焦点时把非焦点会话逐一静音，避免全局 `AudioSink` 混音；会话不存在时静默忽略） |
-| `nativeSetPrefer444(handle, enabled: Boolean)` | 设置是否向被控端声明 HEVC 4:4:4 解码能力（`CodecOffer.h265_444`，只对下一次会话生效）；关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0 |
+| `nativeSetPreferH265(handle, enabled: Boolean)` | 设置控制端是否优先请求 H.265/HEVC（引擎 `controller_prefer_h265`，只对下一次会话生效）；关闭后 `CodecOffer` 只声明 H.264 + VP9（`h265=false`、`h265_444=false`），被控端按协商规则选 H.264。默认开启 |
+| `nativeSetPrefer444(handle, enabled: Boolean)` | 设置是否向被控端声明 HEVC 4:4:4 解码能力（`CodecOffer.h265_444`，只对下一次会话生效，需「优先 H.265」开启）；关闭时即使设备支持也不声明，协商回退 VP9 4:4:4 或 H.265 4:2:0 |
 | `nativeH265444Supported(): Boolean` | 纯能力查询（不需要 handle）：本机 MediaCodec 真实解码内置 HEVC 4:4:4 探测码流的结果，进程内缓存；首次调用会创建一次解码器，建议在 IO 线程调用 |
 
 所有方法都允许在任意线程调用；Rust 内部只做入队/转发，不做阻塞操作。

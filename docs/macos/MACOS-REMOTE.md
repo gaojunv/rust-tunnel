@@ -144,6 +144,11 @@
 完整论证见 [`MACOS-UNATTENDED.md`](MACOS-UNATTENDED.md)。**结论（2026-11-21）：**
 
 - **锁屏（用户已登录）**：采集 + 注入都可用，是最可靠的无人值守形态（P0）。
+  - **显示器唤醒**：锁屏后显示器空闲熄灭时 SCK 不产帧（首帧等待超时）。会话首次采集
+    （`MacCaptureScreen::with_capture`）会调用 `crates/mac-capture/src/power.rs` 的
+    `DisplayAwakeGuard`：`IOPMAssertionDeclareUserActivity(kIOPMUserActiveRemote)` 点亮
+    显示器并持有 `PreventUserIdleDisplaySleep` 断言保持常亮，`release_capture`（会话结束）
+    释放断言、恢复系统原有空闲休眠。
 - **登录窗口画面**：**可以**，但必须由 `/Library/LaunchAgents` 的 LoginWindow agent
   （`LimitLoadToSessionType=[Aqua, LoginWindow]`，以 root 运行）采集，且需要
   **macOS 14.4+** 的 ScreenCaptureKit；root LaunchDaemon 够不着 WindowServer。
