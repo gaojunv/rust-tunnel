@@ -77,7 +77,13 @@ pub enum Icon {
     /// 收藏（星标）。
     Star,
     /// 会话切换：上下两支反向箭头（⇆）（3C 会话标签条 / 重连条再用到）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "v1 远程页内联标题已换成 v2 区块头；标签条/重连条 3C 接入"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "v1 远程页内联标题已换成 v2 区块头；标签条/重连条 3C 接入"
+        )
+    )]
     Switch,
     /// 控制中心「显示屏」：两台错位的显示器。
     ///
@@ -101,15 +107,24 @@ pub enum Icon {
     ///
     /// v2 已删除「更多」面板（`ControlPanelKind` 只剩 6 栏），图标本身按 01 §9.5 / 02 §8.1
     /// 的 55 项清单保留（`every_icon_is_listed` 仍覆盖它）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "v2 收口删掉「更多」面板；图标按清单保留"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v2 收口删掉「更多」面板；图标按清单保留")
+    )]
     More,
     /// 置顶（窗口）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "暂无调用点：窗口置顶功能尚未实现"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "暂无调用点：窗口置顶功能尚未实现")
+    )]
     Pin,
     /// 剪贴板。
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "暂无调用点：「剪贴板自动同步」是 switch_row（无图标）")
+        expect(
+            dead_code,
+            reason = "暂无调用点：「剪贴板自动同步」是 switch_row（无图标）"
+        )
     )]
     Clipboard,
     /// 独占键盘。
@@ -119,7 +134,10 @@ pub enum Icon {
     )]
     Keyboard,
     /// 文件上传（`Download` 的镜像）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "暂无调用点：文件侧栏的上传入口仍是文字按钮"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "暂无调用点：文件侧栏的上传入口仍是文字按钮")
+    )]
     Upload,
     /// 文件夹（文件与剪贴板侧栏 / 设备行「仅传文件」）。
     Folder,

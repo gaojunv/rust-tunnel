@@ -276,7 +276,10 @@ pub fn settings_section(
                 padded(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("正在安装更新（含 Windows 无人值守服务）…").color(p.text_1));
+                        ui.label(
+                            RichText::new("正在安装更新（含 Windows 无人值守服务）…")
+                                .color(p.text_1),
+                        );
                     });
                 });
                 return;
@@ -344,8 +347,8 @@ pub fn settings_section(
 
                 if let Some(available) = snap.available.as_ref() {
                     ui.add_space(8.0);
-                    let skipped = prefs.update_skipped_version.as_deref()
-                        == Some(available.version.as_str());
+                    let skipped =
+                        prefs.update_skipped_version.as_deref() == Some(available.version.as_str());
                     // 可用更新块：卡内二级容器（surface_2 r12 padding 12），与状态块同栏。
                     egui::Frame::new()
                         .fill(p.surface_2)

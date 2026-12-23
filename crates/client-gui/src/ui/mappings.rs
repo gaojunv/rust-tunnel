@@ -317,8 +317,7 @@ fn mono_badge(ui: &mut Ui, text: &str, tone: Tone) {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), theme::font_num_s(), fg);
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 22.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     ui.painter().galley(
         Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),

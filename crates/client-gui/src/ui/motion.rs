@@ -35,7 +35,10 @@ pub enum Curve {
     /// 线性：只给 `animate_bool_with_time` 那种极短过渡（本模块提供以便统一口径）。
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "本批所有位移都用 cubic-out / cubic-in-out；线性只为统一口径预留")
+        expect(
+            dead_code,
+            reason = "本批所有位移都用 cubic-out / cubic-in-out；线性只为统一口径预留"
+        )
     )]
     Linear,
 }
@@ -101,7 +104,13 @@ impl Ease {
     }
 
     /// 当前值（不推进时间）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "只给需要无推进读数的调用方（3B/3C）；本批直接用 animate 返回值"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "只给需要无推进读数的调用方（3B/3C）；本批直接用 animate 返回值"
+        )
+    )]
     #[must_use]
     pub fn value(&self) -> f32 {
         self.value
@@ -195,12 +204,7 @@ pub fn lerp_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color
     // 透明度漂移，必须换到非预乘 sRGBA 空间做插值再量化回去。
     let [r0, g0, b0, a0] = from.to_srgba_unmultiplied();
     let [r1, g1, b1, a1] = to.to_srgba_unmultiplied();
-    egui::Color32::from_rgba_unmultiplied(
-        mix(r0, r1),
-        mix(g0, g1),
-        mix(b0, b1),
-        mix(a0, a1),
-    )
+    egui::Color32::from_rgba_unmultiplied(mix(r0, r1), mix(g0, g1), mix(b0, b1), mix(a0, a1))
 }
 
 /// 浮点线性插值。
@@ -240,9 +244,7 @@ mod tests {
         // cubic-in-out 在四分之一处慢入、四分之三处与对称点相等。
         assert!(Curve::CubicInOut.apply(0.25) < 0.25);
         assert!((Curve::CubicInOut.apply(0.5) - 0.5).abs() < 1e-6);
-        assert!(
-            (Curve::CubicInOut.apply(0.25) + Curve::CubicInOut.apply(0.75) - 1.0).abs() < 1e-6
-        );
+        assert!((Curve::CubicInOut.apply(0.25) + Curve::CubicInOut.apply(0.75) - 1.0).abs() < 1e-6);
     }
 
     /// 自管插值器：起动画 → 中途按曲线推进 → 到点落到目标并停止（停止后不再需要重绘）。
@@ -272,13 +274,8 @@ mod tests {
     fn duration_steps_are_ordered() {
         use super::dur;
         // `black_box`：这些是常量，直接断言常量会被 `assertions_on_constants` 判为恒真。
-        let steps = std::hint::black_box([
-            dur::FAST,
-            dur::HOVER,
-            dur::EXPAND,
-            dur::MODAL,
-            dur::CAPSULE,
-        ]);
+        let steps =
+            std::hint::black_box([dur::FAST, dur::HOVER, dur::EXPAND, dur::MODAL, dur::CAPSULE]);
         assert!(
             steps.windows(2).all(|pair| pair[0] < pair[1]),
             "时长档必须严格递增：{steps:?}"
@@ -295,7 +292,10 @@ mod tests {
         assert!(mid > 50.0 && mid < 100.0);
         // 中途掉头回 0：起点必须是 mid 而不是 0。
         let retarget = ease.animate(0.5, 0.0, 1.0, Curve::CubicOut);
-        assert!((retarget - mid).abs() < 1e-6, "改目标不能跳变：{mid} → {retarget}");
+        assert!(
+            (retarget - mid).abs() < 1e-6,
+            "改目标不能跳变：{mid} → {retarget}"
+        );
         assert!(ease.is_running());
     }
 

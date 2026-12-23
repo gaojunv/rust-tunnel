@@ -98,7 +98,13 @@ impl StatusHistory {
     ///
     /// v2 §6.24 把趋势线从统计卡移走（趋势线全页只在 hero 卡出现一次），目前只有单测
     /// 消费这条序列；保留采样与接口以免将来要画隧道趋势时还要重做采样。
-    #[cfg_attr(not(test), expect(dead_code, reason = "隧道数趋势采样目前仅单测消费（v2 §6.24 去掉了统计卡趋势线）"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "隧道数趋势采样目前仅单测消费（v2 §6.24 去掉了统计卡趋势线）"
+        )
+    )]
     #[must_use]
     pub fn tunnels(&self) -> &[Option<f32>] {
         // 理由同 `rtt()`。
@@ -141,20 +147,20 @@ fn live_values(status: &ClientStatus) -> (Option<f32>, Option<f32>) {
 pub fn show(ui: &mut Ui, status: &ClientStatus, owner: IdentityOwner, history: &StatusHistory) {
     let state = TrayState::from_status_with_service(status, owner);
     widgets::scroll_area(ui, "status_page", |ui| {
-            page_header(ui, "状态", "连接与隧道概览", |_ui| {});
-            if owner.is_service() {
-                info_bar(ui, Tone::Warn, None, passive_notice());
-                ui.add_space(8.0);
-            }
-            if let Some(error) = status.last_error.as_deref() {
-                info_bar(ui, Tone::Err, Some("最近错误"), error);
-                ui.add_space(8.0);
-            }
-            hero_card(ui, status, state, history);
-            ui.add_space(16.0);
-            stat_row(ui, status);
-            ui.add_space(28.0);
-            tunnels_section(ui, status);
+        page_header(ui, "状态", "连接与隧道概览", |_ui| {});
+        if owner.is_service() {
+            info_bar(ui, Tone::Warn, None, passive_notice());
+            ui.add_space(8.0);
+        }
+        if let Some(error) = status.last_error.as_deref() {
+            info_bar(ui, Tone::Err, Some("最近错误"), error);
+            ui.add_space(8.0);
+        }
+        hero_card(ui, status, state, history);
+        ui.add_space(16.0);
+        stat_row(ui, status);
+        ui.add_space(28.0);
+        tunnels_section(ui, status);
     });
 }
 
@@ -334,15 +340,43 @@ fn stat_row(ui: &mut Ui, status: &ClientStatus) {
         if avail >= 390.0 {
             let width = ((avail - gap * 2.0) / 3.0).max(0.0);
             ui.columns(3, |columns| {
-                stat_tile(&mut columns[0], width, Icon::Route, "活跃隧道", &active, "条");
-                stat_tile(&mut columns[1], width, Icon::Refresh, "等待拨号", &pending, "条");
+                stat_tile(
+                    &mut columns[0],
+                    width,
+                    Icon::Route,
+                    "活跃隧道",
+                    &active,
+                    "条",
+                );
+                stat_tile(
+                    &mut columns[1],
+                    width,
+                    Icon::Refresh,
+                    "等待拨号",
+                    &pending,
+                    "条",
+                );
                 stat_tile(&mut columns[2], width, Icon::Clock, "在线时长", &uptime, "");
             });
         } else {
             let width = ((avail - gap) / 2.0).max(0.0);
             ui.columns(2, |columns| {
-                stat_tile(&mut columns[0], width, Icon::Route, "活跃隧道", &active, "条");
-                stat_tile(&mut columns[1], width, Icon::Refresh, "等待拨号", &pending, "条");
+                stat_tile(
+                    &mut columns[0],
+                    width,
+                    Icon::Route,
+                    "活跃隧道",
+                    &active,
+                    "条",
+                );
+                stat_tile(
+                    &mut columns[1],
+                    width,
+                    Icon::Refresh,
+                    "等待拨号",
+                    &pending,
+                    "条",
+                );
             });
             ui.add_space(gap);
             ui.columns(2, |columns| {
