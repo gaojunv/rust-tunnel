@@ -628,6 +628,54 @@ fn codec_offer_want_444_follows_controller_request_preference() {
     }
 }
 
+/// 控制端关闭「优先 H.265」后，`CodecOffer` 不得声明 H.265 / HEVC 4:4:4，只保留 H.264 + VP9；
+/// 被控端据此经 `choose_codec` 回退选 H.264。重新打开偏好则恢复声明 H.265 与 4:4:4。
+#[test]
+fn codec_offer_h265_follows_preference_and_falls_back_to_h264() {
+    /// 只声明 codec 能力的普通解码器工厂（不涉及 4:4:4）。
+    #[derive(Debug)]
+    struct PlainDecoderFactory(CodecId);
+    impl VideoDecoderFactory for PlainDecoderFactory {
+        fn codec(&self) -> CodecId {
+            self.0
+        }
+        fn create(&self) -> RemoteResult<Box<dyn VideoDecoderApi>> {
+            Err(RemoteError::Platform("仅用于能力判定测试".to_owned()))
+        }
+    }
+    let mut cfg = config("sess-1", "TOK");
+    cfg.h264_decoder_factory = Some(Arc::new(PlainDecoderFactory(CodecId::H264)));
+    cfg.h265_decoder_factory = Some(Arc::new(Claim444DecoderFactory));
+    cfg.prefer_h265 = false;
+    cfg.prefer_444 = true;
+    match codec_offer(&cfg) {
+        SessionMessage::CodecOffer {
+            h264,
+            vp9,
+            h265,
+            h265_444,
+            want_444,
+        } => {
+            assert!(h264 && vp9, "H.264 / VP9 能力不受 H.265 偏好影响");
+            assert!(!h265, "关闭优先 H.265 后不得声明 H.265");
+            assert!(!h265_444, "关闭优先 H.265 后不得声明 HEVC 4:4:4");
+            assert!(
+                want_444,
+                "want_444 仍按 prefer_444 透传（由被控端决定是否允许）"
+            );
+        }
+        other => panic!("应为 CodecOffer，实际 {other:?}"),
+    }
+    cfg.prefer_h265 = true;
+    match codec_offer(&cfg) {
+        SessionMessage::CodecOffer { h265, h265_444, .. } => {
+            assert!(h265, "开启偏好时应声明 H.265");
+            assert!(h265_444, "开启偏好且工厂支持 4:4:4 时应声明 HEVC 4:4:4");
+        }
+        other => panic!("应为 CodecOffer，实际 {other:?}"),
+    }
+}
+
 /// 假解码器记录到的生命周期调用（按发生顺序）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecoderCall {
