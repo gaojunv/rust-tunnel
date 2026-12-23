@@ -54,6 +54,8 @@ data class RemoteSession(
     val peerName: String,
     /** 目标客户端名（发起连接用的 `client_name`；被控会话为空串）。 */
     val peerClient: String,
+    /** 被控端平台标识（`macos` / `windows` / `linux` …；未知为空串）。快捷键据此选 ⌘ 还是 Ctrl。 */
+    val platform: String = "",
     /** `"controller"`（控制端）或 `"controlled"`。 */
     val role: String,
     /** `"control"` / `"view_only"` / `"file_transfer"`；未知为 null。 */
@@ -367,6 +369,8 @@ object StateParser {
                     sessionId = sessionId,
                     peerName = o.firstString("peer_name", "peerName").orEmpty(),
                     peerClient = o.firstString("peer_client", "peerClient").orEmpty(),
+                    platform = o.firstString("peer_platform", "peerPlatform", "platform", "os")
+                        .orEmpty(),
                     role = o.firstString("role")?.lowercase() ?: "controller",
                     mode = o.firstString("mode", "session_mode", "sessionMode")?.lowercase(),
                     state = o.firstString("state", "session_state", "sessionState")?.lowercase()

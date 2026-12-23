@@ -130,6 +130,7 @@ pub(crate) fn state_json(
                 "session_id": session.session_id,
                 "peer_name": session.peer_name,
                 "peer_client": session.peer_client,
+                "peer_platform": session.peer_platform,
                 "role": session_role_str(session.role),
                 "mode": mode_str(session.mode),
                 "state": session_state_str(session.state),
@@ -619,6 +620,7 @@ mod tests {
         assert_eq!(sessions[0]["session_id"], "s-a");
         assert_eq!(sessions[0]["peer_name"], "office-pc");
         assert_eq!(sessions[0]["peer_client"], "office-pc");
+        assert_eq!(sessions[0]["peer_platform"], "windows");
         assert_eq!(sessions[0]["role"], "controller");
         assert_eq!(sessions[0]["mode"], "control");
         assert_eq!(sessions[0]["state"], "connecting");
@@ -632,6 +634,7 @@ mod tests {
 
         assert_eq!(sessions[1]["session_id"], "s-b");
         assert_eq!(sessions[1]["peer_name"], "home-nas");
+        assert_eq!(sessions[1]["peer_platform"], "linux");
         assert_eq!(sessions[1]["mode"], "view_only");
         assert_eq!(sessions[1]["state"], "active");
         assert_eq!(sessions[1]["latency_ms"], 14);
