@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use rust_tunnel_mac_capture::{
     CaptureInfo as MacCaptureInfo, CapturedFrame, CapturedGpuFrame, CursorShape as MacCursorShape,
-    DisplayInfo as MacDisplay, GpuFrameBuffer, MacCapture,
+    DisplayAwakeGuard, DisplayInfo as MacDisplay, GpuFrameBuffer, MacCapture,
 };
 use rust_tunnel_remote::screen::{
     CaptureInfo, CapturedPatches, CursorShape, GpuFrame, ScreenPatch,
@@ -55,6 +55,12 @@ type PhysicalCache = Option<(u32, (u32, u32), Instant)>;
 
 pub struct MacCaptureScreen {
     inner: Mutex<Option<MacCapture>>,
+    /// 会话期间的「显示器保持常亮」守卫（首次采集时创建并唤醒显示器，
+    /// `release_capture` 时释放）。
+    ///
+    /// 锁屏后显示器空闲熄灭时 ScreenCaptureKit 不产帧（首帧等待超时）；持有它期间
+    /// 显示器不会因空闲再次熄灭，会话结束后自动恢复系统原有节能行为。
+    awake: Mutex<Option<DisplayAwakeGuard>>,
     /// 最近一次采集/操作后的平台读数快照。
     ///
     /// `capture_info()` 每秒被会话循环内联调用一次；它**绝不能**去抢 `inner`
@@ -75,6 +81,7 @@ impl MacCaptureScreen {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            awake: Mutex::new(None),
             telemetry: Mutex::new(CaptureInfo {
                 backend: "ScreenCaptureKit".to_owned(),
                 ..CaptureInfo::default()
@@ -90,10 +97,14 @@ impl MacCaptureScreen {
     ) -> RemoteResult<R> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
+            // 会话开始（首次采集）：先声明远端用户活动点亮显示器并持有防休眠断言。
+            // 锁屏/熄屏时 ScreenCaptureKit 不产帧，不唤醒显示器就会卡在「等待首帧」。
+            let awake = DisplayAwakeGuard::acquire();
             let capture = MacCapture::new().map_err(|err| {
                 RemoteError::Platform(format!("ScreenCaptureKit 初始化失败: {err}"))
             })?;
             *guard = Some(capture);
+            *self.awake.lock().unwrap_or_else(PoisonError::into_inner) = Some(awake);
         }
         let capture = guard
             .as_mut()
@@ -220,9 +231,14 @@ impl ScreenSource for MacCaptureScreen {
             .flatten()
     }
 
-    /// 会话结束：丢弃 SCK 采集器（`MacCapture::drop` 会停流并拆除输出），
-    /// 让系统的「正在录屏」指示随会话结束消失。下次采集在 `with_capture` 里惰性重建。
+    /// 会话结束：释放「显示器常亮」断言（恢复系统空闲休眠）并丢弃 SCK 采集器
+    /// （`MacCapture::drop` 会停流并拆除输出），让系统的「正在录屏」指示随会话结束消失。
+    /// 下次采集在 `with_capture` 里惰性重建。
     fn release_capture(&self) {
+        self.awake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let dropped = self
             .inner
             .lock()
