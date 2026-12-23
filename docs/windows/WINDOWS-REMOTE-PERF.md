@@ -195,3 +195,117 @@ cargo build --release -p rust-tunnel-remote --example loopback_bench --target x8
 - `cargo clippy -p rust-tunnel-remote -p rust-tunnel-win-video --all-targets -- -D warnings`：通过。
 - remote 全量单测仅剩 2 例已知环境失败（`file::tests::oversize_transfers_are_rejected`、
   `transfer::tests::upload_over_cap_is_rejected`：写 1 TiB 稀疏文件报磁盘空间不足）。
+
+---
+
+## 6. 第六轮（2026-12-22）：分阶段极限延迟优化（采集 / 编码 / 传输 / 解码 / 显示）
+
+本轮按管线五段逐项压延迟，所有改动均在 RTX 5070 Ti + 3840×2160@60 显示器 + Core Ultra 7
+265K 上用 `loopback_bench` 真机回环（WGC-GPU 采集整屏 4K → NVENC H.265 1080p/10 Mbps/
+60 fps → ChunkStream + AEAD → MF DXVA 解码）与真机 GPU 单测复测。
+
+### 6.1 编码：NVENC 低延迟 deferred 收集（协议不变，默认 12 ms 预算）
+
+- **问题**：`supports_deferred_output` 的编码器（NVENC 异步会话）在 12-19 的流水接线里
+  「第 N 帧提交、第 N+1 帧才收第 N 帧输出」——用一帧间隔（60 fps 16.7 ms / 30 fps 33 ms）
+  换帧间重叠。实测 `RUST_TUNNEL_NVENC_ASYNC=1` 且旧收集语义时 e2e p50 23 / p95 26 ms，
+  比同步路径（10 / 13 ms）整整多一个采集周期。
+- **改动**：
+  - `remote/media/codec.rs`：`VideoEncoderApi::deferred_frame_wait_budget()`（默认 0，保持
+    旧流水语义；测试桩/未声明编码器逐位不变）。
+  - `remote/engine/controlled/encode.rs`：`encode_worker_item` 的 `CollectPlan::One` 在预算
+    非零时提交后**限时**循环收集（含本帧，按 FIFO），预算内没完成则保留挂起帧下一拍再收；
+    首帧（创建编码器那一项）也走 `CollectPlan::One`，因此首帧同样不拖到下一拍。
+  - `client-gui/remote/win_video.rs`：`NvencAdapter` 声明预算 12 ms（`RUST_TUNNEL_DEFERRED_WAIT_MS`
+    可覆盖，0 = 关闭；上限 50 ms），新增解析单测。
+  - `loopback_bench.rs`：NVENC 适配器补齐真实客户端的 **GPU 缩放直通（TextureScaler 3 环）
+    + 异步两段式流水 + 低延迟收集**，使回环压测覆盖真实 4K→1080p 客户端路径（旧适配器
+    每次 4K 回读 + CPU 缩放，enc 23 ms 不代表真实路径）。
+- **实测（1080p H.265 10 Mbps 60 fps，10 s，同步 vs 异步预算 0 / 12 ms）**：
+
+| 路径 | 编码帧率 | e2e p50 / p95 (ms) | enc 阶段 p50 (ms) | 说明 |
+|---|---|---|---|---|
+| 同步（`RUST_TUNNEL_NVENC_ASYNC=0`） | 43.2 fps | 10 / 13 | 4.70 | 基线 |
+| 异步 + 旧流水（预算 0） | 50.6 fps | **23 / 26** | 18.18 | 多等一帧 |
+| 异步 + 低延迟收集（预算 12 ms） | 50.2 fps | **10 / 12** | 4.65 | 延迟与同步持平，吞吐保持异步优势 |
+
+- 异步路径延迟 **−57%（p50）/ −54%（p95）**，且编码吞吐不降（50.2 vs 50.6 fps），比同步
+  路径编码帧率约 +16%。本轮最初保留显式开关；**2026-12-23 已按验证结果把异步改为默认开启**
+  （`RUST_TUNNEL_NVENC_ASYNC=0` / `off` / `false` 可强制同步回退，见 §6.7）。
+
+### 6.2 解码：NV12 打包常驻并行拷贝池 + 双平面合并任务
+
+- **问题**：DXVA 回读路径 `pack_nv12` 用 `std::thread::scope` 每帧、每平面各新建 3–4 条
+  OS 线程（4K/1080p 每帧 Y/UV 两次分发），1080p 四段拆解 `color_us` 实测 1.4–2.9 ms。
+- **改动**：
+  - 新增 `win-video/copy_pool.rs`：常驻 3 条 worker + 调用线程参与（最多 4 路并行），
+    `Mutex<Option<Arc<CopyJob>>> + Condvar` 任务分发；任务完成前提交方等待（裸地址生命周期
+    安全）；**一次任务合并拷贝 NV12 Y + UV 两平面**（总行数一起均分，只唤醒一次）。
+  - `win-video/decode/mod.rs` 的 `pack_nv12` Interleaved 分支改为一次
+    `parallel_copy_nv12`；Planar/小平面保持原路径；单测覆盖两平面逐字节一致与连续多轮复用。
+- **实测（1080p 解码四段拆解，`RT_DECODE_BREAKDOWN=1`）**：
+  - `color_us`：1.4–2.9 ms → **0.9–1.4 ms**（约 −45%）；单帧 `dec` 总耗时 3.2–4.2 ms →
+    2.5–3.0 ms。
+  - 回环汇总 `dec` 阶段：p50 4.08~4.11 ms / p95 6.2 ms → **p50 2.8–3.1 ms / p95 4.3–4.6 ms**
+    （约 −30%，4K 同样受益，受 DXVA 回读 5 ms 大头上限约束）。
+
+### 6.3 传输：ChunkStream 发送端批量写（1200 B 分片合并）
+
+- **问题**：`sender_task` 每个 1200 B 分片单独 `write_all + flush`；4K P 帧 20–150 KB 需要
+  17–125 次异步写/系统调用与锁往返；每片还各做一次 `ChunkHeader::encode` 临时 Vec 分配。
+- **改动**：`remote/net/chunk_stream.rs` 的 `pop_step` 每次持锁批量取至多 8 片（≈9.6 KB）
+  连续 chunk 追加进复用缓冲（同一批内仍严格按 Control > Audio > Video > File 调度优先级
+  逐片挑选），`sender_task` 每批只写一次；缓冲按 `8 × MAX_DATAGRAM_BYTES` 预分配后跨批复用。
+- **验证**：新增单测 `sender_batches_multiple_chunks_per_underlying_write`：60,000 B 帧切
+  51 片，底层写次数从 51 降至 ≤7（断言 ≤ceil(chunks/8)+2 且 < chunks/4），读侧逐字节还原；
+  回环 `write` 阶段 p50 ~0.04 ms 持平，收益主要体现在真实 TCP/UDP 链路的系统调用与锁次数。
+
+### 6.4 显示：零拷贝上屏着色器跳过无用 4-tap 采样
+
+- **问题**：`ZERO_COPY_SHADER::sample_rgb` 无论是否缩小都先算 4 次额外纹理采样再
+  `mix(fetch, boxed, smoothstep(1.2, 2.0, foot))`；1:1 原尺寸 / 放大显示（远程桌面最常见）
+  时权重恒为 0，等于每像素白白 5 次采样。
+- **改动**：`client-gui/remote/zero_copy_renderer.rs` 在 `foot <= 1.2` 时直接返回单次
+  `fetch(uv)`，仅在缩小 >1.2× 时才走 4-tap 盒式预滤波（数学结果与旧版一致）。
+- **实测**：新增 `#[ignore]` 真机基准 `zero_copy_shader_branch_benchmark_real_gpu`（4K
+  离屏 20 遍取最优）：旧 5 采样 **80.9 us/帧** → 新 1 采样 **38.4 us/帧**（**−52.5%**）；
+  真机 `zero_copy_wgpu_dx12_import_and_render_real_gpu` 8 帧导入/3-slot 复用/颜色比对通过
+  （均值误差 0.93/255、alpha 全 255）。
+
+### 6.5 采集：去掉每 2 秒全量显示器枚举 + 视频模式不再克隆脏格点网格
+
+- **问题 1**：`WinVideoScreen` 每 2 秒校验显示器时都调 `xcap::Monitor::all()` + 逐字段读
+  geometry + `capture::enumerate_monitors()`；在 DPI 口径不一致（xcap 物理像素 vs 无感知
+  Win32 虚拟化坐标）时还会误判几何变化直接重开采集源（实测一次 120–170 ms 停顿）。
+- **改动 1**：`win-video/capture/mod.rs` 新增 `monitor_rect(hmonitor)`（`GetMonitorInfoW`，
+  微秒级）；`client-gui/remote/win_video.rs` 缓存源保存 `hmonitor` 与 win-video 口径的
+  `hardware_rect`，2 秒校验只做一次 `monitor_rect` 比较，全部一致就刷新时间戳直接返回；
+  句柄失效/矩形变化或 30 s 兜底才全量枚举。真机对照：单次校验 7–14 us → **0 us**（约 7–14×）。
+- **问题 2**：视频模式（`capture_texture_with_change`）每帧也走 `changed_with_grid`：填
+  57.6 KB 脏格点网格并 `clone()` 一份 `DirtyGrid::cells`，随后丢弃。
+- **改动 2**：`win-video/capture/change.rs` 新增不建网格的 `changed_only` / `count_differing`
+  快速路径；`wgc.rs` 的 `capture_texture_inner(need_grid)` 按需选择（只有补丁模式要网格）。
+  4K/1080p 回环 `cap` 阶段 p50 1.0–1.1 ms，无回归（采集本身已是 WGC CopyResource + Map
+  同步的 GPU 下限；剩余抖动来自合成器帧相位）。
+
+### 6.6 验证汇总
+
+| 项目 | 结果 |
+|---|---|
+| `cargo test -p rust-tunnel-remote --lib --target x86_64-pc-windows-gnu` | **692 passed / 0 failed / 3 ignored**（含新增低延迟收集、批量写回归） |
+| `cargo test -p rust-tunnel-win-video --lib --target x86_64-pc-windows-gnu` | **215 passed / 0 failed / 5 ignored**（含 copy_pool 3 项、monitor_rect） |
+| `cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui --target x86_64-pc-windows-gnu` | **328 passed / 0 failed / 4 ignored** + 2 项 `#[ignore]` 真机基准手动通过（采集校验、4K 着色器） |
+| `cargo clippy -p rust-tunnel-remote --lib` / `-p rust-tunnel-win-video --lib` / `-p rust-tunnel-client-gui --bin` / `--example loopback_bench -- -D warnings` | 全部通过 |
+| `rustfmt --check`（仅本轮改动文件） | 通过 |
+
+新增环境变量：`RUST_TUNNEL_DEFERRED_WAIT_MS`（NVENC 异步流水单拍收集预算，默认 12 ms，
+0 = 旧流水、上限 50 ms）。
+
+### 6.7 2026-12-23：NVENC 异步流水改为默认开启 + 抬版 0.36.0
+
+- `win-video/nvenc/encoder.rs::parse_async_switch` 语义改为「缺省/空/其余值启用，仅显式
+  `0`/`off`/`false`（容忍空白与大小写）关闭同步回退」；初始化任一步失败仍粘性回退同步。
+  真机异步单测不再需要 `RUST_TUNNEL_NVENC_ASYNC=1` 才运行（`=0` 时按预期跳过），
+  `async_switch_parsing` 单测同步覆盖默认开启/显式关闭/非法值（非法值按开启处理）。
+- 客户端四个发布 crate（`client` / `client-gui` / `win-platform` / `win-service`）同步抬到
+  **0.36.0**；数据面 v16（0.35.0 发布时为 v15，两端需同为 0.36.0 才能会话）。

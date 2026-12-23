@@ -63,8 +63,11 @@ name = "rust-tunnel-client-gui"
 #          Windows 多播出口选错导致 UPnP/NAT-PMP/PCP 全部静默跳过。数据面仍是 v15，与 0.32.5 可互控。
 # 0.35.0 = 远程桌面多开（控制端同时控制多台 + 会话切换/焦点音频收敛）与 Android 文字优先 HEVC 4:4:4
 #          探测开关；UPnP/NAT-PMP/PCP 端口映射与 TCP 打洞端点登记改为会话按需（仅在远程会话尝试/进行期间
-#          申请，最后一个会话断开即撤销）。数据面仍为 v15，与 0.34.0 可互控。
-version = "0.35.0"
+#          申请，最后一个会话断开即撤销）。
+# 0.36.0 = 数据面 v16（编解码偏好按角色拆分，CodecOffer 追加 want_444；0.35.0 为 v15，两端需同为
+#          0.36.0）；Windows 远程五段延迟优化（NVENC 异步流水默认开启 + 12 ms 低延迟收集、解码 NV12
+#          常驻并行拷贝池、分片批量写、零拷贝着色器单采样、采集校验与无网格检测加速）。
+version = "0.36.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

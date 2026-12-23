@@ -294,7 +294,9 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
   `RemoteSessionIncoming` 阶段只放行 `ViewOnly`，平台层再装空注入器与无剪贴板实现。
   安装/验证/限制见 `docs/macos/MACOS-LOGIN-AGENT.md`。
 - **发布**：功能完成时把 `client`/`client-gui`/`win-platform`/`win-service` 同步抬到
-  **0.35.0**（`v0.35.0` 与 `gui-v0.35.0` 同一版本）；服务端门控无需改动（数据面仍 v15）。
+  **0.36.0**（`v0.36.0` 与 `gui-v0.36.0` 同一版本）；服务端门控无需改动。数据面 v16
+  （编解码偏好按角色拆分，0.35.0 发布时为 v15，两端需同为 0.36.0）；本版含 Windows 远程
+  五段延迟优化，NVENC 异步流水默认开启（`RUST_TUNNEL_NVENC_ASYNC=0` 可回退同步）。
 
 #### 客户端 GUI 自更新（控制通道内传输）
 
