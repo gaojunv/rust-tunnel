@@ -76,12 +76,14 @@ pub enum Icon {
     SpeakerMuted,
     /// 收藏（星标）。
     Star,
-    /// 会话切换：上下两支反向箭头（⇆）。
+    /// 会话切换：上下两支反向箭头（⇆）（3C 会话标签条 / 重连条再用到）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "v1 远程页内联标题已换成 v2 区块头；标签条/重连条 3C 接入"))]
     Switch,
     /// 控制中心「显示屏」：两台错位的显示器。
     ///
-    /// 下列图标属于 01 §6.3 的既定清单（`every_icon_is_listed` 已锁 43 项）。其中 6 个已被
-    /// 控制中心栏目用上；剩下 6 个暂无调用点（原因逐项注明），故按项豁免 `dead_code`。
+    /// 下列图标属于 v2 §9.5 的既定清单（`every_icon_is_listed` 已锁 55 项）。3A 只用得到
+    /// 外壳/控件库需要的那些；其余暂无调用点，按项用 `cfg_attr(not(test), expect(dead_code))`
+    /// 豁免——测试构建里 `every_icon_is_listed` 会构造全部变体，那时 `expect` 会变成未触发。
     Displays,
     /// 控制中心「画质」：四角星。
     Sparkle,
@@ -94,34 +96,64 @@ pub enum Icon {
     /// 全屏。
     Fullscreen,
     /// 退出远控：门框 + 右向箭头。
-    #[allow(
-        dead_code,
-        reason = "暂无调用点：控制中心的「退出」是 Danger 文字按钮（01 §4.4.2 要求有文字）"
-    )]
     Logout,
     /// 溢出「更多」：三个点。
+    ///
+    /// v2 已删除「更多」面板（`ControlPanelKind` 只剩 6 栏），图标本身按 01 §9.5 / 02 §8.1
+    /// 的 55 项清单保留（`every_icon_is_listed` 仍覆盖它）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "v2 收口删掉「更多」面板；图标按清单保留"))]
     More,
     /// 置顶（窗口）。
-    #[allow(dead_code, reason = "暂无调用点：窗口置顶功能尚未实现")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "暂无调用点：窗口置顶功能尚未实现"))]
     Pin,
     /// 剪贴板。
-    #[allow(
-        dead_code,
-        reason = "暂无调用点：「剪贴板自动同步」是 switch_row（无图标）"
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "暂无调用点：「剪贴板自动同步」是 switch_row（无图标）")
     )]
     Clipboard,
     /// 独占键盘。
-    #[allow(dead_code, reason = "暂无调用点：「独占键盘」是 switch_row（无图标）")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "暂无调用点：「独占键盘」是 switch_row（无图标）")
+    )]
     Keyboard,
     /// 文件上传（`Download` 的镜像）。
-    #[allow(dead_code, reason = "暂无调用点：文件侧栏的上传入口仍是文字按钮")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "暂无调用点：文件侧栏的上传入口仍是文字按钮"))]
     Upload,
-    /// 文件夹（文件与剪贴板侧栏）。
-    #[allow(
-        dead_code,
-        reason = "暂无调用点：「文件与剪贴板侧栏」是 switch_row（无图标）"
-    )]
+    /// 文件夹（文件与剪贴板侧栏 / 设备行「仅传文件」）。
     Folder,
+    /// 标题栏「最小化」。
+    Minimize,
+    /// 标题栏「最大化」。
+    Maximize,
+    /// 标题栏「还原」（最大化后画它）。
+    Restore,
+    /// 仅观看（远程页设备行）。
+    Eye,
+    /// 直连 / 重试 P2P。
+    Link,
+    /// 日志级别过滤。
+    #[cfg_attr(not(test), expect(dead_code, reason = "日志页过滤在 3B 接入"))]
+    Filter,
+    /// 命令面板（P1，本轮不落地）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "命令面板是 P1，本轮不实现"))]
+    Command,
+    /// 命令面板「执行」。
+    #[cfg_attr(not(test), expect(dead_code, reason = "命令面板是 P1，本轮不实现"))]
+    Enter,
+    /// 返回（镜像 `ChevronRight`）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "窄屏设置子导航返回在 3B 接入"))]
+    ChevronLeft,
+    /// 待确认接入提醒。
+    #[cfg_attr(not(test), expect(dead_code, reason = "待确认角标在 3B 接入"))]
+    Bell,
+    /// 面板 / 侧栏拖拽把手。
+    #[cfg_attr(not(test), expect(dead_code, reason = "侧栏拖拽把手在 3C 接入"))]
+    Grip,
+    /// 仅文件模式 / 等待首帧。
+    #[cfg_attr(not(test), expect(dead_code, reason = "会话窗口等待画面在 3C 接入"))]
+    ScreenOff,
 }
 
 /// 分配一枚 `size`×`size` 的图标并返回悬停响应。
@@ -439,6 +471,91 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
                 (3.0, 19.0),
             ]);
         }
+        Icon::Minimize => pen.line(&[(5.5, 12.0), (18.5, 12.0)]),
+        Icon::Maximize => pen.rounded_rect(5.5, 5.5, 18.5, 18.5, 2.0),
+        Icon::Restore => {
+            // 后框（偏左上）：只画露出来的上边与左边，右边/下边被前框盖住。
+            pen.line(&[(9.25, 4.5), (7.5, 4.5)]);
+            pen.cubic((7.5, 4.5), (5.9, 4.5), (4.5, 5.9), (4.5, 7.5));
+            pen.line(&[(4.5, 7.5), (4.5, 12.25)]);
+            // 前框（偏右下，完整）。
+            pen.rounded_rect(9.5, 9.5, 19.5, 19.5, 2.0);
+        }
+        Icon::Eye => {
+            // 上弧 (4,12)–(12,~7)–(20,12) + 下弧对称 + 瞳孔。
+            pen.cubic((4.0, 12.0), (7.0, 5.5), (17.0, 5.5), (20.0, 12.0));
+            pen.cubic((20.0, 12.0), (17.0, 18.5), (7.0, 18.5), (4.0, 12.0));
+            pen.circle(12.0, 12.0, 2.4);
+        }
+        Icon::Link => {
+            // 两节链环：两个环 + 中间一段斜连线。
+            pen.circle(8.6, 15.4, 3.0);
+            pen.circle(15.4, 8.6, 3.0);
+            pen.line(&[(10.7, 13.3), (13.3, 10.7)]);
+        }
+        Icon::Filter => {
+            // 漏斗：上横 → 两条斜边 → 收窄的柄。
+            pen.line(&[(5.0, 6.0), (19.0, 6.0)]);
+            pen.line(&[(19.0, 6.0), (13.6, 12.4)]);
+            pen.line(&[(13.6, 12.4), (13.6, 18.2)]);
+            pen.line(&[(13.6, 18.2), (10.4, 18.2)]);
+            pen.line(&[(10.4, 18.2), (10.4, 12.4)]);
+            pen.line(&[(10.4, 12.4), (5.0, 6.0)]);
+        }
+        Icon::Command => {
+            // ⌘：中心方 + 四角 3/4 圆弧。
+            pen.rounded_rect(9.0, 9.0, 15.0, 15.0, 1.2);
+            let tau = std::f32::consts::TAU;
+            pen.arc(6.8, 6.8, 2.2, 0.0, tau * 0.75);
+            pen.arc(
+                17.2,
+                6.8,
+                2.2,
+                std::f32::consts::FRAC_PI_2,
+                std::f32::consts::FRAC_PI_2 + tau * 0.75,
+            );
+            pen.arc(
+                17.2,
+                17.2,
+                2.2,
+                std::f32::consts::PI,
+                std::f32::consts::PI + tau * 0.75,
+            );
+            pen.arc(
+                6.8,
+                17.2,
+                2.2,
+                std::f32::consts::PI * 1.5,
+                std::f32::consts::PI * 1.5 + tau * 0.75,
+            );
+        }
+        Icon::Enter => {
+            // 回车折线：上 → 下 → 左 + 左向箭头。
+            pen.line(&[(18.0, 6.0), (18.0, 13.0), (7.0, 13.0)]);
+            pen.line(&[(10.5, 9.5), (7.0, 13.0), (10.5, 16.5)]);
+        }
+        Icon::ChevronLeft => pen.line(&[(14.5, 6.5), (9.0, 12.0), (14.5, 17.5)]),
+        Icon::Bell => {
+            // 铃体：顶钮 + 上弧 + 下摆 + 铃舌。
+            pen.dot(12.0, 4.8, 1.1);
+            pen.cubic((7.0, 16.0), (8.2, 8.6), (15.8, 8.6), (17.0, 16.0));
+            pen.line(&[(6.2, 16.0), (17.8, 16.0)]);
+            pen.cubic((10.4, 18.6), (11.2, 19.2), (12.8, 19.2), (13.6, 18.6));
+        }
+        Icon::Grip => {
+            for y in [7.0_f32, 12.0, 17.0] {
+                pen.dot(9.5, y, 1.35);
+                pen.dot(14.5, y, 1.35);
+            }
+        }
+        Icon::ScreenOff => {
+            // 显示器框 + 支架 + 斜杠（斜杠断两段，避免与框线糊在一起）。
+            pen.rounded_rect(4.5, 4.5, 19.5, 15.5, 2.0);
+            pen.line(&[(12.0, 15.5), (12.0, 19.5)]);
+            pen.line(&[(8.5, 19.5), (15.5, 19.5)]);
+            pen.line(&[(5.2, 18.8), (10.6, 13.4)]);
+            pen.line(&[(13.4, 10.6), (18.8, 5.2)]);
+        }
     }
 }
 
@@ -447,8 +564,8 @@ pub fn app_mark(ui: &mut Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = crate::ui::theme::palette(ui.style());
     let painter = ui.painter();
-    // 圆角 0.28·size（28 → 8，与 01 §4.1.1 的「圆角 8」一致）。
-    crate::ui::theme::brand_fill(painter, rect, size * 0.28, p.brand_from, p.brand_to);
+    // 圆角 0.26·size（v2 §9.5：24 → 6、28 → 7）；渐变只允许出现在 app mark 与空状态插画底。
+    crate::ui::theme::brand_fill(painter, rect, size * 0.26, p.brand_from, p.brand_to, None);
     let k = size / 24.0;
     let origin = rect.min + (rect.size() - Vec2::splat(size)) / 2.0;
     let pen = Pen {
@@ -603,7 +720,19 @@ mod tests {
             Icon::Keyboard,
             Icon::Upload,
             Icon::Folder,
+            Icon::Minimize,
+            Icon::Maximize,
+            Icon::Restore,
+            Icon::Eye,
+            Icon::Link,
+            Icon::Filter,
+            Icon::Command,
+            Icon::Enter,
+            Icon::ChevronLeft,
+            Icon::Bell,
+            Icon::Grip,
+            Icon::ScreenOff,
         ];
-        assert_eq!(icons.len(), 43);
+        assert_eq!(icons.len(), 55);
     }
 }

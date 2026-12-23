@@ -6,7 +6,7 @@
 use egui::{RichText, Ui};
 
 use super::icons::{self, Icon};
-use super::theme::palette;
+use super::theme::{self, palette};
 use super::widgets::{self, ButtonKind, Tone};
 use crate::prefs::GuiPrefs;
 use crate::update::UpdateBridge;
@@ -72,7 +72,7 @@ pub fn modal(
                      客户端随后自动重启。",
                 )
                 .size(12.0)
-                .color(p.text_weak),
+                .color(p.text_2),
             );
             return;
         }
@@ -84,7 +84,7 @@ pub fn modal(
                 String::new()
             };
             ui.label(RichText::new(format!("正在下载 {}{counter}", progress.version)).strong());
-            ui.label(RichText::new(&progress.name).size(12.0).color(p.text_weak));
+            ui.label(RichText::new(&progress.name).size(12.0).color(p.text_2));
             ui.add_space(4.0);
             let fraction = fraction(progress.received, progress.total);
             progress_bar(
@@ -99,7 +99,7 @@ pub fn modal(
             ui.label(
                 RichText::new("下载完成后会自动校验并重启应用。")
                     .size(12.0)
-                    .color(p.text_weak),
+                    .color(p.text_2),
             );
             // 下载期间弹窗由 `download` 保持可见（进度必须能被看到），「关闭」与「稍后」同语义。
             if close {
@@ -135,8 +135,8 @@ pub fn modal(
         };
         // 版本摘要卡：新版本 / 当前版本，一眼看出跨度。
         egui::Frame::new()
-            .fill(p.surface_raised)
-            .stroke(egui::Stroke::new(1.0_f32, p.stroke))
+            .fill(p.surface_2)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
@@ -144,7 +144,7 @@ pub fn modal(
                     let (rect, _) =
                         ui.allocate_exact_size(egui::Vec2::splat(38.0), egui::Sense::hover());
                     ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(10), p.accent_dim);
+                        .rect_filled(rect, egui::CornerRadius::same(10), p.accent_soft);
                     icons::paint(
                         ui.painter(),
                         egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0)),
@@ -157,13 +157,13 @@ pub fn modal(
                         ui.label(
                             RichText::new(format!("发现新版本 {}", available.version))
                                 .font(icons::heading_font(16.0))
-                                .color(p.text),
+                                .color(p.text_1),
                         );
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(format!("当前版本 {}", env!("CARGO_PKG_VERSION")))
                                 .size(12.0)
-                                .color(p.text_weak),
+                                .color(p.text_2),
                         );
                     });
                 });
@@ -176,7 +176,7 @@ pub fn modal(
                 available.file.name
             ))
             .size(12.0)
-            .color(p.text_weak),
+            .color(p.text_2),
         );
         if let Some(service) = available.service.as_ref() {
             ui.label(
@@ -186,7 +186,7 @@ pub fn modal(
                     human_bytes(service.size)
                 ))
                 .size(12.0)
-                .color(p.text_weak),
+                .color(p.text_2),
             );
         }
         ui.add_space(10.0);
@@ -201,7 +201,7 @@ pub fn modal(
                 if widgets::button(ui, "稍后", None, ButtonKind::Secondary).clicked() {
                     action = Some(UpdateAction::Dismiss);
                 }
-                if widgets::button(ui, "跳过此版本", None, ButtonKind::Subtle).clicked() {
+                if widgets::button(ui, "跳过此版本", None, ButtonKind::Ghost).clicked() {
                     action = Some(UpdateAction::Skip(available.version.clone()));
                 }
             });
@@ -210,7 +210,7 @@ pub fn modal(
         ui.label(
             RichText::new("更新通过已加密的控制通道下载，并校验 SHA-256 后才替换本机程序。")
                 .size(12.0)
-                .color(p.text_weak),
+                .color(p.text_2),
         );
         if close {
             action = Some(UpdateAction::Dismiss);
@@ -219,7 +219,7 @@ pub fn modal(
     action
 }
 
-/// 设置页的「软件更新」一节（Fluent 卡片）。
+/// 设置页的「软件更新」一节（设置 › 更新，与其它分类同款 r16 分组卡、行 56）。
 ///
 /// 返回 `(偏好是否变化, 用户动作)`；调用方负责落盘偏好并执行动作。
 #[must_use]
@@ -235,19 +235,24 @@ pub fn settings_section(
     let mut action = None;
     let mut changed = false;
     let snap = update.snapshot();
-    let p = palette(ui.style());
 
-    widgets::card_titled_icon(
+    widgets::settings_group_card(
         ui,
-        Icon::Refresh,
+        Some(Icon::Refresh),
         "软件更新",
         Some("通过已加密的控制通道下载，并校验 SHA-256 后替换本机程序"),
         |ui| {
-            widgets::key_value(ui, "当前版本", env!("CARGO_PKG_VERSION"), false);
+            let p = palette(ui.style());
+            widgets::settings_row(ui, "当前版本", None, |ui| {
+                value_label(ui, env!("CARGO_PKG_VERSION"));
+            });
             if let Some(version) = snap.up_to_date.as_ref() {
-                widgets::key_value(ui, "最新版本", version.as_str(), false);
+                widgets::divider(ui);
+                widgets::settings_row(ui, "最新版本", None, |ui| {
+                    value_label(ui, version);
+                });
             }
-            ui.add_space(4.0);
+            widgets::divider(ui);
             if widgets::switch_row(
                 ui,
                 "自动检查更新",
@@ -265,122 +270,160 @@ pub fn settings_section(
                 );
             }
 
+            widgets::divider(ui);
+
             if snap.applying {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在安装更新（含 Windows 无人值守服务）…");
+                padded(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在安装更新（含 Windows 无人值守服务）…").color(p.text_1));
+                    });
                 });
                 return;
             }
 
             if let Some(progress) = snap.download.as_ref() {
-                ui.add_space(4.0);
-                let counter = if progress.total_files > 1 {
-                    format!("（{}/{}）", progress.index, progress.total_files)
-                } else {
-                    String::new()
-                };
-                ui.label(format!("正在下载 {}{counter}…", progress.version));
-                ui.label(RichText::new(&progress.name).size(12.0).color(p.text_weak));
-                let fraction = fraction(progress.received, progress.total);
-                progress_bar(
-                    ui,
-                    fraction,
-                    &format!(
-                        "{} / {}",
-                        human_bytes(progress.received),
-                        human_bytes(progress.total)
-                    ),
-                );
+                padded(ui, |ui| {
+                    let counter = if progress.total_files > 1 {
+                        format!("（{}/{}）", progress.index, progress.total_files)
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        RichText::new(format!("正在下载 {}{counter}…", progress.version))
+                            .font(icons::heading_font(14.0))
+                            .color(p.text_1),
+                    );
+                    ui.label(
+                        RichText::new(&progress.name)
+                            .font(theme::font_caption())
+                            .color(p.text_2),
+                    );
+                    let fraction = fraction(progress.received, progress.total);
+                    progress_bar(
+                        ui,
+                        fraction,
+                        &format!(
+                            "{} / {}",
+                            human_bytes(progress.received),
+                            human_bytes(progress.total)
+                        ),
+                    );
+                });
                 return;
             }
 
             if let Some(err) = snap.error.as_ref() {
-                ui.add_space(4.0);
-                widgets::info_bar(ui, Tone::Err, None, err);
-                if widgets::secondary_button(ui, "清除").clicked() {
-                    action = Some(UpdateAction::ClearError);
-                }
+                padded(ui, |ui| {
+                    widgets::info_bar(ui, Tone::Err, None, err);
+                    ui.add_space(4.0);
+                    if widgets::secondary_button(ui, "清除").clicked() {
+                        action = Some(UpdateAction::ClearError);
+                    }
+                });
                 return;
             }
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let supported = snap.supported;
-                let check = ui
-                    .add_enabled_ui(supported, |ui| {
-                        if !supported {
-                            ui.set_opacity(0.45);
-                        }
-                        widgets::secondary_button(ui, "检查更新")
-                    })
-                    .inner;
-                if check.clicked() {
-                    action = Some(UpdateAction::CheckNow);
-                }
-                if !supported {
+            padded(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let supported = snap.supported;
+                    let check = ui
+                        .add_enabled_ui(supported, |ui| widgets::secondary_button(ui, "检查更新"))
+                        .inner;
+                    if check.clicked() {
+                        action = Some(UpdateAction::CheckNow);
+                    }
+                    if !supported {
+                        ui.label(
+                            RichText::new("连接服务器后可用；Windows 服务接管身份期间不可用")
+                                .font(theme::font_caption())
+                                .color(p.text_2),
+                        );
+                    }
+                });
+
+                if let Some(available) = snap.available.as_ref() {
+                    ui.add_space(8.0);
+                    let skipped = prefs.update_skipped_version.as_deref()
+                        == Some(available.version.as_str());
+                    // 可用更新块：卡内二级容器（surface_2 r12 padding 12），与状态块同栏。
+                    egui::Frame::new()
+                        .fill(p.surface_2)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if skipped {
+                                    format!("新版本 {} 已跳过", available.version)
+                                } else {
+                                    format!(
+                                        "发现新版本 {}（{}）",
+                                        available.version,
+                                        human_bytes(available.file.size)
+                                    )
+                                })
+                                .font(icons::heading_font(14.0))
+                                .color(p.text_1),
+                            );
+                            if available.service.is_some() && !skipped {
+                                ui.label(
+                                    RichText::new(
+                                        "将同时更新 Windows 无人值守服务（需要管理员授权；取消则两者都不更新）",
+                                    )
+                                    .font(theme::font_caption())
+                                    .color(p.text_2),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if skipped {
+                                    if widgets::secondary_button(ui, "取消跳过").clicked() {
+                                        action = Some(UpdateAction::CancelSkip);
+                                    }
+                                } else {
+                                    if widgets::primary_button(ui, "立即更新").clicked() {
+                                        action = Some(UpdateAction::Download);
+                                    }
+                                    if widgets::secondary_button(ui, "跳过此版本").clicked() {
+                                        action = Some(UpdateAction::Skip(available.version.clone()));
+                                    }
+                                }
+                            });
+                        });
+                } else if let Some(version) = snap.up_to_date.as_ref() {
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new("连接服务器后可用；Windows 服务接管身份期间不可用")
-                            .size(12.0)
-                            .color(p.text_weak),
+                        RichText::new(format!("已是最新版本（{version}）"))
+                            .font(theme::font_caption())
+                            .color(p.text_2),
                     );
                 }
             });
-
-            if let Some(available) = snap.available.as_ref() {
-                ui.add_space(6.0);
-                let skipped =
-                    prefs.update_skipped_version.as_deref() == Some(available.version.as_str());
-                widgets::card(ui, |ui| {
-                    ui.label(
-                        RichText::new(if skipped {
-                            format!("新版本 {} 已跳过", available.version)
-                        } else {
-                            format!(
-                                "发现新版本 {}（{}）",
-                                available.version,
-                                human_bytes(available.file.size)
-                            )
-                        })
-                        .strong(),
-                    );
-                    if available.service.is_some() && !skipped {
-                        ui.label(
-                            RichText::new(
-                                "将同时更新 Windows 无人值守服务（需要管理员授权；取消则两者都不更新）",
-                            )
-                            .size(12.0)
-                            .color(p.text_weak),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if skipped {
-                            if widgets::secondary_button(ui, "取消跳过").clicked() {
-                                action = Some(UpdateAction::CancelSkip);
-                            }
-                        } else {
-                            if widgets::primary_button(ui, "立即更新").clicked() {
-                                action = Some(UpdateAction::Download);
-                            }
-                            if widgets::secondary_button(ui, "跳过此版本").clicked() {
-                                action = Some(UpdateAction::Skip(available.version.clone()));
-                            }
-                        }
-                    });
-                });
-            } else if let Some(version) = snap.up_to_date.as_ref() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("已是最新版本（{version}）"))
-                        .size(12.0)
-                        .color(p.text_weak),
-                );
-            }
         },
     );
     (changed, action)
+}
+
+/// 分组卡内的内容块（卡 padding 20）。
+fn padded<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(20, 12))
+        .show(ui, add)
+        .inner
+}
+
+/// 设置行右列的只读值（13 `text_1`，省宽截断）。
+fn value_label(ui: &mut Ui, value: &str) {
+    let p = palette(ui.style());
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(theme::font_body_s())
+                .color(p.text_1),
+        )
+        .truncate(),
+    );
 }
 
 /// Fluent 风格的下载进度条：轨道 + 强调色填充 + 下方一行字节数。
@@ -391,7 +434,7 @@ fn progress_bar(ui: &mut Ui, fraction: f32, text: &str) {
     let width = ui.available_width().max(140.0);
     let (track, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
     let radius = egui::CornerRadius::same(4);
-    ui.painter().rect_filled(track, radius, p.surface_alt);
+    ui.painter().rect_filled(track, radius, p.surface_2);
     let filled = egui::Rect::from_min_size(
         track.min,
         egui::vec2(track.width() * fraction.clamp(0.0, 1.0), track.height()),
@@ -400,7 +443,7 @@ fn progress_bar(ui: &mut Ui, fraction: f32, text: &str) {
         ui.painter().rect_filled(filled, radius, p.accent);
     }
     ui.add_space(4.0);
-    ui.label(RichText::new(text).size(12.0).color(p.text_weak));
+    ui.label(RichText::new(text).size(12.0).color(p.text_2));
 }
 
 /// 下载进度比例（0.0–1.0）。

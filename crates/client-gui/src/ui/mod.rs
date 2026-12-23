@@ -4,6 +4,7 @@ pub mod accent;
 pub mod icons;
 pub mod logs;
 pub mod mappings;
+pub mod motion;
 pub mod remote;
 pub mod session_window;
 pub mod settings;

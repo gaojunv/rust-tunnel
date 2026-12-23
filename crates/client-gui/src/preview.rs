@@ -50,7 +50,8 @@ pub fn seed(app_state: &AppState) {
         app_state.log_buffer.push(entry);
     }
 
-    // 远程页 / 远程弹窗的演示状态（`RUST_TUNNEL_GUI_DEMO_REMOTE=local|other|approval|controlled`）。
+    // 远程页 / 远程弹窗 / 会话窗口的演示状态
+    // （`RUST_TUNNEL_GUI_DEMO_REMOTE=local|other|tabs|approval|controlled`）。
     // 只有显式设置时才构造引擎，未设置时远程页维持「引擎尚未就绪」的原有空状态。
     if let Some(mode) = demo_remote_mode() {
         seed_remote(app_state, &mode);
@@ -62,7 +63,9 @@ pub fn seed(app_state: &AppState) {
 /// `RUST_TUNNEL_GUI_DEMO_SESSION=` 取值：
 /// - 面板：`settings`（旧名，兼容已有截图脚本 → 画质面板）、`quality` / `window` / `sound` /
 ///   `interact` / `tools` / `display`；
-/// - 其它：`stats` / `detail`（统计角标）、`collapsed`（折叠态延迟胶囊）。
+/// - 其它：`stats` / `detail`（统计角标）、`collapsed`（折叠态延迟胶囊）；
+/// - `tabs`：**不是**视图开关，而是给 `RUST_TUNNEL_GUI_DEMO_REMOTE=other` 的演示会话追加
+///   第二条控制器会话（「Mac mini」，不持焦点），用来截多会话标签条。
 ///
 /// 仅 `RUST_TUNNEL_GUI_DEMO=1` 时生效。演示的合成会话在 `RemoteView::reconcile` 里走「开始会话」，
 /// 会把面板复位，所以由 `GuiApp::update` **每帧收敛后**调用一次（仅演示模式；正常启动直接返回）。
@@ -217,7 +220,7 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                 s.audio_available = true;
                 s.audio_enabled = true;
             }
-            "other" => {
+            "other" | "tabs" => {
                 s.peers = demo_peers();
                 let started_at_ms = now_ms.saturating_sub(95_000);
                 s.active = Some(ActiveSessionInfo {
@@ -242,6 +245,25 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     transport: Some(TransportPath::Punch),
                     focused: true,
                 }];
+                // 多会话截图：`RUST_TUNNEL_GUI_DEMO_SESSION=tabs`（或 `DEMO_REMOTE=tabs`）再追加一条
+                // 控制器会话（不持焦点），让会话窗口顶部画成标签条而不是单会话标题。
+                let want_tabs = mode == "tabs"
+                    || std::env::var("RUST_TUNNEL_GUI_DEMO_SESSION").as_deref() == Ok("tabs");
+                if want_tabs {
+                    s.sessions.push(SessionSummary {
+                        session_id: "preview-controller-mac".to_owned(),
+                        role: SessionRole::Controller,
+                        peer_name: "Mac mini".to_owned(),
+                        peer_client: "mac-mini".to_owned(),
+                        peer_platform: "macos".to_owned(),
+                        mode: RemoteMode::Control,
+                        state: SessionState::Active,
+                        started_at_ms: now_ms.saturating_sub(36_000),
+                        latency_ms: Some(31),
+                        transport: Some(TransportPath::Direct),
+                        focused: false,
+                    });
+                }
                 s.latency_ms = Some(18);
                 s.transport = Some(TransportPath::Punch);
                 s.audio_available = true;

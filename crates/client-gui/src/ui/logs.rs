@@ -16,7 +16,7 @@ use rust_tunnel_client::LogBuffer;
 use rust_tunnel_common::protocol::ClientLogEntry;
 
 use crate::ui::icons::Icon;
-use crate::ui::theme::{palette, toolbar_frame};
+use crate::ui::theme::{self, palette, toolbar_frame};
 use crate::ui::widgets::{self, Tone};
 
 /// 每帧从环形缓冲拉取的最大条数。
@@ -161,63 +161,79 @@ fn level_toolbar(ui: &mut Ui, state: &mut LogsState) {
             widgets::search_field(ui, &mut state.query, "搜索日志内容");
             ui.add_space(4.0);
             widgets::toggle(ui, &mut state.paused);
-            ui.label(RichText::new("暂停自动滚动").size(12.0).color(p.text_weak));
+            ui.label(RichText::new("暂停自动滚动").size(12.0).color(p.text_2));
         });
     });
 }
 
-/// 日志卡片：空状态或可滚动的日志列表。
+/// 日志区：空状态或可滚动的日志列表（v2 `sunken` 底 + r16 + 1px `border`）。
+///
+/// 滚动条走 [`widgets::scroll_area_with`]：卡片 padding 16 正好容纳借位的 6px 悬浮条
+/// （条在内容右缘外 4–10px，不压圆角/边线、不盖日志文字）。
 fn log_card(ui: &mut Ui, recent: &[ClientLogEntry], filtered: &[&ClientLogEntry], paused: bool) {
-    widgets::card(ui, |ui| {
-        if recent.is_empty() {
-            widgets::empty_state(
+    let p = palette(ui.style());
+    egui::Frame::new()
+        .fill(p.sunken)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(theme::R_LG))
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            if recent.is_empty() {
+                widgets::empty_state(
+                    ui,
+                    Icon::List,
+                    "暂无日志",
+                    "连接后自动采集，含控制/隧道/agent 动态",
+                );
+                return;
+            }
+            if filtered.is_empty() {
+                widgets::empty_state(ui, Icon::Search, "没有匹配的日志", "调整等级或关键词");
+                return;
+            }
+            let max_height = (ui.available_height() - 6.0).max(160.0);
+            widgets::scroll_area_with(
                 ui,
-                Icon::List,
-                "暂无日志",
-                "连接后自动采集，含控制/隧道/agent 动态",
-            );
-            return;
-        }
-        if filtered.is_empty() {
-            widgets::empty_state(ui, Icon::Search, "没有匹配的日志", "调整等级或关键词");
-            return;
-        }
-        let max_height = (ui.available_height() - 6.0).max(160.0);
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(!paused)
-            .auto_shrink([false, false])
-            .max_height(max_height)
-            .show(ui, |ui| {
-                let total = filtered.len();
-                for (index, entry) in filtered.iter().copied().enumerate() {
-                    log_row(ui, entry);
-                    if index + 1 < total {
-                        // 细分割线 + 上下 5px 留白：两行式日志条目的边界一眼可见。
-                        ui.add_space(5.0);
-                        widgets::divider(ui);
-                        ui.add_space(5.0);
+                "logs_scroll",
+                widgets::ScrollAreaOpts {
+                    max_height: Some(max_height),
+                    stick_to_bottom: !paused,
+                    ..widgets::ScrollAreaOpts::default()
+                },
+                |ui| {
+                    let total = filtered.len();
+                    for (index, entry) in filtered.iter().copied().enumerate() {
+                        log_row(ui, entry);
+                        if index + 1 < total {
+                            // 细分割线 + 上下 5px 留白：两行式日志条目的边界一眼可见。
+                            ui.add_space(5.0);
+                            widgets::divider(ui);
+                            ui.add_space(5.0);
+                        }
                     }
-                }
-            });
-    });
+                },
+            );
+        });
 }
 
-/// 单条日志：左侧时间 + 等级徽标，右侧 target 与可换行的 message。
+/// 单条日志：左侧时间 + 等级徽标，右侧 target 与可换行的 message（等宽 12/13）。
+///
+/// `sunken` 底上不用 `text_3`（浅色对比度不达标）：次要信息（时间 / target）用 `text_2`。
 fn log_row(ui: &mut Ui, entry: &ClientLogEntry) {
     let p = palette(ui.style());
     ui.horizontal_top(|ui| {
         ui.add_sized(
-            [54.0, 16.0],
+            [56.0, 16.0],
             egui::Label::new(
                 RichText::new(format_time(entry.timestamp))
-                    .font(mono(11.0))
-                    .color(p.text_weak),
+                    .font(mono(12.0))
+                    .color(p.text_2),
             ),
         );
         // 等级徽标给固定宽度：ERROR 比 INFO 宽，不固定的话右侧 target/message 的左边界
         // 会逐行参差。
         ui.allocate_ui_with_layout(
-            egui::vec2(58.0, 20.0),
+            egui::vec2(64.0, 20.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 widgets::badge(ui, &entry.level, level_tone(&entry.level), None);
@@ -229,16 +245,16 @@ fn log_row(ui: &mut Ui, entry: &ClientLogEntry) {
             ui.add(
                 egui::Label::new(
                     RichText::new(entry.target.as_str())
-                        .font(mono(11.0))
-                        .color(p.text_weak),
+                        .font(mono(12.0))
+                        .color(p.text_2),
                 )
                 .truncate(),
             );
             ui.add(
                 egui::Label::new(
                     RichText::new(entry.message.as_str())
-                        .font(mono(12.5))
-                        .color(p.text),
+                        .font(mono(13.0))
+                        .color(p.text_1),
                 )
                 .wrap(),
             );

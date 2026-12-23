@@ -36,13 +36,13 @@ use super::{keycode, modifier};
 
 /// 控制中心的下拉面板种类（`RemoteView::panel` 的值，`Copy` 枚举、不落盘）。
 ///
-/// 六个栏目 + T4 的「更多」：`More` 不是第七个栏目，而是窄窗口下把「交互」「工具」两组收进
-/// 一个下拉的容器（02 §6.2 T4）。
+/// v2 收口为六个栏目（02 §4.3）：**不做「更多」面板**、不做第三/第四档——窄窗口只把栏目
+/// 文字去掉（`ToolbarTier::IconsOnly`），6 个栏目全在。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPanelKind {
     /// 显示屏。
     Display,
-    /// 画质（预设卡 + 帧率 + 编码偏好）。
+    /// 画质（预设 2×2 + 帧率 + 编码偏好）。
     Quality,
     /// 窗口（尺寸 / 缩放 / 放大增强 / 全屏 / 收起 / 自动隐藏 / 隐藏窗口）。
     Window,
@@ -52,57 +52,48 @@ pub enum ControlPanelKind {
     Interact,
     /// 工具（侧栏 / 统计角标 / 测延迟 / 重试 P2P）。
     Tools,
-    /// 窄窗口的「更多」：交互 + 工具两组（T4）。
-    More,
 }
 
-/// 控制中心顶栏的四个宽度档（02 §6.2）。
+impl ControlPanelKind {
+    /// 全部六个栏目（**顺序即胶囊里的栏目顺序**，02 §4.3）。
+    pub const ALL: [Self; 6] = [
+        Self::Display,
+        Self::Quality,
+        Self::Window,
+        Self::Sound,
+        Self::Interact,
+        Self::Tools,
+    ];
+}
+
+/// 控制中心胶囊的两个宽度档（02 §4.3）。
 ///
 /// **按窗口逻辑宽判定、渲染前定档**：egui 的 `Area` 按内容自适应宽度、不会换行，事后看有
 /// 没有溢出再补救是来不及的（整条会被 `constrain` 推到屏幕外）。
+/// 720（甚至最小 640）宽下纯图标档约 420 宽都有富余，所以没有第三/第四档。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarTier {
-    /// ≥ 900：状态簇全量（含状态文字）+ 6 个栏目（图标 + 文字）。
+    /// ≥ 900：6 栏带文字（图标 18 + 文字 13）。
     Full,
-    /// 760–899：去掉状态文字，其余同 Full。
-    NoStatusText,
-    /// 620–759：去掉路径文字与栏目文字（栏目只剩 32×32 图标，tooltip 带当前值）。
+    /// < 900：6 栏 32×32 纯图标，tooltip 带当前值摘要。
     IconsOnly,
-    /// < 620：「交互」「工具」收进「更多」。
-    Overflow,
 }
 
 impl ToolbarTier {
-    /// 按窗口逻辑宽判定档位（断点见 02 §6.2）。
+    /// 按窗口逻辑宽判定档位（02 §4.3：≥ 900 Full / < 900 IconsOnly）。
     #[must_use]
     pub fn of(width: f32) -> Self {
         if width >= 900.0 {
             Self::Full
-        } else if width >= 760.0 {
-            Self::NoStatusText
-        } else if width >= 620.0 {
-            Self::IconsOnly
         } else {
-            Self::Overflow
+            Self::IconsOnly
         }
     }
 
-    /// 栏目按钮是否带文字（Full / NoStatusText）。
+    /// 栏目按钮是否带文字（仅 Full）。
     #[must_use]
     pub fn shows_category_text(self) -> bool {
-        matches!(self, Self::Full | Self::NoStatusText)
-    }
-
-    /// 状态簇是否显示状态文字（仅 Full）。
-    #[must_use]
-    pub fn shows_state_text(self) -> bool {
         matches!(self, Self::Full)
-    }
-
-    /// 状态簇是否显示路径文字（Full / NoStatusText）。
-    #[must_use]
-    pub fn shows_path_text(self) -> bool {
-        matches!(self, Self::Full | Self::NoStatusText)
     }
 }
 
@@ -449,10 +440,27 @@ pub struct RemoteView {
     /// 面板是浮在画面之上的浮层：展开期间 [`Self::capture_input`] 直接返回、工具条也不自动隐藏
     /// （同锁屏确认的门控），否则点面板控件的点击/按键会被同时注入远端。
     pub panel: Option<ControlPanelKind>,
-    /// 会话标签条上一帧的实测矩形（点面板外关闭的判据之一）。
+    /// 会话顶部条上一帧的实测矩形（多会话时是标签条；单会话时是 40px 标题条；点面板外
+    /// 关闭的判据之一）。
     ///
     /// 瞬态：每帧渲染时覆盖；会话切换（[`Self::reset_session`]）清空。
     pub tab_strip_rect: Option<egui::Rect>,
+    /// 控制中心胶囊上一帧的实测矩形（点面板外关闭的判据之一，与 [`Self::panel_rect`] 一起用）。
+    ///
+    /// 瞬态：每帧渲染时覆盖；会话切换清空。
+    pub capsule_rect: Option<egui::Rect>,
+    /// 当前打开的下拉面板上一帧的实测矩形（点面板外关闭的判据）。
+    ///
+    /// 瞬态：每帧渲染时覆盖（面板关闭时为 `None`）；会话切换清空。
+    pub panel_rect: Option<egui::Rect>,
+    /// 面板入场动画的起点（`(本帧面板种类, 开始时刻)`）：种类变化即重新从 -8px 滑入（160ms）。
+    ///
+    /// 瞬态：仅用于 v2 §4.4 的入场动效；品种切换（换栏直切）时重新计时。
+    pub panel_anim: Option<(ControlPanelKind, Instant)>,
+    /// 首次操作提示（`session_hint`）本次开始展示的时刻（6s 自动消失，不持久化）。
+    ///
+    /// 瞬态：`reset_session` 清空；用户点「知道了」后置 `session_hint_dismissed`（持久化）。
+    pub hint_shown_at: Option<Instant>,
     /// 「测延迟」按钮最后一次点击的时刻（1.2s 内按钮文字显示「已发送」）。
     ///
     /// 瞬态：`reset_session` 清空，避免新会话沿用上一场的「已发送」。
@@ -612,6 +620,10 @@ impl RemoteView {
             frame_rate_sent: false,
             panel: None,
             tab_strip_rect: None,
+            capsule_rect: None,
+            panel_rect: None,
+            panel_anim: None,
+            hint_shown_at: None,
             ping_sent_at: None,
             confirm_lock: false,
             session_hint_dismissed: false,
@@ -829,9 +841,13 @@ impl RemoteView {
         self.frame_rate_sent = false;
         // 画质同理；设置弹窗属于上一场的 UI 状态，不应带到下一场。
         self.quality_sent = false;
-        // 控制中心面板与标签条矩形都属于上一场的 UI 状态：不带进下一场。
+        // 控制中心面板、顶部条/胶囊/面板矩形与提示计时都属于上一场的 UI 状态：不带进下一场。
         self.panel = None;
         self.tab_strip_rect = None;
+        self.capsule_rect = None;
+        self.panel_rect = None;
+        self.panel_anim = None;
+        self.hint_shown_at = None;
         self.ping_sent_at = None;
         self.confirm_lock = false;
         self.file_transfer_side_opened = false;

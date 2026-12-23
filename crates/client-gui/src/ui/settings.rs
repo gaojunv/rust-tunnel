@@ -1,22 +1,21 @@
-//! 设置页：页头 + 左分类栏 + 右滚动内容（Win11 Fluent 布局）。
+//! 设置页（v2 · 02 §2）：页头 + 纸面内子导航（200）+ 表单列（`min(A−224, 720)`，左对齐）。
 //!
-//! 五个分类的意义是把**不同后果的东西分开**：通用（不影响行为的偏好 + 只读信息）、连接（改了
-//! 就重连）、远程编码（影响下一次会话）、无人值守（装一个 SYSTEM 服务，后果不可逆）、更新
-//! （换掉本机 exe）。这五件事的失败模式差别极大，混在一列长表单里会让「装服务」和「改服务器
-//! 地址」看起来同等轻重。
+//! 五个分类把**不同后果**的设置分开：通用（偏好 + 只读信息）、连接（改了会重连）、远程
+//! （影响下一次会话的编码策略）、无人值守（安装 SYSTEM 服务）、更新（替换本机 exe）。
+//! 每分类独立滚动记忆（`id_salt(("settings_page", label))`），切分类不回顶。
 //!
-//! 响应式三档（02 §3.1）：可用宽 ≥720 双栏（左 220）· 520–719 图标栏（左 56）· <520 顶部
-//! `segmented`。三档共用同一份内容渲染与同一个 `id_salt`，所以拖窄再拖回来，滚动位置与选中
-//! 分类都还在。
+//! 两档响应式（02 §2.1）：可用宽 A ≥ 660 双栏（子导航 200 + gap 24 + 表单）；A < 660 子导航
+//! 变顶部 `Underline` 页签（5 项、溢出横滚，无图标栏/分段）。设置行在行宽 < 520 时由左右
+//! 改为上下堆叠（`widgets::settings_row`）。
 
 use std::sync::Arc;
 
-use egui::{FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{CornerRadius, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
 use rust_tunnel_client::ClientConfig;
 use rust_tunnel_remote::{ApprovalPolicy, RemoteManager};
 
 use super::icons::{self, Icon};
-use super::theme::palette;
+use super::theme::{self, palette};
 use super::widgets::{self, ButtonKind, Tone};
 use crate::prefs::{AccentSource, GuiPrefs, ThemePref};
 use crate::service_ui::{
@@ -26,7 +25,49 @@ use crate::service_ui::{
 use crate::service_watch::ServicePresence;
 use crate::{app::AppState, config_store};
 
-/// 设置页的分类（左分类栏顺序）。
+/// 双栏布局的可用宽下限（02 §2.1：A ≥ 660）。
+const TWO_COLUMN_MIN: f32 = 660.0;
+/// 子导航宽（02 §0.2：`NAV_W = 200`）。
+const SUBNAV_W: f32 = 200.0;
+/// 子导航与表单列的间距。
+const SUBNAV_GAP: f32 = 24.0;
+/// 双栏布局占用（子导航 + gap = 224）。
+const TWO_COLUMN_OVERHEAD: f32 = SUBNAV_W + SUBNAV_GAP;
+/// 双栏表单列封顶宽（02 §0.2：`FORM_MAX_W = 720`）。
+const FORM_MAX_W: f32 = 720.0;
+/// 双栏表单列下限（窄档也不把表单压到 360 以下）。
+const FORM_MIN_W: f32 = 360.0;
+/// 表单列内组卡间距（02 §2.1：28）。
+const CARD_GAP: f32 = 28.0;
+
+/// 设置页响应式档位（02 §2.1 / §8.2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsLayout {
+    /// A ≥ 660：左侧子导航 200 + gap 24 + 表单列 `min(A−224, 720)` 左对齐。
+    TwoColumn,
+    /// A < 660：顶部 Underline 页签（高 38，5 项，溢出横滚）。
+    TopTabs,
+}
+
+impl SettingsLayout {
+    /// 可用宽 `avail`（= 纸面宽 − 左右 padding 64）对应的档位。
+    #[must_use]
+    pub fn of(avail: f32) -> Self {
+        if avail >= TWO_COLUMN_MIN {
+            Self::TwoColumn
+        } else {
+            Self::TopTabs
+        }
+    }
+}
+
+/// 双栏右表单列宽：`min(A − 224, 720)`，下限 360（02 §8.2）。
+#[must_use]
+pub fn form_width(avail: f32) -> f32 {
+    (avail - TWO_COLUMN_OVERHEAD).clamp(FORM_MIN_W, FORM_MAX_W)
+}
+
+/// 设置页的分类（子导航 / 顶部页签顺序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsPage {
     /// 通用：外观（主题 / 强调色来源）与关于（版本 / 服务端地址 / 配置文件路径）。
@@ -43,7 +84,7 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    /// 全部分类（顺序即左栏 / 顶部 Tab 的顺序）。
+    /// 全部分类（顺序即子导航 / 顶部页签的顺序）。
     pub const ALL: [Self; 5] = [
         Self::General,
         Self::Connection,
@@ -64,7 +105,7 @@ impl SettingsPage {
         }
     }
 
-    /// 右栏顶部的一行副标题（就是原先 `page_header` 副标题按分类复用）。
+    /// 右列顶部的一行副标题（分类副标题，02 §2.1）。
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
@@ -76,7 +117,7 @@ impl SettingsPage {
         }
     }
 
-    /// 左栏图标。
+    /// 子导航图标。
     #[must_use]
     pub const fn icon(self) -> Icon {
         match self {
@@ -89,13 +130,11 @@ impl SettingsPage {
     }
 }
 
-/// 需要 `main` 代为执行的界面级动作（设置页自己不碰主题与页签）。
+/// 需要 `main` 代为执行的界面级动作（设置页自己不碰主题与全局样式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsNav {
     /// 主题或强调色变了：重算全局样式（`apply_theme` + `apply_global_style`）。
     Restyle,
-    /// 「前往『远程』页」：切到远程页并落在「本机被控」。
-    RemotePage,
 }
 
 /// 设置页一帧的副作用。
@@ -105,7 +144,7 @@ pub struct SettingsOutcome {
     pub prefs_changed: bool,
     /// 更新动作（下载 / 跳过 / 清除错误…）。
     pub update_action: Option<crate::ui::update::UpdateAction>,
-    /// 界面级动作（重算样式 / 跳远程页）。
+    /// 界面级动作（重算样式）。
     pub nav: Option<SettingsNav>,
 }
 
@@ -175,18 +214,14 @@ impl SettingsState {
     }
 }
 
-/// 设置页入口：页头 + 三档响应式布局（左分类栏 + 右滚动内容）。
+/// 设置页入口：页头 + 两档响应式布局（子导航 + 表单滚动区）。
 ///
 /// 返回 [`SettingsOutcome`]：调用方负责在 `prefs_changed` 为真时 [`crate::prefs::save`]、
-/// 执行 `update_action`，并在 `nav` 非空时重算样式或跳页。
+/// 执行 `update_action`，并在 `nav` 非空时重算样式。
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
     reason = "设置页是各子系统的汇合点（配置 / 偏好 / 远程引擎 / 服务 / 更新）；包一层结构体只是把同一份借用搬个位置"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "三档响应式布局共用同一份内容渲染，扁平写在入口函数里最直观（再拆只是搬参数）"
 )]
 pub fn show(
     ui: &mut Ui,
@@ -199,128 +234,85 @@ pub fn show(
     update: &crate::update::UpdateBridge,
 ) -> SettingsOutcome {
     let mut outcome = SettingsOutcome::default();
-    let p = palette(ui.style());
 
-    widgets::page_header(
-        ui,
-        "设置",
-        "客户端、远程编码与无人值守",
-        |ui| {
-            if let Some(cfg) = app_state.config_snapshot() {
-                ui.label(RichText::new(cfg.server).size(12.0).color(p.text_weak));
-            }
-        },
-    );
+    // 页头不放服务端地址（单一信息源在 通用›关于，02 §7.1）。
+    widgets::page_header(ui, "设置", "客户端、远程编码与无人值守", |_ui| {});
 
-    // 三档响应式：判定用 `ui.available_width()`（不是 `ctx.screen_rect()`——设置页可能在
-    // 嵌入/演示模式里）。三档共用 `content()` 与同一个 `id_salt`，降级/升级不丢滚动位置。
-    let width = ui.available_width();
-    if width >= 720.0 {
-        let avail_h = ui.available_height();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(220.0, avail_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| category_list(ui, page, false),
-            );
-            ui.add_space(16.0);
-            let right_w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, avail_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    subtitle_row(ui, *page);
-                    scroll_content(
-                        ui,
-                        page,
-                        state,
-                        app_state,
-                        prefs,
-                        manager,
-                        service,
-                        update,
-                        &mut outcome,
-                    );
-                },
-            );
-        });
-    } else if width >= 520.0 {
-        let avail_h = ui.available_height();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(56.0, avail_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| category_list(ui, page, true),
-            );
-            ui.add_space(12.0);
-            let right_w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, avail_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    subtitle_row(ui, *page);
-                    scroll_content(
-                        ui,
-                        page,
-                        state,
-                        app_state,
-                        prefs,
-                        manager,
-                        service,
-                        update,
-                        &mut outcome,
-                    );
-                },
-            );
-        });
-    } else {
-        // 窄窗口：退回顶部分段（与左栏同一套分类，代码路径复用）。极窄（< 380，最小窗口
-        // 480 宽时内容区只有 ~224）时 5 段分段控件本身会溢出，换成下拉保证不裁切。
-        if width < 380.0 {
-            let mut current = *page;
-            egui::ComboBox::from_id_salt("settings_category_compact")
-                .width((width - 8.0).clamp(120.0, 200.0))
-                .selected_text(current.label())
-                .show_ui(ui, |ui| {
-                    for item in SettingsPage::ALL {
-                        ui.selectable_value(&mut current, item, item.label());
-                    }
-                });
-            *page = current;
-        } else {
-            let tabs: Vec<_> = SettingsPage::ALL
+    let avail = ui.available_width();
+    match SettingsLayout::of(avail) {
+        SettingsLayout::TwoColumn => {
+            let form_w = form_width(avail);
+            let avail_h = ui.available_height();
+            ui.horizontal_top(|ui| {
+                // 固定 200 + 24 + 676 = 900 = A：不叠默认 item_spacing（否则右侧表单会越界 8px）。
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(SUBNAV_W, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| subnav_list(ui, page),
+                );
+                ui.add_space(SUBNAV_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(form_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        subtitle_row(ui, *page);
+                        scroll_content(
+                            ui,
+                            page,
+                            state,
+                            app_state,
+                            prefs,
+                            manager,
+                            service,
+                            update,
+                            &mut outcome,
+                        );
+                    },
+                );
+            });
+        }
+        SettingsLayout::TopTabs => {
+            let options: Vec<_> = SettingsPage::ALL
                 .iter()
-                .map(|tab| (*tab, tab.label()))
+                .map(|item| (*item, item.label()))
                 .collect();
-            if let Some(next) = widgets::segmented(ui, *page, &tabs) {
+            if let Some(next) =
+                widgets::underline_tabs(ui, "settings_top_tabs", *page, &options)
+            {
                 *page = next;
             }
+            ui.add_space(12.0);
+            subtitle_row(ui, *page);
+            scroll_content(
+                ui,
+                page,
+                state,
+                app_state,
+                prefs,
+                manager,
+                service,
+                update,
+                &mut outcome,
+            );
         }
-        ui.add_space(10.0);
-        scroll_content(
-            ui,
-            page,
-            state,
-            app_state,
-            prefs,
-            manager,
-            service,
-            update,
-            &mut outcome,
-        );
     }
 
     outcome
 }
 
-/// 右栏顶部的分类副标题（12.5 `text_weak`）。
+/// 右列顶部的分类副标题（13 `text_2`，下 16，02 §2.1）。
 fn subtitle_row(ui: &mut Ui, page: SettingsPage) {
     let p = palette(ui.style());
-    ui.label(RichText::new(page.subtitle()).size(12.5).color(p.text_weak));
-    ui.add_space(8.0);
+    ui.label(
+        RichText::new(page.subtitle())
+            .font(theme::font_body_s())
+            .color(p.text_2),
+    );
+    ui.add_space(16.0);
 }
 
-/// 右栏滚动内容（每个分类各自记住滚动位置：`id_salt` 带分类标签）。
+/// 右列滚动内容（每个分类各自记住滚动位置：`id_salt` 带分类标签）。
 #[expect(
     clippy::too_many_arguments,
     reason = "内容分派要把设置页的全部上下文原样交给五个子页；包结构体只是换个写法"
@@ -336,105 +328,88 @@ fn scroll_content(
     update: &crate::update::UpdateBridge,
     outcome: &mut SettingsOutcome,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt(("settings_page", page.label()))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(2.0);
-            match *page {
-                SettingsPage::General => {
-                    general_page(ui, app_state, prefs, outcome);
-                }
-                SettingsPage::Connection => connection_page(ui, state, app_state),
-                SettingsPage::Remote => {
-                    outcome.prefs_changed |= remote_page(ui, prefs, manager, outcome);
-                }
-                SettingsPage::Service => service_page(ui, prefs, app_state, service),
-                SettingsPage::Update => {
-                    let (changed, picked) = crate::ui::update::settings_section(ui, update, prefs);
-                    outcome.prefs_changed |= changed;
-                    outcome.update_action = picked;
-                }
+    widgets::scroll_area(ui, ("settings_page", page.label()), |ui| {
+        ui.add_space(2.0);
+        match *page {
+            SettingsPage::General => {
+                general_page(ui, app_state, prefs, outcome);
             }
-            ui.add_space(8.0);
-        });
+            SettingsPage::Connection => connection_page(ui, state, app_state),
+            SettingsPage::Remote => {
+                outcome.prefs_changed |= remote_page(ui, prefs, manager);
+            }
+            SettingsPage::Service => service_page(ui, prefs, app_state, service),
+            SettingsPage::Update => {
+                let (changed, picked) = crate::ui::update::settings_section(ui, update, prefs);
+                outcome.prefs_changed |= changed;
+                outcome.update_action = picked;
+            }
+        }
+        ui.add_space(8.0);
+    });
 }
 
-/// 左分类栏（`compact` = 图标栏：只有图标 18 砖 32，tooltip 给标签）。
-fn category_list(ui: &mut Ui, page: &mut SettingsPage, compact: bool) {
+/// 纸面内子导航（两档：宽窗 = 左侧 200 列；窄窗用 [`widgets::underline_tabs`]）。
+fn subnav_list(ui: &mut Ui, page: &mut SettingsPage) {
     for (idx, item) in SettingsPage::ALL.iter().enumerate() {
         if idx > 0 {
             ui.add_space(4.0);
         }
-        if category_item(ui, *item, *page == *item, compact).clicked() {
+        if category_item(ui, *item, *page == *item).clicked() {
             *page = *item;
         }
     }
 }
 
-/// 左栏单项：高 52（图标栏 48）、圆角 10、图标砖 26/32；选中 = `accent_dim` 底 + 左缘 3px
-/// 竖条 + 标题 strong + 图标 `accent`（02 §3.2）。
-fn category_item(ui: &mut Ui, item: SettingsPage, selected: bool, compact: bool) -> Response {
+/// 子导航单项（02 §2.1）：高 34、r10；图标 18 + 文字 13.5；选中 = `surface_2` 底 +
+/// 2px×18 `accent` 竖条 + `accent` 图标 + `text_1`；悬停 `hover` 底 + `text_1`。
+fn category_item(ui: &mut Ui, item: SettingsPage, selected: bool) -> Response {
     let p = palette(ui.style());
-    let width = ui.available_width().max(if compact { 40.0 } else { 120.0 });
-    let height = if compact { 48.0 } else { 52.0 };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let radius = egui::CornerRadius::same(10);
+    let width = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let corner = CornerRadius::same(theme::R_MD);
     if selected {
-        ui.painter().rect_filled(rect, radius, p.accent_dim);
-        // 左缘 3×24 竖条（与导航项同一套语言）。
+        ui.painter().rect_filled(rect, corner, p.surface_2);
         let bar = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.center().y - 12.0),
-            Vec2::new(3.0, 24.0),
+            Pos2::new(rect.left() + 6.0, rect.center().y - 9.0),
+            Vec2::new(2.0, 18.0),
         );
-        super::theme::brand_fill(ui.painter(), bar, 1.5, p.brand_from, p.brand_to);
+        ui.painter().rect_filled(bar, CornerRadius::same(1), p.accent);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, radius, p.surface_alt);
+        ui.painter().rect_filled(rect, corner, p.hover);
     }
-    let tile = if compact { 32.0 } else { 26.0 };
-    let tile_rect = if compact {
-        Rect::from_center_size(
-            Pos2::new(rect.center().x + 1.5, rect.center().y),
-            Vec2::splat(tile),
-        )
+    let icon_color = if selected {
+        p.accent
+    } else if resp.hovered() {
+        p.text_1
     } else {
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 10.0, rect.center().y - tile / 2.0),
-            Vec2::splat(tile),
-        )
+        p.text_2
     };
-    ui.painter()
-        .rect_filled(tile_rect, egui::CornerRadius::same(8), p.accent_dim);
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(
-            tile_rect.center(),
-            Vec2::splat(if compact { 18.0 } else { 15.0 }),
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y - 9.0),
+            Vec2::splat(18.0),
         ),
         item.icon(),
-        p.accent,
+        icon_color,
         1.6,
     );
-    if !compact {
-        let color = if selected { p.text } else { p.text_weak };
-        let font = if selected {
-            icons::heading_font(13.5)
-        } else {
-            FontId::new(13.5, FontFamily::Proportional)
-        };
-        ui.painter().text(
-            Pos2::new(rect.left() + 46.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            item.label(),
-            font,
-            color,
-        );
-    }
+    let text_color = if selected || resp.hovered() {
+        p.text_1
+    } else {
+        p.text_2
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 46.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        item.label(),
+        theme::font_label(),
+        text_color,
+    );
     if resp.has_focus() {
-        widgets::paint_focus_ring(ui.painter(), rect, 10, &p);
+        widgets::paint_focus_ring(ui.painter(), rect, theme::R_MD, &p);
     }
-    // 图标栏没有文字，tooltip 就是唯一的可读标签（色弱用户也不能只靠底色）。
-    let resp = resp.on_hover_text(item.label());
     if resp.hovered() {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -442,49 +417,64 @@ fn category_item(ui: &mut Ui, item: SettingsPage, selected: bool, compact: bool)
     }
 }
 
-/// 分组卡内的行间分隔线（左右各 inset 16）。
+/// 分组卡内的行间分隔线（v2 §2.1：满宽，从卡片左缘画到右缘）。
 fn row_divider(ui: &mut Ui) {
-    let p = palette(ui.style());
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(1.0), 1.0),
-        Sense::hover(),
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left() + 16.0, rect.center().y),
-            Pos2::new(rect.right() - 16.0, rect.center().y),
-        ],
-        Stroke::new(1.0_f32, p.divider),
-    );
+    widgets::divider(ui);
 }
 
-/// 分组卡内需要水平内边距的内容块（只读信息行、说明文字、动作行）。
+/// 分组卡内需要水平内边距的内容块（卡 padding 20）。
 fn padded<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(16, 8))
+        .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, add)
         .inner
 }
 
-/// 卡片底部的说明文字（11.5 `text_disabled`）：只用于「生效时机」这类非必要信息。
+/// 卡片底部的说明文字（v2 §2.7：12 `text_3`）——只用于「生效时机」这类非必要信息。
 fn card_caption(ui: &mut Ui, text: &str) {
     let p = palette(ui.style());
-    padded(ui, |ui| {
-        ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.text_disabled)).wrap());
-    });
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 20,
+            right: 20,
+            top: 4,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .font(theme::font_caption())
+                        .color(p.text_3),
+                )
+                .wrap(),
+            );
+        });
 }
 
-/// 「通用」页：外观（主题 / 强调色来源）与关于（版本 / 服务端地址 / 配置文件路径）。
+/// 只读值（设置行右列，13 `text_1`，省宽截断）。
+fn value_label(ui: &mut Ui, value: &str) {
+    let p = palette(ui.style());
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(theme::font_body_s())
+                .color(p.text_1),
+        )
+        .truncate(),
+    );
+}
+
+/// 「通用」页（02 §2.2）：外观（主题 / 强调色）+ 关于（版本 / 服务端地址 / 配置文件路径）。
 ///
-/// 主题与强调色在这里是**显式选择**（侧栏按钮是快切循环）；两处读写同一个 `prefs.theme`，
-/// 改完由 `main` 统一 `apply_theme` + `apply_global_style` 并落盘。
+/// 主题与强调色在这里是**显式选择**（标题栏按钮是快切循环）；改完由 `main` 统一
+/// `apply_theme` + `apply_global_style` 并落盘。
 fn general_page(
     ui: &mut Ui,
     app_state: &Arc<AppState>,
     prefs: &mut GuiPrefs,
     outcome: &mut SettingsOutcome,
 ) {
-    let p = palette(ui.style());
     widgets::settings_group_card(ui, Some(Icon::Info), "外观", None, |ui| {
         widgets::settings_row(
             ui,
@@ -499,65 +489,61 @@ fn general_page(
                 if let Some(next) = widgets::segmented(ui, prefs.theme, &options) {
                     prefs.theme = next;
                     outcome.prefs_changed = true;
-                    // 主题变了：由 `main` 重算全局样式（并同步原生标题栏外观）。
                     outcome.nav = Some(SettingsNav::Restyle);
                 }
             },
         );
         row_divider(ui);
-        widgets::settings_row(
+        widgets::settings_row(ui, "强调色来源", None, |ui| {
+            let options: Vec<_> = AccentSource::ALL
+                .iter()
+                .map(|source| (*source, source.label()))
+                .collect();
+            if let Some(next) = widgets::segmented(ui, prefs.accent_source, &options) {
+                prefs.accent_source = next;
+                outcome.prefs_changed = true;
+                outcome.nav = Some(SettingsNav::Restyle);
+            }
+        });
+        card_caption(
             ui,
-            "强调色来源",
-            Some("强调色只影响界面元素（主按钮 / 选中态 / 焦点环），不影响托盘图标与远程画面。"),
-            |ui| {
-                // 选项顺序取自 `AccentSource::ALL`：别处（如托盘/文档）引用同一份清单。
-                let options: Vec<_> = AccentSource::ALL
-                    .iter()
-                    .map(|source| (*source, source.label()))
-                    .collect();
-                if let Some(next) = widgets::segmented(ui, prefs.accent_source, &options) {
-                    prefs.accent_source = next;
-                    outcome.prefs_changed = true;
-                    outcome.nav = Some(SettingsNav::Restyle);
-                }
-            },
+            "强调色只影响界面元素（主按钮 / 选中态 / 焦点环），不影响托盘图标与远程画面。",
         );
         card_caption(ui, "改动立即生效并自动保存");
     });
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 
-    // 关于：只读明细（版本 / 服务端地址 / 配置文件路径）。配置文件路径原先在「连接」卡末尾，
-    // 移到这里以免同一路径出现两次（02 §2.2 A 表）。
     let server = app_state
         .config_snapshot()
         .map(|cfg| cfg.server)
         .filter(|server| !server.trim().is_empty())
         .unwrap_or_else(|| "未配置".to_owned());
     widgets::settings_group_card(ui, Some(Icon::Info), "关于", None, |ui| {
-        padded(ui, |ui| {
-            widgets::key_value(ui, "版本", env!("CARGO_PKG_VERSION"), false);
-            ui.add_space(4.0);
-            widgets::key_value(ui, "服务端地址", &server, false);
-            ui.add_space(6.0);
-            // 配置文件路径是长等宽串：`key_value` 是横向布局，长路径会把卡片撑破（实测在
-            // 1000 宽窗口里路径末段直接溢出卡片右缘）。改为独立一行的可换行标签。
-            ui.label(RichText::new("配置文件路径").size(12.0).color(p.text_weak));
-            ui.add_space(2.0);
+        widgets::settings_row(ui, "版本", None, |ui| {
+            value_label(ui, env!("CARGO_PKG_VERSION"));
+        });
+        row_divider(ui);
+        widgets::settings_row(ui, "服务端地址", None, |ui| {
+            value_label(ui, &server);
+        });
+        row_divider(ui);
+        widgets::settings_row(ui, "配置文件路径", None, |ui| {
+            let path = config_store::default_path().display().to_string();
+            let color = palette(ui.style()).text_1;
             ui.add(
                 egui::Label::new(
-                    RichText::new(config_store::default_path().display().to_string())
-                        .monospace()
-                        .size(12.0)
-                        .color(p.text),
+                    RichText::new(path)
+                        .font(theme::font_num_s())
+                        .color(color),
                 )
                 .wrap(),
             );
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 }
 
-/// 「连接」组：服务器身份与传输安全。
+/// 「连接」组（02 §2.3）：服务器身份与传输安全。
 #[expect(
     clippy::too_many_lines,
     reason = "连接表单：三段输入 + 五个开关 + 逐字保留的保存流程，拆开会让「保存做了什么」散成几处"
@@ -566,15 +552,18 @@ fn connection_page(ui: &mut Ui, state: &mut SettingsState, app_state: &Arc<AppSt
     let p = palette(ui.style());
     widgets::settings_group_card(ui, Some(Icon::Server), "服务器连接", None, |ui| {
         widgets::settings_row(ui, "服务器地址", None, |ui| {
-            widgets::text_field(ui, &mut state.server, "", 320.0);
+            let w = ui.available_width();
+            widgets::text_field(ui, &mut state.server, "", w);
         });
         row_divider(ui);
         widgets::settings_row(ui, "客户端名", None, |ui| {
-            widgets::text_field(ui, &mut state.name, "", 320.0);
+            let w = ui.available_width();
+            widgets::text_field(ui, &mut state.name, "", w);
         });
         row_divider(ui);
         widgets::settings_row(ui, "密码 / Token", None, |ui| {
-            widgets::password_field(ui, &mut state.password, "", 320.0, !state.remember_password);
+            let w = ui.available_width();
+            widgets::password_field(ui, &mut state.password, "", w, !state.remember_password);
         });
         row_divider(ui);
         widgets::switch_row(
@@ -613,18 +602,12 @@ fn connection_page(ui: &mut Ui, state: &mut SettingsState, app_state: &Arc<AppSt
         );
         row_divider(ui);
 
-        // 底部动作行：保存按钮 + 禁用提示 + 保存结果 info_bar + 防错 caption。
+        // 底部动作行：保存按钮 + 禁用提示 + 保存结果 inline InfoBar + 防错 caption。
         padded(ui, |ui| {
             let can_save = !state.server.trim().is_empty() && !state.password.trim().is_empty();
-            // 禁用态用透明度弱化：`primary_button` 在 disabled 的 `Ui` 里不会响应点击，
-            // 但强调色填充仍然抢眼，看不出「现在不能点」。
+            // 禁用态由按钮自带外观表达（`disabled` 字色 + 中性底），**不降整体 opacity**。
             let save = ui
-                .add_enabled_ui(can_save, |ui| {
-                    if !can_save {
-                        ui.set_opacity(0.45);
-                    }
-                    widgets::primary_button(ui, "保存并重连")
-                })
+                .add_enabled_ui(can_save, |ui| widgets::primary_button(ui, "保存并重连"))
                 .inner;
             if save.clicked() {
                 let current = app_state.config_snapshot();
@@ -678,23 +661,26 @@ fn connection_page(ui: &mut Ui, state: &mut SettingsState, app_state: &Arc<AppSt
             if !can_save {
                 ui.label(
                     RichText::new("请填写服务器与密码后保存")
-                        .size(11.5)
-                        .color(p.text_weak),
+                        .font(theme::font_caption())
+                        .color(p.text_2),
                 );
             }
             if let Some(msg) = state.status_msg.clone() {
                 ui.add_space(4.0);
                 widgets::info_bar(ui, status_tone(&msg), None, &msg);
             }
-            // 这一行是本规范新增的唯一「防错」文案：一次消除「我改了怎么没生效」的误解。
-            ui.label(
-                RichText::new("改动仅在点「保存并重连」后生效")
-                    .size(11.5)
-                    .color(p.text_disabled),
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("改动仅在点「保存并重连」后生效")
+                        .font(theme::font_caption())
+                        .color(p.text_3),
+                )
+                .wrap(),
             );
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 }
 
 /// 保存结果的语义色调：成功绿、失败红、钥匙串降级这类「成功但有代价」用警告色。
@@ -712,15 +698,10 @@ fn status_tone(message: &str) -> Tone {
     }
 }
 
-/// 「远程」组：控制端编码偏好、被控端策略、连接路径、声音与诊断选项。返回偏好是否变化
-/// （调用方负责落盘）。
+/// 「远程」组（02 §2.4，5 张卡）：控制端编码偏好、被控端策略、连接路径、音频与诊断。
+/// 返回偏好是否变化（调用方负责落盘）。
 ///
-/// 每个子主题一张卡（图标头 + 开关行）：原先一列长表单里六段大段说明文字把主开关埋到了
-/// 屏幕外；拆卡 + 把说明压进副标题后，一屏能扫完「有什么可调」。
-///
-/// 编码偏好按**角色**分卡：控制端「本机远程其他设备时向对端请求什么」与被控端「本机被
-/// 远程控制时允许对端请求什么」是两套语义，混在一张卡里会让人以为两边都得开。所有编码
-/// 开关都只影响**下一次**会话（引擎在会话建立时读取；运行中的会话不重建编码器、不插 IDR）。
+/// 所有编码偏好只影响**下一次**会话（引擎在会话建立时读取；运行中的会话不重建编码器）。
 #[expect(
     clippy::too_many_lines,
     reason = "五组开关共用同一个 changed 标志与 tracing 风格；拆成五个函数只会把参数列表拉长"
@@ -729,7 +710,6 @@ fn remote_page(
     ui: &mut Ui,
     prefs: &mut GuiPrefs,
     manager: Option<&Arc<RemoteManager>>,
-    outcome: &mut SettingsOutcome,
 ) -> bool {
     let mut changed = false;
 
@@ -740,9 +720,8 @@ fn remote_page(
         "画面与编码（控制端）",
         Some("本机远程其他设备时向对端请求的编码偏好；运行中修改在下次会话生效"),
         |ui| {
-            // 优先 H.265/HEVC：双方都支持时省 25–50% 码率；任一侧缺能力则自动回退。
-            // 环境变量强制关闭时**仍可拨**（值要落盘，供以后去掉环境变量时生效），只在副标题
-            // 尾部追加警告说明——置灰会让用户以为「这个功能坏了」（02 §2.4 第 4 条）。
+            // 优先 H.265/HEVC：环境变量强制关闭时**仍可拨**，只在副标题尾部追加警告说明
+            // （置灰会让用户以为「这个功能坏了」）。
             let mut h265_on = prefs.remote_prefer_h265;
             let env_note = crate::remote::h265_disabled_by_env()
                 .then_some("（当前被环境变量 RUST_TUNNEL_DISABLE_H265 强制关闭）");
@@ -758,7 +737,6 @@ fn remote_page(
             ) {
                 prefs.remote_prefer_h265 = h265_on;
                 if let Some(manager) = manager {
-                    // 环境变量禁用仍优先：与启动装配处同一口径（`effective_prefer_h265`）。
                     manager.set_controller_prefer_h265(crate::remote::effective_prefer_h265(
                         h265_on,
                         crate::remote::h265_disabled_by_env(),
@@ -772,8 +750,7 @@ fn remote_page(
             }
             row_divider(ui);
 
-            // 文字优先（4:4:4）：请求对端用 4:4:4 编码（HEVC 4:4:4 硬件优先，否则 VP9）；
-            // 对端未允许 4:4:4 时由对端忽略并自动回退。
+            // 文字优先（4:4:4）：请求对端用 4:4:4 编码（HEVC 4:4:4 硬件优先，否则 VP9）。
             let mut prefer_444 = prefs.remote_prefer_444;
             if widgets::switch_row(
                 ui,
@@ -794,7 +771,6 @@ fn remote_page(
                 );
                 changed = true;
             }
-            // 画质档 / 帧率上限 / 放大增强等不在这里：它们在会话窗口的控制中心里（3C）。
             card_caption(
                 ui,
                 "画质档、帧率上限、放大增强、缩放等在会话窗口的控制中心里调；那里的改动会记忆为下次默认。",
@@ -802,7 +778,7 @@ fn remote_page(
             card_caption(ui, "以上编码偏好下次连接生效");
         },
     );
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 
     // ── 被控端策略 ────────────────────────────────────────────────────────
     widgets::settings_group_card(
@@ -811,7 +787,6 @@ fn remote_page(
         "被控端策略",
         Some("本机被远程控制时允许对端请求什么"),
         |ui| {
-            // 允许对端请求原生分辨率（4K）：仅硬件 H.264/H.265 且控制端显式选「原生」档时生效。
             let mut allow_native = prefs.remote_allow_native_resolution;
             if widgets::switch_row(
                 ui,
@@ -834,7 +809,6 @@ fn remote_page(
             }
             row_divider(ui);
 
-            // 允许对端请求 4:4:4：关闭后对端的 4:4:4 请求被忽略，回退 H.265/H.264。
             let mut allow_444 = prefs.remote_allow_444;
             if widgets::switch_row(
                 ui,
@@ -852,22 +826,15 @@ fn remote_page(
                 );
                 changed = true;
             }
-            // 三项操作态开关只留在「远程」页（那里才是「现在是否允许别人连我」的地方），
-            // 这里只说明数据同源，避免用户以为有两份设置。
+            // 卡底说明数据同源（02 §2.4：**不加跳转按钮**）：操作态开关在「远程」页的本机被控。
             card_caption(
                 ui,
                 "「允许被远程控制」「接入确认」「自动锁屏」是操作态开关，在「远程」页的本机被控里切换——两处读写同一份设置。",
             );
-            padded(ui, |ui| {
-                if widgets::button(ui, "前往「远程」页", None, ButtonKind::Secondary).clicked()
-                {
-                    outcome.nav = Some(SettingsNav::RemotePage);
-                }
-            });
             card_caption(ui, "以上编码偏好下次连接生效");
         },
     );
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 
     // ── 连接路径 ──────────────────────────────────────────────────────────
     widgets::settings_group_card(
@@ -898,8 +865,6 @@ fn remote_page(
             }
             row_divider(ui);
 
-            // 断线自动重连：`GuiApp::update` 每帧从 prefs 读取并喂给 `RemoteView::reconcile`，
-            // 所以这里改完 `changed = true` 落盘即立即生效（无需重启）。
             let mut auto_reconnect = prefs.remote_auto_reconnect;
             if widgets::switch_row(
                 ui,
@@ -917,7 +882,7 @@ fn remote_page(
             card_caption(ui, "改动立即生效并自动保存");
         },
     );
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 
     // ── 音频 ──────────────────────────────────────────────────────────────
     widgets::settings_group_card(
@@ -926,8 +891,6 @@ fn remote_page(
         "音频",
         Some("被控时向对端转发本机系统声音"),
         |ui| {
-            // 控制端的「本次会话是否开声 / 音量」在会话工具条上，由 `RemoteView` 镜像并
-            // 自动落盘（设置页与它共享同一字段会互相覆盖）。
             let mut audio_allowed = prefs.remote_audio_allowed;
             if widgets::switch_row(
                 ui,
@@ -948,10 +911,14 @@ fn remote_page(
                 );
                 changed = true;
             }
+            card_caption(
+                ui,
+                "控制端本次会话的『声音』开关与播放音量在会话窗口控制中心里调。",
+            );
             card_caption(ui, "改动立即生效并自动保存");
         },
     );
-    ui.add_space(12.0);
+    ui.add_space(CARD_GAP);
 
     // ── 诊断 ──────────────────────────────────────────────────────────────
     widgets::settings_group_card(
@@ -960,7 +927,6 @@ fn remote_page(
         "诊断",
         Some("排查卡顿 / 延迟时的分阶段耗时日志"),
         |ui| {
-            // 延迟诊断日志：进程内可变，勾选立即生效（见 `rust_tunnel_remote::latency`）。
             let mut latency_on = prefs.remote_latency_log;
             let mut latency_frames = prefs.remote_latency_log_frames;
             let mut latency_changed = widgets::switch_row(
@@ -982,8 +948,8 @@ fn remote_page(
                             "日志级别需 ≥ info。GUI 写入 %LOCALAPPDATA%\\rust-tunnel\\latency.log，\
                              无人值守实例写入 %ProgramData%\\rust-tunnel\\instance.log。",
                         )
-                        .size(11.5)
-                        .color(p.text_weak),
+                        .font(theme::font_caption())
+                        .color(p.text_2),
                     )
                     .wrap(),
                 );
@@ -1075,7 +1041,7 @@ fn service_page(
                              把被控实例拉进控制台会话，从而覆盖登录界面与提权窗口（如任务管理器）。",
                         )
                         .size(13.0)
-                        .color(p.text_weak),
+                        .color(p.text_2),
                     );
                 });
             },
@@ -1093,25 +1059,24 @@ fn service_page(
             padded(ui, |ui| {
                 // 状态两行压成一行：状态胶囊 + 身份归属 + 配置文件路径放到下一行弱色小字。
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("服务状态").size(12.0).color(p.text_weak));
+                    ui.label(RichText::new("服务状态").size(12.0).color(p.text_2));
                     ui.label(
                         RichText::new(presence_label(presence))
-                            .size(12.5)
-                            .color(p.text),
+                            .font(theme::font_body_s())
+                            .color(p.text_1),
                     );
                     ui.add_space(10.0);
-                    ui.label(RichText::new("客户端身份").size(12.0).color(p.text_weak));
+                    ui.label(RichText::new("客户端身份").size(12.0).color(p.text_2));
                     ui.label(
                         RichText::new(owner_label(app_state.service_owner()))
-                            .size(12.5)
-                            .color(p.text),
+                            .font(theme::font_body_s())
+                            .color(p.text_1),
                     );
                 });
                 ui.label(
                     RichText::new(format!("配置文件：{}", host_config_path_display()))
-                        .monospace()
-                        .size(11.5)
-                        .color(p.text_weak),
+                        .font(theme::font_num_s())
+                        .color(p.text_2),
                 );
 
                 ui.add_space(6.0);
@@ -1167,9 +1132,6 @@ fn service_page(
                 let advisory = host_config_advisory(config_presence);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(install_enabled, |ui| {
-                        if !install_enabled {
-                            ui.set_opacity(0.45);
-                        }
                         // 有配置快照时是「安装 + 写 host.toml + 启动」三合一，只弹一次 UAC。
                         let label = if installed {
                             "重新安装并启用"
@@ -1187,9 +1149,6 @@ fn service_page(
                     // `Unknown` 放行：读不到目录不等于文件不存在（见 HostConfigPresence）。
                     let start_enabled = busy.is_none() && installed && blocked.is_none();
                     ui.add_enabled_ui(start_enabled, |ui| {
-                        if !start_enabled {
-                            ui.set_opacity(0.45);
-                        }
                         if widgets::button(ui, "启动服务", Some(Icon::Play), ButtonKind::Secondary)
                             .clicked()
                         {
@@ -1198,9 +1157,6 @@ fn service_page(
                     });
                     let manage_enabled = busy.is_none() && installed;
                     ui.add_enabled_ui(manage_enabled, |ui| {
-                        if !manage_enabled {
-                            ui.set_opacity(0.45);
-                        }
                         if widgets::button(ui, "停止服务", Some(Icon::Stop), ButtonKind::Secondary)
                             .clicked()
                         {
@@ -1222,7 +1178,7 @@ fn service_page(
                                     "「安装并启用」会用当前客户端配置自动生成 host.toml 并立即启动服务。",
                                 )
                                 .size(12.0)
-                                .color(p.text_weak),
+                                .color(p.text_2),
                             );
                             if seed.approval() == ApprovalPolicy::Confirm {
                                 ui.label(
@@ -1242,7 +1198,7 @@ fn service_page(
                                      与 token，或安装后手工写 host.toml。",
                                 )
                                 .size(12.0)
-                                .color(p.text_weak),
+                                .color(p.text_2),
                             );
                         }
                     }
@@ -1255,7 +1211,7 @@ fn service_page(
                 // 的解释，不是「你做错了什么」。故用弱色而非警告色。
                 if let Some(note) = advisory {
                     ui.add_space(2.0);
-                    ui.label(RichText::new(note).size(12.0).color(p.text_weak));
+                    ui.label(RichText::new(note).size(12.0).color(p.text_2));
                 }
                 if let Some(op) = busy {
                     ui.add_space(4.0);
@@ -1269,20 +1225,20 @@ fn service_page(
                 }
                 if let Some(message) = service.last_message() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(message).size(12.0));
+                    ui.label(RichText::new(message).size(12.0).color(p.text_2));
                 }
             });
 
             row_divider(ui);
             // 风险说明默认折叠：内容完整保留、点开即读，但不再常年占掉半屏。
             padded(ui, |ui| {
-                egui::CollapsingHeader::new(RichText::new(RISK_TITLE).size(12.5).color(p.warn))
+                egui::CollapsingHeader::new(RichText::new(RISK_TITLE).size(13.0).color(p.warn))
                     .id_salt("unattended_risk_notes")
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(risk_body()).size(12.0).color(p.text_weak),
+                                RichText::new(risk_body()).size(12.0).color(p.text_2),
                             )
                             .wrap(),
                         );
@@ -1296,7 +1252,8 @@ fn service_page(
 mod tests {
     //! 纯文案的机械锁：这五条风险是**要求的内容**，删掉或改淡都是回归。
 
-    use super::{risk_body, SettingsPage, RISK_NOTES, RISK_TITLE};
+    use super::{form_width, risk_body, SettingsLayout, SettingsPage, RISK_NOTES, RISK_TITLE};
+    use crate::ui::widgets::settings_rows_stacked;
 
     #[test]
     fn risk_notes_state_every_required_consequence() {
@@ -1340,6 +1297,26 @@ mod tests {
         RISK_NOTES
             .split_once("\n\n")
             .map_or(RISK_NOTES, |(head, _body)| head)
+    }
+
+    /// 两档响应式断点（02 §8.1）：A ≥ 660 双栏、A < 660 顶部页签；行宽 < 520 堆叠。
+    #[test]
+    fn settings_layout_tier_breakpoints() {
+        assert_eq!(SettingsLayout::of(660.0), SettingsLayout::TwoColumn);
+        assert_eq!(SettingsLayout::of(900.0), SettingsLayout::TwoColumn);
+        assert_eq!(SettingsLayout::of(659.9), SettingsLayout::TopTabs);
+        assert_eq!(SettingsLayout::of(420.0), SettingsLayout::TopTabs);
+        assert!(!settings_rows_stacked(520.0), "A=520 仍左右两列");
+        assert!(settings_rows_stacked(519.9), "A<520 上下堆叠");
+    }
+
+    /// 双栏表单列宽：`min(A−224, 720)`，下限 360（02 §8.1 数值断言）。
+    #[test]
+    fn settings_form_column_caps_at_720() {
+        assert!((form_width(900.0) - 676.0).abs() < 1e-6, "W=1200 → 676");
+        assert!((form_width(1100.0) - 720.0).abs() < 1e-6, "超宽封顶 720");
+        assert!((form_width(684.0) - 460.0).abs() < 1e-6);
+        assert!((form_width(520.0) - 360.0).abs() < 1e-6, "下限 360");
     }
 
     /// 五个分类齐全、标签与副标题互不相同、默认落在「连接」。

@@ -83,18 +83,15 @@ fn initial_settings_page() -> ui::settings::SettingsPage {
     }
 }
 
-/// 「远程」页初始 Tab；`RUST_TUNNEL_GUI_REMOTE_TAB=remote|other` 仅供截图评审。
-///
-/// 默认落在「本机被控」（安全设置是这一页最常被翻看的内容）；截图/QA 需要「连接到其他设备」
-/// 那一屏时用环境变量直接切过去，免去自动化工具模拟点击 Tab。
+/// 「远程」页初始状态；`RUST_TUNNEL_GUI_REMOTE_TAB=remote|other` 是首屏**滚动锚点**
+/// （02 §3.1：取消顶部 Tab 后语义从「选 Tab」改为「定位区块」；`other` → 在线设备，
+/// `remote`/`local` → 本机被控，缺省滚顶），仅供截图评审。
 fn initial_remote_page() -> ui::remote::RemotePage {
-    let tab = match std::env::var("RUST_TUNNEL_GUI_REMOTE_TAB").ok().as_deref() {
-        Some("remote" | "other") => ui::remote::RemoteTab::OtherDevices,
-        _ => ui::remote::RemoteTab::LocalControl,
-    };
     ui::remote::RemotePage {
-        tab,
         search: String::new(),
+        anchor: ui::remote::parse_remote_anchor(
+            std::env::var("RUST_TUNNEL_GUI_REMOTE_TAB").ok().as_deref(),
+        ),
     }
 }
 
@@ -151,6 +148,10 @@ struct GuiApp {
     settings_page: ui::settings::SettingsPage,
     /// 「远程」页当前选中的 Tab（本机被控 / 连接到其他设备），跨帧保持。
     remote_page: ui::remote::RemotePage,
+    /// 上一帧渲染的页签下标（检测切页以触发 120ms 内容区 fade）。
+    last_shown_tab: usize,
+    /// 切页 fade 的起始时刻（`ctx.input(|i| i.time)`，秒）；`None` = 无动画。
+    page_fade_start: Option<f64>,
 }
 
 impl GuiApp {
@@ -193,6 +194,8 @@ impl GuiApp {
             status_history: ui::status::StatusHistory::default(),
             settings_page: initial_settings_page(),
             remote_page: initial_remote_page(),
+            last_shown_tab: initial_tab(),
+            page_fade_start: None,
         }
     }
 
@@ -519,10 +522,16 @@ impl GuiApp {
         }
     }
 
-    /// 导航栏底部的主题切换按钮（循环三态，落盘 gui.toml）。
-    fn show_theme_button(&mut self, ui: &mut egui::Ui) {
+    /// 自绘标题栏（v2 §5.2 / §5.3）：44 高、`nav` 底，全宽横跨标题栏 + 侧栏。
+    ///
+    /// 左品牌区（mark 24 + 名称 15 Semibold）、中拖拽区、右主题按钮 +（Windows）三个自绘
+    /// 窗口控制按钮。动作由 [`ui::widgets::TitleBarAction`] 带回这里落成 `ViewportCommand`
+    /// 或偏好修改——widgets 层不碰全局主题与窗口状态。
+    ///
+    /// 关闭按钮与原生 X 同义（`intercept_close`）：**隐藏到托盘**，不退出进程。
+    fn show_title_bar(&mut self, ctx: &egui::Context) {
         let cur = self.prefs.theme;
-        let effective = match ui.ctx().theme() {
+        let effective = match ctx.theme() {
             egui::Theme::Dark => "深色",
             egui::Theme::Light => "浅色",
         };
@@ -531,27 +540,49 @@ impl GuiApp {
             prefs::ThemePref::Light => ui::icons::Icon::Sun,
             prefs::ThemePref::Dark => ui::icons::Icon::Moon,
         };
-        let btn = ui::widgets::nav_theme_button(
-            ui,
-            icon,
-            cur.label(),
-            &format!("切换主题（当前生效：{effective}，偏好：{}）", cur.label()),
+        let tip = format!(
+            "主题：{}（当前生效：{effective}）· 点击切换",
+            cur.label()
         );
-        if btn.clicked() {
-            let next = cur.next();
-            self.prefs.theme = next;
-            apply_theme(ui.ctx(), next, self.prefs.accent_source);
-            if let Err(e) = prefs::save(&self.prefs) {
-                tracing::warn!("GUI 偏好保存失败：{e}");
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut action = ui::widgets::TitleBarAction::None;
+        egui::TopBottomPanel::top("app_title_bar")
+            .exact_height(ui::theme::TITLE_BAR_H)
+            .frame(egui::Frame::new().fill(ui::theme::palette(ctx.style().as_ref()).nav))
+            .show(ctx, |ui| {
+                action = if cfg!(target_os = "macos") {
+                    ui::widgets::title_bar_macos(ui, ctx, icon, &tip)
+                } else {
+                    ui::widgets::title_bar_windows(ui, ctx, maximized, icon, &tip)
+                };
+            });
+        match action {
+            ui::widgets::TitleBarAction::None => {}
+            ui::widgets::TitleBarAction::ToggleTheme => {
+                let next = cur.next();
+                self.prefs.theme = next;
+                apply_theme(ctx, next, self.prefs.accent_source);
+                if let Err(e) = prefs::save(&self.prefs) {
+                    tracing::warn!("GUI 偏好保存失败：{e}");
+                }
+            }
+            ui::widgets::TitleBarAction::Minimize => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            ui::widgets::TitleBarAction::ToggleMaximize => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            ui::widgets::TitleBarAction::Close => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
     }
 
-    /// 左侧导航栏：品牌区 + 分组标签与五个导航项 + 底部连接状态迷你卡 + 主题切换。
+    /// 左侧导航栏（v2 §5.5）：宽 236、`nav` 底，分组标签 + 五个导航项 + 底部连接状态迷你卡。
     ///
-    /// 宽 208（原 196）；分组标签让「概览 / 远程会话 / 系统」三段一眼可扫，底部迷你卡把
-    /// 「现在连没连上、延迟多少、几条活跃」放到任何页面都看得见（01 §4.1.1）。
-    /// `selected_tab` 的 0..=4 语义保持不变（托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
+    /// 品牌区与主题按钮已移到 44px 自绘标题栏（v2 §5.2），这里不再重复；`selected_tab`
+    /// 的 0..=4 语义保持不变（托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
+    /// 返回侧栏右缘 x（主流程用它画纸面与 chrome 之间的 1px 发丝线）。
     ///
     /// 状态快照由调用方传进来（`show_nav` 不自己去 borrow watch 的 `Ref`——那个守卫不能跨
     /// 帧持有）。
@@ -560,7 +591,7 @@ impl GuiApp {
         ctx: &egui::Context,
         status: &ClientStatus,
         owner: service_watch::IdentityOwner,
-    ) {
+    ) -> f32 {
         let items = [
             (ui::icons::Icon::Pulse, "状态"),
             (ui::icons::Icon::Route, "映射"),
@@ -575,44 +606,18 @@ impl GuiApp {
         let state = tray::TrayState::from_status_with_service(status, owner);
         let panel = egui::SidePanel::left("app_nav")
             .resizable(false)
-            .exact_width(208.0)
+            .exact_width(ui::theme::SIDEBAR_W)
             .frame(ui::theme::nav_frame(ctx.style().as_ref()))
             .show(ctx, |ui| {
-                // 列表区先占「面板高 − 底部区」，底部迷你卡与主题按钮永远贴底：
-                // 窗口压到最小高度（480×430）时列表自己滚动，而不是把状态卡挤出可视区。
-                let bottom_h = 76.0 + 8.0 + 34.0;
+                // 列表区先占「面板高 − 底部迷你卡」，卡永远贴底：窗口压到最小高度（540）时
+                // 列表自己滚动，而不是把状态卡挤出可视区。
+                let bottom_h = 76.0 + 8.0;
                 let list_h = (ui.available_height() - bottom_h).max(0.0);
                 egui::ScrollArea::vertical()
                     .id_salt("app_nav_list")
                     .auto_shrink([false, false])
                     .max_height(list_h)
                     .show(ui, |ui| {
-                        // 品牌区（高 48）：品牌标记 + 两行字。
-                        let brand = ui::theme::palette(ui.style());
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 48.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(2.0);
-                                ui::icons::app_mark(ui, 28.0);
-                                ui.add_space(8.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("rust-tunnel")
-                                            .font(ui::icons::heading_font(15.0))
-                                            .color(brand.text),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "v{}",
-                                            env!("CARGO_PKG_VERSION")
-                                        ))
-                                        .size(11.0)
-                                        .color(brand.text_disabled),
-                                    );
-                                });
-                            },
-                        );
                         for (group_idx, (label, indices)) in groups.iter().enumerate() {
                             ui::widgets::nav_group_label(ui, label, group_idx == 0);
                             for &idx in *indices {
@@ -622,7 +627,7 @@ impl GuiApp {
                                 {
                                     self.selected_tab = idx;
                                 }
-                                ui.add_space(2.0);
+                                ui.add_space(4.0);
                             }
                         }
                     });
@@ -630,7 +635,7 @@ impl GuiApp {
                 let dot = match state {
                     tray::TrayState::Connected => p.ok,
                     tray::TrayState::Reconnecting => p.warn,
-                    tray::TrayState::Offline => p.text_disabled,
+                    tray::TrayState::Offline => p.disabled,
                     tray::TrayState::ServiceOwned => p.teal,
                 };
                 let label = match state {
@@ -639,26 +644,24 @@ impl GuiApp {
                     tray::TrayState::Offline => "离线",
                     tray::TrayState::ServiceOwned => "服务接管",
                 };
-                let rtt = status
-                    .rtt_ms
-                    .map_or_else(|| "延迟 —".to_owned(), |ms| format!("{ms:.0} ms"));
-                let detail = format!("{rtt} · {} 活跃", status.active_tunnels);
+                let detail = format!("{} 活跃", status.active_tunnels);
+                // RTT 毫秒为非负小数：四舍五入到 u32 只用于展示（状态卡 `12 ms`）。
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "RTT 毫秒为非负且远小于 u32 上限"
+                )]
+                let rtt = status.rtt_ms.map(|ms| ms.round() as u32);
                 // 整卡可点 → 状态页（唯一的「现在怎样」总览）。
-                if ui::widgets::nav_status_card(ui, dot, label, &status.server, &detail).clicked() {
+                if ui::widgets::nav_status_card(ui, dot, label, rtt, &status.server, &detail)
+                    .clicked()
+                {
                     self.selected_tab = 0;
                 }
-                ui.add_space(8.0);
-                self.show_theme_button(ui);
             });
-        // 导航底板不描边（`nav_frame`），与内容区的分界靠这条 1px 竖线：
-        // `Frame` 只能四边描边，画不出「只有右边」。
-        let rect = panel.response.rect;
-        ctx.layer_painter(egui::LayerId::background()).vline(
-            rect.right() - 0.5,
-            rect.y_range(),
-            egui::Stroke::new(1.0_f32, ui::theme::palette(ctx.style().as_ref()).divider),
-        );
+        panel.response.rect.right()
     }
+
     /// 把工具条 / 会话设置里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
     /// 工具条自动隐藏 / 帧率上限 / 控制端编码偏好）回写 `gui.toml`。
     ///
@@ -821,8 +824,26 @@ impl eframe::App for GuiApp {
             .as_ref()
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
         self.refresh_tray(ctx, &status, pending_id.is_some());
+        // 纸面左上 r16 圆角露底修补：CentralPanel 的纸面是 nw r16 的圆角矩形，切角处会透出
+        // 窗口清屏色。先在 background 层铺一小块 `nav` 色（与标题栏/侧栏同色）的方角补丁——
+        // 随后的标题栏 / 侧栏 / 圆角纸面依次画在上层，只有切角那一弧露出 nav 色（深浅两套无缝）。
+        {
+            let p = ui::theme::palette(ctx.style().as_ref());
+            let corner = f32::from(ui::theme::R_LG);
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(ui::theme::SIDEBAR_W, ui::theme::TITLE_BAR_H),
+                    egui::vec2(corner, corner),
+                ),
+                egui::CornerRadius::ZERO,
+                p.nav,
+            );
+        }
+        // 顶部 44px 自绘标题栏（v2 §5.2/§5.3）+ 无边框窗口的 8 向缩放热区（v2 §5.4）。
+        self.show_title_bar(ctx);
+        ui::widgets::window_resize_handles(ctx);
         // 导航底部迷你卡要读连接态与服务归属（先 clone 成局部值，不跨帧持 watch 守卫）。
-        self.show_nav(ctx, &status, self.app_state.service_owner());
+        let sidebar_right = self.show_nav(ctx, &status, self.app_state.service_owner());
 
         // 待确认请求首次出现：窗口可能已隐藏到托盘（见 `intercept_close`），安全提示绝不能
         // 静默超时，故强制显示并聚焦。仅在 None→Some 跳变时做，避免每帧与用户抢焦点。
@@ -893,6 +914,29 @@ impl eframe::App for GuiApp {
             handle_main_switch_shortcuts(ctx, &self.sessions, manager, state);
         }
 
+        // 切页 fade（120ms，v2 §7）：检测页签变化 → 记下起始时刻，内容区 0.6→1.0 透明度。
+        // 只在变化那一帧起动画；动画结束后清掉起始时刻，静止时不再重绘。
+        let now_time = ctx.input(|i| i.time);
+        if self.last_shown_tab != self.selected_tab {
+            self.last_shown_tab = self.selected_tab;
+            self.page_fade_start = Some(now_time);
+        }
+        let fade_t = self.page_fade_start.map_or(1.0, |start| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "fade 进度落在 0..=1，转 f32 精度足够且不越界"
+            )]
+            let t = ((now_time - start) / f64::from(ui::motion::dur::HOVER)).clamp(0.0, 1.0) as f32;
+            t
+        });
+        if self.page_fade_start.is_some() {
+            if fade_t >= 1.0 {
+                self.page_fade_start = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        }
+
         let mut remote_actions = ui::remote::RemoteTabActions::default();
         let mut update_action: Option<ui::update::UpdateAction> = None;
         let mut settings_nav: Option<ui::settings::SettingsNav> = None;
@@ -909,6 +953,9 @@ impl eframe::App for GuiApp {
         egui::CentralPanel::default()
             .frame(ui::theme::page_frame(ctx.style().as_ref()))
             .show(ctx, |ui| {
+                if fade_t < 1.0 {
+                    ui.set_opacity(ui::motion::lerp(0.6, 1.0, fade_t));
+                }
                 // 被控横幅常驻所有 Tab 顶部：无论用户切到哪个页都能看到并随时中断。
                 ui::remote::controlled_banner(ui, remote_manager.as_ref());
                 match self.selected_tab {
@@ -954,21 +1001,40 @@ impl eframe::App for GuiApp {
                     _ => {}
                 }
             });
+        // chrome 与纸面之间的 1px 发丝线（v2 §5.1）：侧栏右缘 + 标题栏下缘。
+        // 纸面左上角是 r16 圆角，两条线在圆角两端断开，不穿过圆弧。
+        {
+            let p = ui::theme::palette(ctx.style().as_ref());
+            let screen = ctx.screen_rect();
+            let title_bottom = screen.top() + ui::theme::TITLE_BAR_H;
+            let corner = f32::from(ui::theme::R_LG);
+            let chrome = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("chrome_hairlines"),
+            ));
+            chrome.vline(
+                sidebar_right - 0.5,
+                title_bottom..=screen.bottom(),
+                egui::Stroke::new(1.0_f32, p.divider),
+            );
+            chrome.hline(
+                (sidebar_right + corner)..=screen.right(),
+                title_bottom - 0.5,
+                egui::Stroke::new(1.0_f32, p.divider),
+            );
+        }
         if let Some(on) = remote_actions.allow_remote {
             self.apply_allow_remote(on);
         }
-        // 设置页带回来的界面级动作：主题 / 强调色变化要重算全局样式；「前往远程页」切页签。
+        // 设置页带回来的界面级动作：主题 / 强调色变化要重算全局样式（v2 去掉了「前往远程页」
+        // 的跳转按钮：本机被控的操作态开关已常驻远程页，两处读写同一份设置）。
         if let Some(nav) = settings_nav {
             match nav {
                 ui::settings::SettingsNav::Restyle => {
                     apply_theme(ctx, self.prefs.theme, self.prefs.accent_source);
                 }
-                ui::settings::SettingsNav::RemotePage => {
-                    self.selected_tab = 2;
-                    self.remote_page.tab = ui::remote::RemoteTab::LocalControl;
-                }
             }
-            // 样式/页签在本帧已经画完之后才换：立刻重绘一帧，别让用户看到一帧旧配色。
+            // 样式在本帧已经画完之后才换：立刻重绘一帧，别让用户看到一帧旧配色。
             ctx.request_repaint();
         }
         if let Some(policy) = remote_actions.approval_policy {
@@ -2094,6 +2160,36 @@ fn select_renderer() -> eframe::Renderer {
     }
 }
 
+/// Windows 11 窗口圆角（`DWMWA_WINDOW_CORNER_PREFERENCE = 2`，即 `DWMWCP_ROUND`）。
+///
+/// 无边框窗口（`with_decorations(false)`）会失去系统自带圆角；DWM 的这个属性把它要回来
+/// （v2 §5.1）。Win10 没有该属性，`DwmSetWindowAttribute` 返回错误码被忽略——无副作用。
+#[cfg(windows)]
+fn apply_dwm_rounded_corners(window: &impl raw_window_handle::HasWindowHandle) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let Ok(addr) = usize::try_from(win32.hwnd.get()) else {
+        return;
+    };
+    let hwnd = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(addr);
+    let pref: i32 = DWMWCP_ROUND;
+    // windows-sys 把属性枚举声明为 i32，而 API 形参是 u32。
+    let attr = u32::try_from(DWMWA_WINDOW_CORNER_PREFERENCE).unwrap_or(33);
+    let size = u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4);
+    // SAFETY: `hwnd` 是 eframe 刚创建的当前进程窗口句柄（来自 CreationContext）；
+    // `pref` 在本调用期间存活，`size` 与 `i32` 的大小一致。
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, attr, std::ptr::addr_of!(pref).cast(), size);
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "GUI 启动路径：参数分派、托盘、远程引擎、renderer 选择与回退是一条不可分割的启动链"
@@ -2222,10 +2318,24 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     tray_worker::spawn(Arc::clone(&tray_bridge), Arc::clone(&app_state));
 
     let viewport = {
+        // 默认 1200×780（v2 §8.1 蓝图尺寸），最小 720×540（保证设置页双栏与三块统计卡可读）。
         let mut vp = egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([480.0, 430.0])
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([720.0, 540.0])
             .with_visible(true);
+        #[cfg(target_os = "windows")]
+        {
+            // Windows：无边框（标题栏 44px 自绘，见 `show_title_bar`）+ 不透明底。
+            vp = vp.with_decorations(false).with_transparent(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS：全尺寸内容视图 + 隐藏系统标题，但保留红绿灯（左侧让位 78，v2 §5.3）。
+            vp = vp
+                .with_fullsize_content_view(true)
+                .with_title_shown(false)
+                .with_titlebar_buttons_shown(true);
+        }
         if let Some(icon) = load_window_icon() {
             vp = vp.with_icon(icon);
         }
@@ -2266,6 +2376,9 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
         Box::new(move |cc| {
             fonts::setup_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx, prefs.theme, prefs.accent_source);
+            // Windows 11：无边框窗口向 DWM 要回 8px 圆角（Win10 忽略该属性，无副作用）。
+            #[cfg(windows)]
+            apply_dwm_rounded_corners(&cc);
             // 把 HWND 与 egui 上下文交给托盘线程：隐藏窗口的还原必须走原生调用。
             tray_bridge.attach(cc);
             // `wgpu_render_state` 是「本次运行真的在 wgpu 上」的唯一判据：有它才能用 GPU

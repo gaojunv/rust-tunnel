@@ -133,7 +133,7 @@ impl AccentSource {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Brand => "品牌蓝青",
+            Self::Brand => "品牌蓝",
             Self::System => "跟随系统",
         }
     }
@@ -1144,7 +1144,8 @@ mod tests {
         let parsed: GuiPrefs = toml::from_str(&text).expect("反序列化");
         assert_eq!(parsed.accent_source, AccentSource::System);
 
-        // 两种来源的标签互不相同（分段控件靠它区分）。
+        // 品牌来源的标签是 v2 定稿「品牌蓝」（02 §7.1/§8.1）；两种来源标签互不相同。
+        assert_eq!(AccentSource::Brand.label(), "品牌蓝");
         assert_ne!(
             AccentSource::Brand.label(),
             AccentSource::System.label(),

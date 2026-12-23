@@ -1,109 +1,200 @@
-//! 应用主题：Fluent 风格的令牌、全局 `Style` 与常用 `Frame`。
+//! 主题令牌 v2（视觉方向 v2 §2 色板 / §3 字阶 / §4 形状与层次 / §9.1 差异清单）。
 //!
-//! 设计约束（决定了这里的形状）：
-//! - **实色层次，不做 Mica**：用背景 / 卡片 / 抬升面 / 输入框四层色阶表达层次。透明交换链
-//!   在 wgpu/glow 两条后端上行为不一，截图与录屏还可能发黑，收益不抵风险。
-//! - **默认固定品牌强调色**（见 [`crate::ui::accent`]）：品牌蓝青是设计期算好的色阶，
-//!   不读系统、不走亮度钳制；「跟随系统强调色」降级为设置页里的显式选项，那时才回到
-//!   「钳到可读区间」的旧逻辑（否则深色主题下用户选的深色强调色会读不出来）。
-//! - **会话窗口跟随应用主题**：这里从不硬编码 `dark_mode`，所有颜色都由 [`palette`] 依据
-//!   `style.visuals.dark_mode` 选择。会话视口仍用 [`scoped_session_style`] 做作用域覆盖
-//!   （eframe 的视口回调串行执行，守卫析构时原样恢复，因此不会污染主窗口）。
+//! # 三条不可破的约束
 //!
-//! 色板取值与用途逐条对应 01-visual-direction §2.2；圆角阶梯见 §3.1，投影四档见 §3.3。
+//! 1. **深色不靠阴影做层次**：四档中性面（bg / nav / card / surface_2）之间靠底色差与发丝线；
+//!    `shadow_1` 在深色返回**全透明**投影（单测锁死），只有 L2/L3 浮层才用 shadow_2/3。
+//! 2. **一个强调色**：强调色是靛蓝 `#3355E8`（浅）/ `#6180FF`（深），且深色把「文字/图标色」
+//!    与「实底填充」拆成 `accent` 与 `accent_fill` 两个令牌——同一个蓝不可能既在深底上读得清、
+//!    又当白字的底还够暗（v2 §2.1 #3）。
+//! 3. **不用颜色单独表达状态**：所有状态色都成套给出 `tone`（图标/圆点）+ `tone_soft`（填充）
+//!    + `tone_text`（soft 底上的字）；调用方按「落点」选，不自己调透明度。
 
 use std::sync::{Arc, OnceLock};
 
 use crate::prefs::AccentSource;
 
-/// 会话窗口配色令牌。深色/浅色各一套，由 [`palette`] 按当前 `Style` 选择。
+// ── 圆角阶梯（v2 §4.1）：同一屏最多 3 种 ──────────────────────────────────────────
+/// hero 卡 / Modal / 命令面板。
+pub const R_XL: u8 = 20;
+/// 普通卡 / 浮层面板 / 下拉弹层 / Toast。
+pub const R_LG: u8 = 16;
+/// 34px 控件（按钮/输入/下拉/段控）、预设卡、统计角标。
+pub const R_MD: u8 = 10;
+/// 28px 按钮、图标按钮、列表项、会话 tab、徽标块。
+pub const R_SM: u8 = 8;
+/// 复选/单选、徽标、kbd。
+pub const R_XS: u8 = 6;
+
+// ── 字号阶梯（v2 §3）：只有 40 / 26 / 18 / 14 / 13.5 / 13 / 12 七档，最小 12 ──────────
+/// 页面标题（主窗口 5 页与设置页共用）。
+pub const FONT_DISPLAY: f32 = 26.0;
+/// 状态页 RTT 大数字（全应用只出现一次）。
+pub const FONT_HERO: f32 = 40.0;
+/// 区块标题。
+pub const FONT_H2: f32 = 18.0;
+/// 卡片标题 / 列表主文本 / 设置行标题 / 按钮文字。
+pub const FONT_H3: f32 = 14.0;
+/// 长文本、空状态说明。
+pub const FONT_BODY: f32 = 14.0;
+/// 副标题、设置行说明、列表副文本。
+pub const FONT_BODY_S: f32 = 13.0;
+/// 时间戳、分组标签、角标、kbd、徽标（**下限：不得再小**）。
+pub const FONT_CAPTION: f32 = 12.0;
+/// 所有控件标签（按钮、下拉、字段 label）。
+pub const FONT_LABEL: f32 = 13.5;
+/// 表格数字、延迟、地址（等宽）。
+pub const FONT_NUM: f32 = 13.0;
+/// 预设卡副行（等宽）。
+pub const FONT_NUM_S: f32 = 12.0;
+
+/// 标题栏高度（v2 §5.2/§5.3：两平台一致，便于同一套代码算偏移）。
+pub const TITLE_BAR_H: f32 = 44.0;
+/// macOS 红绿灯让位宽度（v2 §5.3：比原生按钮组 68 多 10 的余量）。
+pub const MACOS_TRAFFIC_LIGHTS_W: f32 = 78.0;
+/// 侧栏宽度（v2 §5.5）。
+pub const SIDEBAR_W: f32 = 236.0;
+/// 内容区左右 padding（v2 §4.2）。
+pub const PAGE_PAD_X: i8 = 32;
+/// 内容区上 padding。
+pub const PAGE_PAD_TOP: i8 = 28;
+/// 内容区下 padding。
+pub const PAGE_PAD_BOTTOM: i8 = 32;
+
+/// 悬浮滚动条宽（v2 §6.16）：静止 6px、hover / 拖动 8px。
+pub const SCROLL_BAR_W: f32 = 6.0;
+/// 悬浮滚动条离容器右缘的内缩：4px 让开卡片 1px border 与 r16 圆角。
+pub const SCROLL_BAR_INSET: f32 = 4.0;
+/// 卡片内滚动时给滚动条让出的内容空隙（条 6 + 离边 4 + 与内容间隙 4 = 14）。
+pub const SCROLL_CONTENT_GUTTER: f32 = 14.0;
+
+/// 颜色令牌（v2 §2.2 深色 / §2.3 浅色）。字段名即规范里的令牌名，不要缩写。
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// 窗口/场景底色。
+    /// 内容区纸面（canvas）。
     pub bg: egui::Color32,
-    /// 卡片、工具栏等表层底色。
-    pub surface: egui::Color32,
-    /// 比 `surface` 再抬升一层的控件底色（次级按钮、内嵌卡）。
-    pub surface_raised: egui::Color32,
-    /// 悬停/选中行的浅色填充。
-    pub surface_alt: egui::Color32,
-    /// 常规描边。
-    pub stroke: egui::Color32,
-    /// 强调描边（白色/黑色低透明度）。
-    pub stroke_strong: egui::Color32,
-    /// 分隔线（比 `stroke` 更弱）。
+    /// 标题栏 + 侧栏（chrome）。
+    pub nav: egui::Color32,
+    /// 卡片。
+    pub card: egui::Color32,
+    /// 二级面：段控槽、次级按钮、hover 行、chip。
+    pub surface_2: egui::Color32,
+    /// 凹槽：输入框、日志、代码块、进度槽。
+    pub sunken: egui::Color32,
+    /// 1px 发丝边（卡片、卡内控件）。
+    pub border: egui::Color32,
+    /// 输入框边、次按钮边、hover 边。
+    pub border_strong: egui::Color32,
+    /// 列表行 / 设置行分隔。
     pub divider: egui::Color32,
-    /// 主强调色。
+    /// 通用悬停叠加。
+    pub hover: egui::Color32,
+    /// 按下叠加。
+    pub pressed: egui::Color32,
+    /// 选中行叠加（= accent_soft 同值）。
+    pub selected: egui::Color32,
+    /// 图标 / 文字 / 描边 / 焦点。
     pub accent: egui::Color32,
-    /// 强调色悬停态。
-    pub accent_hover: egui::Color32,
-    /// 主强调色的低透明度填充（选中态背景、图标砖）。
-    pub accent_dim: egui::Color32,
-    /// 强调色底上的文字色（按亮度自动选黑/白）。
+    /// 实底按钮 / 开关开态 / 选中滑块。
+    pub accent_fill: egui::Color32,
+    /// 实底按钮悬停。
+    pub accent_fill_hover: egui::Color32,
+    /// 实底按钮按下。
+    pub accent_fill_pressed: egui::Color32,
+    /// 染底：选中、预设卡、图标砖。
+    pub accent_soft: egui::Color32,
+    /// 强调底上的字（恒白）。
     pub on_accent: egui::Color32,
-    /// 正文颜色。
-    pub text: egui::Color32,
-    /// 次要文本颜色。
-    pub text_weak: egui::Color32,
-    /// 禁用文本颜色。
-    pub text_disabled: egui::Color32,
-    /// 成功/在线。
+    /// 正文/标题。
+    pub text_1: egui::Color32,
+    /// 次要正文/说明。
+    pub text_2: egui::Color32,
+    /// 辅助/占位/时间戳（浅色只允许落在 card 上，见 02 v2 §9）。
+    pub text_3: egui::Color32,
+    /// 禁用文字。
+    pub disabled: egui::Color32,
+    /// 成功/已连接。
     pub ok: egui::Color32,
-    /// 警告/重连中。
+    /// `ok` 的染底。
+    pub ok_soft: egui::Color32,
+    /// `ok_soft` 底上的字。
+    pub ok_text: egui::Color32,
+    /// 警告/重连。
     pub warn: egui::Color32,
-    /// 错误/断开。
+    /// `warn` 的染底。
+    pub warn_soft: egui::Color32,
+    /// `warn_soft` 底上的字。
+    pub warn_text: egui::Color32,
+    /// 错误/危险。
     pub err: egui::Color32,
-    /// 阴影颜色（已带透明度）。
-    pub shadow: egui::Color32,
+    /// `err` 的染底。
+    pub err_soft: egui::Color32,
+    /// `err_soft` 底上的字。
+    pub err_text: egui::Color32,
+    /// 提示条主色（= accent）。
+    pub info: egui::Color32,
+    /// 提示条染底。
+    pub info_soft: egui::Color32,
+    /// 提示条文字。
+    pub info_text: egui::Color32,
+    /// 辅助色：只表达 P2P 直连与服务接管。
+    pub teal: egui::Color32,
+    /// `teal` 的染底。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "teal 染底留给 3B/3C 的服务接管 / 直连标识")
+    )]
+    pub teal_soft: egui::Color32,
+    /// 2px 焦点外圈（已带透明度）。
+    pub focus_ring: egui::Color32,
+    /// 投影的原始颜色（三级阴影按它派生透明度）。
+    pub shadow_base: egui::Color32,
+    /// Modal 遮罩。
+    pub scrim: egui::Color32,
+    /// 玻璃/浮层底板（α 235 / 240）。
+    pub glass_fill: egui::Color32,
+    /// 玻璃 1px 边。
+    pub glass_stroke: egui::Color32,
+    /// 玻璃顶部 1px 高光。
+    pub glass_highlight: egui::Color32,
+    /// 自绘 Tooltip 底。
+    pub tooltip_bg: egui::Color32,
+    /// 自绘 Tooltip 文字。
+    pub tooltip_text: egui::Color32,
+    /// 开关关闭轨。
+    pub toggle_off: egui::Color32,
+    /// 开关关闭轨 · 悬停。
+    pub toggle_off_hover: egui::Color32,
+    /// 自绘滚动条手柄。
+    pub scroll_thumb: egui::Color32,
+    /// 自绘滚动条手柄 · 悬停/拖动。
+    pub scroll_thumb_hover: egui::Color32,
+    /// 关闭按钮悬停底（**只有它用红**）。
+    pub win_close: egui::Color32,
+    /// 品牌渐变起点（= accent_fill，只给 app mark 与托盘）。
+    pub brand_from: egui::Color32,
+    /// 品牌渐变终点（#5B9BFF）。
+    pub brand_to: egui::Color32,
     /// 当前是否深色。
     pub dark: bool,
-    /// 输入框 / 搜索框底色（替代 `fluent_style` 里的硬编码）。
-    pub input_bg: egui::Color32,
-    /// 左导航底板（替代 `nav_frame` 里的硬编码）。
-    pub nav_bg: egui::Color32,
-    /// 强调色按下态。
-    pub accent_pressed: egui::Color32,
-    /// 品牌渐变起点（= `accent`）。
-    pub brand_from: egui::Color32,
-    /// 品牌渐变终点（蓝青）。
-    pub brand_to: egui::Color32,
-    /// 辅助色：只表达两种含义——**P2P 直连**、**服务实例托管**。
-    pub teal: egui::Color32,
-    /// `teal` 的浅底（直连徽标、服务接管徽标）。
-    #[allow(dead_code, reason = "暂无调用点：P2P 直连改用 teal 文字色，浅底未用")]
-    pub teal_dim: egui::Color32,
-    /// 键盘焦点外圈（已带透明度）。
-    pub focus_ring: egui::Color32,
-    /// Modal 遮罩。
-    #[allow(
-        dead_code,
-        reason = "Modal 遮罩令牌：会话窗口的锁屏确认走 egui::Modal 自带背景，暂无调用点"
-    )]
-    pub scrim: egui::Color32,
-    /// 玻璃填充（已带透明度，α 230–235）。
-    pub glass_fill: egui::Color32,
-    /// 玻璃 1px 描边。
-    pub glass_stroke: egui::Color32,
-    /// 玻璃顶部 1px 高光（模拟玻璃上沿受光）。
-    pub glass_highlight: egui::Color32,
-    /// 开关关闭轨道。
-    pub toggle_off: egui::Color32,
-    /// 开关关闭轨道 · 悬停。
-    pub toggle_off_hover: egui::Color32,
 }
 
-/// Fluent 蓝的回退值：浅色 `#0067C0`、深色 `#60CDFF`（仅在「跟随系统」且读不到系统色时用）。
-const FALLBACK_ACCENT_LIGHT: [u8; 3] = [0x00, 0x67, 0xC0];
-const FALLBACK_ACCENT_DARK: [u8; 3] = [0x60, 0xCD, 0xFF];
+/// 「跟随系统」读不到系统色时的回退：浅色 `#3355E8`、深色 `#6180FF`（= 品牌色）。
+const FALLBACK_ACCENT_LIGHT: [u8; 3] = [0x33, 0x55, 0xE8];
+const FALLBACK_ACCENT_DARK: [u8; 3] = [0x61, 0x80, 0xFF];
 
-/// 固定品牌强调色（浅色 `#1B7FF2` / 深色 `#3E8EF7`）——**不走 `clamp_luminance`**：
-/// 这两个值是设计期按对比度校验过的（01 §2.3），钳制反而会把它改掉。
-const BRAND_ACCENT_LIGHT: [u8; 3] = [0x1B, 0x7F, 0xF2];
-const BRAND_ACCENT_DARK: [u8; 3] = [0x3E, 0x8E, 0xF7];
-/// 品牌渐变终点（蓝青）。
-const BRAND_TO_LIGHT: [u8; 3] = [0x1F, 0xC8, 0xD6];
-const BRAND_TO_DARK: [u8; 3] = [0x2F, 0xD3, 0xDB];
-/// 辅助色：P2P 直连 / 服务实例托管。
+/// 品牌强调色定值（v2 §2.2/§2.3）。
+const BRAND_ACCENT_LIGHT: [u8; 3] = [0x33, 0x55, 0xE8];
+const BRAND_ACCENT_DARK: [u8; 3] = [0x61, 0x80, 0xFF];
+const BRAND_FILL_LIGHT: [u8; 3] = [0x33, 0x55, 0xE8];
+const BRAND_FILL_DARK: [u8; 3] = [0x3D, 0x5C, 0xE6];
+const BRAND_FILL_HOVER_LIGHT: [u8; 3] = [0x2A, 0x48, 0xCC];
+const BRAND_FILL_HOVER_DARK: [u8; 3] = [0x4A, 0x69, 0xF0];
+const BRAND_FILL_PRESSED_LIGHT: [u8; 3] = [0x22, 0x3B, 0xA8];
+const BRAND_FILL_PRESSED_DARK: [u8; 3] = [0x33, 0x50, 0xCC];
+/// 品牌渐变终点（v2 §8.6：`#3D5CE6 → #5B9BFF`；app mark 同）。
+const BRAND_TO: [u8; 3] = [0x5B, 0x9B, 0xFF];
+/// 辅助色（只表达 P2P 直连与服务接管）。
 const TEAL_LIGHT: [u8; 3] = [0x0F, 0xB3, 0xB8];
 const TEAL_DARK: [u8; 3] = [0x2E, 0xD0, 0xD4];
 
@@ -113,30 +204,38 @@ fn accent_hint() -> Option<[u8; 3]> {
     *HINT.get_or_init(crate::ui::accent::system_accent_rgb)
 }
 
-/// 一组强调色（常态 / 悬停 / 按下）：三者必须来自同一底色，否则悬停会「跳色」。
+/// 一组强调色（文字色 / 实底 / 实底 hover / 实底 pressed）。
 #[derive(Debug, Clone, Copy)]
 struct AccentSet {
-    /// 常态。
+    /// 图标、文字、描边、焦点环。
     accent: [u8; 3],
-    /// 悬停。
-    hover: [u8; 3],
-    /// 按下。
-    pressed: [u8; 3],
+    /// 实底填充。
+    fill: [u8; 3],
+    /// 实底悬停。
+    fill_hover: [u8; 3],
+    /// 实底按下。
+    fill_pressed: [u8; 3],
 }
 
-/// 由一枚底色派生悬停/按下态（品牌常量与系统色共用同一套派生规则，除品牌色另有定值）。
-fn derive_accent(base: [u8; 3], dark: bool) -> AccentSet {
+/// 由一枚底色派生整套强调色：浅色 `accent_fill == accent`，深色实底压暗 22%（v2 §2.1 #4）。
+fn derive_accent(accent: [u8; 3], dark: bool) -> AccentSet {
+    let fill = if dark {
+        mix(accent, [0, 0, 0], 0.22)
+    } else {
+        accent
+    };
     AccentSet {
-        accent: base,
-        hover: if dark {
-            mix(base, [255, 255, 255], 0.14)
+        accent,
+        fill,
+        fill_hover: if dark {
+            mix(fill, [255, 255, 255], 0.10)
         } else {
-            mix(base, [0, 0, 0], 0.12)
+            mix(fill, [0, 0, 0], 0.18)
         },
-        pressed: if dark {
-            mix(base, [255, 255, 255], 0.06)
+        fill_pressed: if dark {
+            mix(fill, [0, 0, 0], 0.14)
         } else {
-            mix(base, [0, 0, 0], 0.24)
+            mix(fill, [0, 0, 0], 0.33)
         },
     }
 }
@@ -144,47 +243,81 @@ fn derive_accent(base: [u8; 3], dark: bool) -> AccentSet {
 /// 解析当前模式的强调色组。
 ///
 /// 优先级：`RUST_TUNNEL_ACCENT` 环境变量（截图评审用，两种来源下都生效、不钳制）→
-/// 品牌常量（默认，不读系统）→ 系统色 + 亮度钳制（`AccentSource::System`）。
+/// 品牌定值（默认，不读系统）→ 系统色 + 亮度钳制（`AccentSource::System`）。
 fn accent_set(dark: bool) -> AccentSet {
     if let Some(raw) = crate::ui::accent::env_accent_rgb() {
         return derive_accent(raw, dark);
     }
     if crate::ui::accent::source() == AccentSource::System {
-        return match (accent_hint(), dark) {
-            (Some(raw), true) => derive_accent(clamp_luminance(raw, 0.55, 0.82), true),
-            (Some(raw), false) => derive_accent(clamp_luminance(raw, 0.22, 0.58), false),
-            (None, true) => derive_accent(FALLBACK_ACCENT_DARK, true),
-            (None, false) => derive_accent(FALLBACK_ACCENT_LIGHT, false),
+        let base = match (accent_hint(), dark) {
+            (Some(raw), true) => clamp_luminance(raw, 0.55, 0.82),
+            (Some(raw), false) => clamp_luminance(raw, 0.22, 0.58),
+            (None, true) => FALLBACK_ACCENT_DARK,
+            (None, false) => FALLBACK_ACCENT_LIGHT,
         };
+        return derive_accent(base, dark);
     }
-    // 品牌蓝青：accent / hover / pressed 都是设计定值（01 §2.2），不读系统、不钳制。
+    // 品牌蓝：accent / accent_fill / 两个实底态都是设计定值（v2 §2.2/§2.3），不读系统、不钳制。
     if dark {
         AccentSet {
             accent: BRAND_ACCENT_DARK,
-            hover: [0x59, 0x9E, 0xF8],
-            pressed: [0x30, 0x6F, 0xC1],
+            fill: BRAND_FILL_DARK,
+            fill_hover: BRAND_FILL_HOVER_DARK,
+            fill_pressed: BRAND_FILL_PRESSED_DARK,
         }
     } else {
         AccentSet {
             accent: BRAND_ACCENT_LIGHT,
-            hover: [0x18, 0x70, 0xD5],
-            pressed: [0x15, 0x63, 0xBD],
+            fill: BRAND_FILL_LIGHT,
+            fill_hover: BRAND_FILL_HOVER_LIGHT,
+            fill_pressed: BRAND_FILL_PRESSED_LIGHT,
         }
     }
 }
 
-/// 粗略感知亮度（0.0–1.0）。
+/// 粗略感知亮度（0.0–1.0，ITU-R BT.601 系数）。用于 `on_accent` 的选黑/白判据。
 #[must_use]
 pub fn luminance(color: egui::Color32) -> f32 {
     (0.299 * f32::from(color.r()) + 0.587 * f32::from(color.g()) + 0.114 * f32::from(color.b()))
         / 255.0
 }
 
+/// WCAG 2.x 相对亮度（0.0–1.0）。对比度断言用的就是它（v2 §9.4 / 02 v2 §8.3）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "WCAG 对比度断言只在单测里用（v2 §9.4）")
+)]
+#[must_use]
+pub fn relative_luminance(color: egui::Color32) -> f32 {
+    let channel = |c: u8| -> f32 {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// WCAG 对比度（1.0–21.0）。`a` 与 `b` 顺序无关。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "WCAG 对比度断言只在单测里用（v2 §9.4）")
+)]
+#[must_use]
+pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 fn rgb([r, g, b]: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// 带透明度的颜色（令牌表里大量「同色不同 alpha」的写法靠它少写一遍 r/g/b）。
+/// 带透明度的同色（令牌表里大量「同色不同 alpha」的写法靠它少写一遍 r/g/b）。
 fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -204,7 +337,7 @@ fn mix(from: [u8; 3], to: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
-/// 把颜色亮度钳进 `[lo, hi]`：暗了往白色混，亮了按比例压暗。
+/// 把颜色亮度钳进 `[lo, hi]`：暗了往白色混，亮了按比例压暗（仅「跟随系统」用）。
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -228,179 +361,358 @@ fn clamp_luminance(rgb_in: [u8; 3], lo: f32, hi: f32) -> [u8; 3] {
 }
 
 /// 按 `style.visuals.dark_mode` 返回深色或浅色令牌。
+#[expect(
+    clippy::too_many_lines,
+    reason = "色板是一张平铺的令牌表：深浅两套字段一一对应，拆开会让「一处加了另一处漏了」更难发现"
+)]
 #[must_use]
 pub fn palette(style: &egui::Style) -> Palette {
     let dark = style.visuals.dark_mode;
     let set = accent_set(dark);
     let accent = rgb(set.accent);
+    let accent_fill = rgb(set.fill);
+    // 强调底上的字：品牌色两种模式都落白字分支（深色 accent 感知亮度 0.522 < 0.55）。
     let on_accent = if luminance(accent) > 0.55 {
         egui::Color32::from_rgb(0x0A, 0x0A, 0x0A)
     } else {
         egui::Color32::WHITE
     };
-    // 选中底 / 图标砖：浅色 12%、深色 18%（01 §2.2）。跟着 accent 走，不另写定值。
-    let accent_dim = with_alpha(accent, if dark { 46 } else { 31 });
+    // 派生：accent_soft = accent @ α41(深)/α26(浅)；focus_ring = accent @ α140/α115。
+    let accent_soft = with_alpha(accent, if dark { 41 } else { 26 });
+    let focus_ring = with_alpha(accent, if dark { 140 } else { 115 });
+    let soft_alpha: u8 = if dark { 36 } else { 26 };
     if dark {
         let teal = rgb(TEAL_DARK);
+        let ok = rgb([0x3D, 0xD6, 0x8C]);
+        let warn = rgb([0xF5, 0xB5, 0x44]);
+        let err = rgb([0xF7, 0x69, 0x5E]);
         Palette {
-            bg: rgb([0x0E, 0x13, 0x1A]),
-            surface: rgb([0x16, 0x1D, 0x27]),
-            surface_raised: rgb([0x1C, 0x25, 0x32]),
-            surface_alt: rgb([0x23, 0x2E, 0x3D]),
-            stroke: rgb([0x2A, 0x35, 0x43]),
-            stroke_strong: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 41),
-            divider: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            bg: rgb([0x0C, 0x0D, 0x10]),
+            nav: rgb([0x10, 0x11, 0x14]),
+            card: rgb([0x15, 0x16, 0x1A]),
+            surface_2: rgb([0x1D, 0x1F, 0x26]),
+            sunken: rgb([0x0F, 0x10, 0x14]),
+            border: rgb([0x24, 0x26, 0x2E]),
+            border_strong: rgb([0x33, 0x36, 0x3F]),
+            divider: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+            hover: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+            pressed: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 23),
+            selected: accent_soft,
             accent,
-            accent_hover: rgb(set.hover),
-            accent_dim,
+            accent_fill,
+            accent_fill_hover: rgb(set.fill_hover),
+            accent_fill_pressed: rgb(set.fill_pressed),
+            accent_soft,
             on_accent,
-            text: rgb([0xEA, 0xF0, 0xF8]),
-            text_weak: rgb([0xA6, 0xB4, 0xC6]),
-            text_disabled: rgb([0x66, 0x76, 0x8A]),
-            ok: rgb([0x4E, 0xD0, 0x8A]),
-            warn: rgb([0xF0, 0xB4, 0x40]),
-            err: rgb([0xFF, 0x8A, 0x8A]),
-            shadow: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 158),
-            dark,
-            input_bg: rgb([0x11, 0x18, 0x23]),
-            nav_bg: rgb([0x12, 0x19, 0x24]),
-            accent_pressed: rgb(set.pressed),
-            brand_from: accent,
-            brand_to: rgb(BRAND_TO_DARK),
+            text_1: rgb([0xEC, 0xEE, 0xF3]),
+            text_2: rgb([0x9A, 0xA0, 0xAE]),
+            text_3: rgb([0x7C, 0x84, 0x94]),
+            disabled: rgb([0x5A, 0x62, 0x70]),
+            ok,
+            ok_soft: with_alpha(ok, soft_alpha),
+            ok_text: ok,
+            warn,
+            warn_soft: with_alpha(warn, soft_alpha),
+            warn_text: warn,
+            err,
+            err_soft: with_alpha(err, soft_alpha),
+            err_text: err,
+            info: accent,
+            info_soft: with_alpha(accent, soft_alpha),
+            info_text: accent,
             teal,
-            teal_dim: with_alpha(teal, 46),
-            focus_ring: with_alpha(accent, 140),
-            scrim: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-            glass_fill: egui::Color32::from_rgba_unmultiplied(0x16, 0x1D, 0x27, 230),
-            glass_stroke: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-            glass_highlight: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-            toggle_off: rgb([0x46, 0x56, 0x6B]),
-            toggle_off_hover: rgb([0x55, 0x67, 0x7F]),
+            teal_soft: with_alpha(teal, soft_alpha),
+            focus_ring,
+            shadow_base: egui::Color32::from_rgb(0, 0, 0),
+            scrim: egui::Color32::from_rgba_unmultiplied(4, 6, 10, 158),
+            glass_fill: egui::Color32::from_rgba_unmultiplied(21, 22, 26, 235),
+            glass_stroke: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            glass_highlight: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            tooltip_bg: rgb([0x2A, 0x2D, 0x36]),
+            tooltip_text: rgb([0xF2, 0xF4, 0xF8]),
+            toggle_off: rgb([0x3A, 0x3F, 0x4A]),
+            toggle_off_hover: rgb([0x47, 0x4D, 0x5A]),
+            scroll_thumb: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+            scroll_thumb_hover: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 82),
+            win_close: rgb([0xE5, 0x48, 0x4D]),
+            brand_from: accent_fill,
+            brand_to: rgb(BRAND_TO),
+            dark,
         }
     } else {
         let teal = rgb(TEAL_LIGHT);
+        let ok = rgb([0x0B, 0x7A, 0x46]);
+        let warn = rgb([0x96, 0x61, 0x0A]);
+        let err = rgb([0xC2, 0x33, 0x1F]);
         Palette {
-            bg: rgb([0xF3, 0xF6, 0xFA]),
-            surface: egui::Color32::WHITE,
-            surface_raised: rgb([0xF8, 0xFA, 0xFD]),
-            surface_alt: rgb([0xEA, 0xEF, 0xF6]),
-            stroke: rgb([0xE3, 0xE9, 0xF1]),
-            stroke_strong: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 46),
+            bg: rgb([0xF4, 0xF5, 0xF7]),
+            nav: rgb([0xFB, 0xFB, 0xFC]),
+            card: egui::Color32::WHITE,
+            surface_2: rgb([0xF1, 0xF2, 0xF5]),
+            sunken: rgb([0xF7, 0xF8, 0xFA]),
+            border: rgb([0xE4, 0xE6, 0xEB]),
+            border_strong: rgb([0xCF, 0xD3, 0xDA]),
             divider: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 18),
+            hover: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 11),
+            pressed: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 20),
+            selected: accent_soft,
             accent,
-            accent_hover: rgb(set.hover),
-            accent_dim,
+            accent_fill,
+            accent_fill_hover: rgb(set.fill_hover),
+            accent_fill_pressed: rgb(set.fill_pressed),
+            accent_soft,
             on_accent,
-            text: rgb([0x10, 0x18, 0x28]),
-            text_weak: rgb([0x5A, 0x6A, 0x80]),
-            text_disabled: rgb([0x96, 0xA3, 0xB6]),
-            ok: rgb([0x0E, 0x8A, 0x4F]),
-            warn: rgb([0xB2, 0x5E, 0x00]),
-            err: rgb([0xD9, 0x2D, 0x20]),
-            shadow: egui::Color32::from_rgba_unmultiplied(16, 24, 40, 26),
-            dark,
-            input_bg: egui::Color32::WHITE,
-            nav_bg: egui::Color32::WHITE,
-            accent_pressed: rgb(set.pressed),
-            brand_from: accent,
-            brand_to: rgb(BRAND_TO_LIGHT),
+            text_1: rgb([0x0F, 0x11, 0x15]),
+            text_2: rgb([0x5B, 0x64, 0x72]),
+            text_3: rgb([0x6E, 0x76, 0x84]),
+            disabled: rgb([0xA7, 0xAE, 0xBA]),
+            ok,
+            ok_soft: with_alpha(ok, soft_alpha),
+            ok_text: ok,
+            warn,
+            warn_soft: with_alpha(warn, soft_alpha),
+            warn_text: warn,
+            err,
+            err_soft: with_alpha(err, soft_alpha),
+            err_text: err,
+            info: accent,
+            info_soft: with_alpha(accent, soft_alpha),
+            info_text: accent,
             teal,
-            teal_dim: with_alpha(teal, 36),
-            focus_ring: with_alpha(accent, 115),
-            scrim: egui::Color32::from_rgba_unmultiplied(10, 16, 26, 115),
-            glass_fill: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+            teal_soft: with_alpha(teal, soft_alpha),
+            focus_ring,
+            shadow_base: egui::Color32::from_rgb(0x10, 0x14, 0x20),
+            scrim: egui::Color32::from_rgba_unmultiplied(10, 13, 20, 107),
+            glass_fill: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
             glass_stroke: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 26),
             glass_highlight: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 230),
-            toggle_off: rgb([0xC4, 0xCE, 0xDB]),
-            toggle_off_hover: rgb([0xAE, 0xBA, 0xCB]),
+            tooltip_bg: rgb([0x1B, 0x1E, 0x26]),
+            tooltip_text: egui::Color32::WHITE,
+            toggle_off: rgb([0xD5, 0xD9, 0xE0]),
+            toggle_off_hover: rgb([0xC4, 0xC9, 0xD2]),
+            scroll_thumb: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 46),
+            scroll_thumb_hover: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 82),
+            win_close: rgb([0xD9, 0x3A, 0x2B]),
+            brand_from: accent_fill,
+            brand_to: rgb(BRAND_TO),
+            dark,
         }
     }
 }
 
-/// 在 `base` 之上生成本次会话视口使用的 `Style`（会话窗口与主窗口同一套令牌）。
+// ── 字体辅助（v2 §9.6：把字号魔数收口到这一处） ──────────────────────────────────
+
+/// 页面标题（26 Semibold）。
+#[must_use]
+pub fn font_display() -> egui::FontId {
+    super::icons::heading_font(FONT_DISPLAY)
+}
+
+/// Hero 数字（40 Semibold）。
+#[must_use]
+pub fn font_hero() -> egui::FontId {
+    super::icons::heading_font(FONT_HERO)
+}
+
+/// 区块标题（18 Semibold）。
+#[must_use]
+pub fn font_h2() -> egui::FontId {
+    super::icons::heading_font(FONT_H2)
+}
+
+/// 卡片标题 / 按钮 / 设置行标题（14 Semibold）。
+#[must_use]
+pub fn font_h3() -> egui::FontId {
+    super::icons::heading_font(FONT_H3)
+}
+
+/// 正文（14 Regular）。
+#[must_use]
+pub fn font_body() -> egui::FontId {
+    egui::FontId::new(FONT_BODY, egui::FontFamily::Proportional)
+}
+
+/// 副标题 / 说明（13 Regular）。
+#[must_use]
+pub fn font_body_s() -> egui::FontId {
+    egui::FontId::new(FONT_BODY_S, egui::FontFamily::Proportional)
+}
+
+/// 角标 / 时间戳 / 分组标签（12 Regular）。
+#[must_use]
+pub fn font_caption() -> egui::FontId {
+    egui::FontId::new(FONT_CAPTION, egui::FontFamily::Proportional)
+}
+
+/// 控件标签（13.5 Regular）。
+#[must_use]
+pub fn font_label() -> egui::FontId {
+    egui::FontId::new(FONT_LABEL, egui::FontFamily::Proportional)
+}
+
+/// 控件标签 · 强调（13.5 Semibold）。
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "强调字重标签留给 3B/3C 的页头动作；本批由控件库预留 API 冒烟单测触达"
+    )
+)]
+#[must_use]
+pub fn font_label_strong() -> egui::FontId {
+    super::icons::heading_font(FONT_LABEL)
+}
+
+/// 数字（13 Monospace）。
+#[must_use]
+pub fn font_num() -> egui::FontId {
+    egui::FontId::new(FONT_NUM, egui::FontFamily::Monospace)
+}
+
+/// 小号数字（12 Monospace）。
+#[must_use]
+pub fn font_num_s() -> egui::FontId {
+    egui::FontId::new(FONT_NUM_S, egui::FontFamily::Monospace)
+}
+
+// ── 投影三级（v2 §4.4） ─────────────────────────────────────────────────────────
+
+/// 按投影基色造一枚投影：`offset/blur` 固定，透明度由调用方给。
+fn shadow_with(p: &Palette, alpha: u8, offset: [i8; 2], blur: u8) -> egui::Shadow {
+    egui::Shadow {
+        offset,
+        blur,
+        spread: 0,
+        color: with_alpha(p.shadow_base, alpha),
+    }
+}
+
+/// shadow-1：L1 普通卡（**深色返回全透明**——深色靠底色差，投影只会糊成一圈）。
+#[must_use]
+pub fn shadow_1(p: &Palette) -> egui::Shadow {
+    shadow_with(p, if p.dark { 0 } else { 15 }, [0, 1], 3)
+}
+
+/// shadow-2：L2 浮层（胶囊、下拉弹层、面板、Toast、Tooltip）。
+#[must_use]
+pub fn shadow_2(p: &Palette) -> egui::Shadow {
+    shadow_with(p, if p.dark { 87 } else { 26 }, [0, 4], 12)
+}
+
+/// shadow-3：L3 对话框（Modal、命令面板、控制中心面板）。
+#[must_use]
+pub fn shadow_3(p: &Palette) -> egui::Shadow {
+    shadow_with(p, if p.dark { 117 } else { 41 }, [0, 12], 28)
+}
+
+/// 会话窗口样式：与主窗口同一套令牌（历史入口名保留，语义 = [`fluent_style`]）。
 #[must_use]
 pub fn session_style(base: &egui::Style) -> egui::Style {
     fluent_style(base)
 }
 
-/// 主窗口的全局 `Style`：Fluent 的控件形状、字号与间距。
+/// 主窗口的全局 `Style`：把 egui 默认皮肤**全量**覆盖成 v2 外观。
+///
+/// 自绘控件不吃 `visuals.widgets.*`（它们自己用 Painter 画），但 **egui 自己的控件**（TextEdit
+/// 光标/选区、ScrollArea 滚动条、CollapsingHeader、以及还没迁移完的页面里的 ComboBox/Slider）
+/// 都读这些字段——漏一个就会漏出 egui 默认的灰蓝皮肤（v2 §0 结论 #10）。
 #[must_use]
 pub fn fluent_style(base: &egui::Style) -> egui::Style {
     let mut style = base.clone();
     let p = palette(&style);
-
     let visual = &mut style.visuals;
+
+    // —— 面板 / 窗口 / 弹层 ——
+    visual.dark_mode = p.dark;
     visual.panel_fill = p.bg;
-    visual.window_fill = p.surface;
-    visual.window_stroke = egui::Stroke::new(1.0_f32, p.stroke);
-    // 输入框底色走令牌：原先这里硬编码 0x1B/WHITE，与色板脱节（改色板时漏改一处就花）。
-    visual.extreme_bg_color = p.input_bg;
-    visual.faint_bg_color = p.surface_alt;
-    visual.code_bg_color = p.surface_raised;
-    visual.selection.bg_fill = p.accent_dim;
-    visual.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visual.faint_bg_color = p.surface_2;
+    visual.extreme_bg_color = p.sunken;
+    visual.code_bg_color = p.sunken;
+    visual.window_fill = p.card;
+    visual.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visual.window_corner_radius = egui::CornerRadius::same(R_LG);
+    visual.menu_corner_radius = egui::CornerRadius::same(R_XS);
+    visual.window_shadow = shadow_3(&p);
+    visual.popup_shadow = shadow_2(&p);
     visual.hyperlink_color = p.accent;
     visual.warn_fg_color = p.warn;
     visual.error_fg_color = p.err;
-    visual.window_corner_radius = egui::CornerRadius::same(14);
-    visual.menu_corner_radius = egui::CornerRadius::same(14);
-    // 弹层（ComboBox / Modal）用 shadow-4（01 §3.3）。
-    visual.window_shadow = shadow_with(&p, 1200, [0, 12], 32);
-    visual.popup_shadow = shadow_with(&p, 1000, [0, 8], 24);
+    visual.window_highlight_topmost = false;
+    visual.striped = false;
+    // 选区与光标：输入框里的文字选中是「染底 + 强调色光标」（v2 §6.3）。
+    visual.selection.bg_fill = p.accent_soft;
+    visual.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visual.text_cursor.stroke = egui::Stroke::new(2.0_f32, p.accent);
+    visual.text_cursor.preview = false;
 
-    // 自定义控件不吃 `widgets.*`（它们自己画），这里主要影响 ComboBox / Slider / TextEdit 边框。
-    let radius = egui::CornerRadius::same(10);
+    // —— 5 个交互态（noninteractive / inactive / hovered / active / open）——
+    // 自绘控件不读它们；这些值是给 egui 自带控件与还没迁移完的页面兜底的：全部用 v2 的
+    // 中性面与发丝边，不出现 egui 默认的蓝灰。
+    let radius = egui::CornerRadius::same(R_SM);
     let widgets = &mut visual.widgets;
     widgets.noninteractive = egui::style::WidgetVisuals {
-        bg_fill: p.surface,
-        weak_bg_fill: egui::Color32::TRANSPARENT,
-        bg_stroke: egui::Stroke::new(1.0_f32, p.stroke),
+        bg_fill: p.card,
+        weak_bg_fill: p.card,
+        bg_stroke: egui::Stroke::new(1.0_f32, p.border),
         corner_radius: radius,
-        fg_stroke: egui::Stroke::new(1.0_f32, p.text),
+        fg_stroke: egui::Stroke::new(1.0_f32, p.text_1),
         expansion: 0.0,
     };
     widgets.inactive = egui::style::WidgetVisuals {
-        bg_fill: p.surface_raised,
-        weak_bg_fill: p.surface_raised,
-        bg_stroke: egui::Stroke::new(1.0_f32, p.stroke),
+        // 滚动条手柄（floating、`foreground_color=false`）读的正是 `widgets.inactive.bg_fill`：
+        // 用 scroll_thumb 而不是 surface_2，才能做出 v2 §6.16 的 6px 圆角悬浮条。
+        bg_fill: p.scroll_thumb,
+        weak_bg_fill: p.surface_2,
+        bg_stroke: egui::Stroke::new(1.0_f32, p.border_strong),
         corner_radius: radius,
-        fg_stroke: egui::Stroke::new(1.0_f32, p.text),
+        fg_stroke: egui::Stroke::new(1.0_f32, p.text_1),
         expansion: 0.0,
     };
     widgets.hovered = egui::style::WidgetVisuals {
-        bg_fill: p.surface_alt,
-        weak_bg_fill: p.surface_alt,
-        bg_stroke: egui::Stroke::new(1.0_f32, p.stroke_strong),
+        bg_fill: p.scroll_thumb_hover,
+        weak_bg_fill: p.surface_2,
+        bg_stroke: egui::Stroke::new(1.0_f32, p.border_strong),
         corner_radius: radius,
-        fg_stroke: egui::Stroke::new(1.0_f32, p.text),
+        fg_stroke: egui::Stroke::new(1.0_f32, p.text_1),
         expansion: 0.0,
     };
     widgets.active = egui::style::WidgetVisuals {
-        bg_fill: p.accent_dim,
-        // 选中项（`SelectableLabel`）画的是 `weak_bg_fill`：用低透明度强调色 + 强调描边。
-        weak_bg_fill: p.accent_dim,
+        bg_fill: p.scroll_thumb_hover,
+        weak_bg_fill: p.selected,
         bg_stroke: egui::Stroke::new(1.0_f32, p.accent),
         corner_radius: radius,
-        fg_stroke: egui::Stroke::new(1.0_f32, p.text),
+        fg_stroke: egui::Stroke::new(1.0_f32, p.text_1),
+        expansion: 0.0,
+    };
+    widgets.open = egui::style::WidgetVisuals {
+        bg_fill: p.surface_2,
+        weak_bg_fill: p.surface_2,
+        bg_stroke: egui::Stroke::new(1.0_f32, p.border_strong),
+        corner_radius: radius,
+        fg_stroke: egui::Stroke::new(1.0_f32, p.text_1),
         expansion: 0.0,
     };
 
+    // —— 间距与滚动条（v2 §4.2 / §6.16） ——
     let spacing = &mut style.spacing;
     spacing.item_spacing = egui::vec2(8.0, 8.0);
     spacing.button_padding = egui::vec2(14.0, 8.0);
-    spacing.interact_size = egui::vec2(32.0, 32.0);
-    spacing.window_margin = egui::Margin::symmetric(14, 12);
-    spacing.combo_width = 168.0;
+    spacing.interact_size = egui::vec2(32.0, 34.0);
+    spacing.window_margin = egui::Margin::symmetric(16, 16);
+    spacing.menu_margin = egui::Margin::symmetric(6, 6);
+    spacing.combo_width = 200.0;
+    spacing.tooltip_width = 280.0;
     spacing.indent = 16.0;
-    spacing.scroll.bar_width = 8.0;
-    spacing.scroll.bar_inner_margin = 4.0;
-    spacing.scroll.bar_outer_margin = 2.0;
+    spacing.scroll = scroll_style();
 
+    // —— 交互（Tooltip 延迟 400ms，v2 §6.14） ——
+    style.interaction.tooltip_delay = 0.4;
+
+    // —— 字阶：egui 自带文本（Label/Button/TextEdit）落到 v2 的 14/13.5/12 ——
     let proportional = egui::FontFamily::Proportional;
-    let heading = crate::fonts::heading_family();
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::new(20.0, heading));
+        .insert(egui::TextStyle::Heading, font_h2());
     style.text_styles.insert(
         egui::TextStyle::Body,
         egui::FontId::new(14.0, proportional.clone()),
@@ -411,15 +723,43 @@ pub fn fluent_style(base: &egui::Style) -> egui::Style {
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(11.5, proportional),
+        egui::FontId::new(12.0, proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::new(12.5, egui::FontFamily::Monospace),
+        egui::FontId::new(FONT_NUM, egui::FontFamily::Monospace),
     );
-    style.animation_time = 0.10;
+    style.animation_time = 0.12;
 
     style
+}
+
+/// 自绘滚动条（v2 §6.16）：6px 圆角（hover/拖动 8）、悬浮覆盖、恒显（不做「滚动才显示」）、
+/// 不画轨道、离容器内缘 4px（不压卡片 1px border 与 r8–r16 圆角）。
+///
+/// egui 的悬浮分支用 `floating_width..=bar_width` 做 hover 插值，并且**在悬浮模式下也会
+/// 使用 `bar_outer_margin`**（`cross.max = outer_rect.max - outer_margin`）：因此把它设为
+/// [`SCROLL_BAR_INSET`] 就能让条离开容器边 4px，同时不占内容宽（`floating_allocated_width=0`）。
+/// 页级滚动想借道容器右侧留白时，[`super::widgets::scroll_area`] 会在局部把该值改为负值。
+#[must_use]
+pub fn scroll_style() -> egui::style::ScrollStyle {
+    let mut scroll = egui::style::ScrollStyle::floating();
+    scroll.floating_width = SCROLL_BAR_W;
+    scroll.bar_width = 8.0;
+    scroll.floating_allocated_width = 0.0;
+    scroll.bar_inner_margin = 0.0;
+    scroll.bar_outer_margin = SCROLL_BAR_INSET;
+    scroll.handle_min_length = 24.0;
+    // 轨道从不绘制（三个 opacity 全 0）；手柄恒显（三个 opacity 全 1）。
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.0;
+    scroll.dormant_handle_opacity = 1.0;
+    scroll.active_handle_opacity = 1.0;
+    scroll.interact_handle_opacity = 1.0;
+    // 手柄颜色取 `widgets.*.bg_fill`（scroll_thumb / scroll_thumb_hover，见 `fluent_style`）。
+    scroll.foreground_color = false;
+    scroll
 }
 
 /// 把 Fluent 样式写到所有主题（浅色/深色各一份）上；启动与切换主题时调用。
@@ -457,173 +797,123 @@ pub fn scoped_session_style(ctx: &egui::Context) -> StyleGuard {
     }
 }
 
-/// 投影四档（01 §3.3）：`(alpha 千分比, offset, blur)`。
-///
-/// 卡片只配 shadow-1（`shadow × 0.8`），hero / hover 抬起的卡配 shadow-2，浮层配 shadow-3，
-/// Modal 配 shadow-4。**不给每张卡片都加投影**——投影一多，层次就退化成「到处都糊」。
-fn shadow_with(p: &Palette, permille: u32, offset: [i8; 2], blur: u8) -> egui::Shadow {
-    egui::Shadow {
-        offset,
-        blur,
-        spread: 0,
-        color: with_alpha(p.shadow, scaled_alpha(p.shadow.a(), permille)),
-    }
-}
+// ── 卡片三级（v2 §4.3） ────────────────────────────────────────────────────────
 
-/// 把 alpha 按千分比缩放（`1000` = 不变）。用整数算，避免浮点截断 lint。
-fn scaled_alpha(alpha: u8, permille: u32) -> u8 {
-    let scaled = u32::from(alpha) * permille / 1000;
-    u8::try_from(scaled.min(255)).unwrap_or(255)
-}
-
-/// shadow-1：主卡、设置分组卡。
-#[must_use]
-pub fn shadow_1(p: &Palette) -> egui::Shadow {
-    shadow_with(p, 800, [0, 1], 3)
-}
-
-/// shadow-2：hero 卡、hover 抬起的设备卡、延迟胶囊。
-#[must_use]
-pub fn shadow_2(p: &Palette) -> egui::Shadow {
-    shadow_with(p, 1000, [0, 2], 8)
-}
-
-/// shadow-3：控制中心胶囊、下拉面板、ComboBox 弹层。
-#[must_use]
-pub fn shadow_3(p: &Palette) -> egui::Shadow {
-    shadow_with(p, 1000, [0, 8], 24)
-}
-
-/// 卡片：表层底色 + 细描边 + 14 圆角 + shadow-1（01 §4.2.1）。
+/// L1 普通卡：`card` + 1px `border` + r16 + padding 20 +（浅色 shadow_1 / 深色无）。
 pub fn card_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(R_LG))
+        .inner_margin(egui::Margin::symmetric(20, 20))
         .shadow(shadow_1(&p))
 }
 
-/// 设置分组卡：与 [`card_frame`] 同底同边同圆角，但**内边距为 0**——标题行（44/52 高）与
-/// 内容行各自带 16 的水平内边距，中间的满宽分隔线才能从卡片左缘一直画到右缘。
-/// 内部分区由 [`crate::ui::widgets::settings_group_card`] 负责。
+/// 设置分组卡 / 列表容器卡：与 [`card_frame`] 同底同边同圆角，但**内边距为 0**——行自带 20 的
+/// 左右内边距，行间分隔线才能从卡片左缘画到右缘（v2 §4.5 的例外条款）。
 pub fn group_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(14))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(R_LG))
         .inner_margin(egui::Margin::symmetric(0, 0))
         .shadow(shadow_1(&p))
 }
 
-/// 主视觉卡（状态页顶部的连接概览）：与普通卡片同底色，但用强调色细描边（22% 染色）、
-/// 更宽松的留白（20/18）与 shadow-2 把它抬成「这一页的主卡」。
+/// Hero 卡：r20 + padding 24 + 同底无边色（**不染描边**）+ 浅色 shadow_1。
 pub fn hero_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
-    let edge = with_alpha(p.accent, if p.dark { 72 } else { 56 });
     egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0_f32, edge))
-        .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(20, 18))
-        .shadow(shadow_2(&p))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(R_XL))
+        .inner_margin(egui::Margin::symmetric(24, 24))
+        .shadow(shadow_1(&p))
 }
 
-/// 左侧导航栏底板：白底（浅色）/ 深蓝灰（深色），**不描边**——与内容区的分界由
-/// `main.rs::show_nav` 在面板右缘画的一条 1px `divider` 竖线表达（`Frame` 只能四边描边）。
+/// 标题栏 + 侧栏的 chrome 底板：`nav` 底色、无描边（分界线由外部画一条 `divider`）。
 pub fn nav_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.nav_bg)
-        .inner_margin(egui::Margin::symmetric(12, 12))
+        .fill(p.nav)
+        .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
-/// 页面主体：背景色 + 统一内边距（24/20）。
+/// 页面主体：纸面底色 + v2 统一内边距（左右 32 / 上 28 / 下 32）。
 pub fn page_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::new()
         .fill(palette(style).bg)
-        .inner_margin(egui::Margin::symmetric(24, 20))
+        .corner_radius(egui::CornerRadius {
+            nw: R_LG,
+            ne: 0,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(egui::Margin {
+            left: PAGE_PAD_X,
+            right: PAGE_PAD_X,
+            top: PAGE_PAD_TOP,
+            bottom: PAGE_PAD_BOTTOM,
+        })
 }
 
-/// 工具栏：玻璃面（`glass_fill` 90–92% 不透明）+ 1px `glass_stroke` + 16 圆角 + shadow-3。
-///
-/// **为什么玻璃不做真模糊**：egui 0.31 没有背景采样模糊（`BackdropFilter` 不存在），
-/// 高不透明度填充 + 描边 + 投影已经足够表达「浮在画面上」，糊成一片反而看不清读数。
+/// L2 浮层 · 控制中心胶囊：r24 / padding 10 / `glass_fill` + `glass_stroke` + shadow_2。
 pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
         .fill(p.glass_fill)
         .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
-        .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(8, 8))
-        .shadow(shadow_3(&p))
+        .corner_radius(egui::CornerRadius::same(24))
+        .inner_margin(egui::Margin::symmetric(10, 10))
+        .shadow(shadow_2(&p))
 }
 
-/// 下拉面板（控制中心各栏目面板）：圆角 16、`surface`、`stroke`、shadow-3、内边距 14/12。
+/// L2 浮层 · 控制中心下拉面板：r16 / padding 16 / 深色玻璃、浅色白卡 / 1px `border` / shadow_3。
 pub fn panel_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
+    // 实底 `card`（而非 glass 半透明）：面板下常压着等待画面/远端画面，透出底字会显得脏。
     egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(R_LG))
+        .inner_margin(egui::Margin::symmetric(16, 16))
         .shadow(shadow_3(&p))
 }
 
-/// 内嵌卡（设备卡、设置小组、会话 chip）：圆角 12、`surface_raised`、`stroke`、**无投影**。
-#[allow(
-    dead_code,
-    reason = "内嵌卡（圆角 12）暂无调用点：设备卡/分组卡各自画背景，留给后续页面"
-)]
-pub fn inset_frame(style: &egui::Style) -> egui::Frame {
-    let p = palette(style);
-    egui::Frame::new()
-        .fill(p.surface_raised)
-        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-}
-
-/// 会话标签条底板：`glass_fill`、无圆角、贴满左右；底部 1px `divider` 由调用方画
-/// （`Frame` 画不出「只有底边」的描边）。
+/// 会话标签条底板：高 40、`nav` 底、无圆角（底部 1px `divider` 由调用方画）。
 pub fn tab_strip_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.glass_fill)
-        .inner_margin(egui::Margin::symmetric(0, 0))
+        .fill(p.nav)
+        .inner_margin(egui::Margin::symmetric(8, 0))
 }
 
-/// 画面容器：场景底色，无描边（不抢视频画面的注意力）。
+/// 统计角标：**半透明**浮层底板（盖在画面上，不能挡成实心板）。
+///
+/// v2 §9.1：底色 `card` @ **α200（深）/ 218（浅）**，1px `border`，r**10**（单测锁），
+/// padding 12/10，**无投影**（投影会在画面边缘投出一圈灰雾）。
+pub fn stats_frame(style: &egui::Style) -> egui::Frame {
+    let p = palette(style);
+    let fill = with_alpha(p.card, if p.dark { 200 } else { 218 });
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(R_MD))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+/// 画面容器：纸面底色，无描边（不抢视频画面的注意力）。
 pub fn scene_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::new().fill(palette(style).bg)
 }
 
-/// 统计角标：**半透明**浮层底板（角标盖在画面上，不能把它挡成一块实心板）。
-///
-/// 与 [`card_frame`] 的区别只有三处，且都是为了「不挡画面、不吃点击」：
-/// - 底色 alpha 降到 170（深色）/ 190（浅色），能透出底下的视频画面；
-/// - 细描边 + 圆角 10（**单测锁**，不要为了与 12 统一去改）、内边距 12×10；
-/// - **没有投影**——投影会在画面边缘投出一圈灰雾，而角标只是读数，不需要浮起感。
-///
-/// 角标本身必须挂在 `egui::Area::interactable(false)` 上才真正点击穿透（见
-/// [`crate::ui::session_window::stats_overlay`]）；这里的半透明只解决视觉遮挡。
-pub fn stats_frame(style: &egui::Style) -> egui::Frame {
-    let p = palette(style);
-    let fill = with_alpha(p.surface, if p.dark { 170 } else { 190 });
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, p.stroke))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-}
-
 /// 品牌渐变填充（横向 `from` → `to`，带圆角轮廓）。
 ///
-/// epaint 0.31 的 `Brush` 只有纹理、没有线性渐变，所以这里用 `Mesh` 逐顶点着色自己画：
-/// 把圆角矩形按 x 切成若干竖条，每条按圆角半径算上下边。渐变只允许用在 3 处（品牌标记 /
-/// 导航选中竖条 / 会话标签激活顶边），且都允许退化成实色 `brand_from`——调用方按需选择。
+/// **只允许两处**：app mark（标题栏/托盘）与空状态插画底（v2 §2.5）。epaint 0.31 没有线性渐变，
+/// 这里用 `Mesh` 逐顶点着色：把圆角矩形按 x 切成 24 条竖条，每条按圆角半径算上下边。
+/// `clip` 给定时只画落在裁剪矩形内的部分（避免渐变溢出小方块）。
 #[expect(
     clippy::cast_precision_loss,
     reason = "渐变采样点与竖条下标都是小整数，转 f32 的精度损失不可感知"
@@ -634,6 +924,7 @@ pub fn brand_fill(
     radius: f32,
     from: egui::Color32,
     to: egui::Color32,
+    clip: Option<egui::Rect>,
 ) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -642,8 +933,7 @@ pub fn brand_fill(
         .max(0.0)
         .min(rect.height() / 2.0)
         .min(rect.width() / 2.0);
-    let steps = 16_usize;
-    // 圆角轮廓：给定 x 求该列的上下边界（四角圆弧各占 r）。
+    let steps = 24_usize;
     let edge = |x: f32| -> (f32, f32) {
         let dx = if x < rect.left() + r {
             rect.left() + r - x
@@ -665,6 +955,11 @@ pub fn brand_fill(
         let t1 = (i + 1) as f32 / steps as f32;
         let x0 = rect.left() + rect.width() * t0;
         let x1 = rect.left() + rect.width() * t1;
+        if let Some(clip) = clip {
+            if x1 < clip.left() || x0 > clip.right() {
+                continue;
+            }
+        }
         let (top0, bottom0) = edge(x0);
         let (top1, bottom1) = edge(x1);
         let c0 = lerp_color(from, to, t0);
@@ -672,11 +967,15 @@ pub fn brand_fill(
         let Ok(base) = u32::try_from(mesh.vertices.len()) else {
             break;
         };
+        let clamp_y = |y: f32| match clip {
+            Some(clip) => y.clamp(clip.top(), clip.bottom()),
+            None => y,
+        };
         for (pos, color) in [
-            (egui::pos2(x0, top0), c0),
-            (egui::pos2(x1, top1), c1),
-            (egui::pos2(x1, bottom1), c1),
-            (egui::pos2(x0, bottom0), c0),
+            (egui::pos2(x0, clamp_y(top0)), c0),
+            (egui::pos2(x1, clamp_y(top1)), c1),
+            (egui::pos2(x1, clamp_y(bottom1)), c1),
+            (egui::pos2(x0, clamp_y(bottom0)), c0),
         ] {
             mesh.vertices.push(egui::epaint::Vertex {
                 pos,
@@ -687,7 +986,9 @@ pub fn brand_fill(
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base, base + 2, base + 3);
     }
-    painter.add(egui::Shape::mesh(mesh));
+    if !mesh.vertices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 /// 两色之间线性插值（`t` 越界会被夹到 0..=1）。
@@ -702,10 +1003,15 @@ fn lerp_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     //! 纯样式测试：不构造 `egui::Context`（`scoped_session_style` 需要在真实上下文里调用）。
+    //! 对比度一律走 WCAG 相对亮度（v2 §9.4 / 02 v2 §8.3 的数值口径）。
 
-    use super::{card_frame, fluent_style, luminance, palette, session_style, stats_frame};
+    use super::{
+        card_frame, contrast_ratio, fluent_style, palette, relative_luminance, session_style,
+        shadow_1, stats_frame, FONT_BODY, FONT_BODY_S, FONT_CAPTION, FONT_DISPLAY, FONT_H2,
+        FONT_H3, FONT_HERO, FONT_LABEL, FONT_NUM, FONT_NUM_S,
+    };
     use crate::prefs::AccentSource;
-    use egui::{FontFamily, Style, TextStyle};
+    use egui::Style;
 
     fn style(dark: bool) -> Style {
         let mut base = Style::default();
@@ -732,39 +1038,89 @@ mod tests {
         assert!(style.visuals.widgets.hovered.corner_radius.nw > 0);
     }
 
+    /// 正文 / 次要 / 辅助三档字色都要在卡片上读得清（v2 §8.3 的数值断言）。
+    ///
+    /// 浅色 `text_3` 只允许落在 `card` 上（bg 上 4.20 < 4.5）——这条断言就是「浅色侧栏分组
+    /// 标签改用 text_2」的依据。
     #[test]
     fn dark_and_light_palettes_differ_with_contrast() {
         let dark = palette(&style(true));
         let light = palette(&style(false));
         assert_ne!(dark.bg, light.bg);
-        assert_ne!(dark.text, light.text);
+        assert_ne!(dark.text_1, light.text_1);
         assert_ne!(dark.accent, light.accent);
 
         // 正文与底色必须保持足够对比（深色亮字、浅色暗字）。
-        assert!((luminance(dark.text) - luminance(dark.bg)).abs() > 0.4);
-        assert!((luminance(light.text) - luminance(light.bg)).abs() > 0.4);
+        assert!(contrast_ratio(dark.text_1, dark.bg) >= 7.0);
+        assert!(contrast_ratio(light.text_1, light.bg) >= 7.0);
+        // 次要正文在卡片上。
+        assert!(
+            contrast_ratio(dark.text_2, dark.card) >= 4.5,
+            "深色 text_2 on card"
+        );
+        assert!(
+            contrast_ratio(light.text_2, light.card) >= 4.5,
+            "浅色 text_2 on card"
+        );
+        // 辅助色（12px 允许用）在卡片上达标。
+        assert!(
+            contrast_ratio(dark.text_3, dark.card) >= 4.5,
+            "深色 text_3 on card"
+        );
+        assert!(
+            contrast_ratio(light.text_3, light.card) >= 4.5,
+            "浅色 text_3 on card"
+        );
+        // 浅色 text_3 不能落在 bg 上（4.2:1）——这条锁死「浅色侧栏分组标签用 text_2」。
+        assert!(
+            contrast_ratio(light.text_3, light.bg) < 4.5,
+            "浅色 text_3 上 bg 本就不达标；若达标了应同步放宽无障碍规则"
+        );
     }
 
-    /// 强调色底上的文字必须真的读得出来（系统强调色可能是浅黄或深蓝）。
+    /// 强调色成套关系：`on_accent` 落在 `accent_fill` 上、`accent` 落在卡片与 `surface_2` 上都要达标。
     #[test]
     fn accent_and_on_accent_keep_contrast() {
         for dark in [true, false] {
             let p = palette(&style(dark));
             assert!(
-                (luminance(p.accent) - luminance(p.on_accent)).abs() > 0.35,
-                "dark={dark} 时强调色与文字色对比不足"
+                contrast_ratio(p.on_accent, p.accent_fill) >= 4.5,
+                "dark={dark} on_accent on accent_fill"
+            );
+            assert!(
+                contrast_ratio(p.accent, p.card) >= 4.5,
+                "dark={dark} accent on card"
+            );
+            // 侧栏选中项的图标是 accent 落在 surface_2 上。
+            assert!(
+                contrast_ratio(p.accent, p.surface_2) >= 4.5,
+                "dark={dark} accent on surface_2"
             );
         }
     }
 
-    /// 三层表面必须可区分（背景 / 卡片 / 抬升面），否则层次感会消失。
+    /// 中性面必须成单调阶梯：深色 `bg < card < surface_2`；浅色 `bg < card` 且各面互不相同。
     #[test]
-    fn surface_layers_are_distinct() {
-        for dark in [true, false] {
-            let p = palette(&style(dark));
-            assert_ne!(p.bg, p.surface, "dark={dark}");
-            assert_ne!(p.surface, p.surface_raised, "dark={dark}");
-        }
+    fn elevation_ramp_is_monotonic() {
+        let dark = palette(&style(true));
+        assert!(
+            relative_luminance(dark.bg) < relative_luminance(dark.card),
+            "深色：纸面必须比卡片暗"
+        );
+        assert!(
+            relative_luminance(dark.card) < relative_luminance(dark.surface_2),
+            "深色：卡片必须比二级面暗"
+        );
+        let light = palette(&style(false));
+        assert!(
+            relative_luminance(light.bg) < relative_luminance(light.card),
+            "浅色：纸面必须比卡片暗"
+        );
+        assert_ne!(light.card, light.surface_2);
+        assert_ne!(light.sunken, light.card, "凹槽不能与卡片同色");
+        // 深色卡片零阴影：L1 投影在深色是全透明的（只靠底色差 + 发丝线做层次）。
+        assert_eq!(shadow_1(&dark).color.a(), 0, "深色 L1 卡片不得有投影");
+        assert!(shadow_1(&light).color.a() > 0, "浅色 L1 卡片用 shadow-1");
     }
 
     #[test]
@@ -772,24 +1128,25 @@ mod tests {
         let style = fluent_style(&Style::default());
         let heading = style
             .text_styles
-            .get(&TextStyle::Heading)
+            .get(&egui::TextStyle::Heading)
             .expect("缺少 Heading 字号");
         let body = style
             .text_styles
-            .get(&TextStyle::Body)
+            .get(&egui::TextStyle::Body)
             .expect("缺少 Body 字号");
         assert!(heading.size > body.size);
-        assert_eq!(body.family, FontFamily::Proportional);
+        assert_eq!(body.family, egui::FontFamily::Proportional);
     }
 
     /// 统计角标底板必须**半透明、无投影**：它盖在画面上，实心底板或投影都会挡住视频。
+    /// v2 把透明度提到 α200（深）/ 218（浅），其余断言不变。
     #[test]
     fn stats_frame_is_translucent_without_shadow() {
         for dark in [true, false] {
             let base = style(dark);
             let stats = stats_frame(&base);
             let card = card_frame(&base);
-            let expected_alpha = if dark { 170 } else { 190 };
+            let expected_alpha = if dark { 200 } else { 218 };
             assert_eq!(
                 stats.fill.a(),
                 expected_alpha,
@@ -805,7 +1162,7 @@ mod tests {
         }
     }
 
-    /// 品牌强调色是**设计定值**：不读系统、不走钳制，深浅两套各自固定，`on_accent` 恒为白。
+    /// 品牌强调色是**设计定值**：浅 `#3355E8` / 深 `#6180FF`，实底深 `#3D5CE6`、浅 = 强调色。
     #[test]
     fn brand_accent_is_fixed_and_meets_contrast() {
         // `RUST_TUNNEL_ACCENT` 是截图评审用的显式覆盖：设了它就不该断言品牌常量。
@@ -815,48 +1172,128 @@ mod tests {
         assert_eq!(
             crate::ui::accent::source(),
             AccentSource::Brand,
-            "默认强调色来源必须是品牌蓝青"
+            "默认强调色来源必须是品牌蓝"
         );
         let light = palette(&style(false));
         let dark = palette(&style(true));
-        assert_eq!(light.accent, egui::Color32::from_rgb(0x1B, 0x7F, 0xF2));
-        assert_eq!(dark.accent, egui::Color32::from_rgb(0x3E, 0x8E, 0xF7));
+        assert_eq!(light.accent, egui::Color32::from_rgb(0x33, 0x55, 0xE8));
+        assert_eq!(dark.accent, egui::Color32::from_rgb(0x61, 0x80, 0xFF));
+        assert_eq!(dark.accent_fill, egui::Color32::from_rgb(0x3D, 0x5C, 0xE6));
+        assert_eq!(light.accent_fill, light.accent, "浅色实底 = 强调色");
         assert_eq!(light.on_accent, egui::Color32::WHITE);
         assert_eq!(dark.on_accent, egui::Color32::WHITE);
-        // 渐变起点必须等于 accent：两者各写一份迟早漂移。
-        assert_eq!(light.brand_from, light.accent);
-        assert_eq!(dark.brand_from, dark.accent);
-        // 悬停/按下必须来自同一底色（不能跳色）。
-        assert_ne!(light.accent_hover, light.accent);
-        assert_ne!(light.accent_pressed, light.accent_hover);
-        assert_ne!(dark.accent_hover, dark.accent);
-        assert_ne!(dark.accent_pressed, dark.accent_hover);
+        // 渐变起点必须等于 accent_fill：两者各写一份迟早漂移。
+        assert_eq!(light.brand_from, light.accent_fill);
+        assert_eq!(dark.brand_from, dark.accent_fill);
+        assert_eq!(light.brand_to, egui::Color32::from_rgb(0x5B, 0x9B, 0xFF));
+        // 实底两个态必须来自同一色系（不能跳色）。
+        assert_ne!(light.accent_fill_hover, light.accent_fill);
+        assert_ne!(light.accent_fill_pressed, light.accent_fill_hover);
+        assert_ne!(dark.accent_fill_hover, dark.accent_fill);
+        assert_ne!(dark.accent_fill_pressed, dark.accent_fill_hover);
     }
 
-    /// 新令牌的透明度与分层是设计约束，不是随手值：玻璃必须够不透明、遮罩必须够暗、
-    /// 选中底必须是浅染，导航与输入框都必须与相邻层可分。
+    /// 新令牌的透明度与分层是设计约束，不是随手值。
     #[test]
     fn new_tokens_are_opaque_or_semi_as_designed() {
         for dark in [true, false] {
             let p = palette(&style(dark));
             assert!(
-                p.glass_fill.a() >= 225,
-                "玻璃填充太透会读不清读数（dark={dark}）"
+                p.accent_soft.a() <= 45,
+                "选中/染底必须是浅染（dark={dark}）"
             );
-            assert!(p.scrim.a() >= 110, "Modal 遮罩不够暗（dark={dark}）");
+            assert!(p.hover.a() <= 20, "hover 叠加不得过重（dark={dark}）");
+            assert!(p.pressed.a() > p.hover.a(), "按下必须比悬停重");
             assert!(
-                p.accent_dim.a() < 90,
-                "选中底只能是浅染，不能变成实色块（dark={dark}）"
+                p.glass_fill.a() >= 230,
+                "玻璃填充太透会读不清（dark={dark}）"
             );
+            assert!(p.scrim.a() >= 100, "Modal 遮罩不够暗（dark={dark}）");
             assert!(p.focus_ring.a() >= 100, "焦点环要看得出来（dark={dark}）");
-            assert_ne!(p.input_bg, p.surface_alt, "输入框底不能与悬停行同色");
-            assert_ne!(p.nav_bg, p.bg, "导航底板必须与页面底色分层");
+            assert_ne!(p.sunken, p.card, "凹槽必须与卡片分层");
+            assert_ne!(p.nav, p.bg, "chrome 必须与纸面分层");
             assert_ne!(
                 p.teal, p.accent,
-                "teal 只表达直连/服务托管，不能与强调色撞色"
+                "teal 只表达直连/服务接管，不能与强调色撞色"
             );
-            assert_ne!(p.toggle_off, p.accent, "开关关闭轨道不得用强调色");
+            assert_ne!(p.toggle_off, p.accent, "开关关闭轨不得用强调色");
             assert_ne!(p.toggle_off_hover, p.toggle_off, "悬停轨道要能看出变化");
+            assert_ne!(
+                p.win_close, p.err,
+                "关闭按钮的红与错误色分开（只有它能用红底）"
+            );
+            assert!(p.teal_soft.a() <= 45, "teal 染底必须是浅染（dark={dark}）");
+        }
+        assert_eq!(shadow_1(&palette(&style(true))).color.a(), 0);
+        assert!(shadow_1(&palette(&style(false))).color.a() > 0);
+    }
+
+    /// 字阶必须有序，且**最小字号 ≥ 12**（v2 §3 的硬规则）。
+    #[test]
+    fn typography_scale_is_ordered() {
+        // `black_box`：这些是常量，直接断言常量会被 `assertions_on_constants` 判为恒真。
+        let bb = std::hint::black_box;
+        let (hero, display, h2, h3, body, body_s, caption, label, num, num_s) = (
+            bb(FONT_HERO),
+            bb(FONT_DISPLAY),
+            bb(FONT_H2),
+            bb(FONT_H3),
+            bb(FONT_BODY),
+            bb(FONT_BODY_S),
+            bb(FONT_CAPTION),
+            bb(FONT_LABEL),
+            bb(FONT_NUM),
+            bb(FONT_NUM_S),
+        );
+        assert!(display > h2);
+        assert!(h2 > h3);
+        assert!(h3 >= body);
+        assert!(body >= body_s);
+        assert!(body_s > caption);
+        // 只有 7 个字号档：40 / 26 / 18 / 14 / 13.5 / 13 / 12。
+        for size in [hero, display, h2, h3, label, num, num_s, caption] {
+            assert!(size >= 12.0, "字号不得小于 12：{size}");
+        }
+        assert_eq!(hero, 40.0);
+        assert_eq!(display, 26.0);
+        assert_eq!(h2, 18.0);
+        assert_eq!(caption, 12.0);
+    }
+
+    /// 滚动条：6px 悬浮手柄（hover 8）、透明轨道、恒显、离容器边 4px（v2 §6.16）。
+    #[test]
+    fn scroll_style_is_six_px_overlay_with_transparent_track() {
+        let s = super::scroll_style();
+        assert!(s.floating, "必须是悬浮滚动条（不占内容宽）");
+        assert_eq!(s.floating_width, 6.0);
+        assert_eq!(s.bar_width, 8.0, "hover / 拖动放大到 8");
+        assert_eq!(s.bar_outer_margin, 4.0, "离容器边 4，不压卡片边线");
+        assert_eq!(s.bar_inner_margin, 0.0);
+        assert_eq!(s.floating_allocated_width, 0.0);
+        assert_eq!(s.handle_min_length, 24.0);
+        assert_eq!(s.dormant_background_opacity, 0.0);
+        assert_eq!(s.active_background_opacity, 0.0);
+        assert_eq!(s.interact_background_opacity, 0.0, "轨道透明");
+        assert_eq!(s.dormant_handle_opacity, 1.0);
+        assert_eq!(s.active_handle_opacity, 1.0);
+        assert_eq!(s.interact_handle_opacity, 1.0, "可滚时手柄恒显");
+        assert!(!s.foreground_color, "颜色取 scroll_thumb");
+        assert_eq!(super::SCROLL_BAR_W, 6.0);
+        assert_eq!(super::SCROLL_CONTENT_GUTTER, 14.0);
+    }
+
+    /// 标题栏让位：macOS 必须给红绿灯留 ≥ 76 的位置（v2 §5.3）。
+    #[test]
+    fn caption_buttons_are_painted_only_on_windows() {
+        let (height, inset_left) = super::super::widgets::caption_metrics();
+        assert_eq!(height, 44.0, "两平台标题栏高度一致");
+        if cfg!(target_os = "macos") {
+            assert!(
+                inset_left >= 76.0,
+                "macOS 必须给红绿灯让位 ≥ 76，实际 {inset_left}"
+            );
+        } else {
+            assert_eq!(inset_left, 0.0, "Windows 没有红绿灯，左让位为 0");
         }
     }
 }

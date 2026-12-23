@@ -4,12 +4,12 @@
 
 use std::collections::HashSet;
 
-use egui::{Align, CornerRadius, FontId, Layout, Pos2, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align, CornerRadius, Layout, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 use rust_tunnel_client::ClientStatus;
 use rust_tunnel_common::protocol::{BackendSummary, MappingSummary, RouteSummary, RuleSummary};
 
-use super::icons::{self, Icon};
-use super::theme::palette;
+use super::icons::Icon;
+use super::theme::{self, card_frame, palette};
 use super::widgets::{self, ButtonKind, Tone};
 
 /// 搜索框宽度（`search_field` 会占满可用宽度，故先套一个固定宽度的容器）。
@@ -80,7 +80,7 @@ pub fn show(ui: &mut Ui, status: &ClientStatus, state: &mut MapState) {
     ui.label(
         RichText::new(summary_text(summary, matched, query_active))
             .size(12.0)
-            .color(p.text_weak),
+            .color(p.text_2),
     );
     ui.add_space(10.0);
 
@@ -103,16 +103,15 @@ pub fn show(ui: &mut Ui, status: &ClientStatus, state: &mut MapState) {
     }
 
     // 规则数量由服务端决定（可能很多），列表必须可滚动，否则窗口下方的卡片会被裁掉。
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for rule in &summary.rules {
-                if rule_matches(rule, &state.query) {
-                    rule_card(ui, rule, state);
-                    ui.add_space(10.0);
-                }
+    // v2 滚动封装：6px 悬浮条借位到纸面右 padding（内容宽 = A，不压卡片圆角）。
+    widgets::scroll_area(ui, "mappings_rules", |ui| {
+        for rule in &summary.rules {
+            if rule_matches(rule, &state.query) {
+                rule_card(ui, rule, state);
+                ui.add_space(16.0);
             }
-        });
+        }
+    });
 }
 
 /// 摘要行：未搜索时给总量，搜索时只给「匹配 / 总数」。
@@ -170,14 +169,10 @@ fn rule_card(ui: &mut Ui, rule: &RuleSummary, state: &mut MapState) {
     let expanded = state.expanded.contains(&rule.id);
     let mut toggle = false;
 
-    widgets::card(ui, |ui| {
+    card_frame(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
-            icons::icon(ui, Icon::Route, 17.0, p.accent);
-            ui.label(
-                RichText::new(rule.name.as_str())
-                    .font(icons::heading_font(16.0))
-                    .color(p.text),
-            );
+            // 卡片头：与其它页同一套 28 图标砖 + 14 Semibold 标题。
+            widgets::card_header_with_icon(ui, Some(Icon::Route), rule.name.as_str(), None);
             mono_badge(ui, &rule.id, Tone::Neutral);
             widgets::right_row_sized(ui, 30.0, |ui| {
                 let chevron = if expanded {
@@ -198,25 +193,32 @@ fn rule_card(ui: &mut Ui, rule: &RuleSummary, state: &mut MapState) {
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("监听").size(12.0).color(p.text_weak));
+            ui.label(
+                RichText::new("监听")
+                    .font(theme::font_caption())
+                    .color(p.text_2),
+            );
             ui.label(
                 RichText::new(rule.listen.as_str())
-                    .monospace()
-                    .size(12.5)
-                    .color(p.text),
+                    .font(theme::font_num())
+                    .color(p.text_1),
             );
             if widgets::icon_button(ui, Icon::Copy, "复制监听地址").clicked() {
                 ui.ctx().copy_text(rule.listen.clone());
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let (fg, bg) = widgets::tone_colors(&p, Tone::Neutral);
         ui.horizontal_wrapped(|ui| {
             if rule.domains.is_empty() {
-                ui.label(RichText::new("无域名").size(12.0).color(p.text_disabled));
+                ui.label(
+                    RichText::new("无域名")
+                        .font(theme::font_caption())
+                        .color(p.disabled),
+                );
             } else {
                 for domain in &rule.domains {
                     widgets::pill(ui, domain, fg, bg);
@@ -250,8 +252,8 @@ fn route_section(ui: &mut Ui, rule: &RuleSummary, route: &RouteSummary) {
         widgets::right_row_sized(ui, 22.0, |ui| {
             ui.label(
                 RichText::new(format!("{} 个后端", route.backends.len()))
-                    .size(12.0)
-                    .color(p.text_weak),
+                    .font(theme::font_caption())
+                    .color(p.text_2),
             );
         });
     });
@@ -287,9 +289,8 @@ fn backend_row(ui: &mut Ui, backend: &BackendSummary) {
         widgets::badge(ui, backend.kind.as_str(), tone, None);
         ui.label(
             RichText::new(backend.addr.as_str())
-                .monospace()
-                .size(12.5)
-                .color(p.text),
+                .font(theme::font_num())
+                .color(p.text_1),
         );
         if let Some(name) = backend.client_name.as_deref() {
             let (fg, bg) = widgets::tone_colors(&p, Tone::Neutral);
@@ -301,24 +302,29 @@ fn backend_row(ui: &mut Ui, backend: &BackendSummary) {
             }
             ui.label(
                 RichText::new(format!("权重 {}", backend.weight))
-                    .size(12.0)
-                    .color(p.text_weak),
+                    .font(theme::font_caption())
+                    .color(p.text_2),
             );
         });
     });
 }
 
-/// 等宽字体徽标（规则 ID / 路由路径）：形状与 [`widgets::badge`] 一致，字体换成等宽。
+/// 等宽字体徽标（规则 ID / 路由路径）：形状与 [`widgets::badge`] 一致（高 22、r6、
+/// padding x 6、文字 12），字体换成等宽。
 fn mono_badge(ui: &mut Ui, text: &str, tone: Tone) {
     let p = palette(ui.style());
     let (fg, bg) = widgets::tone_colors(&p, tone);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::monospace(11.5), fg);
-    let pad = Vec2::new(7.0, 3.0);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    ui.painter().galley(rect.min + pad, galley, fg);
+        .layout_no_wrap(text.to_owned(), theme::font_num_s(), fg);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
 }
 
 #[cfg(test)]

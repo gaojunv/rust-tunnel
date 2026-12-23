@@ -214,6 +214,8 @@ windows-sys = { workspace = true, features = [
     # `GetClipboardSequenceNumber`：剪贴板自动同步的序列号门控（序列号不变就跳过
     # 起线程读取，见 remote/mod.rs 的 `request_local_clipboard`）。
     "Win32_System_DataExchange",
+    # `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)`：无边框窗口的 DWM 圆角（v2 §5.1）。
+    "Win32_Graphics_Dwm",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
