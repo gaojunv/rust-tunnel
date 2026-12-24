@@ -51,7 +51,9 @@ name = "rust-tunnel-client"
 #          数据面仍 v16，与 0.36.0 可互控。
 # 0.37.1 = 与 client-gui 同版本列车：缩放热区透明层遮挡点击/拖动的 UI 修复。
 # 0.37.2 = 与 client-gui 同版本列车：设置页铺满宽 + 滚动条命中/拖动修复。
-version = "0.37.2"
+# 0.37.3 = 与 client-gui 同版本列车：远程断开/关窗后的资源占用优化（音频线程空闲退出、
+#          WGC 显式关闭、关窗暂停解码、NVENC 两遍编码按像素吞吐预算）。
+version = "0.37.3"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

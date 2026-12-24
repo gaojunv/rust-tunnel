@@ -74,7 +74,10 @@ name = "rust-tunnel-client-gui"
 #          600×400 的透明 Foreground 层盖住半窗、吞掉按钮点击与标题栏拖动/关闭按钮。
 # 0.37.2 = 设置页表单铺满可用宽（去掉 720 封顶留白）；滚动条加宽到 8px/hover 12px，默认改
 #          Inset（条与外框内命中，hover 展开生效），修复细条拖不动/悬停不响应。
-version = "0.37.2"
+# 0.37.3 = 远程断开/关窗后的资源占用：音频播放线程空闲自动退出、WGC 显式 Close 捕获会话；
+#          会话窗口关闭/隐藏时暂停本机视频解码（重开请求关键帧重建）；NVENC 两遍编码改按
+#          像素吞吐预算（1080p60 / 2K / 4K 默认单遍）。数据面仍 v16，与 0.36.0 可互控。
+version = "0.37.3"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
