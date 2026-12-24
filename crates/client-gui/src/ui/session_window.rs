@@ -17,8 +17,10 @@
 //!   菜单按钮在 caption 左边，像浏览器工具栏。macOS 不画 caption（原生红绿灯在左）。
 //! - 点菜单向下展开 **360 宽面板**（r16、浅色 `card` / 深色实底、`shadow_3`、160ms 自 -8px 滑入），
 //!   右缘贴近触发它的菜单按钮；面板互斥、点外 / Esc 关闭；面板开着时键鼠不注入远端。
-//! - **全屏**（F11 / 顶栏全屏按钮 / 窗口面板）：chrome 全部隐藏，画面铺满；顶部居中浮出一枚
-//!   **小倒梯形 HUD**（只显示当前延迟，尽量小不挡画面），点击即退出全屏（Esc / F11 也可）。
+//! - **全屏**（F11 / 顶栏全屏按钮 / 窗口面板）：chrome 全部隐藏，画面铺满；顶部正中常驻一条
+//!   **36×4 细拉手**，鼠标移到顶部热区 / 停在拉手上时向下滑出一枚小胶囊（`18 ms │ ⤢ 退出全屏`），
+//!   移开自动收起；点击拉手或胶囊直接退出全屏（Esc / F11 也可）。每次进入全屏顶部弹出 2.6s
+//!   提示条「已进入全屏 · 点击顶部小条或按 Esc 退出」。
 //!
 //! # 布局 chrome vs 浮层
 //!
@@ -111,17 +113,36 @@ const PING_FEEDBACK: Duration = Duration::from_millis(1200);
 /// 首次操作提示的自动消失时长（6s）。
 const HINT_LIFETIME: Duration = Duration::from_secs(6);
 
-/// 全屏 HUD 倒梯形：顶宽（贴屏幕上缘；只放延迟读数，尽量小不挡画面）。
-const HUD_W_TOP: f32 = 92.0;
+/// 全屏 HUD 收成拉手时的尺寸（屏幕上缘正中的细短横线：36×4，距顶 3）。
+const HUD_HANDLE_W: f32 = 36.0;
 
-/// 全屏 HUD 倒梯形：底宽（较窄；倒梯形 = 「倒过来的梯形」；刚好容下 `9999 ms`）。
-const HUD_W_BOTTOM: f32 = 68.0;
+/// 拉手高度。
+const HUD_HANDLE_H: f32 = 4.0;
 
-/// 全屏 HUD 倒梯形：高（一枚小标签的高度）。
-const HUD_HEIGHT: f32 = 22.0;
+/// 拉手距屏幕上缘。
+const HUD_HANDLE_TOP: f32 = 3.0;
 
-/// 全屏 HUD 倒梯形：底部两个圆角半径。
-const HUD_CORNER_R: f32 = 6.0;
+/// 悬停后落下的小胶囊高度（26，r13）与距屏幕上缘（2）。
+const HUD_PILL_H: f32 = 26.0;
+const HUD_PILL_TOP: f32 = 2.0;
+
+/// 胶囊圆角（= 高/2）。
+const HUD_PILL_RADIUS: u8 = 13;
+
+/// 触发展开的顶部热区：屏幕上缘 8px、以中线为轴左右各 180px；或指针停在胶囊矩形内。
+const HUD_HOT_TOP: f32 = 8.0;
+const HUD_HOT_HALF_W: f32 = 180.0;
+
+/// 拉手态的可点 / 可悬停区域（视觉 36×4，命中放宽到 56×14 方便点中）。
+const HUD_HIT_W_COLLAPSED: f32 = 56.0;
+const HUD_HIT_H_COLLAPSED: f32 = 14.0;
+
+/// 展开态的命中高度（含顶部 2px 缝 + 26 高胶囊 + 2px 余量）。
+const HUD_HIT_H_EXPANDED: f32 = 30.0;
+
+/// 全屏首次提示条的展示时长与末尾淡出时长。
+const FULLSCREEN_TOAST_LIFETIME: Duration = Duration::from_millis(2600);
+const FULLSCREEN_TOAST_FADE: Duration = Duration::from_millis(400);
 
 /// 取会话窗口的锁（中毒时取回内部值：一个视图锁中毒不该拖垮整个 UI）。
 fn lock(view: &Arc<Mutex<RemoteView>>) -> MutexGuard<'_, RemoteView> {
@@ -341,11 +362,16 @@ fn session_viewport_ui(
         return;
     }
 
-    // 全屏状态以 viewport 为准（用户可能用系统快捷键或顶栏 F11 切的）。
-    v.fullscreen = vp.fullscreen.unwrap_or(false);
-    // 演示截图：`RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen` 强制走全屏渲染分支（正常启动恒 false）。
-    if crate::preview::demo_fullscreen() {
-        v.fullscreen = true;
+    // 全屏状态以 viewport 为准（用户可能用系统快捷键或顶栏 F11 切的）；演示截图环境变量
+    // `RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen` 强制走全屏渲染分支（正常启动恒 false）。
+    let was_fullscreen = v.fullscreen;
+    v.fullscreen = vp.fullscreen.unwrap_or(false) || crate::preview::demo_fullscreen();
+    if v.fullscreen && !was_fullscreen && v.fullscreen_hint_at.is_none() {
+        // 进入全屏：记下时刻给首次提示条（F11 / 按钮 / 面板 / 系统途径最终都会走到这里，或已在
+        // 触发处记过 → 这里的 `is_none()` 防重复重置计时）。
+        v.fullscreen_hint_at = Some(Instant::now());
+    } else if !v.fullscreen {
+        v.fullscreen_hint_at = None;
     }
     if v.fullscreen {
         // 进入全屏时收起下拉面板：全屏里没有顶栏菜单，孤零零的面板会挡住画面。
@@ -448,6 +474,11 @@ fn handle_shortcuts(
     }
     if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
         v.fullscreen = !v.fullscreen;
+        if v.fullscreen {
+            v.fullscreen_hint_at = Some(Instant::now());
+        } else {
+            v.fullscreen_hint_at = None;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
     } else if !v.confirm_lock
         && matches!(
@@ -587,6 +618,7 @@ fn render(
     if fullscreen {
         v.panel = None;
         fullscreen_hud(ctx, state, &p);
+        fullscreen_hint(ctx, v, &p);
     } else {
         control_panel(ctx, v, session, sessions, state, active);
     }
@@ -1269,6 +1301,7 @@ fn enter_fullscreen(ctx: &egui::Context, v: &mut RemoteView) {
     v.panel_anim = None;
     v.panel_right_inset = None;
     v.fullscreen = true;
+    v.fullscreen_hint_at = Some(Instant::now());
     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
 }
 
@@ -1282,104 +1315,160 @@ pub(crate) fn format_latency_text(ms: Option<u32>) -> String {
     }
 }
 
-/// 全屏 HUD 倒梯形的轮廓点（顺时针：左上 → 右上 → 右斜边 → 右下圆角 → 底边 → 左下圆角 →
-/// 左斜边；底边两角带圆角，贴屏幕上缘的顶边更宽）。尺寸由 [`HUD_W_TOP`] / [`HUD_W_BOTTOM`] /
-/// [`HUD_HEIGHT`] 控制（小标签，只放延迟读数）。
-///
-/// 纯几何函数便于单测：`center_x` 为中线、`top_y` 为贴屏幕上缘的 y。圆角圆心取「距左斜边与
-/// 底边都为 r」的交点，弧从底边切点扫到斜边切点（外角 ≈ 34°），得到平滑的倒梯形下缘。
+/// 指针是否想让全屏 HUD 展开成小胶囊（纯函数，便于单测）：
+/// 指针位于屏幕上缘中部热区（`y ≤ 顶 + 8`、`|x − 中线| ≤ 180`）或停在胶囊矩形内（保持展开）。
 #[must_use]
-fn hud_trapezoid_points(center_x: f32, top_y: f32) -> Vec<egui::Pos2> {
-    let top_half = HUD_W_TOP * 0.5;
-    let bottom_half = HUD_W_BOTTOM * 0.5;
-    let h = HUD_HEIGHT;
-    let r = HUD_CORNER_R.min(h * 0.5).min(bottom_half * 0.5);
-    let dx = top_half - bottom_half;
-    let len = (dx * dx + h * h).sqrt().max(1e-3);
-    let (la, lb) = (dx / len, h / len);
-    // 左斜边 A(-top_half, 0) → B(-bottom_half, h)，内法向 (lb, -la)；圆心距两边都为 r。
-    let cx_off = top_half - (r + la * (h - r)) / lb.max(1e-3);
-    let center = egui::pos2(center_x - cx_off, top_y + h - r);
-    let start = std::f32::consts::FRAC_PI_2;
-    let end = la.atan2(-lb);
-    let steps = 6_usize;
-    let mut left_arc = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        #[expect(clippy::cast_precision_loss, reason = "steps = 6，i 转 f32 无精度损失")]
-        let t = i as f32 / steps as f32;
-        let angle = start + (end - start) * t;
-        let (sin, cos) = angle.sin_cos();
-        left_arc.push(egui::pos2(center.x + r * cos, center.y + r * sin));
-    }
-    let mut points = Vec::with_capacity(2 + left_arc.len() * 2);
-    points.push(egui::pos2(center_x - top_half, top_y));
-    points.push(egui::pos2(center_x + top_half, top_y));
-    // 右侧：左弧镜像（从右斜边切点下到右底边切点）。
-    for p in left_arc.iter().rev() {
-        points.push(egui::pos2(2.0 * center_x - p.x, p.y));
-    }
-    // 左侧：左底边切点 → 左斜边切点（随后闭合回左上）。
-    points.extend(left_arc.iter().copied());
-    points
+fn fullscreen_hud_wants_expand(pointer: Option<egui::Pos2>, screen: Rect, pill_rect: Rect) -> bool {
+    let Some(pos) = pointer else {
+        return false;
+    };
+    let in_hot =
+        pos.y <= screen.top() + HUD_HOT_TOP && (pos.x - screen.center().x).abs() <= HUD_HOT_HALF_W;
+    in_hot || pill_rect.contains(pos)
 }
 
-/// 全屏 HUD（小倒梯形按钮）：贴画面上缘水平居中，**只显示当前延迟**（`12 ms` / `—`），
-/// 尽量小、少挡画面；点击退出全屏。
+/// 全屏 HUD（A 方案）：屏幕上缘正中一条 **36×4 细拉手**；鼠标移到顶部热区或停在拉手上时向下
+/// 滑出一枚小胶囊（`18 ms │ ⤢ 退出全屏`），移开自动收起成拉手。点击拉手或胶囊直接退出全屏。
 ///
-/// 浮在画面之上（`Order::Foreground`，`Area` 可交互）：点在它上面不会注入远端（`capture_input`
-/// 的层级判据）；填充 `glass_fill`、描边 `glass_stroke`、悬停混 22% accent 提示可点；
-/// 读数用等宽 `Num` 12 并按墨迹垂直居中。
+/// 布局：`Area` 锚 `CENTER_TOP`；命中矩形随动画在 56×14（拉手）与 `胶囊宽 × 30`（展开）之间
+/// 插值——平时只占屏幕顶端极小一块、不挡远端操作。胶囊从屏幕上缘滑下（y = 2 − (H+2)·(1−eased)，
+/// 160ms cubic-out），拉手随之淡出；延迟用等宽固定格宽（`9999 ms` 最宽），位数变化不抖。
+#[expect(
+    clippy::too_many_lines,
+    reason = "拉手 / 胶囊 / 命中矩形共用一个 Area 与一套动画进度；拆开只会把 rect 与 eased 反复传递"
+)]
 fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette) {
-    let text = format_latency_text(state.latency_ms);
+    let screen = ctx.screen_rect();
+    let latency_text = format_latency_text(state.latency_ms);
+    let latency_font = theme::font_num();
+    let exit_font = FontId::new(12.0, egui::FontFamily::Proportional);
+    // 先量内容宽（不依赖当前帧的 Area）：延迟固定格宽 + 8 + divider 1 + 8 + icon 12 + 4 + 文字 + 左右 12。
+    let latency_w = ["9999 ms", "—"]
+        .into_iter()
+        .map(|sample| {
+            ctx.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(sample.to_owned(), latency_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    let exit_w = ctx.fonts(|fonts| {
+        fonts
+            .layout_no_wrap("退出全屏".to_owned(), exit_font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let pill_w = (latency_w + 8.0 + 1.0 + 8.0 + 12.0 + 4.0 + exit_w + 24.0).ceil();
+    let pill_rect = Rect::from_min_size(
+        egui::pos2(
+            screen.center().x - pill_w * 0.5,
+            screen.top() + HUD_PILL_TOP,
+        ),
+        egui::vec2(pill_w, HUD_PILL_H),
+    );
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let want = fullscreen_hud_wants_expand(pointer, screen, pill_rect);
+    let t = ctx.animate_bool_with_time(
+        egui::Id::new("session_fullscreen_hud_open"),
+        want,
+        motion::dur::EXPAND,
+    );
+    let eased = motion::Curve::CubicOut.apply(t);
+    let hit_w = HUD_HIT_W_COLLAPSED + (pill_w - HUD_HIT_W_COLLAPSED) * eased;
+    let hit_h = HUD_HIT_H_COLLAPSED + (HUD_HIT_H_EXPANDED - HUD_HIT_H_COLLAPSED) * eased;
+
     let mut exit = false;
     egui::Area::new(egui::Id::new("session_fullscreen_hud"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
         .constrain(false)
         .show(ctx, |ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(HUD_W_TOP, HUD_HEIGHT), Sense::click());
-            let hover_t = ui.ctx().animate_bool_with_time(
-                resp.id.with("hud_hover"),
-                resp.hovered(),
-                motion::dur::HOVER,
-            );
-            let fill = motion::lerp_color(p.glass_fill, p.accent, 0.22 * hover_t);
-            let stroke_color =
-                motion::lerp_color(p.glass_stroke, with_fade(p.accent, 0.65), hover_t);
-            let points = hud_trapezoid_points(rect.center().x, rect.top());
-            ui.painter().add(egui::Shape::convex_polygon(
-                points,
-                fill,
-                Stroke::new(1.0_f32, stroke_color),
-            ));
-            // 顶部内高光（玻璃反光）：沿较宽的顶边内缩 24px 画 1px `glass_highlight`。
-            ui.painter().hline(
-                egui::Rangef::new(rect.center().x - 24.0, rect.center().x + 24.0),
-                rect.top() + 1.5,
-                Stroke::new(1.0_f32, p.glass_highlight),
-            );
-            // 只放延迟读数：等宽 `Num` 12，固定格宽（`9999 ms` 最宽）居中，位数变化不抖。
-            let font = theme::font_num();
-            let cell_w = ["9999 ms", "—"]
-                .into_iter()
-                .map(|sample| {
-                    ui.painter()
-                        .layout_no_wrap(sample.to_owned(), font.clone(), p.text_1)
-                        .size()
-                        .x
-                })
-                .fold(0.0_f32, f32::max);
-            widgets::paint_text_vcentered(
-                ui.painter(),
-                rect.center().x - cell_w / 2.0,
-                rect.top() + HUD_HEIGHT * 0.46,
-                &text,
-                font,
-                p.text_1,
-            );
-            widgets::tooltip(ui, &resp, "点击退出全屏（F11 / Esc）");
-            if resp.hovered() {
+            let (hit_rect, resp) = ui.allocate_exact_size(egui::vec2(hit_w, hit_h), Sense::click());
+            let cx = hit_rect.center().x;
+            let top = hit_rect.top();
+            let painter = ui.painter().clone();
+            // 拉手：未展开时的常驻形态（36×4 圆角短横线），随展开淡出。
+            if eased < 0.999 {
+                let alpha = 1.0 - eased;
+                let handle = Rect::from_center_size(
+                    egui::pos2(cx, top + HUD_HANDLE_TOP + HUD_HANDLE_H * 0.5),
+                    egui::vec2(HUD_HANDLE_W, HUD_HANDLE_H),
+                );
+                let handle_radius = CornerRadius::same(2);
+                painter.rect_filled(handle, handle_radius, with_fade(p.glass_fill, alpha));
+                painter.rect_stroke(
+                    handle,
+                    handle_radius,
+                    Stroke::new(1.0_f32, with_fade(p.glass_stroke, alpha)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // 落下的胶囊：从屏幕上缘滑下（eased = 0 时整体在屏幕外）；悬停泛一点蓝。
+            if eased > 0.001 {
+                let dy = -(HUD_PILL_H + HUD_PILL_TOP) * (1.0 - eased);
+                let pill = pill_rect.translate(egui::vec2(0.0, dy));
+                let hover_t = ui.ctx().animate_bool_with_time(
+                    resp.id.with("pill_hover"),
+                    resp.hovered(),
+                    motion::dur::FAST,
+                );
+                let fill = motion::lerp_color(p.glass_fill, p.accent, 0.14 * hover_t);
+                let radius = CornerRadius::same(HUD_PILL_RADIUS);
+                painter.add(egui::Shape::Rect(theme::shadow_2(p).as_shape(pill, radius)));
+                painter.rect_filled(pill, radius, fill);
+                painter.rect_stroke(
+                    pill,
+                    radius,
+                    Stroke::new(1.0_f32, p.glass_stroke),
+                    egui::StrokeKind::Inside,
+                );
+                // 顶缘内高光（玻璃反光）：沿胶囊上缘内缩 14px 画 1px `glass_highlight`。
+                painter.hline(
+                    egui::Rangef::new(pill.left() + 14.0, pill.right() - 14.0),
+                    pill.top() + 1.5,
+                    Stroke::new(1.0_f32, p.glass_highlight),
+                );
+                let cy = pill.center().y;
+                let mut x = pill.left() + 12.0;
+                widgets::paint_text_vcentered(
+                    &painter,
+                    x,
+                    cy,
+                    &latency_text,
+                    latency_font.clone(),
+                    p.text_1,
+                );
+                x += latency_w + 8.0;
+                painter.vline(
+                    x,
+                    egui::Rangef::new(cy - 6.0, cy + 6.0),
+                    Stroke::new(1.0_f32, p.divider),
+                );
+                x += 1.0 + 8.0;
+                icons::paint(
+                    &painter,
+                    Rect::from_min_size(egui::pos2(x, cy - 6.0), egui::vec2(12.0, 12.0)),
+                    Icon::Fullscreen,
+                    p.accent,
+                    1.6,
+                );
+                x += 12.0 + 4.0;
+                widgets::paint_text_vcentered(
+                    &painter,
+                    x,
+                    cy,
+                    "退出全屏",
+                    exit_font.clone(),
+                    p.accent,
+                );
+            }
+            // 提示只在拉手态弹：胶囊展开时它自己写着「退出全屏」，不必再叠 tooltip。
+            if eased < 0.5 {
+                widgets::tooltip(ui, &resp, "点击退出全屏（F11 / Esc）");
+            }
+            if resp.hovered() || want {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
@@ -1390,6 +1479,73 @@ fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         ctx.request_repaint();
     }
+}
+
+/// 全屏首次提示条（C 方案）：进入全屏后顶部居中出现 2.6s（末尾 0.4s 淡出）：
+/// `[Fullscreen] 已进入全屏 · 点击顶部小条或按 Esc 退出`，位于小胶囊下方（y=40）。
+///
+/// `.interactable(false)`：纯提示，不拦截点击（点击穿透到远端 / HUD 命中区）；到点后清
+/// `v.fullscreen_hint_at`，不常驻重绘。
+fn fullscreen_hint(ctx: &egui::Context, v: &mut RemoteView, p: &theme::Palette) {
+    let Some(started) = v.fullscreen_hint_at else {
+        return;
+    };
+    let elapsed = started.elapsed();
+    if elapsed >= FULLSCREEN_TOAST_LIFETIME {
+        v.fullscreen_hint_at = None;
+        return;
+    }
+    let remaining = FULLSCREEN_TOAST_LIFETIME.saturating_sub(elapsed);
+    let fade_from = FULLSCREEN_TOAST_LIFETIME.saturating_sub(FULLSCREEN_TOAST_FADE);
+    let opacity = if elapsed <= fade_from {
+        1.0
+    } else {
+        let span = FULLSCREEN_TOAST_FADE.as_secs_f32().max(1e-3);
+        (1.0_f32 - (elapsed - fade_from).as_secs_f32() / span).clamp(0.0, 1.0)
+    };
+    // 展示期间 50ms 一帧推进淡出；到点前不额外唤醒。
+    ctx.request_repaint_after(remaining.min(Duration::from_millis(50)));
+    const TOAST_TEXT: &str = "已进入全屏 · 点击顶部小条或按 Esc 退出";
+    let font = FontId::new(12.5, egui::FontFamily::Proportional);
+    egui::Area::new(egui::Id::new("session_fullscreen_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 40.0))
+        .constrain(false)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(opacity.max(0.001));
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(TOAST_TEXT.to_owned(), font.clone(), p.text_1)
+                .size()
+                .x;
+            let icon_w = 14.0;
+            let gap = 6.0;
+            let pad_x = 14.0;
+            let width = pad_x * 2.0 + icon_w + gap + text_w;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
+            let radius = CornerRadius::same(14);
+            ui.painter()
+                .add(egui::Shape::Rect(theme::shadow_2(p).as_shape(rect, radius)));
+            ui.painter().rect_filled(rect, radius, p.glass_fill);
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, p.glass_stroke),
+                egui::StrokeKind::Inside,
+            );
+            let cy = rect.center().y;
+            let mut x = rect.left() + pad_x;
+            icons::paint(
+                ui.painter(),
+                Rect::from_min_size(egui::pos2(x, cy - 7.0), egui::vec2(14.0, 14.0)),
+                Icon::Fullscreen,
+                p.text_2,
+                1.6,
+            );
+            x += icon_w + gap;
+            widgets::paint_text_vcentered(ui.painter(), x, cy, TOAST_TEXT, font, p.text_1);
+        });
 }
 
 // ── 顶部菜单下拉面板（v4） ─────────────────────────────────────────────────────
@@ -1861,6 +2017,9 @@ fn panel_window(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
             v.panel = None;
             v.panel_anim = None;
             v.panel_right_inset = None;
+            v.fullscreen_hint_at = Some(Instant::now());
+        } else {
+            v.fullscreen_hint_at = None;
         }
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
@@ -4217,52 +4376,63 @@ mod tests {
         assert_eq!(format_latency_text(Some(12_345)), "12 s");
     }
 
-    /// 全屏 HUD 倒梯形：顶边贴屏幕上缘且比底边宽（倒梯形），左右对称、底角带圆角且不越界。
+    /// 全屏 HUD 展开条件：只有指针进入屏幕上缘中部热区（y ≤ 8、|x − 中线| ≤ 180）或停在胶囊上
+    /// 才展开；离开就收回拉手（不挡远端顶部两侧的操作）。同时锁住拉手/胶囊尺寸足够小。
     #[test]
-    fn fullscreen_hud_trapezoid_is_inverted_and_centered() {
-        let cx = 640.0_f32;
-        let top = 0.0_f32;
-        let pts = hud_trapezoid_points(cx, top);
-        assert!(pts.len() >= 8, "底角圆角应采样出足够的轮廓点");
-        assert!(
-            HUD_W_TOP <= 120.0 && HUD_HEIGHT <= 26.0,
-            "全屏 HUD 应尽量小（只显示延迟）"
-        );
-        // 所有人 y 落在 [top, top + HUD_HEIGHT]。
-        for p in &pts {
-            assert!(p.y >= top - 1e-4 && p.y <= top + HUD_HEIGHT + 1e-4, "{p:?}");
-            assert!((p.x - cx).abs() <= HUD_W_TOP * 0.5 + 1e-4, "{p:?}");
-        }
-        // 前两点 = 贴屏幕上缘的顶边：宽 = HUD_W_TOP，居中。
-        assert!((pts[0].y - top).abs() < 1e-4 && (pts[1].y - top).abs() < 1e-4);
-        assert!(((pts[1].x - pts[0].x) - HUD_W_TOP).abs() < 1e-3);
-        assert!(((pts[0].x + pts[1].x) * 0.5 - cx).abs() < 1e-3);
-        // 最低点 y = top + HUD_HEIGHT，且最底部（y > top + h - 0.5 的点）宽度 < 顶宽（倒梯形）。
-        let max_y = pts.iter().fold(f32::MIN, |m, p| m.max(p.y));
-        assert!((max_y - (top + HUD_HEIGHT)).abs() < 1e-3);
-        let bottom_xs: Vec<f32> = pts
-            .iter()
-            .filter(|p| p.y > top + HUD_HEIGHT - 0.5)
-            .map(|p| p.x)
-            .collect();
-        assert!(!bottom_xs.is_empty());
-        let bottom_w = bottom_xs.iter().fold(f32::MIN, |m, x| m.max(*x))
-            - bottom_xs.iter().fold(f32::MAX, |m, x| m.min(*x));
-        assert!(
-            bottom_w <= HUD_W_BOTTOM + 1e-2,
-            "底部宽度 {bottom_w} 不应超过 HUD_W_BOTTOM"
-        );
-        assert!(bottom_w >= HUD_W_BOTTOM - 2.0 * HUD_CORNER_R - 1.0);
-        assert!(bottom_w < HUD_W_TOP, "底边必须比顶边窄（倒梯形）");
-        // 左右对称：每个点的镜像点都在点集里（1e-3 容差）。
-        for p in &pts {
-            let mirrored = egui::pos2(2.0 * cx - p.x, p.y);
-            assert!(
-                pts.iter()
-                    .any(|q| (q.x - mirrored.x).abs() < 1e-3 && (q.y - mirrored.y).abs() < 1e-3),
-                "缺镜像点 {mirrored:?}（原点 {p:?}）"
-            );
-        }
+    fn fullscreen_hud_expands_only_near_top_center() {
+        assert!(HUD_HANDLE_W <= 40.0 && HUD_HANDLE_H <= 4.0, "拉手要够细");
+        assert!(HUD_PILL_H <= 28.0, "胶囊要够矮");
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let pill = Rect::from_min_size(egui::pos2(880.0, 2.0), egui::vec2(160.0, HUD_PILL_H));
+        // 顶部中央热区 → 展开。
+        assert!(fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0, 4.0)),
+            screen,
+            pill
+        ));
+        assert!(fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0 - 180.0, 0.0)),
+            screen,
+            pill
+        ));
+        assert!(fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0 + 180.0, 8.0)),
+            screen,
+            pill
+        ));
+        // 停在胶囊上（哪怕 y 超过 8）→ 保持展开。
+        assert!(fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0, 20.0)),
+            screen,
+            pill
+        ));
+        assert!(fullscreen_hud_wants_expand(
+            Some(egui::pos2(900.0, 26.0)),
+            screen,
+            pill
+        ));
+        // 离顶（场景中）或顶部太靠边 → 收回拉手。
+        assert!(!fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0, 40.0)),
+            screen,
+            pill
+        ));
+        assert!(!fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0, 300.0)),
+            screen,
+            pill
+        ));
+        assert!(!fullscreen_hud_wants_expand(
+            Some(egui::pos2(300.0, 2.0)),
+            screen,
+            pill
+        ));
+        assert!(!fullscreen_hud_wants_expand(
+            Some(egui::pos2(960.0 + 181.0, 2.0)),
+            screen,
+            pill
+        ));
+        assert!(!fullscreen_hud_wants_expand(None, screen, pill));
     }
 
     /// 顶栏右簇宽度预算（菜单 7×32 + divider + Windows caption 3×44）在最小窗宽 640 下仍给标签条

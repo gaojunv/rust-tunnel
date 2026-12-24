@@ -491,6 +491,12 @@ pub struct RemoteView {
     pub side_panel_open: bool,
     /// 当前是否全屏（由 viewport 信息同步，供 `Esc` 退出全屏的判定）。
     pub fullscreen: bool,
+    /// 本次进入全屏的时刻（全屏首次提示条「已进入全屏 · 点击顶部小条或按 Esc 退出」显示用）。
+    ///
+    /// 瞬态：进入全屏时置 `Some(now)`（F11 / 顶栏全屏按钮 / 面板开关 / 系统全屏都会置）；
+    /// 退出全屏、会话切换（[`Self::reset_session`]）清空。提示条显示约 2.6s 后由
+    /// `ui::session_window` 自行清掉。
+    pub fullscreen_hint_at: Option<Instant>,
     /// 上一帧本会话窗口是否获得焦点（只用于识别「失焦 → 聚焦」跳变，见 `session_window`）。
     pub(crate) window_focused: bool,
     /// 是否已锁定初始窗口尺寸（远端首帧到达后置 true，之后不跟用户拖拽打架）。
@@ -588,6 +594,7 @@ impl RemoteView {
             exclusive_keyboard: false,
             side_panel_open: false,
             fullscreen: false,
+            fullscreen_hint_at: None,
             window_focused: false,
             size_initialized: false,
             last_session_id: None,
@@ -770,6 +777,7 @@ impl RemoteView {
         self.panel_anim = None;
         self.hint_shown_at = None;
         self.ping_sent_at = None;
+        self.fullscreen_hint_at = None;
         self.confirm_lock = false;
         self.file_transfer_side_opened = false;
         self.window_focused = false;
