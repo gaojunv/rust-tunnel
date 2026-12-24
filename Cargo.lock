@@ -8955,6 +8955,7 @@ dependencies = [
  "rust-tunnel-remote",
  "rust-tunnel-win-audio",
  "rust-tunnel-win-platform",
+ "rust-tunnel-win-service",
  "rust-tunnel-win-video",
  "serde",
  "serde_json",

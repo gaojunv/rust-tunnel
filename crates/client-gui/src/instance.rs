@@ -485,9 +485,9 @@ pub(crate) fn spawn_instance_runtime(
             exit.store(true, Ordering::SeqCst);
             return;
         };
-        // 自更新桥接（实例模式）：收到服务端通告就自动下载 GUI + 服务 exe，以 SYSTEM
-        // 身份就地换掉 `%ProgramFiles%` 下的两个副本，成功后置 `exit` 让本进程退出，
-        // 服务随即拉起新实例。GUI 被动期间**只有这条路径**能更新无人值守机器。
+        // 自更新桥接（实例模式）：收到服务端通告就自动下载新 exe，以 SYSTEM 身份就地
+        // 换掉 `%ProgramFiles%` 下的客户端本体（服务主机与实例是同一个文件），成功后
+        // 置 `exit` 让本进程退出，服务随即拉起新版本实例。无需 UAC、无需停服务。
         let update_bridge = Arc::new(crate::update::UpdateBridge::for_instance(Arc::clone(&exit)));
         rt.block_on(async move {
             // 服务端只在**注册时**主动推一次更新通告；实例没有 GUI 的每帧轮询，故自己

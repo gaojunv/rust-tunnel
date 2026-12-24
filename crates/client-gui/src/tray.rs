@@ -143,11 +143,11 @@ pub struct TrayHandle {
 pub fn build_tray(allow_remote: bool, auto_accept: bool) -> anyhow::Result<TrayHandle> {
     let status_item = MenuItem::with_id("status", "状态：离线", false, None);
     let server_item = MenuItem::with_id("server", "服务器：未配置", false, None);
-    let service_item = MenuItem::with_id(SERVICE_STATE_ID, "服务：未知", false, None);
+    let service_item = MenuItem::with_id(SERVICE_STATE_ID, "无人值守：未知", false, None);
     let show_item = MenuItem::with_id(ids::SHOW, "打开主界面…", true, None);
     let remote_item = MenuItem::with_id(ids::REMOTE, "远程控制…", true, None);
     let settings_item = MenuItem::with_id(ids::SETTINGS, "设置…", true, None);
-    let service_settings_item = MenuItem::with_id(ids::SERVICE, "无人值守服务…", true, None);
+    let service_settings_item = MenuItem::with_id(ids::SERVICE, "无人值守设置…", true, None);
     let (reconnect_label, reconnect_enabled) = reconnect_menu_text(TrayState::Offline, false);
     let reconnect_item =
         MenuItem::with_id(ids::RECONNECT, reconnect_label, reconnect_enabled, None);
@@ -289,7 +289,7 @@ const SERVICE_OWNED_MENU: &str = "状态：服务接管中 · 本窗口仅作控
 ///
 /// 保留 02 §7.2 的机械锁：含「控制端」与「设置」。
 const SERVICE_OWNED_TOOLTIP: &str =
-    "本机被控由无人值守服务处理；本窗口仅作控制端在线。\n在「设置 › 无人值守」停止或卸载服务可恢复。";
+    "本机被控由无人值守服务处理；本窗口仅作控制端在线。\n在「设置 › 无人值守」关闭开关可恢复。";
 
 /// 菜单首行文案：`状态：…`（04 §3.1 七种输入）。
 ///

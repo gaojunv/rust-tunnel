@@ -33,7 +33,8 @@
 **服务本体已经落地**（阶段 1）：`--run`（不带 `--probe`）现在会监督一个真正的客户端实例。
 
 ```
-SCM ──启动──> rust-tunnel-client-service.exe --run        (SYSTEM / 会话 0)
+SCM ──启动──> rust-tunnel-client-gui.exe --service-run    (SYSTEM / 会话 0)
+                    │  同一个 exe：GUI / 服务主机 / 无头实例合一，不再有独立的服务程序
                     │  等控制台会话 → 取令牌（B: winlogon 主令牌 / A: 自持 + TokenSessionId）
                     │  → CreateProcessAsUserW(lpDesktop="winsta0\default") + KILL_ON_JOB_CLOSE 作业对象
                     │  监督：退出即退避重启（1→2→5→15→30→60 秒封顶）；
@@ -70,98 +71,40 @@ SCM ──启动──> rust-tunnel-client-service.exe --run        (SYSTEM / �
 > 后重试，连续失败 3 次即在本 worker 内放弃并回 BitBlt，遥测的「采集方式」会如实显示
 > `DXGI` 或 `BitBlt`。**尚未在真机上验证**，默认关闭。
 
-**装它（推荐：一个 zip + GUI 里点一下）**：
+**开启它（一个程序 + 一个开关）**：
 
-发布页的 `rust-tunnel-client-gui-windows-x86_64.zip` 里同时包含
-`rust-tunnel-client-gui.exe` 与 `rust-tunnel-client-service.exe`。解压后：
+发布页的 `rust-tunnel-client-gui-windows-x86_64.zip` 只需要一个
+`rust-tunnel-client-gui.exe`：GUI、服务主机（`--service-run`）与无头实例（`--instance`）
+就是同一个程序，**不再需要**额外的 `rust-tunnel-client-service.exe`。
 
-1. 双击 `rust-tunnel-client-gui.exe`，先在「设置」里填好服务器地址与客户端 token 并保存；
-2. 打开「设置 → 无人值守被控端」，点 **「安装并启用（推荐）」**；
-3. 在 UAC 上选「是」。
+1. 双击 `rust-tunnel-client-gui.exe`，先在「设置 › 连接」里填好服务器地址与客户端 token 并保存；
+2. 打开「设置 › 无人值守」，打开 **「启用无人值守模式」** 开关；
+3. 在弹出的 UAC 上点「是」。
 
-按钮会在**一次提权**里完成：复制两个 exe → 加固目录 DACL → 注册服务 → 用 GUI 当前的
-客户端配置生成 `%ProgramData%\rust-tunnel\host.toml` → 启动服务。不需要手工写配置文件，
-也不需要单独下载服务 exe。
+开关会在**一次提权**里完成：停旧服务 → 把当前 exe 复制到
+`%ProgramFiles%\rust-tunnel\rust-tunnel-client-gui.exe` 并加固 exe 目录 DACL → 用当前客户端
+配置生成 `%ProgramData%\rust-tunnel\host.toml` → 注册服务（`ImagePath` 指向该副本、参数固定为
+`--service-run`，AUTO_START）→ 启动并确认真的在跑。不需要手工写配置文件，也不需要单独下载服务
+程序。关闭同一个开关（再点一次 UAC「是」）会停服务并删除登记，本窗口随即重新接管客户端身份。
 
-> 无人值守下 `approval` 必须是 `Auto`：实例是无头的，没有人能点确认弹窗，`Confirm`
-> 会让所有接入请求在 45 秒后超时。GUI 在策略为 `Confirm` 时会在安装按钮下方给出警告。
+> 无人值守下 `approval` 必须是 `Auto`：后台实例是无头的，没有人能点确认弹窗，`Confirm`
+> 会让所有接入请求在 45 秒后超时被拒。GUI 在策略为 `Confirm` 时会在开关下方给出警告。
 >
-> **审批策略是安装时的快照**：之后在 GUI 里切换「需要确认 / 自动接受」不会自动改写
-> 服务实例的 `host.toml`。要改服务侧的策略：先在面板上「停止服务」（运行中不允许重装，
-> 否则会掐断正在进行的远程会话），再点「重新安装并启用」；或用管理员命令行执行
-> `--install --host-config <文件> --start`，或手工编辑
-> `%ProgramData%\rust-tunnel\host.toml` 后重启服务。
+> **审批策略等配置是开启时的快照**：之后要在 GUI 里改（例如切到 `Auto`），关闭开关再重新
+> 开启即可生成新的 `host.toml`（不需要手工编辑文件）。
+>
+> `host.toml` 含客户端 token（服务端全局 token），所以它落在
+> `%ProgramData%\rust-tunnel\` 且该目录 DACL 收敛到「仅 SYSTEM + Administrators、无继承」。
 
-**命令行等价物**（管理员）：
+**命令行等价物**（管理员；保留给排障/自动化）：
 
-```powershell
-rust-tunnel-client-service.exe --install `
-    --gui-exe "<rust-tunnel-client-gui.exe 的路径>" `
-    --host-config "<准备好的 host.toml>" `
-    --start
+```
+rust-tunnel-client-gui.exe --unattended-install --host-config "<准备好的 host.toml>"
+rust-tunnel-client-gui.exe --unattended-uninstall
 ```
 
-`--install` 会：
-
-1. 停掉正在跑的服务并**等它真的退出**（服务在上报 `SERVICE_STOPPED` 之前会先杀掉实例、
-   join 监督线程，所以轮询到「已停止」时 exe 映像已经不被占用——不先停就替换不了，
-   `std::fs::copy` 覆盖一个正在运行的 exe 会以共享冲突失败）；
-2. 把**服务 exe 与实例 exe 都复制**到 `%ProgramFiles%\rust-tunnel\`，并把该目录的 DACL
-   收敛到「仅 SYSTEM + Administrators、无继承」（读回校验）——**服务以 SYSTEM 运行，
-   它的 exe 放在任何用户可写的目录里，替换 exe 就等于拿到 SYSTEM**；
-3. 建 `%ProgramData%\rust-tunnel\`（日志 + `host.toml` + 共享/下载）并同样加固；
-4. 注册服务，`ImagePath` 指向**副本**、参数是编译期常量 `--run`；
-5. 如果给了 `--host-config`，把它复制成 `%ProgramData%\rust-tunnel\host.toml`（先删旧文件，
-   让新文件继承受限 DACL）；否则只检查并提示「还差这一步」；
-6. 如果给了 `--start`，安装成功后立刻启动服务。
-
-`--install` **不会凭空生成 token**：那个值只有服务端 Web 界面能给。GUI 的一键流程是从
-**当前客户端配置**里取的（用户本来就已经填过），所以不需要再手工找。纯命令行安装时
-`--host-config` 可以省略，按老流程手工写 `%ProgramData%\rust-tunnel\host.toml`。
-
-### 面板里的四个操作（不用敲命令行）
-
-「设置」Tab 的**无人值守被控端**一节有安装/卸载/启动/停止四个按钮，**全部**由 GUI 用
-`ShellExecuteExW` + `runas` 动词把服务 exe 提权重新拉起一次来执行——**GUI 自己不需要
-是管理员**（每次会弹一次 UAC；在 UAC 上点「否」会被当作一次合法的取消，静默处理，
-不报「失败」）。命令行等价物是 `--install` / `--uninstall` / `--start` / `--stop`。
-
-**「安装并启用」把顺序合并成一次提权**：它先用当前客户端配置生成一份临时
-`host.toml`，再让服务 exe 在**同一个提权进程**里完成「复制 → 加固 → 注册 → 写
-host.toml → 启动」。中间不会出现「服务已启动、配置还没写」的窗口，所以不需要用户
-手工排顺序。**纯命令行安装**仍保留老语义：`--install` **有意不启动服务**，用户要么自己
-写 `host.toml` 再 `--start`，要么用 `--host-config` + `--start` 一次做完。
-
-所以 `host.toml` 不存在时**启动按钮是禁用的**，并写明原因（`service_ui::start_blocked_reason`）。
-这是刻意的联锁，不是保守。
-
-这道联锁有**两层**，缺一不可：
-
-| 层 | 跑在哪 | 作用 | 局限 |
-|---|---|---|---|
-| **GUI 侧**（`service_ui::start_blocked_reason`） | 用户窗口进程 | `host.toml` **确定**不存在时禁用「启动服务」并写明原因，替用户省掉一次白跑的 UAC 提示 | **只是礼貌**：那个目录的 DACL 只放行 SYSTEM + Administrators，未提权的窗口连 `stat` 都进不去（`ACCESS_DENIED`）——**读不到 ≠ 不存在**。所以读不到时（`HostConfigPresence::Unknown`）**放行**并附一句说明，绝不拦 |
-| **服务侧**（`win-service` 的 `refuse_reason`） | 服务进程（SYSTEM） | **真正的闸门**：监督循环每一轮先查 `host.toml` 与实例 exe，缺任一个就记 `error!` 写明原因、**自行停止**并把客户端身份交回 GUI | 无——它是唯一有权限看那个目录的进程 |
-
-服务侧那道闸门是**必须**的，因为**开机这条路径绕过了 GUI**：服务是 AUTO_START，重启后它比
-LogonUI 先起来，而那时用户根本没打开过面板，GUI 那层检查压根没机会跑。少了服务侧闸门，机器会
-停在「服务 `Running`、却没有任何实例在注册」的状态里，而面板还写着「服务正在承载客户端身份」
-——一句假话，且**一次普通重启就能到达**。
-
-自停是**正常停止**（上报 `SERVICE_STOPPED`、退出码 0），所以 SCM **不会**触发安装时写下的
-`SC_ACTION_RESTART` 失败动作，GUI 每 3 秒的 SCM 轮询也能立刻把身份拿回来。
-
-`--start` 因此**按结果判定**，不再照着 `StartServiceW` 的返回值宣告成功：它等 SCM 把服务带到
-`Running`，再稳 1.5 秒复看一次；服务若「起来又自己停了」就报错并指向
-`%ProgramData%\rust-tunnel\service.log`（面板上的「启动服务」按钮走的也是这条命令，所以面板
-会显示这个失败，而不是让用户对着一个已经停掉的服务发呆）。
-
-**被动不是静默的**：服务在跑时，本机 GUI 停止自己的控制连接、转为被动，并且
-状态页顶部出现警示横幅、托盘首行与 tooltip 都改说「服务接管客户端身份（本窗口未注册）」。
-托盘**不能**再说「已连接/离线」——那两句都是假的。要拿回身份，在「设置」里**停止或卸载**
-该服务即可（SCM 状态每 3 秒查一次，几秒内自动恢复）。
-
-**为什么必须这样**：服务端按**客户端名**唯一标识客户端，两个进程同时注册会互相踢——
-用户看到的是「远程控制每隔几秒掉一次」。所以归属仲裁是硬需求，不是优化。
+旧的独立 `rust-tunnel-client-service.exe` 与 `--probe*` 仍在 `crates/win-service` 里保留
+（兼容旧命令行与阶段 0 真机探针），新部署不需要它。
 
 ### 阶段 0 的探针（仍在，闸门至今没跑过）
 
@@ -308,18 +251,12 @@ rust-tunnel-client-service.exe --uninstall
 | 7 | 多显示器坐标（**副屏原点为负**） | 在主屏左侧再挂一个显示器，在副屏上点击 | 落点正确。注入走 `VirtualScreen::normalize_absolute` + `MOUSEEVENTF_VIRTUALDESK`，**不是** enigo 那套只按主显示器归一化、且没有 `VIRTUALDESK` 的（多显示器本来就错） |
 | 8 | 注销 / 切换用户 | 注销再登录 | 实例被**重建**（控制台会话 id 变了）。**锁屏/解锁不该重建**——控制台会话没变，那条路径必须零重启 |
 
-> **第 5 条是部署时最容易踩的**：升级要先停服务，而「停服务」本身现在也是面板上那个
-> 按钮（或 `--stop`）——它内部会等实例真的退出再返回。
->
-> **0.20.0 起自更新会替你做第 5 条**：GUI 承载身份时，更新流程先提权执行新服务 exe 的
-> `--install --gui-exe <新 GUI> --gui-sha256 <摘要> --self-sha256 <摘要>`（停服务 → 复制
-> 两个 exe → 重新注册，按更新前状态决定是否启动），成功后才替换 GUI；取消 UAC 则两者都
-> 不更新。服务承载身份（GUI 被动）时，无头实例自己下载两个 exe、以 SYSTEM 身份就地换掉
-> `%ProgramFiles%\rust-tunnel\` 下的副本后退出，由服务拉起新实例——**不需要 UAC**，但会
-> 中断正在进行的远程会话。两种路径都**绝不**只换一个（数据面 `SESSION_PROTO_VERSION`
-> 硬相等，版本错位会让远程控制握手失败）。
-
----
+> **自更新（单 exe）**：开启无人值守时，后台实例自己接上更新通道，下载新 exe 后以 SYSTEM
+> 身份**就地换入** `%ProgramFiles%\rust-tunnel\rust-tunnel-client-gui.exe`（改名换入，运行中的
+> exe 允许被改名），随后实例退出，服务主机立刻拉起**新版本实例**——**不弹 UAC、不需要停止
+> 服务、不需要手工重启**。服务主机进程本身仍是旧映像（只做监督），下次服务启动（例如重启
+> 机器）自然切到新 exe。未开启无人值守时，常规 GUI 更新走 `--apply-update` 单文件替换重启。
+> 不再存在「服务 exe 与 GUI exe 必须成对更新」的版本一致性问题——它们就是同一个文件。
 
 ## 6. 怎么看报告
 
@@ -482,7 +419,7 @@ rust-tunnel-client-service.exe --uninstall
 3. **v1 只跟控制台会话**：纯 RDP 用户不在范围内（RDP 会接管控制台会话）。
 4. **不做硬件编解码**：数据面是 VP9 profile 1（4:4:4），四家厂商都没有它的硬件
    解码，这条不因本功能而改变。
-5. **服务 exe 走 MSVC，实例走 GNU leg 的 GUI exe**：安装时两个文件都要在。
+5. **单 exe 形态**：服务主机、无头实例与 GUI 都是同一个 `rust-tunnel-client-gui.exe`（GNU leg 构建），不再需要两个文件。
 6. **孤儿实例挡不住**：单实例互斥体由**服务**持有、且只在一次 `run_instance` 的存续期内
    持有（**实例进程自己从不取这把锁**）。所以「服务在 `CreateProcessAsUserW` 与
    `assign_to_job` 之间崩溃」「`assign_to_job` 失败」「`kill_instance` 等超时后放弃」
@@ -495,7 +432,7 @@ rust-tunnel-client-service.exe --uninstall
 
 - `crates/win-platform/` —— 平台层（可移植模块 + Windows FFI）：桌面/采集/注入/令牌/
   会话/服务控制/探针。
-- `crates/win-service/` —— `rust-tunnel-client-service.exe` 本体（本文件描述的那个 exe）。
+- `crates/win-service/` —— 服务监督器/提权助手库（编进 `rust-tunnel-client-gui.exe`）与兼容 CLI/探针 bin。
 - `crates/client-gui/src/remote/win_hybrid.rs` —— 实例的混合采集（Default → WGC/DXGI +
   GPU 零拷贝，安全桌面/失败 → BitBlt）。
 - `crates/client-gui/src/remote/instance_gpu.rs` —— 混合采集的纯逻辑策略（会话锁存、

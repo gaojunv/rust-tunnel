@@ -12,7 +12,7 @@ rust-tunnel 是一个基于 Rust 的**客户端-服务器内网穿透与边缘�
 - **反向代理**：HTTP/TCP/UDP 规则，支持 SNI 解析、TLS 终止、轮询/加权负载均衡，后端可以是直连地址或内网客户端（通过控制通道隧道）。
 - **Shadowsocks / Trojan 代理**：SS 支持 AES-256-GCM / ChaCha20-Poly1305；Trojan TLS 必需、SHA-224 认证、失败回退，支持独立监听或与反向代理共享端口。
 - **内置 远程接入服务**：会合服务（21115/21116 TCP+UDP）+ 中继服务（21117 TCP），独立协议实现（非链接上游 AGPL 代码），支撑原生 远程接入 客户端接入与 rust-tunnel GUI 客户端互控。详见 `docs/remote/REMOTE-ACCESS.md`。
-- **远程控制**：GUI 客户端之间互相远程桌面（协议 + 引擎在 `crates/remote`），Windows（WGC/DXGI 采集、NVENC/QSV H.264/H.265、脏矩形补丁、GPU 零拷贝、音频转发）与 macOS 14+（ScreenCaptureKit + VideoToolbox + AudioQueue）双平台被控端，Windows 无人值守 SYSTEM 服务、macOS 登录窗口只读 LaunchAgent，Android 平板作为纯控制端。
+- **远程控制**：GUI 客户端之间互相远程桌面（协议 + 引擎在 `crates/remote`），Windows（WGC/DXGI 采集、NVENC/QSV H.264/H.265、脏矩形补丁、GPU 零拷贝、音频转发）与 macOS 14+（ScreenCaptureKit + VideoToolbox + AudioQueue）双平台被控端，Windows 无人值守模式（同一个 GUI exe 内的 SYSTEM 服务主机，设置页开关）、macOS 登录窗口只读 LaunchAgent，Android 平板作为纯控制端。
 - **统一统计系统（StatsCollector）**：`client` / `proxy` / `shadowsocks` / `trojan` 四类实体的流量、速率、连接数，分钟级快照持久化，API 查询/汇总/SSE 实时推送。
 - **Mesh 组网**：STUN（RFC 5389）打洞、P2P 直连与中继、服务注册。
 - **嵌入式权威 DNS 服务器**：`*.tunnel.local` / `*.mesh.local` 域解析。
@@ -20,7 +20,7 @@ rust-tunnel 是一个基于 Rust 的**客户端-服务器内网穿透与边缘�
 - **LLM 网关**：OpenAI / Anthropic / Responses 三协议入口，provider / model / api-key / 用量管理、model-groups 故障转移与熔断、compat 工具调用改写。
 - **统一知识容器（RAG）**：多格式提取（PDF/Word/Excel/PPT→Markdown）→ 分块 → 远端 embedding → qdrant-edge 向量 + 页面图谱双索引。
 - **AI Agent 工作台**：WebSocket 回合流，ACP 主路径 + 自研 runner 回退，经隧道在内网客户端执行工具（shell/read/write/patch/list/search/git/code_outline…）、审批矩阵、多角色子代理、记忆与技能。
-- **客户端自更新**：经控制通道下发版本通告与 256 KiB 分片，SHA-256 校验后替换 GUI/服务 exe。
+- **客户端自更新**：经控制通道下发版本通告与 256 KiB 分片，SHA-256 校验后替换单 exe；无人值守实例就地换入后退出，服务主机自动拉起新版本实例。
 - **桌面托盘客户端**：`crates/client-gui`（eframe/egui + winit + tray-icon）。
 - **Wiki 桌面端**：Tauri 2（`wiki-desktop-ui` + `wiki-core`/`wiki-serve`）。
 - **Android 平板控制端**：`android/`（Kotlin/Compose）+ `crates/android-jni` / `android-video` / `controller-core`。
@@ -150,7 +150,7 @@ cargo clean                          # 全量清空
 |---|---|---|
 | `common` | `rust-tunnel-common` | 控制协议、TLS、错误、日志、STUN、mesh 类型、PTY/remote/update 桥接 trait |
 | `client` | `rust-tunnel-client` | CLI 客户端 lib + bin：控制连接、隧道转发、日志、Agent 执行器（spawn/pty/llm_proxy） |
-| `client-gui` | `rust-tunnel-client-gui` | 桌面托盘客户端（eframe/egui）+ 远程控制平台适配 + 自更新 + 无人值守实例模式 + macOS 登录 agent |
+| `client-gui` | `rust-tunnel-client-gui` | 桌面托盘客户端（eframe/egui）+ 自更新 + 无人值守（`--service-run` 服务主机 / `--instance` 无头实例 / `--unattended-*` 提权助手）+ macOS 登录 agent |
 | `server` | `rust-tunnel-server` | 服务端装配层：control_plane / mgmt / net / config / runtime，bins：`rust-tunnel-server`、`checkdb` |
 | `remote` | `rust-tunnel-remote` | 远程控制协议 + 引擎（会话/加密/鉴权/信令/传输/打洞/可靠层/QoS/补丁/文件传输/审批/路径迁移），无平台或 UI 依赖 |
 | `remote-access` | `rust-tunnel-remote-access` | 内置 远程接入 会合服务/中继服务 协议库（frame/proto/addr/key/peer/relay/rendezvous），不依赖任何本仓 crate |
@@ -158,7 +158,7 @@ cargo clean                          # 全量清空
 | `android-jni` | `rust-tunnel-android-jni` | Android JNI 桥 + EGL/GLES 渲染（`libandroid_jni.so`） |
 | `android-video` | `rust-tunnel-android-video` | Android MediaCodec 硬解（H.264/H.265 → NV12） |
 | `win-platform` | `rust-tunnel-win-platform` | Windows 平台层：可移植模块 + Win32 裸 FFI（采集/服务/进程/令牌/桌面/会话） |
-| `win-service` | `rust-tunnel-win-service` | Windows 无人值守 SYSTEM 服务 bin（`rust-tunnel-client-service`） |
+| `win-service` | `rust-tunnel-win-service` | 无人值守服务主机库（编进 `rust-tunnel-client-gui`，含监督/安装助手）+ 兼容 CLI/探针 bin |
 | `win-video` | `rust-tunnel-win-video` | Windows 硬件数据面：WGC/DXGI 采集、NVENC/MFT 编码、DXVA 解码、变化检测/补丁 |
 | `win-audio` | `rust-tunnel-win-audio` | Windows 音频数据面：WASAPI loopback + AudioQueue 播放 + Opus |
 | `mac-video` | `rust-tunnel-mac-video` | macOS 硬件编解码（VideoToolbox）+ 纯逻辑 |
@@ -320,7 +320,7 @@ cargo test --test tunnel_basic        # 指定文件
 - `admin_password`、`jwt_secret`、`password`、SS/Trojan 密码、`（已移除）`、LLM 提供商 Key 均为敏感配置。**不要把真实凭据提交进仓库**（`server.toml`、`client.toml`、`.env`、`data/` 已 gitignore）。
 - 未设置 `jwt_secret` 时服务器自动生成，重启后旧 token 失效——预期行为。
 - 远程控制：会话鉴权不依赖 会合服务（服务端签发 `session_id` + 一次性 token 进 KDF）；被控端默认 `Confirm` 接入确认；`PendingApproval` 绝不持有 token；`file.rs` 沙箱路径需语法与 canonicalize 双层校验。
-- Windows 无人值守服务以 SYSTEM 运行，exe 必须位于仅 SYSTEM + Administrators 可写的 `%ProgramFiles%\rust-tunnel\`；`win-platform` 不得依赖 `remote`。
+- 无人值守服务以 SYSTEM 运行，登录时使用的 exe 副本必须位于仅 SYSTEM + Administrators 可写的 `%ProgramFiles%\rust-tunnel\`；`win-platform` 不得依赖 `remote`。
 - 控制端口（`--bind`）与反向代理/远程暴露端口必须不同。
 - 远程接入 监听端口固定为 21115/21116/21117（21116 UDP 是打洞关键），不参与 `PortRegistry`/SNI 路由。
 
@@ -335,7 +335,7 @@ GitHub Actions（`.github/workflows/`）：
 - `codeql.yml` — CodeQL 静态分析。
 - `release-server.yml`（手动）：Node 构建前端 → `x86_64-unknown-linux-musl` 静态编译 `rust-tunnel-server --features rag,embed-frontend` → 渲染并校验 `contrib/config.toml.template` → SCP 二进制 + systemd 单元 + 配置 → SSH 重启。
 - `release-client.yml`（tag `v*` / 手动）：**仅 CLI**，Linux musl / macOS x86_64+aarch64 / Windows MSVC，落到 `${DEPLOY_PATH}/client/<version>/`，合并 `SHA256SUMS` 并更新 `latest`。
-- `release-client-gui-windows.yml`（tag `gui-win-v*` / `gui-v*` / 手动）：**仅 GUI 的 Windows 平台**，Windows（GNU）GUI exe + Windows（MSVC）服务 exe + 单包 zip，落到 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-win-` 前缀）；不更新 `latest`。
+- `release-client-gui-windows.yml`（tag `gui-win-v*` / `gui-v*` / 手动）：**仅 GUI 的 Windows 平台**，Windows（GNU）单 exe（+ 兼容旧客户端的独立服务 exe）+ 单包 zip，落到 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-win-` 前缀）；不更新 `latest`。
 - `release-client-gui-macos.yml`（tag `gui-mac-v*` / `gui-v*` / 手动）：**仅 GUI 的 macOS 平台**，arm64 dmg + 裸二进制（供自更新），落到同一 `${DEPLOY_PATH}/client/<version>/`（版本 = tag 去 `gui-mac-` 前缀）；不更新 `latest`。Windows 与 macOS 两个 workflow 互相独立、可分开部署/重跑；推 `gui-v*` 兼容旧约定，两个平台同时触发但互不阻塞。
 - `release-wiki-client.yml`（tag `wiki-v*` / 手动）：Tauri 2 安装包（macOS dmg + Windows msi/NSIS exe）落到 `${DEPLOY_PATH}/wiki/<version>/`。
 
