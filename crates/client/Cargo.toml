@@ -47,7 +47,9 @@ name = "rust-tunnel-client"
 # 0.35.0 = 与 client-gui 同版本列车：远程桌面多开、UPnP/PMP/PCP 映射与 TCP 打洞端点按会话按需申请/撤销。
 # 0.36.0 = 与 client-gui 同版本列车：数据面 v16（编解码偏好按角色拆分，与 0.35.0 不互控）+
 #          Windows 远程五段延迟优化，NVENC 异步流水默认开启。
-version = "0.36.0"
+# 0.37.0 = 与 client-gui 同版本列车：无人值守并入单 exe、设置页一个开关 + 实例自动更新重启；
+#          数据面仍 v16，与 0.36.0 可互控。
+version = "0.37.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

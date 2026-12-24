@@ -67,7 +67,10 @@ name = "rust-tunnel-client-gui"
 # 0.36.0 = 数据面 v16（编解码偏好按角色拆分，CodecOffer 追加 want_444；0.35.0 为 v15，两端需同为
 #          0.36.0）；Windows 远程五段延迟优化（NVENC 异步流水默认开启 + 12 ms 低延迟收集、解码 NV12
 #          常驻并行拷贝池、分片批量写、零拷贝着色器单采样、采集校验与无网格检测加速）。
-version = "0.36.0"
+# 0.37.0 = 无人值守并入单 exe（GUI/服务主机/无头实例同一程序），设置页改成一个开关，去掉独立
+#          服务 exe 的安装/启停流程；无人值守实例自更新后就地换入并退出，由服务主机自动拉起新版本。
+#          数据面仍 v16，与 0.36.0 可互控。
+version = "0.37.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
