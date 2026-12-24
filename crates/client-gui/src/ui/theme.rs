@@ -842,15 +842,12 @@ pub fn nav_frame(style: &egui::Style) -> egui::Frame {
 }
 
 /// 页面主体：纸面底色 + v2 统一内边距（左右 32 / 上 28 / 下 32）。
+///
+/// 四角直角：纸面与标题栏/侧栏之间只用 1px 发丝线分开，不做左上切角——浅色下那一道
+/// r16 圆弧会在菜单右上像「缺了一块」，和发丝线的直角 L 形也对不上。
 pub fn page_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::new()
         .fill(palette(style).bg)
-        .corner_radius(egui::CornerRadius {
-            nw: R_LG,
-            ne: 0,
-            sw: 0,
-            se: 0,
-        })
         .inner_margin(egui::Margin {
             left: PAGE_PAD_X,
             right: PAGE_PAD_X,

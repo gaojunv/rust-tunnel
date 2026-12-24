@@ -821,21 +821,6 @@ impl eframe::App for GuiApp {
             .as_ref()
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
         self.refresh_tray(ctx, &status, pending_id.is_some());
-        // 纸面左上 r16 圆角露底修补：CentralPanel 的纸面是 nw r16 的圆角矩形，切角处会透出
-        // 窗口清屏色。先在 background 层铺一小块 `nav` 色（与标题栏/侧栏同色）的方角补丁——
-        // 随后的标题栏 / 侧栏 / 圆角纸面依次画在上层，只有切角那一弧露出 nav 色（深浅两套无缝）。
-        {
-            let p = ui::theme::palette(ctx.style().as_ref());
-            let corner = f32::from(ui::theme::R_LG);
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(ui::theme::SIDEBAR_W, ui::theme::TITLE_BAR_H),
-                    egui::vec2(corner, corner),
-                ),
-                egui::CornerRadius::ZERO,
-                p.nav,
-            );
-        }
         // 顶部 44px 自绘标题栏（v2 §5.2/§5.3）+ 无边框窗口的 8 向缩放热区（v2 §5.4）。
         self.show_title_bar(ctx);
         ui::widgets::window_resize_handles(ctx);
@@ -1000,13 +985,12 @@ impl eframe::App for GuiApp {
                     _ => {}
                 }
             });
-        // chrome 与纸面之间的 1px 发丝线（v2 §5.1）：侧栏右缘 + 标题栏下缘。
-        // 纸面左上角是 r16 圆角，两条线在圆角两端断开，不穿过圆弧。
+        // chrome 与纸面之间的 1px 发丝线（v2 §5.1）：侧栏右缘 + 标题栏下缘，直角 L 形连续到底
+        // （纸面四角直角，不再给左上切角留断口）。
         {
             let p = ui::theme::palette(ctx.style().as_ref());
             let screen = ctx.screen_rect();
             let title_bottom = screen.top() + ui::theme::TITLE_BAR_H;
-            let corner = f32::from(ui::theme::R_LG);
             let chrome = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("chrome_hairlines"),
@@ -1017,7 +1001,7 @@ impl eframe::App for GuiApp {
                 egui::Stroke::new(1.0_f32, p.divider),
             );
             chrome.hline(
-                (sidebar_right + corner)..=screen.right(),
+                sidebar_right..=screen.right(),
                 title_bottom - 0.5,
                 egui::Stroke::new(1.0_f32, p.divider),
             );
