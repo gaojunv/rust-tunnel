@@ -1101,34 +1101,40 @@ pub fn settings_group_card<R>(
     theme::group_frame(ui.style())
         .show(ui, |ui| {
             let width = ui.available_width();
-            let header_h = if subtitle.is_some() { 64.0 } else { 52.0 };
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
-            let inner = Rect::from_min_max(
-                Pos2::new(rect.left() + 20.0, rect.top()),
-                Pos2::new(rect.right() - 20.0, rect.bottom()),
-            );
-            let mut head_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            head_ui.spacing_mut().item_spacing.x = 10.0;
+            let left = 20.0;
             // 卡片标题与行标签左对齐（都在 padding 20 的同一竖线上）：不再在标题前放图标砖，
             // 否则标题比行标签右移 38px，设置页读起来是两条错开的左缘。图标只保留给调用方签名，
             // 语义交给标题本身。
             let _ = icon;
-            head_ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(title).font(theme::font_h3()).color(p.text_1));
-                if let Some(subtitle) = subtitle {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(subtitle)
-                            .font(theme::font_caption())
-                            .color(p.text_2),
-                    );
-                }
+            // 卡头标题 +（可选）副标题在 52/64 高的卡头里**垂直居中**：`new_child` + 纵向布局
+            // 会把内容压在头顶（52 高只剩上面一行字，下面一片空），这里用 galley 实测高度算
+            // 居中起点；副标题按卡内宽换行，换行后卡头随内容长高（底 8px 留白不压分隔线）。
+            let text_w = (width - left * 2.0).max(80.0);
+            let title_galley =
+                ui.painter()
+                    .layout_no_wrap(title.to_owned(), theme::font_h3(), p.text_1);
+            let sub_galley = subtitle.map(|subtitle| {
+                ui.painter()
+                    .layout(subtitle.to_owned(), theme::font_caption(), p.text_2, text_w)
             });
+            let title_h = title_galley.size().y;
+            let (sub_gap, sub_h) = sub_galley
+                .as_ref()
+                .map_or((0.0, 0.0), |g| (4.0, g.size().y));
+            let content_h = title_h + sub_gap + sub_h;
+            let base_h: f32 = if subtitle.is_some() { 64.0 } else { 52.0 };
+            let header_h = base_h.max(content_h + 24.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
+            let top = rect.center().y - content_h / 2.0;
+            ui.painter()
+                .galley(Pos2::new(rect.left() + left, top), title_galley, p.text_1);
+            if let Some(galley) = sub_galley {
+                ui.painter().galley(
+                    Pos2::new(rect.left() + left, top + title_h + sub_gap),
+                    galley,
+                    p.text_2,
+                );
+            }
             divider(ui);
             add(ui)
         })
