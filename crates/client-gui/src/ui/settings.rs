@@ -1,20 +1,21 @@
-//! 设置页（v2 · 02 §2）：页头 + 纸面内子导航（200）+ 表单列（`min(A−224, 720)`，左对齐）。
+//! 设置页（v2 · 02 §2）：页头 + 顶部横向标签（`Underline`，5 个分类）+ 表单列（`min(A, 720)`，
+//! 左对齐）。**单层导航**：不再有左列子导航——全应用只有左侧主导航一层菜单。
 //!
 //! 五个分类把**不同后果**的设置分开：通用（偏好 + 只读信息）、连接（改了会重连）、远程
 //! （本机被控操作态 + 影响下一次会话的编码策略）、无人值守（安装 SYSTEM 服务）、更新（替换本机 exe）。
 //! 每分类独立滚动记忆（`id_salt(("settings_page", label))`），切分类不回顶。
 //!
-//! 两档响应式（02 §2.1）：可用宽 A ≥ 660 双栏（子导航 200 + gap 24 + 表单）；A < 660 子导航
-//! 变顶部 `Underline` 页签（5 项、溢出横滚，无图标栏/分段）。设置行在行宽 < 520 时由左右
-//! 改为上下堆叠（`widgets::settings_row`）。
+//! 布局不再分档：任何宽度都是「横向 `Underline` 页签（5 项、溢出横滚）+ 表单列」，表单列
+//! 封顶 720 左对齐（超宽余量留白，不居中不拉伸）。设置行在行宽 < 520 时由左右改为上下堆叠
+//! （`widgets::settings_row`）。
 
 use std::sync::Arc;
 
-use egui::{CornerRadius, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
+use egui::{RichText, Ui, Vec2};
 use rust_tunnel_client::ClientConfig;
 use rust_tunnel_remote::{ApprovalPolicy, RemoteManager};
 
-use super::icons::{self, Icon};
+use super::icons::Icon;
 use super::theme::{self, palette};
 use super::widgets::{self, ButtonKind, Tone};
 use crate::prefs::{AccentSource, GuiPrefs, ThemePref};
@@ -25,46 +26,17 @@ use crate::service_ui::{
 use crate::service_watch::ServicePresence;
 use crate::{app::AppState, config_store};
 
-/// 双栏布局的可用宽下限（02 §2.1：A ≥ 660）。
-const TWO_COLUMN_MIN: f32 = 660.0;
-/// 子导航宽（02 §0.2：`NAV_W = 200`）。
-const SUBNAV_W: f32 = 200.0;
-/// 子导航与表单列的间距。
-const SUBNAV_GAP: f32 = 24.0;
-/// 双栏布局占用（子导航 + gap = 224）。
-const TWO_COLUMN_OVERHEAD: f32 = SUBNAV_W + SUBNAV_GAP;
-/// 双栏表单列封顶宽（02 §0.2：`FORM_MAX_W = 720`）。
+/// 表单列封顶宽（原双栏 `FORM_MAX_W`，02 §0.2：`720`）。
 const FORM_MAX_W: f32 = 720.0;
-/// 双栏表单列下限（窄档也不把表单压到 360 以下）。
+/// 表单列下限（窗口最小 720 时 A≥420，仍给 360 兜底）。
 const FORM_MIN_W: f32 = 360.0;
 /// 表单列内组卡间距（02 §2.1：28）。
 const CARD_GAP: f32 = 28.0;
 
-/// 设置页响应式档位（02 §2.1 / §8.2）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsLayout {
-    /// A ≥ 660：左侧子导航 200 + gap 24 + 表单列 `min(A−224, 720)` 左对齐。
-    TwoColumn,
-    /// A < 660：顶部 Underline 页签（高 38，5 项，溢出横滚）。
-    TopTabs,
-}
-
-impl SettingsLayout {
-    /// 可用宽 `avail`（= 纸面宽 − 左右 padding 64）对应的档位。
-    #[must_use]
-    pub fn of(avail: f32) -> Self {
-        if avail >= TWO_COLUMN_MIN {
-            Self::TwoColumn
-        } else {
-            Self::TopTabs
-        }
-    }
-}
-
-/// 双栏右表单列宽：`min(A − 224, 720)`，下限 360（02 §8.2）。
+/// 表单列宽：`min(A, 720)`，下限 360（顶部页签后不再扣子导航 224）。
 #[must_use]
 pub fn form_width(avail: f32) -> f32 {
-    (avail - TWO_COLUMN_OVERHEAD).clamp(FORM_MIN_W, FORM_MAX_W)
+    avail.clamp(FORM_MIN_W, FORM_MAX_W)
 }
 
 /// 设置页的分类（子导航 / 顶部页签顺序）。
@@ -114,18 +86,6 @@ impl SettingsPage {
             Self::Remote => "本机被控、编码偏好与接入策略",
             Self::Service => "LocalSystem 服务 · 覆盖登录界面与提权窗口",
             Self::Update => "客户端自更新",
-        }
-    }
-
-    /// 子导航图标。
-    #[must_use]
-    pub const fn icon(self) -> Icon {
-        match self {
-            Self::General => Icon::Info,
-            Self::Connection => Icon::Server,
-            Self::Remote => Icon::Monitor,
-            Self::Service => Icon::Shield,
-            Self::Update => Icon::Refresh,
         }
     }
 }
@@ -240,41 +200,13 @@ pub fn show(
     // 页头不放服务端地址（单一信息源在 通用›关于，02 §7.1）。
     widgets::page_header(ui, "设置", "客户端、远程编码与无人值守", |_ui| {});
 
-    let avail = ui.available_width();
-    match SettingsLayout::of(avail) {
-        SettingsLayout::TwoColumn => {
-            let form_w = form_width(avail);
-            let avail_h = ui.available_height();
-            ui.horizontal_top(|ui| {
-                // 固定 200 + 24 + 676 = 900 = A：不叠默认 item_spacing（否则右侧表单会越界 8px）。
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(SUBNAV_W, avail_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| subnav_list(ui, page),
-                );
-                ui.add_space(SUBNAV_GAP);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(form_w, avail_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        subtitle_row(ui, *page);
-                        scroll_content(
-                            ui,
-                            page,
-                            state,
-                            app_state,
-                            prefs,
-                            manager,
-                            service,
-                            update,
-                            &mut outcome,
-                        );
-                    },
-                );
-            });
-        }
-        SettingsLayout::TopTabs => {
+    // 单层导航：顶部横向标签（任何宽度都用它，无左列子导航）。标签条与表单同在
+    // `min(A, 720)` 的列里（分隔线与卡片右缘对齐），超宽余量留白，不居中不拉伸。
+    let form_w = form_width(ui.available_width());
+    ui.allocate_ui_with_layout(
+        Vec2::new(form_w, ui.available_height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
             let options: Vec<_> = SettingsPage::ALL
                 .iter()
                 .map(|item| (*item, item.label()))
@@ -295,13 +227,13 @@ pub fn show(
                 update,
                 &mut outcome,
             );
-        }
-    }
+        },
+    );
 
     outcome
 }
 
-/// 右列顶部的分类副标题（13 `text_2`，下 16，02 §2.1）。
+/// 表单列顶部的分类副标题（13 `text_2`，下 16，02 §2.1）。
 fn subtitle_row(ui: &mut Ui, page: SettingsPage) {
     let p = palette(ui.style());
     ui.label(
@@ -312,7 +244,7 @@ fn subtitle_row(ui: &mut Ui, page: SettingsPage) {
     ui.add_space(16.0);
 }
 
-/// 右列滚动内容（每个分类各自记住滚动位置：`id_salt` 带分类标签）。
+/// 表单滚动内容（每个分类各自记住滚动位置：`id_salt` 带分类标签）。
 #[expect(
     clippy::too_many_arguments,
     reason = "内容分派要把设置页的全部上下文原样交给五个子页；包结构体只是换个写法"
@@ -349,75 +281,6 @@ fn scroll_content(
         }
         ui.add_space(8.0);
     });
-}
-
-/// 纸面内子导航（两档：宽窗 = 左侧 200 列；窄窗用 [`widgets::underline_tabs`]）。
-fn subnav_list(ui: &mut Ui, page: &mut SettingsPage) {
-    for (idx, item) in SettingsPage::ALL.iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(4.0);
-        }
-        if category_item(ui, *item, *page == *item).clicked() {
-            *page = *item;
-        }
-    }
-}
-
-/// 子导航单项（02 §2.1）：高 34、r10；图标 18 + 文字 13.5；选中 = `surface_2` 底 +
-/// 2px×18 `accent` 竖条 + `accent` 图标 + `text_1`；悬停 `hover` 底 + `text_1`。
-fn category_item(ui: &mut Ui, item: SettingsPage, selected: bool) -> Response {
-    let p = palette(ui.style());
-    let width = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let corner = CornerRadius::same(theme::R_MD);
-    if selected {
-        ui.painter().rect_filled(rect, corner, p.surface_2);
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 6.0, rect.center().y - 9.0),
-            Vec2::new(2.0, 18.0),
-        );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(1), p.accent);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, corner, p.hover);
-    }
-    let icon_color = if selected {
-        p.accent
-    } else if resp.hovered() {
-        p.text_1
-    } else {
-        p.text_2
-    };
-    icons::paint(
-        ui.painter(),
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y - 9.0),
-            Vec2::splat(18.0),
-        ),
-        item.icon(),
-        icon_color,
-        1.6,
-    );
-    let text_color = if selected || resp.hovered() {
-        p.text_1
-    } else {
-        p.text_2
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 46.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        item.label(),
-        theme::font_label(),
-        text_color,
-    );
-    if resp.has_focus() {
-        widgets::paint_focus_ring(ui.painter(), rect, theme::R_MD, &p);
-    }
-    if resp.hovered() {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
 }
 
 /// 分组卡内的行间分隔线（v2 §2.1：满宽，从卡片左缘画到右缘）。
@@ -1286,7 +1149,7 @@ fn service_page(
 mod tests {
     //! 纯文案的机械锁：这五条风险是**要求的内容**，删掉或改淡都是回归。
 
-    use super::{form_width, risk_body, SettingsLayout, SettingsPage, RISK_NOTES, RISK_TITLE};
+    use super::{form_width, risk_body, SettingsPage, RISK_NOTES, RISK_TITLE};
     use crate::ui::widgets::settings_rows_stacked;
 
     #[test]
@@ -1333,24 +1196,24 @@ mod tests {
             .map_or(RISK_NOTES, |(head, _body)| head)
     }
 
-    /// 两档响应式断点（02 §8.1）：A ≥ 660 双栏、A < 660 顶部页签；行宽 < 520 堆叠。
+    /// 设置行堆叠断点不变：行宽 ≥ 520 左右两列、< 520 上下堆叠。
     #[test]
-    fn settings_layout_tier_breakpoints() {
-        assert_eq!(SettingsLayout::of(660.0), SettingsLayout::TwoColumn);
-        assert_eq!(SettingsLayout::of(900.0), SettingsLayout::TwoColumn);
-        assert_eq!(SettingsLayout::of(659.9), SettingsLayout::TopTabs);
-        assert_eq!(SettingsLayout::of(420.0), SettingsLayout::TopTabs);
+    fn settings_row_stack_breakpoint() {
         assert!(!settings_rows_stacked(520.0), "A=520 仍左右两列");
         assert!(settings_rows_stacked(519.9), "A<520 上下堆叠");
     }
 
-    /// 双栏表单列宽：`min(A−224, 720)`，下限 360（02 §8.1 数值断言）。
+    /// 顶部页签后的表单列宽：`min(A, 720)`（不再扣子导航），下限 360。
     #[test]
     fn settings_form_column_caps_at_720() {
-        assert!((form_width(900.0) - 676.0).abs() < 1e-6, "W=1200 → 676");
+        assert!(
+            (form_width(900.0) - 720.0).abs() < 1e-6,
+            "W=1200（A=900）封顶 720"
+        );
         assert!((form_width(1100.0) - 720.0).abs() < 1e-6, "超宽封顶 720");
-        assert!((form_width(684.0) - 460.0).abs() < 1e-6);
-        assert!((form_width(520.0) - 360.0).abs() < 1e-6, "下限 360");
+        assert!((form_width(684.0) - 684.0).abs() < 1e-6, "未到上限按可用宽");
+        assert!((form_width(420.0) - 420.0).abs() < 1e-6, "最小窗 A=420");
+        assert!((form_width(200.0) - 360.0).abs() < 1e-6, "下限 360");
     }
 
     /// 五个分类齐全、标签与副标题互不相同、默认落在「连接」。

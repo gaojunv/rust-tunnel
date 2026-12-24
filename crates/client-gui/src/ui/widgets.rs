@@ -1512,7 +1512,9 @@ pub fn underline_tabs<T: Copy + PartialEq>(
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // 项间 2px + 每项左右 14px 内边距：文字之间约 30px 留白，扫读时能分开
+                    // 「无人值守」这类 4 字项与邻项，又保持单行不换行。
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     let font = theme::font_label();
                     for (value, label) in options {
                         let galley = ui.painter().layout_no_wrap(
@@ -1520,7 +1522,7 @@ pub fn underline_tabs<T: Copy + PartialEq>(
                             font.clone(),
                             Color32::WHITE,
                         );
-                        let item_w = galley.size().x + 16.0;
+                        let item_w = galley.size().x + 28.0;
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(item_w, 38.0), Sense::click());
                         let selected = *value == current;
@@ -1529,6 +1531,17 @@ pub fn underline_tabs<T: Copy + PartialEq>(
                         } else {
                             p.text_2
                         };
+                        if resp.hovered() && !selected {
+                            // 悬停只铺一层极淡的圆角底，不抢选中态的 2px 下划线。
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(rect.left() + 2.0, rect.top() + 3.0),
+                                    Pos2::new(rect.right() - 2.0, rect.bottom() - 4.0),
+                                ),
+                                CornerRadius::same(R_SM),
+                                p.hover,
+                            );
+                        }
                         ui.painter().text(
                             Pos2::new(rect.center().x, rect.center().y - 1.0),
                             egui::Align2::CENTER_CENTER,
@@ -1537,10 +1550,11 @@ pub fn underline_tabs<T: Copy + PartialEq>(
                             color,
                         );
                         if selected {
-                            // 下划条 = 文字宽 + 16，2px 圆角（02 §2.1）。
+                            // 下划条 = 文字宽 + 16，居中于项，2px 圆角（02 §2.1）。
+                            let bar_w = galley.size().x + 16.0;
                             let bar = Rect::from_min_size(
-                                Pos2::new(rect.left(), rect.bottom() - 2.0),
-                                Vec2::new(item_w, 2.0),
+                                Pos2::new(rect.center().x - bar_w / 2.0, rect.bottom() - 2.0),
+                                Vec2::new(bar_w, 2.0),
                             );
                             ui.painter()
                                 .rect_filled(bar, CornerRadius::same(1), p.accent);
