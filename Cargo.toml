@@ -16,6 +16,12 @@ members = ["crates/agent", "crates/android-jni", "crates/android-video", "crates
 # crates/remote/tests/vendor_patches.rs。
 [patch.crates-io]
 shiguredo_libvpx = { path = "vendor/shiguredo_libvpx" }
+# eframe 0.31.1：`check_redraw_requests` 在所有到期重绘处理完、且没有后续排程时会
+# 把 ControlFlow 留在 Poll（隐藏窗口的 `request_redraw()` 不再产生 RedrawRequested），
+# 主窗口隐藏到托盘后事件循环空转、一个线程恒定 100% CPU。vendor 仅改
+# `src/native/run.rs` 这一个函数（见其中的 `PATCH(rust-tunnel)` 注释）。0.31.x 没有
+# 修复版，升级 0.32+ 会带 egui API 大改，故以最小 patch 形式固定。
+eframe = { path = "vendor/eframe" }
 
 [workspace.lints.clippy]
 # 企业级 lint 基线：pedantic 组已在批次 9/10 全仓清零，转 deny 硬门禁。
