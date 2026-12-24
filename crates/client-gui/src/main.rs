@@ -639,7 +639,7 @@ impl GuiApp {
                     tray::TrayState::Connected => "已连接",
                     tray::TrayState::Reconnecting => "重连中",
                     tray::TrayState::Offline => "离线",
-                    tray::TrayState::ServiceOwned => "服务接管",
+                    tray::TrayState::ServiceOwned => "无人值守中",
                 };
                 let detail = format!("{} 活跃", status.active_tunnels);
                 // RTT 毫秒为非负小数：四舍五入到 u32 只用于展示（状态卡 `12 ms`）。
@@ -1453,11 +1453,8 @@ fn spawn_runtime(
                     LoopExit::Unrecoverable => break,
                     LoopExit::YieldedToService => {
                         // 服务接管：通知一次。本函数只被 GUI 路径调用，通知有人看得到。
-                        notify::send(
-                            "rust-tunnel",
-                            "Windows 服务已接管本机被控身份，本窗口转为控制端在线",
-                        );
-                        tracing::warn!("服务已接管本机被控身份，本窗口转为仅控制端");
+                        notify::send("rust-tunnel", "无人值守模式已开启，本窗口转为控制端在线");
+                        tracing::warn!("无人值守后台实例已接管本机被控身份，本窗口转为仅控制端");
                     }
                 }
             }
@@ -1693,8 +1690,17 @@ pub(crate) async fn run_client_loop(
 enum LaunchMode {
     /// 常规 GUI：托盘 + eframe 主窗口。无参数时。
     Gui,
-    /// 无头实例：SYSTEM 服务用 `CreateProcessAsUserW` 拉起（见 `--instance`）。
+    /// 无头实例：服务主机用 `CreateProcessAsUserW` 拉起（见 `--instance`）。
     Instance(instance::InstanceOptions),
+    /// 单 exe 集成的服务主机入口：SCM 以 SYSTEM 拉起本 exe 时走这里（见 `--service-run`）。
+    ServiceRun,
+    /// 提权助手：开启无人值守模式（写 host.toml、复制 exe、注册并启动服务）。
+    UnattendedInstall {
+        /// 由 GUI 生成的临时 `host.toml` 路径。
+        host_config: Option<PathBuf>,
+    },
+    /// 提权助手：关闭无人值守模式（停服务并删除登记）。
+    UnattendedUninstall,
     /// 自更新收尾：等待旧进程退出后把当前 exe 复制到目标路径并重启
     /// （Windows 专用；由 `update::apply_and_restart` 以内建参数拉起）。
     ApplyUpdate(PathBuf),
@@ -1720,12 +1726,20 @@ enum LaunchMode {
 /// # Errors
 ///
 /// 未知参数、缺参数值、多个模式同时出现、或 `--config` 未与支持它的模式同用时返回错误文本。
+#[expect(
+    clippy::too_many_lines,
+    reason = "闭环的命令行解析：所有模式、参数与互斥校验放在一处才便于一眼核对"
+)]
 fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
     let mut instance = false;
+    let mut service_run = false;
+    let mut unattended_install = false;
+    let mut unattended_uninstall = false;
     let mut login_agent = false;
     let mut install_login_agent = false;
     let mut uninstall_login_agent = false;
     let mut config_path: Option<PathBuf> = None;
+    let mut host_config_path: Option<PathBuf> = None;
     let mut share_dir: Option<PathBuf> = None;
     let mut download_dir: Option<PathBuf> = None;
     let mut apply_update: Option<PathBuf> = None;
@@ -1734,15 +1748,19 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--instance" => instance = true,
+            "--service-run" => service_run = true,
+            "--unattended-install" => unattended_install = true,
+            "--unattended-uninstall" => unattended_uninstall = true,
             "--login-agent" => login_agent = true,
             "--install-login-agent" => install_login_agent = true,
             "--uninstall-login-agent" => uninstall_login_agent = true,
-            "--config" | "--share" | "--download" | "--apply-update" => {
+            "--config" | "--host-config" | "--share" | "--download" | "--apply-update" => {
                 let Some(value) = iter.next() else {
                     return Err(format!("{arg} 需要一个路径参数\n\n{USAGE}"));
                 };
                 let slot = match arg.as_str() {
                     "--config" => &mut config_path,
+                    "--host-config" => &mut host_config_path,
                     "--share" => &mut share_dir,
                     "--apply-update" => &mut apply_update,
                     _ => &mut download_dir,
@@ -1754,24 +1772,67 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
     }
 
     let mode_count = u8::from(instance)
+        + u8::from(service_run)
+        + u8::from(unattended_install)
+        + u8::from(unattended_uninstall)
         + u8::from(login_agent)
         + u8::from(install_login_agent)
         + u8::from(uninstall_login_agent)
         + u8::from(apply_update.is_some());
     if mode_count > 1 {
         return Err(format!(
-            "--instance / --login-agent / --install-login-agent / --uninstall-login-agent / \
-             --apply-update 不能同时使用\n\n{USAGE}"
+            "--instance / --service-run / --unattended-install / --unattended-uninstall / \
+             --login-agent / --install-login-agent / --uninstall-login-agent / --apply-update \
+             不能同时使用\n\n{USAGE}"
         ));
     }
 
     if let Some(target) = apply_update {
-        if config_path.is_some() || share_dir.is_some() || download_dir.is_some() {
+        if config_path.is_some()
+            || host_config_path.is_some()
+            || share_dir.is_some()
+            || download_dir.is_some()
+        {
             return Err(format!(
                 "--apply-update 是内部自更新模式，不能与其他参数一起用\n\n{USAGE}"
             ));
         }
         return Ok(LaunchMode::ApplyUpdate(target));
+    }
+    if service_run {
+        if config_path.is_some()
+            || host_config_path.is_some()
+            || share_dir.is_some()
+            || download_dir.is_some()
+        {
+            return Err(format!("--service-run 不接受其它参数\n\n{USAGE}"));
+        }
+        return Ok(LaunchMode::ServiceRun);
+    }
+    if unattended_install {
+        if config_path.is_some() || share_dir.is_some() || download_dir.is_some() {
+            return Err(format!(
+                "--unattended-install 只接受可选的 --host-config\n\n{USAGE}"
+            ));
+        }
+        return Ok(LaunchMode::UnattendedInstall {
+            host_config: host_config_path,
+        });
+    }
+    if unattended_uninstall {
+        if config_path.is_some()
+            || host_config_path.is_some()
+            || share_dir.is_some()
+            || download_dir.is_some()
+        {
+            return Err(format!("--unattended-uninstall 不接受其它参数\n\n{USAGE}"));
+        }
+        return Ok(LaunchMode::UnattendedUninstall);
+    }
+    if host_config_path.is_some() {
+        return Err(format!(
+            "--host-config 只能与 --unattended-install 一起用\n\n{USAGE}"
+        ));
     }
     if instance {
         return Ok(LaunchMode::Instance(instance::InstanceOptions::resolve(
@@ -1837,6 +1898,17 @@ const USAGE: &str = "\
   rust-tunnel-client-gui --apply-update <target>
       自更新收尾（内部使用）：等待 target 被释放后复制当前 exe 过去并重启。
       由新版客户端在替换 Windows 上正在运行的程序时自动拉起，不要手工调用。
+
+  rust-tunnel-client-gui --service-run
+      服务主机模式（内部使用，由 Windows SCM 以 SYSTEM 拉起）：监督控制台会话里的
+      无头实例。与常规 GUI 是同一个 exe——不再需要额外的服务程序。
+
+  rust-tunnel-client-gui --unattended-install [--host-config <host.toml>]
+      提权助手（内部使用）：开启无人值守模式——把当前 exe 复制到
+      %ProgramFiles%\\rust-tunnel\\，写 host.toml，注册并启动服务。由设置页开关拉起。
+
+  rust-tunnel-client-gui --unattended-uninstall
+      提权助手（内部使用）：关闭无人值守模式——停服务并删除登记。由设置页开关拉起。
 
   rust-tunnel-client-gui --login-agent [--config <host.toml>]
       登录窗口只读 agent（macOS）：由 /Library/LaunchAgents 在 LoginWindow 会话拉起。
@@ -2015,6 +2087,19 @@ fn show_startup_error_dialog(message: &str) {
 fn show_startup_error_dialog(_message: &str) {}
 
 fn main() {
+    // 服务主机与提权助手模式在**任何 GUI/诊断初始化之前**分派：它们没有窗口，
+    // 出错也不能弹对话框（服务在会话 0、助手是隐藏提权进程，弹窗会卡住调用方）。
+    match parse_launch_mode(std::env::args().skip(1)) {
+        Ok(LaunchMode::ServiceRun) => exit_privileged_mode(run_service_host_mode()),
+        Ok(LaunchMode::UnattendedInstall { host_config }) => {
+            exit_privileged_mode(run_unattended_install_mode(host_config.as_deref()));
+        }
+        Ok(LaunchMode::UnattendedUninstall) => {
+            exit_privileged_mode(run_unattended_uninstall_mode());
+        }
+        _ => {}
+    }
+
     // 诊断必须先于一切：即使下面的 COM/窗口初始化失败，也能留下版本与错误。
     let log_path = install_startup_diagnostics();
 
@@ -2049,6 +2134,48 @@ fn main() {
         show_startup_error_dialog(&format!("启动失败: {err}"));
         std::process::exit(1);
     }
+}
+
+/// 服务/提权助手模式的退出：只回退出码，绝不弹 GUI 对话框。
+fn exit_privileged_mode(result: Result<(), String>) -> ! {
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            // 错误已经由助手自己写进 `%ProgramData%\rust-tunnel\service.log`。
+            tracing::error!(%err, "特权模式执行失败");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_service_host_mode() -> Result<(), String> {
+    rust_tunnel_win_service::host::run_service_mode()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_service_host_mode() -> Result<(), String> {
+    Err(String::from("--service-run 仅在 Windows 上可用"))
+}
+
+#[cfg(target_os = "windows")]
+fn run_unattended_install_mode(host_config: Option<&std::path::Path>) -> Result<(), String> {
+    rust_tunnel_win_service::host::install_unattended_logged(host_config)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_unattended_install_mode(_host_config: Option<&std::path::Path>) -> Result<(), String> {
+    Err(String::from("--unattended-install 仅在 Windows 上可用"))
+}
+
+#[cfg(target_os = "windows")]
+fn run_unattended_uninstall_mode() -> Result<(), String> {
+    rust_tunnel_win_service::host::uninstall_unattended_logged()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_unattended_uninstall_mode() -> Result<(), String> {
+    Err(String::from("--unattended-uninstall 仅在 Windows 上可用"))
 }
 
 /// 把 wgpu 枚举到的 adapter 写进启动日志。
@@ -2192,6 +2319,14 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     // 走到托盘/eframe 就会起窗口（那是它明确不该做的事）。
     match parse_launch_mode(std::env::args().skip(1)) {
         Ok(LaunchMode::Instance(opts)) => return instance::run(&opts),
+        // 服务/提权助手模式已在 `main()` 里处理（不经过 GUI 初始化与弹窗）。
+        Ok(
+            LaunchMode::ServiceRun
+            | LaunchMode::UnattendedInstall { .. }
+            | LaunchMode::UnattendedUninstall,
+        ) => {
+            return Ok(());
+        }
         // 登录窗口只读 agent：launchd 以 root 拉起，不能碰 eframe/托盘。
         Ok(LaunchMode::LoginAgent(opts)) => return login_agent::run(&opts),
         Ok(LaunchMode::InstallLoginAgent { config }) => {
@@ -2544,5 +2679,33 @@ mod tests {
         // 不能与实例模式混用
         let err = parse_launch_mode(args(&["--instance", "--apply-update", target])).unwrap_err();
         assert!(err.contains("不能同时使用"), "{err}");
+    }
+
+    /// 单 exe 集成模式：服务主机、开启助手（可带 --host-config）、关闭助手。
+    #[test]
+    fn unattended_modes_parse_and_stay_exclusive() {
+        assert!(matches!(
+            parse_launch_mode(args(&["--service-run"])).unwrap(),
+            LaunchMode::ServiceRun
+        ));
+        let parsed = parse_launch_mode(args(&[
+            "--unattended-install",
+            "--host-config",
+            r"C:\Temp\host.toml",
+        ]))
+        .unwrap();
+        let LaunchMode::UnattendedInstall { host_config } = parsed else {
+            panic!("应当是开启助手");
+        };
+        assert_eq!(host_config, Some(PathBuf::from(r"C:\Temp\host.toml")));
+        assert!(matches!(
+            parse_launch_mode(args(&["--unattended-uninstall"])).unwrap(),
+            LaunchMode::UnattendedUninstall
+        ));
+        // --host-config 不能脱离开启助手单独出现。
+        assert!(parse_launch_mode(args(&["--host-config", "x"])).is_err());
+        // 与其它模式互斥。
+        assert!(parse_launch_mode(args(&["--service-run", "--instance"])).is_err());
+        assert!(parse_launch_mode(args(&["--unattended-install", "--service-run"])).is_err());
     }
 }

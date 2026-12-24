@@ -51,7 +51,7 @@ impl TrayState {
             Self::Connected => "已连接",
             Self::Reconnecting => "重连中",
             Self::Offline => "离线",
-            Self::ServiceOwned => "服务接管",
+            Self::ServiceOwned => "无人值守中",
         }
     }
 }
@@ -128,11 +128,11 @@ pub struct TrayHandle {
 pub fn build_tray(allow_remote: bool) -> anyhow::Result<TrayHandle> {
     let status_item = MenuItem::with_id("status", "● 离线", false, None);
     let server_item = MenuItem::with_id("server", "服务器：未配置", false, None);
-    let service_item = MenuItem::with_id(SERVICE_STATE_ID, "服务：—", false, None);
+    let service_item = MenuItem::with_id(SERVICE_STATE_ID, "无人值守：—", false, None);
     let show_item = MenuItem::with_id(ids::SHOW, "打开主界面…", true, None);
     let remote_item = MenuItem::with_id(ids::REMOTE, "远程控制…", true, None);
     let settings_item = MenuItem::with_id(ids::SETTINGS, "设置…", true, None);
-    let service_settings_item = MenuItem::with_id(ids::SERVICE, "服务设置…", true, None);
+    let service_settings_item = MenuItem::with_id(ids::SERVICE, "无人值守设置…", true, None);
     let reconnect_item = MenuItem::with_id(ids::RECONNECT, "重连", true, None);
     let allow_remote_item = CheckMenuItem::with_id(
         ids::ALLOW_REMOTE,
@@ -232,11 +232,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// 服务接管被控身份时的托盘首行文案（托盘**不能**再说「已连接/离线」）。
-const SERVICE_OWNED_MENU: &str = "● 服务已接管被控 · 控制端在线";
+const SERVICE_OWNED_MENU: &str = "● 无人值守中 · 控制端在线";
 
-/// 服务接管被控身份时的托盘 tooltip 正文（说明现状与恢复方式）。
+/// 无人值守模式接管被控身份时的托盘 tooltip 正文（说明现状与关闭开关的位置）。
 const SERVICE_OWNED_TOOLTIP: &str =
-    "本机被控由服务实例处理；本窗口仅作控制端在线，仍可远程其他设备。\n在「设置」里停止或卸载服务可恢复本窗口接管被控。";
+    "本机被控由无人值守后台实例处理；本窗口仅作控制端在线，仍可远程其他设备。\n在「设置 › 无人值守」关闭开关可恢复本窗口接管被控。";
 
 /// 菜单首行文案：状态 + RTT + 活跃隧道数。
 #[must_use]
@@ -508,8 +508,7 @@ mod tests {
     fn service_owned_menu_text_states_the_takeover() {
         let s = status(true, None);
         let text = status_menu_text_with_service(&s, IdentityOwner::Service);
-        assert!(text.contains("服务"), "{text}");
-        assert!(text.contains("接管"), "{text}");
+        assert!(text.contains("无人值守"), "{text}");
         assert!(text.contains("控制端"), "{text}");
         assert!(!text.contains("已连接"), "{text}");
         // 非服务时与旧函数逐字相同。
@@ -669,7 +668,7 @@ mod tests {
 
         // 服务接管 + 待确认：两条信息都要在（服务接管首行不能被后缀覆盖）。
         let owned = status_menu_text_with_pending(&connected, IdentityOwner::Service, true);
-        assert!(owned.contains("服务已接管"), "{owned}");
+        assert!(owned.contains("无人值守"), "{owned}");
         assert!(owned.contains("待确认接入"), "{owned}");
     }
 }

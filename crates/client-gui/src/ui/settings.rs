@@ -17,11 +17,10 @@ use rust_tunnel_remote::{ApprovalPolicy, RemoteManager};
 
 use super::icons::Icon;
 use super::theme::{self, palette};
-use super::widgets::{self, ButtonKind, Tone};
+use super::widgets::{self, Tone};
 use crate::prefs::{AccentSource, GuiPrefs, ThemePref};
 use crate::service_ui::{
-    host_config_advisory, host_config_path_display, host_config_presence, owner_label,
-    presence_label, start_blocked_reason, HostSeed, ServiceOp, ServiceOps, SERVICE_SUPPORTED,
+    host_config_path_display, owner_label, presence_label, HostSeed, ServiceOps, SERVICE_SUPPORTED,
 };
 use crate::service_watch::ServicePresence;
 use crate::{app::AppState, config_store};
@@ -885,17 +884,17 @@ const RISK_NOTES: &str = "\
    都会在 45 秒后超时被拒（remote 的 APPROVAL_TIMEOUT）。要无人值守可用，只能在 host.toml 里写
    approval = \"Auto\"——注意它对任何对端都自动放行，没有「只放行名单里的对端」这种模式。
 
-2) 服务运行期间本窗口不再承载被控身份（本机被控由服务实例按 host.toml 处理），
+2) 开启无人值守模式后本窗口不再承载被控身份（本机被控由后台实例按 host.toml 处理），
    但会以「仅控制端」身份保持在线，仍可远程其他设备；本窗口的接入确认弹窗不再出现。
 
-3) 服务实例以 SYSTEM 完整性注入输入——这正是它能驱动登录界面与 UAC 同意对话框的原因，但同一
+3) 后台实例以 SYSTEM 完整性注入输入——这正是它能驱动登录界面与 UAC 同意对话框的原因，但同一
    能力也构成一条「管理员 → SYSTEM」的本机提权原语。并且在代码里无法区分「驱动 UAC 同意对话框」
    与「驱动登录界面」：两者都在安全桌面上。
 
 4) SAS（Ctrl+Alt+Del）无法被合成注入，所以别指望完全接管登录流程。
 
-5) host.toml 含服务端全局 token：GUI 的「安装并启用」会用当前客户端配置自动生成它，
-   手工安装时仍需运维手工写入；路径见上方「配置文件」。";
+5) host.toml 含服务端全局 token：开启无人值守模式时会用当前客户端配置自动生成它并放进
+   受保护目录（仅 SYSTEM 与 Administrators 可读写）；手工写入仍然可行。";
 
 /// [`RISK_NOTES`] 的首行标题（信息条把它画成 Fluent 的警告标题）。
 const RISK_TITLE: &str = "⚠ 启用前必读";
@@ -927,24 +926,18 @@ fn service_page(
     let p = palette(ui.style());
     if !SERVICE_SUPPORTED {
         // 非 Windows 上这一整套都不成立：没有 Windows 服务、没有安全桌面、没有 UAC。
-        widgets::settings_group_card(
-            ui,
-            Some(Icon::Shield),
-            "无人值守被控端（Windows 服务）",
-            None,
-            |ui| {
-                padded(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "此功能仅在 Windows 上可用：它靠一个以 LocalSystem 运行的 Windows 服务，\
-                             把被控实例拉进控制台会话，从而覆盖登录界面与提权窗口（如任务管理器）。",
-                        )
-                        .size(13.0)
-                        .color(p.text_2),
-                    );
-                });
-            },
-        );
+        widgets::settings_group_card(ui, Some(Icon::Shield), "无人值守模式", None, |ui| {
+            padded(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "此功能仅在 Windows 上可用：开启后由同一个客户端程序以 LocalSystem \
+                             在后台运行，把被控实例拉进控制台会话，从而覆盖登录界面与提权窗口。",
+                    )
+                    .size(13.0)
+                    .color(p.text_2),
+                );
+            });
+        });
         return;
     }
 
@@ -952,13 +945,83 @@ fn service_page(
     widgets::settings_group_card(
         ui,
         Some(Icon::Shield),
-        "无人值守被控端（Windows 服务）",
-        Some("LocalSystem 服务 · 覆盖登录界面与提权窗口"),
+        "无人值守模式",
+        Some("一个开关 · 开启后可直接远程锁屏与登录界面"),
         |ui| {
             padded(ui, |ui| {
-                // 状态两行压成一行：状态胶囊 + 身份归属 + 配置文件路径放到下一行弱色小字。
+                let busy = service.in_flight();
+                // 在场情况：装了（含已停/切换中）就算开关是开的；未装 = 关。
+                let enabled = matches!(
+                    presence,
+                    ServicePresence::Running | ServicePresence::Pending | ServicePresence::Stopped
+                );
+                // 开启需要的当前客户端配置快照（拿不到就提示用户先填连接配置）。
+                let seed = app_state
+                    .config_snapshot()
+                    // 空配置（用户还没填完/没保存）不能生成 host.toml：否则后台实例
+                    // 注册必然失败，而用户看到的是「开关已开」。
+                    .filter(|config| {
+                        !config.server.trim().is_empty() && !config.password.is_empty()
+                    })
+                    .map(|config| {
+                        let approval = app_state
+                            .remote()
+                            .map_or(ApprovalPolicy::Confirm, |manager| manager.approval_policy());
+                        let auto_lock = app_state
+                            .remote()
+                            .is_some_and(|manager| manager.auto_lock_on_disconnect());
+                        // 被控端上限是**本机偏好**：开启时原样带进 host.toml，否则用户在设置里
+                        // 关掉它、后台实例却仍然允许对端请求 4K（或反过来）。
+                        let allow_native_resolution = app_state
+                            .remote()
+                            .is_some_and(|manager| manager.allow_native_resolution());
+                        let allow_444 = app_state
+                            .remote()
+                            .is_some_and(|manager| manager.allow_444());
+                        HostSeed::from_config(
+                            &config,
+                            approval,
+                            auto_lock,
+                            allow_native_resolution,
+                            allow_444,
+                            prefs.remote_audio_allowed,
+                            prefs.remote_latency_log,
+                            prefs.remote_latency_log_frames,
+                        )
+                    });
+
+                let mut next = enabled;
+                let toggled = ui
+                    .add_enabled_ui(busy.is_none(), |ui| {
+                        widgets::switch_row(
+                            ui,
+                            "启用无人值守模式",
+                            Some(
+                                "开启后后台实例承载本机被控身份（本窗口转为仅控制端在线），\
+                                 锁屏与登录界面也能被远程控制；切换会请求一次管理员授权。",
+                            ),
+                            &mut next,
+                        )
+                    })
+                    .inner;
+                if toggled {
+                    if next {
+                        if let Some(seed) = seed.as_ref() {
+                            service.spawn_enable(seed.clone());
+                        } else {
+                            service.note(
+                                "请先在「连接」页填好服务器地址与客户端 token 并保存，\
+                                 再开启无人值守模式。",
+                            );
+                        }
+                    } else {
+                        service.spawn_disable();
+                    }
+                }
+
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("服务状态").size(12.0).color(p.text_2));
+                    ui.label(RichText::new("状态").size(12.0).color(p.text_2));
                     ui.label(
                         RichText::new(presence_label(presence))
                             .font(theme::font_body_s())
@@ -977,149 +1040,41 @@ fn service_page(
                         .font(theme::font_num_s())
                         .color(p.text_2),
                 );
-
-                ui.add_space(6.0);
-                let busy = service.in_flight();
-                // 「安装并启用」需要的当前客户端配置快照。拿不到时退化成老流程（只安装，
-                // host.toml 由用户手工写）——不要因为配置没读出来就把安装按钮整个藏掉。
-                let seed = app_state
-                    .config_snapshot()
-                    // 空配置（用户还没填完/没保存）不能生成 host.toml：否则服务起来后
-                    // 注册必然失败，而用户看到的是「服务在跑」。
-                    .filter(|config| {
-                        !config.server.trim().is_empty() && !config.password.is_empty()
-                    })
-                    .map(|config| {
-                        let approval = app_state
-                            .remote()
-                            .map_or(ApprovalPolicy::Confirm, |manager| manager.approval_policy());
-                        let auto_lock = app_state
-                            .remote()
-                            .is_some_and(|manager| manager.auto_lock_on_disconnect());
-                        // 被控端上限是**本机偏好**：装服务时原样带进 host.toml，否则用户在设置里
-                        // 关掉它、装完的实例却仍然允许对端请求 4K（或反过来）。
-                        let allow_native_resolution = app_state
-                            .remote()
-                            .is_some_and(|manager| manager.allow_native_resolution());
-                        // 是否允许对端请求 4:4:4 同理：原样带进 host.toml，由实例按该上限协商。
-                        let allow_444 = app_state
-                            .remote()
-                            .is_some_and(|manager| manager.allow_444());
-                        HostSeed::from_config(
-                            &config,
-                            approval,
-                            auto_lock,
-                            allow_native_resolution,
-                            allow_444,
-                            prefs.remote_audio_allowed,
-                            prefs.remote_latency_log,
-                            prefs.remote_latency_log_frames,
+                if enabled && presence == ServicePresence::Stopped {
+                    ui.label(
+                        RichText::new("后台实例当前未在运行：关闭再开启该开关即可恢复。")
+                            .size(12.0)
+                            .color(p.warn),
+                    );
+                }
+                if !enabled && seed.is_none() {
+                    ui.label(
+                        RichText::new(
+                            "还没有可用的客户端配置：请先在「连接」页填写服务器地址与 token。",
                         )
-                    });
-                // `Absent` = 确定没装；其余（含 `Unknown`）按「已装」处理，多给几个按钮总比
-                // 在查询偶发失败时把「卸载」藏起来强。
-                let installed = presence != ServicePresence::Absent;
-                // 服务已停止时允许重新安装：它是修「host.toml 写错了 / token 换了 / 审批策略
-                // 要改」的唯一 GUI 路径。**Running 时不放开**——`--install` 会先停服务，等于
-                // 掐断正在进行的远程会话。
-                let can_reinstall = presence == ServicePresence::Stopped;
-                let install_enabled = busy.is_none() && (!installed || can_reinstall);
-                // 三态：只有**确定**缺失才拦（`Unknown` 放行——本窗口多半读不到那个目录，
-                // 见 `HostConfigPresence`）。
-                let config_presence = host_config_presence();
-                let blocked = start_blocked_reason(config_presence);
-                let advisory = host_config_advisory(config_presence);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(install_enabled, |ui| {
-                        // 有配置快照时是「安装 + 写 host.toml + 启动」三合一，只弹一次 UAC。
-                        let label = if installed {
-                            "重新安装并启用"
-                        } else if seed.is_some() {
-                            "安装并启用（推荐）"
-                        } else {
-                            "安装服务"
-                        };
-                        if widgets::primary_button(ui, label).clicked() {
-                            service.spawn_install(seed.clone());
-                        }
-                    });
-                    // 「启动」在 host.toml **确定**缺失时禁用：服务一起来本窗口就转被动，
-                    // 而实例读不到配置也注册不了——整机就此失去身份（见 start_blocked_reason）。
-                    // `Unknown` 放行：读不到目录不等于文件不存在（见 HostConfigPresence）。
-                    let start_enabled = busy.is_none() && installed && blocked.is_none();
-                    ui.add_enabled_ui(start_enabled, |ui| {
-                        if widgets::button(ui, "启动服务", Some(Icon::Play), ButtonKind::Secondary)
-                            .clicked()
-                        {
-                            service.spawn_op(ServiceOp::Start);
-                        }
-                    });
-                    let manage_enabled = busy.is_none() && installed;
-                    ui.add_enabled_ui(manage_enabled, |ui| {
-                        if widgets::button(ui, "停止服务", Some(Icon::Stop), ButtonKind::Secondary)
-                            .clicked()
-                        {
-                            service.spawn_op(ServiceOp::Stop);
-                        }
-                        if widgets::button(ui, "卸载服务", Some(Icon::Trash), ButtonKind::Danger)
-                            .clicked()
-                        {
-                            service.spawn_op(ServiceOp::Uninstall);
-                        }
-                    });
-                });
-                if !installed || can_reinstall {
-                    ui.add_space(2.0);
-                    match seed.as_ref() {
-                        Some(seed) => {
-                            ui.label(
-                                RichText::new(
-                                    "「安装并启用」会用当前客户端配置自动生成 host.toml 并立即启动服务。",
-                                )
-                                .size(12.0)
-                                .color(p.text_2),
-                            );
-                            if seed.approval() == ApprovalPolicy::Confirm {
-                                ui.label(
-                                    RichText::new(
-                                        "⚠ 当前接入确认为「需要确认」：无人值守下无人点弹窗，\
-                                         接入会在 45 秒后超时被拒；请先在「远程」Tab 切到「自动接受」。",
-                                    )
-                                    .size(12.0)
-                                    .color(p.warn),
-                                );
-                            }
-                        }
-                        None => {
-                            ui.label(
-                                RichText::new(
-                                    "还没有可用的客户端配置，无法自动生成 host.toml：请先填写服务器\
-                                     与 token，或安装后手工写 host.toml。",
-                                )
-                                .size(12.0)
-                                .color(p.text_2),
-                            );
-                        }
-                    }
+                        .size(12.0)
+                        .color(p.text_2),
+                    );
                 }
-                if let Some(reason) = blocked {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(reason).size(12.0).color(p.warn));
-                }
-                // `Unknown` 的补充说明是**信息**不是警告：它是「本窗口读不到那个目录」这件事
-                // 的解释，不是「你做错了什么」。故用弱色而非警告色。
-                if let Some(note) = advisory {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(note).size(12.0).color(p.text_2));
+                if !enabled
+                    && seed
+                        .as_ref()
+                        .is_some_and(|seed| seed.approval() == ApprovalPolicy::Confirm)
+                {
+                    ui.label(
+                        RichText::new(
+                            "⚠ 当前接入确认为「需要确认」：无人值守下无人点弹窗，\
+                             接入会在 45 秒后超时被拒；请先在「远程」Tab 切到「自动接受」。",
+                        )
+                        .size(12.0)
+                        .color(p.warn),
+                    );
                 }
                 if let Some(op) = busy {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!(
-                            "正在{}…（界面保持可用，完成后结果显示在这里）",
-                            op.label()
-                        ));
+                        ui.label(format!("正在{}…（可能会弹出管理员授权）", op.label()));
                     });
                 }
                 if let Some(message) = service.last_message() {

@@ -12,7 +12,7 @@
 - **网络基建**：嵌入式 DNS 权威（`*.tunnel.local` / `*.mesh.local`）、Mesh 服务发现、PKI/ACME 自动续签、API TLS
 - **可观测性**：心跳 RTT/丢包/吞吐、质量评分 0–100 与告警阈值；流量分钟级分桶（保留 24h）+ 聚合统计；结构化日志（tracing Layer → 内存 + SQLite，分页/过滤/SSE）
 - **远程桌面控制**：GUI 客户端之间互控，数据面会话协议 v12（X25519 + ChaCha20-Poly1305、P2P 打洞 / 直连 / 中继兜底、会话内路径迁移）；H.265/H.264 4:2:0 硬件编解码与 VP9 4:4:4 软件回退、脏矩形增量补丁、音频转发、文件传输、剪贴板同步、接入确认、多显示器
-  - **Windows 被控端**：WGC/DXGI 采集 → GPU 零拷贝 → NVENC / Media Foundation 硬件编码，WASAPI loopback + Opus 音频；无人值守 SYSTEM 服务（`rust-tunnel-client-service`）支持锁屏/登录界面与提权窗口
+  - **Windows 被控端**：WGC/DXGI 采集 → GPU 零拷贝 → NVENC / Media Foundation 硬件编码，WASAPI loopback + Opus 音频；无人值守模式（内置在同一个 GUI 程序里的 SYSTEM 服务主机，设置页一个开关）支持锁屏/登录界面与提权窗口
   - **macOS 被控端**（14+）：ScreenCaptureKit 采集/补丁/光标、VideoToolbox 编解码、系统音频 + AudioQueue + Opus；登录窗口只读 LaunchAgent（macOS 14.4+）
   - **Android 平板控制端**：`android/`（Kotlin/Compose）+ JNI/EGL 渲染 + MediaCodec 硬解，只控制不被控
 - **内置远程接入服务**：同一进程内置会合（21116 TCP+UDP，NAT 探测 21115）与中继（21117 TCP）服务，自有协议与魔数帧，客户端按客户端名寻址（无远程 ID / 服务端密钥）
@@ -40,7 +40,7 @@
 | `crates/remote-access` | 内置远程接入会合/中继独立协议库（不依赖本仓其他 crate） |
 | `crates/controller-core` | Android 无头控制器宿主（重连/引擎驱动/状态聚合） |
 | `crates/android-jni` / `android-video` | Android JNI 桥 + EGL/GLES 渲染 / MediaCodec 硬解 |
-| `crates/win-platform` / `win-service` | Windows 平台层（Win32 裸 FFI）/ 无人值守 SYSTEM 服务 bin（`rust-tunnel-client-service`） |
+| `crates/win-platform` / `win-service` | Windows 平台层（Win32 裸 FFI）/ 无人值守服务主机库（编进 `rust-tunnel-client-gui`，另有兼容 CLI） |
 | `crates/win-video` / `win-audio` | Windows 采集/编解码硬件数据面 / WASAPI loopback + Opus 音频 |
 | `crates/mac-video` / `mac-capture` / `mac-audio` | macOS VideoToolbox / ScreenCaptureKit / 系统音频 + AudioQueue + Opus |
 | `crates/protocols` | Shadowsocks/Trojan/反向代理协议实现、共享监听、端口注册表 |

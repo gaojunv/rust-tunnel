@@ -74,6 +74,12 @@ static PROBE_MODE: AtomicBool = AtomicBool::new(false);
 /// 不接受任何来自命令行/配置文件的值。
 const SERVICE_RUN_ARGS: [&str; 1] = ["--run"];
 
+/// 单 exe 集成形态下写进 `ImagePath` 的固定参数：同一个 GUI exe 以 `--service-run`
+/// 接上 SCM 成为服务主机（见 `crates/client-gui` 的启动模式）。
+///
+/// 同样是编译期常量：不接受任何来自命令行/配置文件的值进 `ImagePath`。
+const UNATTENDED_SERVICE_ARGS: [&str; 1] = ["--service-run"];
+
 /// 等 `--probe-in-service` 那个服务自己停下来的上限。
 ///
 /// 探针的实际耗时是「采一帧 + 扫 8 步 × 60ms + 等子实例（上限 30s）」，40 秒都算紧的；
@@ -249,7 +255,11 @@ fn run_probe_service() -> Result<(), String> {
 }
 
 /// `--run`：接上 SCM，监督控制台会话里的客户端实例（**服务本体**）。
-fn run_instance_service() -> Result<(), String> {
+///
+/// # Errors
+///
+/// 不是被 SCM 启动（1063）或停止收尾失败时返回错误文本。
+pub fn run_instance_service() -> Result<(), String> {
     PROBE_MODE.store(false, Ordering::SeqCst);
     // 收尾回调在 `service::run` 上报 `SERVICE_STOPPED` **之前**被调——这样 SCM 一看到
     // `Stopped`，服务进程（以及实例的 exe 映像）就已经真的退出了，`--install` 的
@@ -266,6 +276,95 @@ fn run_instance_service() -> Result<(), String> {
     request_supervisor_stop();
     join_supervisor();
     result.map_err(|err| translate_run_error(&err))
+}
+
+/// 单 exe 集成形态的服务入口（由 GUI exe 的 `--service-run` 调用，SCM 以 SYSTEM 拉起）。
+///
+/// 先初始化文件日志（服务没有控制台，stdout 丢弃），再接上 SCM 监督实例。
+///
+/// # Errors
+///
+/// 不是被 SCM 启动（1063）或停止收尾失败时返回错误文本。
+pub fn run_service_mode() -> Result<(), String> {
+    init_file_logging();
+    let result = run_instance_service();
+    if let Err(err) = &result {
+        tracing::error!(%err, "服务模式启动失败");
+    }
+    result
+}
+
+/// 单 exe 集成形态的**开启**（提权助手，由 GUI 的 `unattended-install` 拉起）。
+///
+/// 只复制**当前 exe** 一份到 `%ProgramFiles%\rust-tunnel\rust-tunnel-client-gui.exe`，
+/// 注册服务时让 `ImagePath` 指向这份副本并带 `--service-run`：同一个二进制同时充当
+/// 服务主机与无头实例（服务再以 `--instance` 拉起它自己）。随后写入 `host.toml`、
+/// 启动服务并确认它真的在跑。
+///
+/// # Errors
+///
+/// 停旧服务、加固目录、复制 exe、写配置、注册或启动失败时返回错误文本。
+/// # Errors
+///
+/// 停旧服务、复制 exe、加固目录、写配置、注册或启动失败时返回错误文本。
+pub fn install_unattended_logged(host_config: Option<&Path>) -> Result<(), String> {
+    init_file_logging();
+    let result = install_unattended(host_config);
+    if let Err(err) = &result {
+        tracing::error!(%err, "开启无人值守模式失败");
+    }
+    result
+}
+
+fn install_unattended(host_config: Option<&Path>) -> Result<(), String> {
+    let self_exe = std::env::current_exe()
+        .map_err(|err| format!("拿不到本程序的路径，没法开启无人值守模式：{err}"))?;
+    // 服务在跑（重新启用/从旧版服务迁移）时先停掉并等它真的退出：实例占着目标 exe 文件。
+    stop_running_service()?;
+
+    let exe_dir = paths::program_files_root();
+    security::harden_exe_directory(&exe_dir)
+        .map_err(|err| format!("加固 {} 失败：{err}", exe_dir.display()))?;
+    let target = paths::installed_instance_exe();
+    let replaced = copy_exe(&self_exe, &target)?;
+    replaced.commit();
+
+    let data_dir = paths::program_data_root();
+    security::harden_directory(&data_dir)
+        .map_err(|err| format!("加固 {} 失败：{err}", data_dir.display()))?;
+    if let Some(source) = host_config {
+        seed_host_config(source)?;
+    }
+    register_service_with_args(&target, &UNATTENDED_SERVICE_ARGS)?;
+    start_service()?;
+    Ok(())
+}
+
+/// 单 exe 集成形态的**关闭**（提权助手，由 GUI 的 `unattended-uninstall` 拉起）。
+///
+/// 停服务并等它真的停下（实例一并退出），再删除服务登记；文件保留在
+/// `%ProgramFiles%` / `%ProgramData%` 下（下次开启直接覆盖）。
+/// # Errors
+///
+/// 查询服务状态、停服务或删除服务登记失败时返回错误文本。
+pub fn uninstall_unattended_logged() -> Result<(), String> {
+    init_file_logging();
+    let result = uninstall_unattended();
+    if let Err(err) = &result {
+        tracing::error!(%err, "关闭无人值守模式失败");
+    }
+    result
+}
+
+fn uninstall_unattended() -> Result<(), String> {
+    let state = service::query_state().map_err(|err| {
+        format!("查询服务状态失败：{err}\n（SCM 相关的操作需要管理员权限；错误码 5 = 拒绝访问）")
+    })?;
+    if !state.is_installed() {
+        return Ok(());
+    }
+    stop_running_service()?;
+    service::uninstall().map_err(|err| format!("删除服务登记失败：{err}"))
 }
 
 /// 把 `service::run` 的错误翻译成一句人话（1063 = 不是被 SCM 启动的）。
@@ -1207,6 +1306,11 @@ fn stop_running_service() -> Result<(), String> {
 /// （多半是用户可写的下载目录）注册服务。那种旧登记必须被换成指向 `%ProgramFiles%` 副本的
 /// `ImagePath`，否则「替换 exe = 拿到 SYSTEM」这个面还在。
 fn register_service(installed_service: &Path) -> Result<(), String> {
+    register_service_with_args(installed_service, &SERVICE_RUN_ARGS)
+}
+
+/// 注册服务，使用给定的固定参数列表（旧 bin 用 `--run`，单 exe 集成用 `--service-run`）。
+fn register_service_with_args(installed_service: &Path, args: &[&str]) -> Result<(), String> {
     // 最后一道闸门：待注册的 exe **必须**落在 `%ProgramFiles%\rust-tunnel\` 下。
     // 服务以 SYSTEM 运行，注册一个普通用户能替换的路径就等于把 SYSTEM 交出去——
     // 与其「小心别写错」，不如在这里直接拒绝。
@@ -1219,6 +1323,9 @@ fn register_service(installed_service: &Path) -> Result<(), String> {
         ));
     }
 
+    // 参数是**编译期常量**（见 `SERVICE_RUN_ARGS` / `UNATTENDED_SERVICE_ARGS`）。
+    let extra_args: Vec<String> = args.iter().map(|arg| String::from(*arg)).collect();
+
     let state = service::query_state().map_err(|err| format!("查询服务状态失败：{err}"))?;
     if state.is_installed() {
         println!("服务已存在（{state:?}），先卸载再按加固后的路径重新注册……");
@@ -1226,11 +1333,6 @@ fn register_service(installed_service: &Path) -> Result<(), String> {
             format!("卸载旧服务失败：{err}\n（需要管理员权限；错误码 5 = 拒绝访问）")
         })?;
     }
-    // 参数是**编译期常量**（见 `SERVICE_RUN_ARGS`）。
-    let extra_args: Vec<String> = SERVICE_RUN_ARGS
-        .iter()
-        .map(|arg| String::from(*arg))
-        .collect();
     install_with_retry(installed_service, &extra_args)
 }
 
@@ -1241,8 +1343,9 @@ fn install_with_retry(installed_service: &Path, extra_args: &[String]) -> Result
         match service::install(installed_service, extra_args) {
             Ok(()) => {
                 println!(
-                    "服务已安装并设为自动启动：{} --run",
-                    installed_service.display()
+                    "服务已安装并设为自动启动：{} {}",
+                    installed_service.display(),
+                    extra_args.join(" ")
                 );
                 return Ok(());
             }

@@ -108,8 +108,9 @@ pub fn decide_owner(presence: ServicePresence, current: IdentityOwner) -> Identi
 /// 其他设备）、以及怎么**拿回来**（在设置里停止/卸载服务）。
 #[must_use]
 pub fn passive_notice() -> &'static str {
-    "服务实例正在承载本机被控身份（按 host.toml 接受接入）；本窗口仅作为控制端在线，\
-     仍可远程其他设备。要由本窗口重新接管本机被控，请在「设置」里停止或卸载服务。"
+    "无人值守模式已开启：后台实例正在承载本机被控身份（按 host.toml 接受接入）；\
+     本窗口仅作为控制端在线，仍可远程其他设备。要由本窗口重新接管本机被控，\
+     请在「设置 › 无人值守」关闭该开关。"
 }
 
 /// 起服务状态轮询任务，返回 UI 侧读取归属的接收端。
@@ -279,8 +280,9 @@ mod tests {
     #[test]
     fn notice_covers_takeover_controller_mode_and_revert() {
         let notice = passive_notice();
-        assert!(notice.contains("服务实例"), "{notice}");
+        assert!(notice.contains("后台实例"), "{notice}");
         assert!(notice.contains("控制端"), "{notice}");
         assert!(notice.contains("设置"), "{notice}");
+        assert!(notice.contains("关闭该开关"), "{notice}");
     }
 }

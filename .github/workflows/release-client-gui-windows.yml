@@ -270,33 +270,28 @@ jobs:
           DEST="${DEPLOY_PATH}/client/${VER}"
           SSH_OPTS=(-i "${KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
-          # 归档名 → 运行期名：解压后两个 exe 并排，GUI 的 locate_service_exe 默认
-          # 就找得到；服务侧的 --gui-exe 默认值也认得。
+          # 单 exe：GUI / 服务主机 / 无头实例都在同一个文件里。
           scp "${SSH_OPTS[@]}" -P "${PORT}" \
             "${SSH_USER}@${SSH_HOST}:${DEST}/rust-tunnel-client-gui-windows-x86_64.exe" \
             package/rust-tunnel-client-gui.exe
-          scp "${SSH_OPTS[@]}" -P "${PORT}" \
-            "${SSH_USER}@${SSH_HOST}:${DEST}/rust-tunnel-client-service-windows-x86_64.exe" \
-            package/rust-tunnel-client-service.exe
 
           cat > package/README.txt <<'EOF'
-          rust-tunnel Windows 客户端（GUI + 无人值守服务）
-          ================================================
+          rust-tunnel Windows 客户端
+          ==========================
 
           1. 双击 rust-tunnel-client-gui.exe。
-          2. 先在「设置」里填好服务器地址与客户端 token 并保存。
-          3. 打开「设置 → 无人值守被控端」，点「安装并启用（推荐）」。
-          4. UAC 选「是」。服务变为“运行中”后，锁屏/登录界面和任务管理器
-             （UIPI 提权窗口）也能被远程控制。
+          2. 先在「设置 › 连接」里填好服务器地址与客户端 token 并保存。
+          3. 打开「设置 › 无人值守」，打开「启用无人值守模式」开关。
+          4. UAC 选「是」。状态变为“已开启”后，锁屏/登录界面和任务管理器
+             （UIPI 提权窗口）也能被远程控制；之后客户端会随新版本自动更新
+             并自动重启，不需要手动停服务或重启机器。
 
-          安装时两个 exe 必须在同一个目录里；「安装并启用」会把它们复制到
-          %ProgramFiles%\rust-tunnel\ 并注册为 LocalSystem 服务。安装完成后
-          这个解压目录就可以删掉（服务和实例用的是 Program Files 里的副本）。
+          只需这一个 exe：开启时它会把自身复制到 %ProgramFiles%\rust-tunnel\
+          并注册为 LocalSystem 服务；关闭开关即恢复本窗口接管。
           EOF
 
           (cd package && zip -q -9 rust-tunnel-client-gui-windows-x86_64.zip \
             rust-tunnel-client-gui.exe \
-            rust-tunnel-client-service.exe \
             README.txt)
 
           scp "${SSH_OPTS[@]}" -P "${PORT}" \

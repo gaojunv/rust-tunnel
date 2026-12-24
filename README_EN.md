@@ -12,7 +12,7 @@ A Rust-based client-server intranet penetration and edge proxy platform with a R
 - **Network infrastructure**: embedded authoritative DNS (`*.tunnel.local` / `*.mesh.local`), mesh service discovery, PKI/ACME auto-renewal, API TLS
 - **Observability**: heartbeat-based RTT / packet loss / throughput, 0–100 quality score with alert thresholds; per-minute traffic buckets (retained 24h) plus aggregated stats; structured logs (tracing Layer → in-memory + SQLite, with pagination / filtering / SSE)
 - **Remote desktop control**: GUI clients can control each other over session protocol v12 (X25519 + ChaCha20-Poly1305, P2P hole punching / direct / relay fallback, in-session path migration); H.265/H.264 4:2:0 hardware codecs with VP9 4:4:4 software fallback, dirty-rectangle incremental patches, audio forwarding, file transfer, clipboard sync, access confirmation, multi-monitor
-  - **Windows host**: WGC/DXGI capture → GPU zero-copy → NVENC / Media Foundation hardware encoding, WASAPI loopback + Opus audio; unattended SYSTEM service (`rust-tunnel-client-service`) covers the lock/login screen and elevated windows
+  - **Windows host**: WGC/DXGI capture → GPU zero-copy → NVENC / Media Foundation hardware encoding, WASAPI loopback + Opus audio; unattended mode (a SYSTEM service host built into the same GUI binary, toggled in Settings) covers the lock/login screen and elevated windows
   - **macOS host** (14+): ScreenCaptureKit capture/patches/cursor, VideoToolbox codecs, system audio + AudioQueue + Opus; read-only LaunchAgent for the login window (macOS 14.4+)
   - **Android tablet controller**: `android/` (Kotlin/Compose) + JNI/EGL rendering + MediaCodec hardware decoding; controller only, never controlled
 - **Built-in remote-access service**: rendezvous (21116 TCP+UDP, NAT probe 21115) and relay (21117 TCP) in the same process; own protocol with magic-prefixed frames, clients addressed by client name (no remote ID or server key)
@@ -40,7 +40,7 @@ The root meta-crate `rust-tunnel` hosts only the `tests/` e2e tests and contains
 | `crates/remote-access` | built-in remote-access rendezvous/relay protocol library (independent; depends on no other workspace crate) |
 | `crates/controller-core` | Android headless controller host (reconnect / engine driver / state aggregation) |
 | `crates/android-jni` / `android-video` | Android JNI bridge + EGL/GLES rendering / MediaCodec hardware decoding |
-| `crates/win-platform` / `win-service` | Windows platform layer (raw Win32 FFI) / unattended SYSTEM service bin (`rust-tunnel-client-service`) |
+| `crates/win-platform` / `win-service` | Windows platform layer (raw Win32 FFI) / unattended service host library (compiled into `rust-tunnel-client-gui`, legacy CLI kept) |
 | `crates/win-video` / `win-audio` | Windows capture/codec hardware data plane / WASAPI loopback + Opus audio |
 | `crates/mac-video` / `mac-capture` / `mac-audio` | macOS VideoToolbox / ScreenCaptureKit / system audio + AudioQueue + Opus |
 | `crates/protocols` | Shadowsocks / Trojan / reverse-proxy implementations, shared listeners, port registry |

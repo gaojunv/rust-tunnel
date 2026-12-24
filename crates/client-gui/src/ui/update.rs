@@ -60,19 +60,15 @@ pub fn modal(
         let close = widgets::modal_title(ui, "客户端更新");
         ui.add_space(4.0);
 
-        // 替换（含提权更新无人值守服务）在后台线程跑：这期间不给按钮，也忽略关闭，
-        // 免得用户以为「点了没反应」又去点一次。
+        // 替换在后台线程跑：这期间不给按钮，也忽略关闭，免得用户以为「点了没反应」又去点一次。
         if snap.applying {
             ui.spinner();
             ui.add_space(4.0);
             ui.label(RichText::new("正在安装更新…").strong());
             ui.label(
-                RichText::new(
-                    "若本机装有 Windows 无人值守服务，会先弹出管理员授权并把它一起更新；\
-                     客户端随后自动重启。",
-                )
-                .size(12.0)
-                .color(p.text_2),
+                RichText::new("客户端随后会自动重启；无人值守模式下的后台实例也会自动更新并重启。")
+                    .size(12.0)
+                    .color(p.text_2),
             );
             return;
         }
@@ -178,17 +174,6 @@ pub fn modal(
             .size(12.0)
             .color(p.text_2),
         );
-        if let Some(service) = available.service.as_ref() {
-            ui.label(
-                RichText::new(format!(
-                    "同时更新 Windows 无人值守服务（{}）。更新时会请求管理员授权；\
-                     取消授权则客户端与服务都不更新，以保持版本一致。",
-                    human_bytes(service.size)
-                ))
-                .size(12.0)
-                .color(p.text_2),
-            );
-        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             // 右对齐：主操作「立即更新」最右，低权重的「跳过此版本」放最左。
@@ -276,10 +261,7 @@ pub fn settings_section(
                 padded(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(
-                            RichText::new("正在安装更新（含 Windows 无人值守服务）…")
-                                .color(p.text_1),
-                        );
+                        ui.label(RichText::new("正在安装更新…").color(p.text_1));
                     });
                 });
                 return;
@@ -338,7 +320,7 @@ pub fn settings_section(
                     }
                     if !supported {
                         ui.label(
-                            RichText::new("连接服务器后可用；Windows 服务接管身份期间不可用")
+                            RichText::new("连接服务器后可用")
                                 .font(theme::font_caption())
                                 .color(p.text_2),
                         );
@@ -369,15 +351,6 @@ pub fn settings_section(
                                 .font(icons::heading_font(14.0))
                                 .color(p.text_1),
                             );
-                            if available.service.is_some() && !skipped {
-                                ui.label(
-                                    RichText::new(
-                                        "将同时更新 Windows 无人值守服务（需要管理员授权；取消则两者都不更新）",
-                                    )
-                                    .font(theme::font_caption())
-                                    .color(p.text_2),
-                                );
-                            }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if skipped {
@@ -389,7 +362,8 @@ pub fn settings_section(
                                         action = Some(UpdateAction::Download);
                                     }
                                     if widgets::secondary_button(ui, "跳过此版本").clicked() {
-                                        action = Some(UpdateAction::Skip(available.version.clone()));
+                                        action =
+                                            Some(UpdateAction::Skip(available.version.clone()));
                                     }
                                 }
                             });

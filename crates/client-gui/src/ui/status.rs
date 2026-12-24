@@ -170,7 +170,7 @@ const fn state_label(state: TrayState) -> &'static str {
         TrayState::Connected => "已连接",
         TrayState::Reconnecting => "重连中",
         TrayState::Offline => "离线",
-        TrayState::ServiceOwned => "服务接管",
+        TrayState::ServiceOwned => "无人值守中",
     }
 }
 

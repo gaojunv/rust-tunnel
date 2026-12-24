@@ -46,9 +46,11 @@ pub enum Icon {
     Check,
     /// 关闭。
     Close,
-    /// 开始/连接。
+    /// 开始/连接（保留：通用图标表的一部分）。
+    #[cfg_attr(not(test), allow(dead_code))]
     Play,
-    /// 停止。
+    /// 停止（保留：通用图标表的一部分）。
+    #[cfg_attr(not(test), allow(dead_code))]
     Stop,
     /// 刷新/更新。
     Refresh,
