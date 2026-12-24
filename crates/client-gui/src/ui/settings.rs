@@ -6,7 +6,7 @@
 //! 每分类独立滚动记忆（`id_salt(("settings_page", label))`），切分类不回顶。
 //!
 //! 布局不再分档：任何宽度都是「横向 `Underline` 页签（5 项、溢出横滚）+ 表单列」，表单列
-//! 封顶 720 左对齐（超宽余量留白，不居中不拉伸）。设置行在行宽 < 520 时由左右改为上下堆叠
+//! 铺满可用宽（不再封顶 720 左对齐留大片空白）。设置行在行宽 < 520 时由左右改为上下堆叠
 //! （`widgets::settings_row`）。
 
 use std::sync::Arc;
@@ -25,17 +25,15 @@ use crate::service_ui::{
 use crate::service_watch::ServicePresence;
 use crate::{app::AppState, config_store};
 
-/// 表单列封顶宽（原双栏 `FORM_MAX_W`，02 §0.2：`720`）。
-const FORM_MAX_W: f32 = 720.0;
 /// 表单列下限（窗口最小 720 时 A≥420，仍给 360 兜底）。
 const FORM_MIN_W: f32 = 360.0;
 /// 表单列内组卡间距（02 §2.1：28）。
 const CARD_GAP: f32 = 28.0;
 
-/// 表单列宽：`min(A, 720)`，下限 360（顶部页签后不再扣子导航 224）。
+/// 表单列宽：铺满可用宽（下限 360）——不再封顶 720 左对齐，避免宽窗口右侧留大片空白。
 #[must_use]
 pub fn form_width(avail: f32) -> f32 {
-    avail.clamp(FORM_MIN_W, FORM_MAX_W)
+    avail.max(FORM_MIN_W)
 }
 
 /// 设置页的分类（子导航 / 顶部页签顺序）。
@@ -199,8 +197,8 @@ pub fn show(
     // 页头不放服务端地址（单一信息源在 通用›关于，02 §7.1）。
     widgets::page_header(ui, "设置", "客户端、远程编码与无人值守", |_ui| {});
 
-    // 单层导航：顶部横向标签（任何宽度都用它，无左列子导航）。标签条与表单同在
-    // `min(A, 720)` 的列里（分隔线与卡片右缘对齐），超宽余量留白，不居中不拉伸。
+    // 单层导航：顶部横向标签（任何宽度都用它，无左列子导航）。标签条与表单铺满可用宽
+    // （不再封顶 720 左对齐；宽窗口右侧不要留大片空白）。
     let form_w = form_width(ui.available_width());
     ui.allocate_ui_with_layout(
         Vec2::new(form_w, ui.available_height()),
@@ -259,7 +257,16 @@ fn scroll_content(
     update: &crate::update::UpdateBridge,
     outcome: &mut SettingsOutcome,
 ) {
-    widgets::scroll_area(ui, ("settings_page", page.label()), |ui| {
+    // 设置页滚动条用 `Inset`：条落在外框内（右侧留 14px gutter），hover 展开与命中判定
+    // 都走 egui 的 `outer_rect` 路径，拖动稳定；不借位到页边距里。
+    widgets::scroll_area_with(
+        ui,
+        ("settings_page", page.label()),
+        widgets::ScrollAreaOpts {
+            fit: widgets::ScrollFit::Inset,
+            ..widgets::ScrollAreaOpts::default()
+        },
+        |ui| {
         ui.add_space(2.0);
         match *page {
             SettingsPage::General => {
@@ -279,7 +286,8 @@ fn scroll_content(
             }
         }
         ui.add_space(8.0);
-    });
+    },
+    );
 }
 
 /// 分组卡内的行间分隔线（v2 §2.1：满宽，从卡片左缘画到右缘）。
@@ -1158,15 +1166,12 @@ mod tests {
         assert!(settings_rows_stacked(519.9), "A<520 上下堆叠");
     }
 
-    /// 顶部页签后的表单列宽：`min(A, 720)`（不再扣子导航），下限 360。
+    /// 顶部页签后的表单列宽：铺满可用宽（不再封顶 720 留白），下限 360。
     #[test]
-    fn settings_form_column_caps_at_720() {
-        assert!(
-            (form_width(900.0) - 720.0).abs() < 1e-6,
-            "W=1200（A=900）封顶 720"
-        );
-        assert!((form_width(1100.0) - 720.0).abs() < 1e-6, "超宽封顶 720");
-        assert!((form_width(684.0) - 684.0).abs() < 1e-6, "未到上限按可用宽");
+    fn settings_form_column_fills_available_width() {
+        assert!((form_width(900.0) - 900.0).abs() < 1e-6, "W=1200 用满 900");
+        assert!((form_width(1100.0) - 1100.0).abs() < 1e-6, "超宽也铺满");
+        assert!((form_width(684.0) - 684.0).abs() < 1e-6, "窄窗按可用宽");
         assert!((form_width(420.0) - 420.0).abs() < 1e-6, "最小窗 A=420");
         assert!((form_width(200.0) - 360.0).abs() < 1e-6, "下限 360");
     }

@@ -821,17 +821,18 @@ pub fn settings_rows_stacked(avail: f32) -> bool {
 /// 滚动区贴合方式（[`scroll_area`] / [`scroll_area_with`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollFit {
-    /// 内容占满可用宽；滚动条借位到内容右缘外 4–10px（页面 32px / 卡片 20px 的右 padding 内）。
+    /// 内容占满可用宽；滚动条借位到内容右缘外 4–12px（容器右侧需已有 ≥12px padding）。
     ///
-    /// 用于页级滚动与滚动区右侧已有 ≥10px 留白的容器：内容宽不变，设置页 676 等断点不受影响。
+    /// 内容宽不变，适合**固定卡片宽度不能被挤窄**的滚动区（会话控制面板 158×2 + gap 8）。
+    /// 注意：条画在 `outer_rect` 之外时 egui 的 hover 展开不会触发，命中宽度固定为 8px。
     Bleed,
-    /// 内容右侧内缩 [`theme::SCROLL_CONTENT_GUTTER`]，条落在容器内右缘 4–10px。
+    /// 内容右侧内缩 [`theme::SCROLL_CONTENT_GUTTER`]，条落在容器内右缘 4–16px。
     ///
-    /// 用于紧贴 padding 0 卡片内缘的滚动区（不压 1px border 与 r16 圆角）。
+    /// 默认贴合方式：条与 hover 展开（8→12px）都在 `outer_rect` 内，拖动命中稳定。
     Inset,
 }
 
-/// 滚动封装的附加选项（默认：页级贴合、不封顶、不缩高、不吸底）。
+/// 滚动封装的附加选项（默认：`Inset` 贴合、不封顶、不缩高、不吸底）。
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollAreaOpts {
     /// 滚动条 / 内容贴合方式。
@@ -847,7 +848,10 @@ pub struct ScrollAreaOpts {
 impl Default for ScrollAreaOpts {
     fn default() -> Self {
         Self {
-            fit: ScrollFit::Bleed,
+            // 默认用 `Inset`（条完全在外框内）：hover 展开与拖动命中走 egui 的 `outer_rect`
+            // 路径，比借位到框外的 `Bleed` 稳定；只有会话控制面板那种固定卡片宽度不能被挤窄
+            // （158×2 + gap 8）的地方才显式用 `Bleed`。
+            fit: ScrollFit::Inset,
             max_height: None,
             shrink_to_content: false,
             stick_to_bottom: false,
@@ -855,11 +859,11 @@ impl Default for ScrollAreaOpts {
     }
 }
 
-/// v2 纵向滚动封装：6px 圆角悬浮条（`scroll_thumb`）、透明轨道、恒显、离边 4px 不压卡片圆角。
+/// v2 纵向滚动封装：8px 圆角悬浮条（hover 12px，`scroll_thumb`）、透明轨道、恒显、离边 4px 不压卡片圆角。
 ///
 /// 全 crate 的页面滚动都走这里（或同款 `ScrollStyle`）：它把 `spacing.scroll` 显式设成
 /// [`theme::scroll_style`]（不依赖调用方当前 Ui 的样式状态），并按 [`ScrollFit`] 把条放到
-/// 容器 padding 里（[`ScrollFit::Bleed`]）或内缩内容（[`ScrollFit::Inset`]）。
+/// 容器内右侧（默认 `Inset`，右侧留 14px gutter）或借位到容器 padding（`Bleed`）。
 /// 默认 `auto_shrink([false, false])`：占满可用高。
 pub fn scroll_area<R>(ui: &mut Ui, id: impl std::hash::Hash, add: impl FnOnce(&mut Ui) -> R) -> R {
     scroll_area_with(ui, id, ScrollAreaOpts::default(), add)
@@ -873,8 +877,11 @@ pub fn scroll_area_with<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     // 局部覆盖（样式按 Ui 克隆，不污染其它 ScrollArea）：
-    // egui 的悬浮分支同样使用 `bar_outer_margin`（`cross.max = outer_rect.max - outer_margin`），
-    // 所以负值 = 把条借位到外框右侧（内容宽不变），正值 = 条内缩到容器里。
+    // egui 的悬浮分支同样使用 `bar_outer_margin`（`cross.max = outer_rect.max - outer_margin`）：
+    // - `Bleed`：负 margin 把条借位到外框右侧的容器 padding 里（内容宽不变；条 8px 视觉/命中，
+    //   但 egui 的 hover 展开只看 `outer_rect`，所以框外时不会从 8 变 12）；
+    // - `Inset`：正 margin + 内容右侧留 `SCROLL_CONTENT_GUTTER`，条完全落在外框内——hover
+    //   展开与命中判定都走 egui 的 `outer_rect` 路径（设置页这类需要稳定拖动的滚动区用它）。
     let mut scroll = theme::scroll_style();
     scroll.bar_outer_margin = match opts.fit {
         ScrollFit::Bleed => -(theme::SCROLL_BAR_W + theme::SCROLL_BAR_INSET),
@@ -4132,4 +4139,75 @@ mod tests {
             });
         assert!(started_drag, "标题栏拖动必须发出 StartDrag");
     }
+    /// 回归：`Inset` 滚动条（设置页/默认滚动区使用）必须真的能拖动滚动内容。
+    /// 旧 `Bleed` 把 6px 条画在 `outer_rect` 外，hover 不展开、命中细，表现为「经常拖不动」。
+    #[test]
+    fn inset_scrollbar_is_draggable() {
+        use egui::{pos2, vec2, Pos2, Rect};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let top_y = std::cell::Cell::new(0.0_f32);
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::same(32)))
+                        .show(ctx, |ui| {
+                            super::scroll_area_with(
+                                ui,
+                                "tmp_scroll",
+                                super::ScrollAreaOpts {
+                                    fit: super::ScrollFit::Inset,
+                                    max_height: Some(400.0),
+                                    shrink_to_content: false,
+                                    stick_to_bottom: false,
+                                },
+                                |ui| {
+                                    top_y.set(ui.max_rect().min.y);
+                                    for i in 0..80 {
+                                        ui.label(format!("row {i}"));
+                                    }
+                                },
+                            );
+                        });
+                },
+            );
+        };
+        for _ in 0..2 {
+            frame(&ctx, vec![]);
+        }
+        let before = top_y.get();
+        let bar = pos2(800.0 - 32.0 - 4.0 - 4.0, 60.0); // x = outer.right - 4 - width/2
+        frame(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(bar),
+                egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        frame(&ctx, vec![egui::Event::PointerMoved(pos2(bar.x, 260.0))]);
+        frame(
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: pos2(bar.x, 260.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        let after = top_y.get();
+        println!("scroll content top before={before} after={after}");
+        assert!(after < before - 10.0, "drag scrollbar should scroll: before={before} after={after}");
+    }
+
 }

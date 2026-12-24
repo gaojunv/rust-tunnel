@@ -1607,7 +1607,7 @@ fn control_panel(
             ui.multiply_opacity(eased.max(0.001));
             theme::panel_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(PANEL_WIDTH - 32.0);
-                // padding 16 正好容纳借位的 6px 悬浮条（不压内容宽 → 画质卡 158×2 + gap 8 不折行）。
+                // padding 16 正好容纳借位的 8px 悬浮条（不压内容宽 → 画质卡 158×2 + gap 8 不折行）。
                 widgets::scroll_area_with(
                     ui,
                     "session_panel_scroll",

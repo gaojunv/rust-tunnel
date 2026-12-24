@@ -61,11 +61,11 @@ pub const PAGE_PAD_TOP: i8 = 28;
 /// 内容区下 padding。
 pub const PAGE_PAD_BOTTOM: i8 = 32;
 
-/// 悬浮滚动条宽（v2 §6.16）：静止 6px、hover / 拖动 8px。
-pub const SCROLL_BAR_W: f32 = 6.0;
+/// 悬浮滚动条宽：静止 8px、hover / 拖动 12px（6/8 太细，拖不稳）。
+pub const SCROLL_BAR_W: f32 = 8.0;
 /// 悬浮滚动条离容器右缘的内缩：4px 让开卡片 1px border 与 r16 圆角。
 pub const SCROLL_BAR_INSET: f32 = 4.0;
-/// 卡片内滚动时给滚动条让出的内容空隙（条 6 + 离边 4 + 与内容间隙 4 = 14）。
+/// 卡片内滚动时给滚动条让出的内容空隙（条 8 + 离边 4 + 2px 余量；hover 12px 时贴到内缘）。
 pub const SCROLL_CONTENT_GUTTER: f32 = 14.0;
 
 /// 颜色令牌（v2 §2.2 深色 / §2.3 浅色）。字段名即规范里的令牌名，不要缩写。
@@ -745,11 +745,11 @@ pub fn fluent_style(base: &egui::Style) -> egui::Style {
 pub fn scroll_style() -> egui::style::ScrollStyle {
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.floating_width = SCROLL_BAR_W;
-    scroll.bar_width = 8.0;
+    scroll.bar_width = 12.0;
     scroll.floating_allocated_width = 0.0;
     scroll.bar_inner_margin = 0.0;
     scroll.bar_outer_margin = SCROLL_BAR_INSET;
-    scroll.handle_min_length = 24.0;
+    scroll.handle_min_length = 32.0;
     // 轨道从不绘制（三个 opacity 全 0）；手柄恒显（三个 opacity 全 1）。
     scroll.dormant_background_opacity = 0.0;
     scroll.active_background_opacity = 0.0;
@@ -1257,17 +1257,17 @@ mod tests {
         assert_eq!(caption, 12.0);
     }
 
-    /// 滚动条：6px 悬浮手柄（hover 8）、透明轨道、恒显、离容器边 4px（v2 §6.16）。
+    /// 滚动条：8px 悬浮手柄（hover/拖动放大到 12px，命中更稳）、透明轨道、恒显、离容器边 4px。
     #[test]
-    fn scroll_style_is_six_px_overlay_with_transparent_track() {
+    fn scroll_style_is_eight_px_overlay_with_transparent_track() {
         let s = super::scroll_style();
         assert!(s.floating, "必须是悬浮滚动条（不占内容宽）");
-        assert_eq!(s.floating_width, 6.0);
-        assert_eq!(s.bar_width, 8.0, "hover / 拖动放大到 8");
+        assert_eq!(s.floating_width, 8.0);
+        assert_eq!(s.bar_width, 12.0, "hover / 拖动放大到 12");
         assert_eq!(s.bar_outer_margin, 4.0, "离容器边 4，不压卡片边线");
         assert_eq!(s.bar_inner_margin, 0.0);
         assert_eq!(s.floating_allocated_width, 0.0);
-        assert_eq!(s.handle_min_length, 24.0);
+        assert_eq!(s.handle_min_length, 32.0);
         assert_eq!(s.dormant_background_opacity, 0.0);
         assert_eq!(s.active_background_opacity, 0.0);
         assert_eq!(s.interact_background_opacity, 0.0, "轨道透明");
@@ -1275,7 +1275,7 @@ mod tests {
         assert_eq!(s.active_handle_opacity, 1.0);
         assert_eq!(s.interact_handle_opacity, 1.0, "可滚时手柄恒显");
         assert!(!s.foreground_color, "颜色取 scroll_thumb");
-        assert_eq!(super::SCROLL_BAR_W, 6.0);
+        assert_eq!(super::SCROLL_BAR_W, 8.0);
         assert_eq!(super::SCROLL_CONTENT_GUTTER, 14.0);
     }
 
