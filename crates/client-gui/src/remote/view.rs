@@ -34,17 +34,17 @@ use super::{
 };
 use super::{keycode, modifier};
 
-/// 控制中心的下拉面板种类（`RemoteView::panel` 的值，`Copy` 枚举、不落盘）。
+/// 会话窗口顶部菜单（栏目）的种类与顺序（6 栏：显示屏 / 画质 / 窗口 / 声音 / 交互 / 工具）。
 ///
-/// v2 收口为六个栏目（02 §4.3）：**不做「更多」面板**、不做第三/第四档——窄窗口只把栏目
-/// 文字去掉（`ToolbarTier::IconsOnly`），6 个栏目全在。
+/// 顶栏是浏览器式布局：菜单按钮固定在右上角（最小化 / 最大化 / 关闭按钮左侧）；窄窗口下按钮
+/// 只显示图标，当前值摘要放在 tooltip 里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPanelKind {
     /// 显示屏。
     Display,
     /// 画质（预设 2×2 + 帧率 + 编码偏好）。
     Quality,
-    /// 窗口（尺寸 / 缩放 / 放大增强 / 全屏 / 收起 / 自动隐藏 / 隐藏窗口）。
+    /// 窗口（尺寸 / 缩放 / 放大增强 / 全屏 / 隐藏窗口）。
     Window,
     /// 声音（转发开关 + 播放音量）。
     Sound,
@@ -55,7 +55,7 @@ pub enum ControlPanelKind {
 }
 
 impl ControlPanelKind {
-    /// 全部六个栏目（**顺序即胶囊里的栏目顺序**，02 §4.3）。
+    /// 全部六个栏目（**顺序即顶部菜单按钮从左到右的顺序**）。
     pub const ALL: [Self; 6] = [
         Self::Display,
         Self::Quality,
@@ -64,37 +64,6 @@ impl ControlPanelKind {
         Self::Interact,
         Self::Tools,
     ];
-}
-
-/// 控制中心胶囊的两个宽度档（02 §4.3）。
-///
-/// **按窗口逻辑宽判定、渲染前定档**：egui 的 `Area` 按内容自适应宽度、不会换行，事后看有
-/// 没有溢出再补救是来不及的（整条会被 `constrain` 推到屏幕外）。
-/// 720（甚至最小 640）宽下纯图标档约 420 宽都有富余，所以没有第三/第四档。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolbarTier {
-    /// ≥ 900：6 栏带文字（图标 18 + 文字 13）。
-    Full,
-    /// < 900：6 栏 32×32 纯图标，tooltip 带当前值摘要。
-    IconsOnly,
-}
-
-impl ToolbarTier {
-    /// 按窗口逻辑宽判定档位（02 §4.3：≥ 900 Full / < 900 IconsOnly）。
-    #[must_use]
-    pub fn of(width: f32) -> Self {
-        if width >= 900.0 {
-            Self::Full
-        } else {
-            Self::IconsOnly
-        }
-    }
-
-    /// 栏目按钮是否带文字（仅 Full）。
-    #[must_use]
-    pub fn shows_category_text(self) -> bool {
-        matches!(self, Self::Full)
-    }
 }
 
 /// 会话窗口内需要跨帧留存的**本地输入态**（纯 UI 用，引擎不读取）。
@@ -274,10 +243,6 @@ pub struct ViewPrefs {
     pub stats_detail: bool,
     /// 剪贴板自动同步开关。
     pub clipboard_sync_enabled: bool,
-    /// 工具条是否自动隐藏。
-    pub toolbar_autohide: bool,
-    /// 工具条是否手动收起。
-    pub toolbar_collapsed: bool,
     /// 帧率上限。
     pub frame_rate: u8,
     /// 画质档位。
@@ -310,8 +275,6 @@ impl ViewPrefs {
             stats_overlay: prefs.remote_stats_overlay,
             stats_detail: prefs.remote_stats_detail,
             clipboard_sync_enabled: prefs.remote_clipboard_sync,
-            toolbar_autohide: prefs.remote_toolbar_autohide,
-            toolbar_collapsed: prefs.remote_toolbar_collapsed,
             frame_rate: prefs.remote_frame_rate,
             quality: prefs.remote_quality,
             sharpen: prefs.remote_sharpen,
@@ -332,8 +295,6 @@ impl ViewPrefs {
         prefs.remote_stats_overlay = self.stats_overlay;
         prefs.remote_stats_detail = self.stats_detail;
         prefs.remote_clipboard_sync = self.clipboard_sync_enabled;
-        prefs.remote_toolbar_autohide = self.toolbar_autohide;
-        prefs.remote_toolbar_collapsed = self.toolbar_collapsed;
         prefs.remote_frame_rate = self.frame_rate;
         prefs.remote_quality = self.quality;
         prefs.remote_sharpen = self.sharpen;
@@ -435,20 +396,20 @@ pub struct RemoteView {
     pub frame_rate: u8,
     /// 本会话是否已把帧率下发给被控端；会话结束时复位，下一场重新下发。
     frame_rate_sent: bool,
-    /// 控制中心当前展开的下拉面板（不落盘，会话结束时关闭）。
+    /// 顶部菜单当前展开的下拉面板（不落盘，会话结束时关闭）。
     ///
-    /// 面板是浮在画面之上的浮层：展开期间 [`Self::capture_input`] 直接返回、工具条也不自动隐藏
-    /// （同锁屏确认的门控），否则点面板控件的点击/按键会被同时注入远端。
+    /// 面板是浮在画面之上的浮层：展开期间 [`Self::capture_input`] 直接返回（同锁屏确认的门控），
+    /// 否则点面板控件的点击/按键会被同时注入远端。
     pub panel: Option<ControlPanelKind>,
-    /// 会话顶部条上一帧的实测矩形（多会话时是标签条；单会话时是 40px 标题条；点面板外
-    /// 关闭的判据之一）。
+    /// 会话窗口顶部浏览器式顶栏（标签条 + 菜单 + 窗口按钮）上一帧的实测外框矩形；
+    /// 点面板外关闭的判据之一。
     ///
     /// 瞬态：每帧渲染时覆盖；会话切换（[`Self::reset_session`]）清空。
     pub tab_strip_rect: Option<egui::Rect>,
-    /// 控制中心胶囊上一帧的实测矩形（点面板外关闭的判据之一，与 [`Self::panel_rect`] 一起用）。
+    /// 下拉面板右缘相对窗口右缘的内缩（最近一次点击的菜单按钮右缘，像浏览器菜单贴着自己的按钮展开）。
     ///
-    /// 瞬态：每帧渲染时覆盖；会话切换清空。
-    pub capsule_rect: Option<egui::Rect>,
+    /// 瞬态：打开面板时记录；`None` 时面板贴右 12px（演示/程序化打开面板没有点击点可用）。
+    pub panel_right_inset: Option<f32>,
     /// 当前打开的下拉面板上一帧的实测矩形（点面板外关闭的判据）。
     ///
     /// 瞬态：每帧渲染时覆盖（面板关闭时为 `None`）；会话切换清空。
@@ -512,26 +473,6 @@ pub struct RemoteView {
     pub window_size: WindowSize,
     /// 当前应下发给子窗口的内尺寸（builder 里带着它，变化时 `patch` 会自动发 `InnerSize`）。
     pub inner_size: egui::Vec2,
-    /// 工具条当前是否可见（自动隐藏的运行时状态）。
-    pub toolbar_visible: bool,
-    /// 最近一次指针活动时刻（工具条自动隐藏计时）。
-    pub last_pointer_move: Instant,
-    /// 工具条是否自动隐藏（**持久化镜像**，见 `GuiPrefs::remote_toolbar_autohide`）。
-    ///
-    /// 工具条上的开关改它，`GuiApp::sync_display_prefs` 每帧比对后回写 `gui.toml`。
-    pub toolbar_autohide: bool,
-    /// 工具条是否**手动收起**（顶部只留一枚延迟胶囊；**持久化镜像**，见
-    /// `GuiPrefs::remote_toolbar_collapsed`）。
-    ///
-    /// 与 [`Self::toolbar_visible`] 是两件事：后者是自动隐藏**算出来**的运行时结果，前者是用户的
-    /// 显式选择。收起态根本不参与自动隐藏——胶囊已经小到不挡画面，再淡出反而让「只看延迟」落空。
-    pub toolbar_collapsed: bool,
-    /// 工具条浮层**上一帧**的实测矩形（热区判据：指针是否停在工具条上）。
-    ///
-    /// 工具条是浮在画面之上的 `egui::Area`，隐现不影响布局；但「指针是否停在按钮上」仍要用实测
-    /// 矩形，而不是硬编码高度。展开时是贴顶面板，收起/隐藏时是那枚小胶囊。首帧尚未测得时为
-    /// `None`（用兜底矩形）。
-    pub toolbar_rect: Option<egui::Rect>,
     /// 统计角标是否常显（持久化镜像）。
     pub stats_overlay: bool,
     /// 统计角标是否显示**详细指标**（持久化镜像，见 `GuiPrefs::remote_stats_detail`）。
@@ -620,7 +561,7 @@ impl RemoteView {
             frame_rate_sent: false,
             panel: None,
             tab_strip_rect: None,
-            capsule_rect: None,
+            panel_right_inset: None,
             panel_rect: None,
             panel_anim: None,
             hint_shown_at: None,
@@ -640,11 +581,6 @@ impl RemoteView {
             audio_volume: 100,
             window_size: WindowSize::default(),
             inner_size: egui::vec2(960.0, 600.0),
-            toolbar_visible: true,
-            last_pointer_move: Instant::now(),
-            toolbar_autohide: false,
-            toolbar_collapsed: false,
-            toolbar_rect: None,
             stats_overlay: false,
             stats_detail: false,
             clipboard_sync_enabled: false,
@@ -671,10 +607,9 @@ impl RemoteView {
         }
     }
 
-    /// 从持久化偏好构造，把展示档位（缩放 / 窗口尺寸 / 角标 / 剪贴板同步 / 工具条自动隐藏与
-    /// 收起态）按上次的选择种下。
+    /// 从持久化偏好构造，把展示档位（缩放 / 窗口尺寸 / 角标 / 剪贴板同步等）按上次的选择种下。
     ///
-    /// 这些字段在 `RemoteView` 上是**运行时镜像**：工具条改它们，`GuiApp` 每帧比对后回写
+    /// 这些字段在 `RemoteView` 上是**运行时镜像**：会话面板改它们，`GuiApp` 每帧比对后回写
     /// `gui.toml`（见其 `sync_display_prefs`）。之所以镜像而非直接读偏好，是因为改动发生在
     /// deferred viewport 的回调里——那个回调与 `GuiApp::update` 不在同一时刻执行，只能靠共享状态传回。
     ///
@@ -692,8 +627,6 @@ impl RemoteView {
         view.stats_overlay = prefs.remote_stats_overlay;
         view.stats_detail = prefs.remote_stats_detail;
         view.clipboard_sync_enabled = prefs.remote_clipboard_sync;
-        view.toolbar_autohide = prefs.remote_toolbar_autohide;
-        view.toolbar_collapsed = prefs.remote_toolbar_collapsed;
         view.frame_rate = prefs.remote_frame_rate;
         view.quality = prefs.remote_quality;
         view.sharpen = prefs.remote_sharpen;
@@ -770,8 +703,6 @@ impl RemoteView {
             stats_overlay: self.stats_overlay,
             stats_detail: self.stats_detail,
             clipboard_sync_enabled: self.clipboard_sync_enabled,
-            toolbar_autohide: self.toolbar_autohide,
-            toolbar_collapsed: self.toolbar_collapsed,
             frame_rate: self.frame_rate,
             quality: self.quality,
             sharpen: self.sharpen,
@@ -788,23 +719,13 @@ impl RemoteView {
     /// 把另一份展示档位镜像写进本视图（`GuiApp::sync_display_prefs` 广播用）。
     ///
     /// 只改**本地镜像**，不向引擎下发：各会话已按自己开场时的值协商好了画质/帧率/声音；
-    /// 用户在某场会话里改档由那一场自己的工具条/设置即时下发，这里仅让其它窗口的显示同步。
-    /// 工具条收起/展开走 [`Self::collapse_toolbar`] / [`Self::expand_toolbar`]——直接改字段会让
-    /// `toolbar_visible` 与 `toolbar_collapsed` 不同步。
+    /// 用户在某场会话里改档由那一场自己的菜单面板即时下发，这里仅让其它窗口的显示同步。
     pub fn apply_view_prefs(&mut self, prefs: &ViewPrefs) {
         self.scale = prefs.scale;
         self.window_size = prefs.window_size;
         self.stats_overlay = prefs.stats_overlay;
         self.stats_detail = prefs.stats_detail;
         self.clipboard_sync_enabled = prefs.clipboard_sync_enabled;
-        self.toolbar_autohide = prefs.toolbar_autohide;
-        if prefs.toolbar_collapsed != self.toolbar_collapsed {
-            if prefs.toolbar_collapsed {
-                self.collapse_toolbar();
-            } else {
-                self.expand_toolbar();
-            }
-        }
         self.frame_rate = prefs.frame_rate;
         self.quality = prefs.quality;
         self.sharpen = prefs.sharpen;
@@ -841,10 +762,10 @@ impl RemoteView {
         self.frame_rate_sent = false;
         // 画质同理；设置弹窗属于上一场的 UI 状态，不应带到下一场。
         self.quality_sent = false;
-        // 控制中心面板、顶部条/胶囊/面板矩形与提示计时都属于上一场的 UI 状态：不带进下一场。
+        // 顶部菜单面板、顶栏/面板矩形、菜单锚点与提示计时都属于上一场的 UI 状态：不带进下一场。
         self.panel = None;
         self.tab_strip_rect = None;
-        self.capsule_rect = None;
+        self.panel_right_inset = None;
         self.panel_rect = None;
         self.panel_anim = None;
         self.hint_shown_at = None;
@@ -958,25 +879,6 @@ impl RemoteView {
     pub fn set_quality(&mut self, preset: QualityPreset, session: &SessionHandle) {
         self.quality = preset;
         session.set_quality(preset);
-    }
-
-    /// 收起顶部工具条：画面之上只留一枚延迟胶囊（见 `ui::session_window` 的 `collapsed_pill`）。
-    ///
-    /// 用户嫌工具条挡画面时用；收起是**显式选择**，跨会话保留（`GuiPrefs::remote_toolbar_collapsed`）。
-    pub fn collapse_toolbar(&mut self) {
-        self.toolbar_collapsed = true;
-        // 收起态不画展开工具条，可见性同步归位；展开时由 [`Self::expand_toolbar`] 重新置 true。
-        self.toolbar_visible = false;
-        // 面板只能从顶栏的栏目按钮打开，而折叠态不画顶栏——不收起来的话面板会孤零零地悬在
-        // 一枚胶囊下面（02 §6.5「折叠态 + 面板打开：不可能同时成立」）。
-        self.panel = None;
-    }
-
-    /// 从收起态展开工具条，并把自动隐藏计时重置到现在——用户刚点过，就该完整停留一个窗口。
-    pub fn expand_toolbar(&mut self) {
-        self.toolbar_collapsed = false;
-        self.toolbar_visible = true;
-        self.last_pointer_move = Instant::now();
     }
 
     /// 会话窗口的本地输入态（可编辑）。
@@ -1179,7 +1081,7 @@ impl RemoteView {
             self.pan_anchor = None;
             return;
         }
-        // 控制中心面板 / 锁屏确认弹窗打开期间不转发任何输入：浮层悬在画面之上，
+        // 顶栏菜单面板 / 锁屏确认弹窗打开期间不转发任何输入：浮层悬在画面之上，
         // 点击/按键都只属于本地 UI。本帧不置 `capture_this_frame`，窗口回调会据此补发一次按键抬起。
         if self.panel.is_some() || self.confirm_lock {
             self.pan_anchor = None;
@@ -1505,11 +1407,6 @@ impl RemoteView {
         self.size_initialized = false;
         self.exclusive_keyboard = false;
         self.fullscreen = false;
-        // 新会话总是从「工具条可见」开始（首帧不该是空的）。`toolbar_autohide` 是**持久化镜像**，
-        // 与 `scale`/`window_size` 一样跨会话保留——**不在这里复位**；`toolbar_rect`
-        // 同理（下一帧渲染时会以实测值覆盖）。`toolbar_collapsed` 也跨会话保留：用户收起过一次，
-        // 新会话就该直接只有那枚延迟胶囊。
-        self.toolbar_visible = true;
         self.fps = 0;
         self.fps_since = None;
         self.keyframe_rate = 0;

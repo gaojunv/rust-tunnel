@@ -856,7 +856,7 @@ pub fn page_frame(style: &egui::Style) -> egui::Frame {
         })
 }
 
-/// L2 浮层 · 控制中心胶囊：r24 / padding 10 / `glass_fill` + `glass_stroke` + shadow_2。
+/// L2 浮层 · 页面工具条 / 会话重连浮条：`glass_fill` + `glass_stroke` + shadow_2。
 pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
@@ -867,7 +867,7 @@ pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
         .shadow(shadow_2(&p))
 }
 
-/// L2 浮层 · 控制中心下拉面板：r16 / padding 16 / 深色玻璃、浅色白卡 / 1px `border` / shadow_3。
+/// L2 浮层 · 顶栏菜单下拉面板：r16 / padding 16 / 实底 `card` / 1px `border` / shadow_3。
 pub fn panel_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     // 实底 `card`（而非 glass 半透明）：面板下常压着等待画面/远端画面，透出底字会显得脏。
@@ -879,12 +879,12 @@ pub fn panel_frame(style: &egui::Style) -> egui::Frame {
         .shadow(shadow_3(&p))
 }
 
-/// 会话标签条底板：高 40、`nav` 底、无圆角（底部 1px `divider` 由调用方画）。
+/// 会话窗口顶栏底板：高 40、`nav` 底、无圆角（底缘 1px `divider` 由调用方先画，激活标签的
+/// 底色会盖住自己那一段）。无内边距：标签左留白与 macOS 红绿灯让位、caption 贴右缘由顶栏
+/// 自己按平台控制（见 `session_window::top_bar`）。
 pub fn tab_strip_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
-    egui::Frame::new()
-        .fill(p.nav)
-        .inner_margin(egui::Margin::symmetric(8, 0))
+    egui::Frame::new().fill(p.nav)
 }
 
 /// 统计角标：**半透明**浮层底板（盖在画面上，不能挡成实心板）。

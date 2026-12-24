@@ -235,6 +235,12 @@ windows-sys = { workspace = true, features = [
     "Win32_System_DataExchange",
     # `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)`：无边框窗口的 DWM 圆角（v2 §5.1）。
     "Win32_Graphics_Dwm",
+    # 无边框窗口最大化边界（`win_frame.rs`）：`MonitorFromWindow` / `GetMonitorInfoW` +
+    # `MONITORINFO` 取当前监视器工作区，覆盖 `WM_GETMINMAXINFO` 的最大化位置/大小。
+    "Win32_Graphics_Gdi",
+    # 同一个修复的入口：`SetWindowSubclass` / `GetWindowSubclass` / `RemoveWindowSubclass` /
+    # `DefSubclassProc` / `SUBCLASSPROC`（comctl32，随系统常驻）。
+    "Win32_UI_Shell",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

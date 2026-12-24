@@ -25,6 +25,7 @@ mod tray_icon;
 mod tray_worker;
 mod ui;
 mod update;
+mod win_frame;
 
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
@@ -704,8 +705,8 @@ impl GuiApp {
         panel.response.rect.right()
     }
 
-    /// 把工具条 / 会话设置里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
-    /// 工具条自动隐藏 / 帧率上限 / 控制端编码偏好）回写 `gui.toml`。
+    /// 把会话菜单面板里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
+    /// 帧率上限 / 控制端编码偏好）回写 `gui.toml`。
     ///
     /// 这些字段在 [`remote::RemoteView`] 上是运行时镜像——改动发生在 deferred viewport 的回调里
     /// （与 `update` 不在同一时刻），只能靠每帧比对把差异落盘。`save` 只在确有变化时才写。
@@ -790,6 +791,9 @@ impl eframe::App for GuiApp {
         reason = "每帧编排：托盘、远程会话、自更新、弹窗与重绘节奏都在这里收敛，拆分只会把共享状态再传一遍"
     )]
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 无边框窗口（主窗 + 动态创建/销毁的会话窗）每帧补挂最大化边界子类：幂等，已挂过的
+        // 窗口只做一次 `GetWindowSubclass` 判重。否则最大化外框会比工作区大一圈（溢出 13px@200%）。
+        win_frame::ensure_maximize_bounds();
         if self.intercept_close(ctx) {
             return;
         }

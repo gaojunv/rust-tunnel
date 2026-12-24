@@ -1217,31 +1217,6 @@ fn auto_reconnect_requires_the_ended_session_to_be_our_own_controller_session() 
     assert!(!view.should_auto_reconnect("sess-ctl", false, true));
 }
 
-/// 工具条收起/展开的一对动作必须同时改「显式选择」与「自动隐藏结果」。
-///
-/// 回归锁：收起态由 `toolbar_collapsed` 决定，但渲染分支读的是 `toolbar_visible`——只改前者
-/// 会让下一帧照样画出整条工具条；反过来展开时不重置计时，工具条会立刻被自动隐藏吞掉。
-#[test]
-fn collapsing_and_expanding_toolbar_toggle_both_flags() {
-    let mut view = RemoteView::new();
-    view.toolbar_visible = true;
-    view.collapse_toolbar();
-    assert!(view.toolbar_collapsed);
-    assert!(!view.toolbar_visible, "收起后不应再画展开态工具条");
-
-    // 假装用户已经静止很久；展开必须把这个计时拉回现在。
-    view.last_pointer_move = Instant::now()
-        .checked_sub(Duration::from_secs(600))
-        .expect("测试时钟应能回退十分钟");
-    view.expand_toolbar();
-    assert!(!view.toolbar_collapsed);
-    assert!(view.toolbar_visible, "展开后必须立刻可见");
-    assert!(
-        view.last_pointer_move.elapsed() < Duration::from_secs(1),
-        "展开应重置自动隐藏计时，否则开启自动隐藏时它会瞬间消失"
-    );
-}
-
 /// 本机文件浏览器排序：目录在前、同类按名称不区分大小写（稳定）。
 #[test]
 fn local_entries_sort_dirs_first_then_case_insensitive_name() {

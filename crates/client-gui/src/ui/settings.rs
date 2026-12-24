@@ -267,26 +267,26 @@ fn scroll_content(
             ..widgets::ScrollAreaOpts::default()
         },
         |ui| {
-        ui.add_space(2.0);
-        match *page {
-            SettingsPage::General => {
-                general_page(ui, app_state, prefs, outcome);
+            ui.add_space(2.0);
+            match *page {
+                SettingsPage::General => {
+                    general_page(ui, app_state, prefs, outcome);
+                }
+                SettingsPage::Connection => connection_page(ui, state, app_state),
+                SettingsPage::Remote => {
+                    let changed =
+                        remote_page(ui, prefs, manager, app_state, &mut outcome.local_control);
+                    outcome.prefs_changed |= changed;
+                }
+                SettingsPage::Service => service_page(ui, prefs, app_state, service),
+                SettingsPage::Update => {
+                    let (changed, picked) = crate::ui::update::settings_section(ui, update, prefs);
+                    outcome.prefs_changed |= changed;
+                    outcome.update_action = picked;
+                }
             }
-            SettingsPage::Connection => connection_page(ui, state, app_state),
-            SettingsPage::Remote => {
-                let changed =
-                    remote_page(ui, prefs, manager, app_state, &mut outcome.local_control);
-                outcome.prefs_changed |= changed;
-            }
-            SettingsPage::Service => service_page(ui, prefs, app_state, service),
-            SettingsPage::Update => {
-                let (changed, picked) = crate::ui::update::settings_section(ui, update, prefs);
-                outcome.prefs_changed |= changed;
-                outcome.update_action = picked;
-            }
-        }
-        ui.add_space(8.0);
-    },
+            ui.add_space(8.0);
+        },
     );
 }
 
@@ -683,7 +683,7 @@ fn remote_page(
             }
             card_caption(
                 ui,
-                "画质档、帧率上限、放大增强、缩放等在会话窗口的控制中心里调；那里的改动会记忆为下次默认。",
+                "画质档、帧率上限、放大增强、缩放等在会话窗口右上角菜单里调；那里的改动会记忆为下次默认。",
             );
             card_caption(ui, "以上编码偏好下次连接生效");
         },
@@ -819,7 +819,7 @@ fn remote_page(
             }
             card_caption(
                 ui,
-                "控制端本次会话的『声音』开关与播放音量在会话窗口控制中心里调。",
+                "控制端本次会话的『声音』开关与播放音量在会话窗口右上角菜单里调。",
             );
             card_caption(ui, "改动立即生效并自动保存");
         },

@@ -46,9 +46,6 @@ use crate::remote::sessions::SessionViews;
 )]
 pub const LABEL_WIDTH: f32 = 140.0;
 
-/// 折叠态延迟胶囊的固定高度（v2 §4.6：高 36、r18；锚 y = 52 与展开胶囊同基准）。
-pub const PILL_HEIGHT: f32 = 36.0;
-
 /// 语义色调（与 v2 §2.4 的语义色组一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -3735,87 +3732,40 @@ pub fn device_card(
     }
 }
 
-// ── 会话窗口：折叠胶囊 / 主题按钮旧入口（3C 重做前的过渡形态） ────────────────
+// ── 文字墨迹垂直居中（Consolas 行盒上下留白不对称，按墨迹框居中） ──────────
 
-/// 胶囊圆角：满圆角（= 高度/2）。
-const PILL_RADIUS: u8 = 18;
-
-/// 可点击的延迟胶囊按钮（会话顶部收起态：只显示延迟，点它展开控制中心）。
+/// 把 `galley` 的**墨迹紧致框**（`mesh_bounds`）垂直中心对到 `cy` 时，galley 布局原点的 y。
 ///
-/// 高 28、满圆角、玻璃底（`glass_fill` + `glass_stroke` + shadow_2），顶缘 1px 高光；
-/// 内容 =（可选）状态点 8 + 延迟文字 `Num` 13 + `ChevronDown` 14。
-pub fn pill_button(
-    ui: &mut Ui,
-    dot: Option<Color32>,
+/// 为什么不用 `Align2::LEFT_CENTER`：它居中的是行盒（`galley.size()`），Consolas 的墨迹在行盒里
+/// 偏上约 2.25 逻辑像素——真机实测 `18 ms` 的墨迹 bbox 中心 y=151 而胶囊中心 y≈155.5（@200%）。
+/// `mesh_bounds` 是 epaint 0.31 给出的字形实际墨迹外包框，按它居中才是视觉居中。
+///
+/// 空文本 / 纯空白没有墨迹框（宽高为 0 或负），退回行盒中心。
+#[must_use]
+pub fn galley_vcentered_top(galley: &std::sync::Arc<egui::Galley>, cy: f32) -> f32 {
+    let bounds = galley.mesh_bounds;
+    if bounds.width() > 0.0 && bounds.height() > 0.0 {
+        cy - bounds.center().y
+    } else {
+        cy - galley.rect.center().y
+    }
+}
+
+/// 以 `x` 为**布局左缘**、`cy` 为**墨迹垂直中心**画一段文字（见 [`galley_vcentered_top`]）。
+///
+/// 水平保持调用方给的 `x`：不要按 `mesh_bounds` 左缘对齐——不同首位数字（`1` 比 `9` 窄）会
+/// 让读数左右跳。
+pub fn paint_text_vcentered(
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
     text: &str,
-    fg: Color32,
-    tip: &str,
-) -> Response {
-    let p = palette(ui.style());
-    let font = theme::font_num();
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
-    let pad_x = 12.0;
-    let caret = 14.0;
-    let dot_w = if dot.is_some() { 8.0 + 6.0 } else { 0.0 };
-    let size = Vec2::new(
-        galley.size().x + pad_x * 2.0 + caret + 6.0 + dot_w,
-        PILL_HEIGHT,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let radius = CornerRadius::same(PILL_RADIUS);
-    ui.painter()
-        .add(egui::Shape::Rect(shadow_2(&p).as_shape(rect, radius)));
-    let fill = if resp.hovered() {
-        p.surface_2
-    } else {
-        p.glass_fill
-    };
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0_f32, p.glass_stroke),
-        StrokeKind::Inside,
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left() + 12.0, rect.top() + 1.0),
-            Pos2::new(rect.right() - 12.0, rect.top() + 1.0),
-        ],
-        Stroke::new(1.0_f32, p.glass_highlight),
-    );
-    if let Some(dot) = dot {
-        ui.painter().circle_filled(
-            Pos2::new(rect.left() + pad_x + 4.0, rect.center().y),
-            4.0,
-            dot,
-        );
-    }
-    ui.painter().galley(
-        Pos2::new(
-            rect.left() + pad_x + dot_w,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        fg,
-    );
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(
-            Pos2::new(rect.right() - pad_x - caret / 2.0, rect.center().y),
-            Vec2::splat(caret),
-        ),
-        Icon::ChevronDown,
-        p.text_3,
-        1.4,
-    );
-    focus_ring(ui, &resp, PILL_RADIUS, &p);
-    tooltip(ui, &resp, tip);
-    if resp.hovered() {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    font: FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let top = galley_vcentered_top(&galley, cy);
+    painter.galley(Pos2::new(x, top), galley, color);
 }
 
 /// 旧侧栏主题按钮形态（整行 34 高、图标 16 + 标签 13）；v2 已把主题按钮移到标题栏，
@@ -3982,15 +3932,10 @@ mod tests {
         use super::{title_bar_windows, window_resize_handles, TitleBarAction};
         use egui::{pos2, vec2, LayerId, Order, Pos2, Rect};
 
-        let resize_layer = |dir: u8| {
-            LayerId::new(
-                Order::Foreground,
-                egui::Id::new(("rt_resize_handle", dir)),
-            )
-        };
-        let is_resize_layer = |layer: Option<LayerId>| {
-            (0..8u8).any(|dir| layer == Some(resize_layer(dir)))
-        };
+        let resize_layer =
+            |dir: u8| LayerId::new(Order::Foreground, egui::Id::new(("rt_resize_handle", dir)));
+        let is_resize_layer =
+            |layer: Option<LayerId>| (0..8u8).any(|dir| layer == Some(resize_layer(dir)));
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 780.0));
@@ -4059,13 +4004,8 @@ mod tests {
                 .exact_height(super::TITLE_BAR_H)
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| {
-                    action = title_bar_windows(
-                        ui,
-                        ctx,
-                        false,
-                        super::super::icons::Icon::Sun,
-                        "tip",
-                    );
+                    action =
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
                 });
             window_resize_handles(ctx);
         });
@@ -4084,13 +4024,8 @@ mod tests {
                 .exact_height(super::TITLE_BAR_H)
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| {
-                    action = title_bar_windows(
-                        ui,
-                        ctx,
-                        false,
-                        super::super::icons::Icon::Sun,
-                        "tip",
-                    );
+                    action =
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
                 });
             window_resize_handles(ctx);
         });
@@ -4207,7 +4142,9 @@ mod tests {
         );
         let after = top_y.get();
         println!("scroll content top before={before} after={after}");
-        assert!(after < before - 10.0, "drag scrollbar should scroll: before={before} after={after}");
+        assert!(
+            after < before - 10.0,
+            "drag scrollbar should scroll: before={before} after={after}"
+        );
     }
-
 }

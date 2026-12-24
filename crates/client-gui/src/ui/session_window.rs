@@ -1,31 +1,31 @@
-//! 独立的远程会话窗口（egui deferred viewport）· v2 彻底重做（02 §4）。
+//! 独立的远程会话窗口（egui deferred viewport）· v4 浏览器式顶栏。
 //!
 //! # 为什么是独立窗口
 //!
 //! 把画面塞进主窗口的「远程」页，等于给画面判了死刑：可用区域被页头、横幅、工具条层层压缩，
 //! 无法放大、无法全屏，切页还会丢上下文。deferred viewport 是 egui 给原生多窗口的正规通道。
 //!
-//! # v2 窗口 chrome（02 §4.1）
+//! # 窗口 chrome（v4：Edge 式标签栏，取代旧的悬浮胶囊控制中心）
 //!
 //! 会话窗口与主窗口同款**无边框**（Windows `decorations(false)`；macOS fullsize content view +
-//! 原生红绿灯，顶部条左让位 78），顶部 **40px 条常驻**：
-//! - 单会话：点 + 设备名 14 Semibold + `· {state_label}` 13 + 模式 Badge + 拖拽区 + caption 3 键；
-//! - 多会话：标签项（高 30 r8，点 7 / 名称 / 被控 Lock / 焦点点 / ✕）+ 溢出横滚 + divider + caption；
-//! - 条本身不消失（无边框窗口必须有标题 + caption 的载体）；**不做主题按钮**（640 宽留给标签）。
+//! 原生红绿灯，左侧让位 78）。顶部 **40px 顶栏**（`TopBottomPanel::top`，**布局占位**，不遮画面）：
+//! - **左侧标签条**：每个连上的远程桌面一个标签（单会话也显示一枚）。标签高 34、底缘贴顶栏
+//!   底边；激活标签（本窗口会话）= `bg` 底 + 顶部 2px accent 线，与下方画面连成一体；未激活
+//!   hover 淡底；被控标签禁用；✕ 只断开该会话；溢出横向滚动。点未激活标签 = 激活那条会话的窗口。
+//! - **右侧菜单**：6 个 32×32 图标按钮（显示屏 / 画质 / 窗口 / 声音 / 交互 / 工具，tooltip 恒带
+//!   当前值摘要）+ 全屏开关；Windows 再往右是 caption 3 键（最小化 / 最大化·还原 / 关闭）。
+//!   菜单按钮在 caption 左边，像浏览器工具栏。macOS 不画 caption（原生红绿灯在左）。
+//! - 点菜单向下展开 **360 宽面板**（r16、浅色 `card` / 深色实底、`shadow_3`、160ms 自 -8px 滑入），
+//!   右缘贴近触发它的菜单按钮；面板互斥、点外 / Esc 关闭；面板开着时键鼠不注入远端。
+//! - **全屏**（F11 / 顶栏全屏按钮 / 窗口面板）：chrome 全部隐藏，画面铺满；顶部居中浮出一枚
+//!   **小倒梯形 HUD**（只显示当前延迟，尽量小不挡画面），点击即退出全屏（Esc / F11 也可）。
 //!
-//! # 控制中心（02 §4.3 / 01 §6.23）
+//! # 布局 chrome vs 浮层
 //!
-//! 顶部水平居中的 48 高玻璃胶囊，**恒 y=52**（条 40 + 12）：状态簇（dot 8 + 延迟 `Num` 13 +
-//! divider）│ 6 栏（显示屏 / 画质 / 窗口 / 声音 / 交互 / 工具）│ 全屏 + 退出。两档：
-//! `Full`（≥900 带文字，≈645）/ `IconsOnly`（<900 纯 32×32 图标，≈420，tooltip 带当前值摘要）。
-//! **不做「更多」面板**。6 个下拉面板宽 360、顶 110、r16、深玻璃/浅白卡、shadow_3、入场 160ms
-//! 自 -8px 滑入。仅文件模式胶囊只保留 状态簇 + 工具 + 退出（02 §4.7）。
-//!
-//! # 浮层，而不是面板（缺陷「隐现挪动/缩放画面」的根除）
-//!
-//! 顶部条、控制中心、下拉面板、重连提示、统计角标、提示条一律是 `egui::Area` 浮层，**不参与
-//! 布局**：画面矩形只由窗口尺寸与缩放档位决定。右侧文件侧栏是**唯一的**真面板（用户主动展开，
-//! 画面随之变窄）——且必须在 `CentralPanel` **之前**展示，才能真正占掉右侧一条。
+//! 顶栏是布局 chrome（先于 `CentralPanel` 占位）：`scene` 只在剩余区域绘制/缩放/捕获输入，
+//! 画面不再被任何常驻条遮挡。下拉面板、重连条、统计角标、首次提示、锁屏确认、全屏 HUD 仍是
+//! `egui::Area` 浮层（不参与布局）。右侧文件侧栏是真面板（用户主动展开、画面随之变窄），
+//! 必须在 `CentralPanel` **之前**、顶栏**之后**展示。
 //!
 //! [`RemoteView::reconcile`]: crate::remote::RemoteView::reconcile
 
@@ -49,8 +49,8 @@ use crate::remote::nv12_renderer::Nv12Callback;
 use crate::remote::sessions::SessionViews;
 use crate::remote::zero_copy_renderer::ZeroCopyCallback;
 use crate::remote::{
-    display_size, download_dir, ControlPanelKind, FramePaint, RemoteView, ToolbarTier, ViewScale,
-    WindowSize, MIN_INNER,
+    display_size, download_dir, ControlPanelKind, FramePaint, RemoteView, ViewScale, WindowSize,
+    MIN_INNER,
 };
 use crate::ui::remote::state_label;
 
@@ -63,58 +63,65 @@ pub fn viewport_id_for(session_id: &str) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("remote-session", session_id))
 }
 
-/// 工具条静止多久后自动隐藏（02 §4.6：3s）。
-const TOOLBAR_IDLE: Duration = Duration::from_secs(3);
-
-/// 指针进入窗口上缘这条带内即视为「想看工具条」（隐藏态的手动召回）。
-const TOOLBAR_HOT: f32 = 6.0;
-
-/// 会话窗口顶部常驻条高度（02 §4.1：40）。
+/// 会话窗口顶部浏览器式顶栏高度（40：标签 34 贴底 + 菜单/caption 按钮居中）。
 const TOP_BAR_HEIGHT: f32 = 40.0;
 
-/// 控制中心胶囊高度（01 §6.23：48）。
-const CAPSULE_HEIGHT: f32 = 48.0;
+/// 标签距顶栏上缘的高度（40 − 34）：标签底缘贴顶栏底边，与下方画面连成一体。
+const TAB_TOP: f32 = 6.0;
 
-/// 胶囊 / 折叠胶囊距窗口上缘：条 40 + 12 = **恒 52**（02 §4.3）。
-const CAPSULE_TOP: f32 = TOP_BAR_HEIGHT + 12.0;
+/// 标签高度（底缘 = 顶栏底边）。
+const TAB_HEIGHT: f32 = 34.0;
 
-/// 下拉面板与胶囊的间距（01 §6.23：面板顶 = 胶囊底 + 10 = 110）。
-const PANEL_GAP: f32 = 10.0;
+/// 单个标签最大宽度（超出截断名称；再多的会话横向滚动）。
+const TAB_MAX_W: f32 = 200.0;
 
-/// 下拉面板顶（110）。
-const PANEL_TOP: f32 = CAPSULE_TOP + CAPSULE_HEIGHT + PANEL_GAP;
+/// 顶栏菜单按钮（32×32）与全屏开关的边长。
+const MENU_BTN: f32 = 32.0;
 
-/// 下拉面板固定宽（02 §4.4：**360 固定**，不随内容伸缩）。
+/// 下拉面板与顶栏底边的间距（面板顶 = 顶栏底 40 + 8 = 48）。
+const PANEL_GAP: f32 = 8.0;
+
+/// 下拉面板顶（浮层锚点 y；不参与布局）。
+const PANEL_TOP: f32 = TOP_BAR_HEIGHT + PANEL_GAP;
+
+/// 下拉面板固定宽（不随内容伸缩；角度/对齐按 360 调过）。
 const PANEL_WIDTH: f32 = 360.0;
 
-/// 面板内容滚动上限（01 §6.23：内容 > 420 高时滚动）。
+/// 面板贴右缘的默认内缩（无点击锚点：演示态 / 程序化打开）。
+const PANEL_DEFAULT_RIGHT_INSET: f32 = 12.0;
+
+/// 面板右缘允许靠近窗口右缘的最小距离（更窄的窗口下夹住，别贴边）。
+const PANEL_EDGE_MARGIN: f32 = 12.0;
+
+/// 面板内容滚动上限（内容 > 420 高时滚动）。
 const PANEL_MAX_BODY_HEIGHT: f32 = 420.0;
 
-/// 面板入场时长（02 §4.4：160ms 自 -8px 上移 + fade）。
+/// 面板入场时长（160ms 自 -8px 上移 + fade）。
 const PANEL_ENTER: Duration = Duration::from_millis(160);
 
 /// 面板入场的位移（像素）。
 const PANEL_SLIDE_PX: f32 = 8.0;
 
-/// 重连条距窗口上缘：胶囊底 100 + 12 = 112（02 §4.7）。
-const RECONNECT_TOP: f32 = CAPSULE_TOP + CAPSULE_HEIGHT + 12.0;
+/// 重连条距窗口上缘：顶栏 40 + 12 = 52（浮层）。
+const RECONNECT_TOP: f32 = TOP_BAR_HEIGHT + 12.0;
 
 /// 「测延迟」点击后按钮文字保持「已发送」的时长。
 const PING_FEEDBACK: Duration = Duration::from_millis(1200);
 
-/// 首次操作提示的自动消失时长（02 §4.7：6s）。
+/// 首次操作提示的自动消失时长（6s）。
 const HINT_LIFETIME: Duration = Duration::from_secs(6);
 
-/// 胶囊内控件的间距（02 §4.3 估算按下界算过：6 栏 + 状态簇 + 尾部在 640 宽仍有富余）。
-const BAR_ITEM_SPACING: f32 = 2.0;
+/// 全屏 HUD 倒梯形：顶宽（贴屏幕上缘；只放延迟读数，尽量小不挡画面）。
+const HUD_W_TOP: f32 = 92.0;
 
-/// 首帧尚未实测到工具条矩形时的兜底热区：胶囊位置与高度（与展开态一致）。
-fn toolbar_fallback_rect() -> egui::Rect {
-    egui::Rect::from_min_max(
-        egui::pos2(0.0, CAPSULE_TOP),
-        egui::pos2(1.0e6, CAPSULE_TOP + CAPSULE_HEIGHT),
-    )
-}
+/// 全屏 HUD 倒梯形：底宽（较窄；倒梯形 = 「倒过来的梯形」；刚好容下 `9999 ms`）。
+const HUD_W_BOTTOM: f32 = 68.0;
+
+/// 全屏 HUD 倒梯形：高（一枚小标签的高度）。
+const HUD_HEIGHT: f32 = 22.0;
+
+/// 全屏 HUD 倒梯形：底部两个圆角半径。
+const HUD_CORNER_R: f32 = 6.0;
 
 /// 取会话窗口的锁（中毒时取回内部值：一个视图锁中毒不该拖垮整个 UI）。
 fn lock(view: &Arc<Mutex<RemoteView>>) -> MutexGuard<'_, RemoteView> {
@@ -216,7 +223,7 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
         };
 
         // 锁内取值算好 builder 参数，**锁外**再注册（见模块文档：持锁注册会自死锁）。
-        let (inner, autohide) = {
+        let inner = {
             let mut v = lock(&view);
             if !v.window_open {
                 continue; // 用户隐藏 / 关窗（会话仍在引擎里）：本帧不注册即销毁窗口
@@ -229,12 +236,11 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
                     v.size_initialized = true;
                 }
             }
-            (v.inner_size, v.toolbar_autohide)
+            v.inner_size
         };
 
-        // v2 02 §4.1：会话窗口同样无边框。Windows `decorations(false)`（顶部 40px 自绘条提供
-        // 拖拽/缩放/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，
-        // 顶部条左让位 78）。其它平台保留系统边框。
+        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 40px 浏览器式顶栏提供标签/
+        // 拖拽/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，左侧让位 78）。
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_resizable(true)
@@ -262,7 +268,7 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
             viewport_id_for(&summary.session_id),
             builder,
             move |ctx, class| {
-                session_viewport_ui(ctx, class, &view_cb, &handle_cb, &sessions_cb, autohide);
+                session_viewport_ui(ctx, class, &view_cb, &handle_cb, &sessions_cb);
             },
         );
     }
@@ -280,6 +286,11 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
 ///    swapchain 回收。
 fn hide_window(ctx: &egui::Context, v: &mut RemoteView, session: &SessionHandle) {
     v.release_input(session);
+    // 面板 / 菜单锚点属于这个窗口的 UI 状态：下次从主窗口召回时不该带着旧面板一起回来。
+    v.panel = None;
+    v.panel_anim = None;
+    v.panel_right_inset = None;
+    v.panel_rect = None;
     v.set_window_open(false);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -292,7 +303,6 @@ fn session_viewport_ui(
     view: &Arc<Mutex<RemoteView>>,
     session: &SessionHandle,
     sessions: &Arc<SessionViews>,
-    autohide: bool,
 ) {
     let state = session.snapshot();
     let Some(active) = state.active.as_ref().filter(|active| {
@@ -318,7 +328,8 @@ fn session_viewport_ui(
     }
     v.window_focused = window_focused;
 
-    // 点顶部条 X = 只隐藏窗口、**不结束会话**（与「隐藏此窗口」、主窗口点 X 隐藏到托盘同一套心智）。
+    // 点窗口关闭按钮 / Alt+F4 = 只隐藏窗口、**不结束会话**（与「隐藏此窗口」、主窗口 X 隐藏到托盘
+    // 同一套心智）；会话仍在主窗口「进行中的会话」里可召回。
     let vp = ctx.input(|i| i.viewport().clone());
     if vp.close_requested() {
         hide_window(ctx, &mut v, session);
@@ -330,10 +341,17 @@ fn session_viewport_ui(
         return;
     }
 
-    // 全屏状态以 viewport 为准（用户可能用系统快捷键切的）。
+    // 全屏状态以 viewport 为准（用户可能用系统快捷键或顶栏 F11 切的）。
     v.fullscreen = vp.fullscreen.unwrap_or(false);
+    // 演示截图：`RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen` 强制走全屏渲染分支（正常启动恒 false）。
+    if crate::preview::demo_fullscreen() {
+        v.fullscreen = true;
+    }
+    if v.fullscreen {
+        // 进入全屏时收起下拉面板：全屏里没有顶栏菜单，孤零零的面板会挡住画面。
+        v.panel = None;
+    }
     handle_shortcuts(ctx, &mut v, session, sessions, &state);
-    update_toolbar_visibility(ctx, &mut v, autohide);
 
     // 首帧前把默认显示器同步给引擎：输入坐标按**所选显示器**的尺寸映射，而 `reset_session`
     // 会把 `selected_display` 清成 `None`。
@@ -362,7 +380,7 @@ fn session_viewport_ui(
     // 锁屏二次确认弹层：模态期间不注入输入、Esc 只关弹层。
     lock_confirm_modal(ctx, &mut v, session);
     // 首次会话操作提示：不抢焦点、不挡操作；面板打开 / 等待画面 / 首帧前不画。
-    session_hint(ctx, &mut v, state.sessions.len() > 1, has_frame);
+    session_hint(ctx, &mut v, has_frame);
 
     // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下 / 面板展开），或窗口
     // 失焦/最小化 → 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等。
@@ -371,7 +389,7 @@ fn session_viewport_ui(
         v.release_input(session);
     }
 
-    // 延迟胶囊恒可见、每秒都在刷新读数，所以**总是**安排定时重绘；窗口已隐藏时不再续约。
+    // 标签状态点（呼吸）与统计读数都在变：窗口打开期间按 400ms 续帧（静止画面不成片重绘）。
     if v.window_open {
         ctx.request_repaint_after(Duration::from_millis(400));
     }
@@ -380,7 +398,7 @@ fn session_viewport_ui(
 /// 本帧 `Esc` 该做什么（纯函数，便于表格驱动单测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscAction {
-    /// 控制中心面板打开：只关面板，本帧不退出全屏。
+    /// 顶部菜单面板打开：只关面板，本帧不退出全屏。
     ClosePanel,
     /// 全屏且无面板：退出全屏。
     ExitFullscreen,
@@ -522,170 +540,21 @@ fn handle_switch_shortcuts(
     }
 }
 
-/// 是否有「模态级浮层」打开（锁屏确认 / 控制中心下拉面板）。
-///
-/// 两者对工具条可见性的影响完全相同（恒可见 + 重置空闲计时），故共用一个判据；单测
-/// `panel_open_keeps_toolbar_visible` 钉住「面板也算」。
-fn modal_layer_open(v: &RemoteView) -> bool {
-    v.confirm_lock || v.panel.is_some()
-}
-
-/// 工具条自动隐藏：指针移动、位于胶囊**实测矩形**内、或指针按下时显示并重置计时；静止超时后
-/// 收成 36 高折叠胶囊。控制中心面板 / 锁屏确认打开期间**恒可见**。
-///
-/// 热区判据分两态：**可见时**用上一帧实测矩形（[`RemoteView::toolbar_rect`]，展开时是 48 高
-/// 胶囊、收起时是那枚 36 高胶囊）；**隐藏时**认上缘窄带 [`TOOLBAR_HOT`]、以及那枚可见胶囊本身。
-fn update_toolbar_visibility(ctx: &egui::Context, v: &mut RemoteView, autohide: bool) {
-    if v.toolbar_collapsed {
-        // 用户主动折叠 = 顶部只留胶囊：**不参与**自动隐藏（02 §4.6）。
-        v.toolbar_visible = false;
-        return;
-    }
-    let now = Instant::now();
-    let (moved, down, pointer) = ctx.input(|i| {
-        (
-            i.pointer.delta() != egui::Vec2::ZERO,
-            i.pointer.any_down(),
-            i.pointer.hover_pos(),
-        )
-    });
-    let decision = decide_toolbar_visibility(ToolbarInputs {
-        autohide,
-        was_visible: v.toolbar_visible,
-        pointer,
-        toolbar_rect: v.toolbar_rect.unwrap_or_else(toolbar_fallback_rect),
-        moved,
-        down,
-        idle: now.saturating_duration_since(v.last_pointer_move),
-        // 任何浮层（锁屏确认 / 控制中心下拉面板）打开期间顶栏都保持可见。
-        modal_open: modal_layer_open(v),
-    });
-    if decision.reset_activity {
-        v.last_pointer_move = now;
-    }
-    v.toolbar_visible = decision.visible;
-}
-
-/// 工具条可见性决策的输入（摊平成纯数据，便于表格驱动单测）。
-#[derive(Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "输入就是若干个独立的布尔条件（开关 / 上一帧状态 / 指针动作），拆枚举只会更难读"
-)]
-struct ToolbarInputs {
-    /// 是否开启自动隐藏。
-    autohide: bool,
-    /// 上一帧工具条是否可见。
-    was_visible: bool,
-    /// 指针当前位置（不在窗口内时为 `None`）。
-    pointer: Option<egui::Pos2>,
-    /// 材料实测矩形（见 [`update_toolbar_visibility`] 对一帧延迟的说明）。
-    toolbar_rect: egui::Rect,
-    /// 本帧指针是否移动。
-    moved: bool,
-    /// 本帧是否有指针按下。
-    down: bool,
-    /// 距上次指针活动的空闲时长。
-    idle: Duration,
-    /// 模态级浮层（锁屏确认 / 下拉面板）是否打开。
-    modal_open: bool,
-}
-
-/// 决策结果。
-struct ToolbarDecision {
-    /// 本帧工具条是否可见。
-    visible: bool,
-    /// 是否应把「最近活动时刻」重置为现在。
-    reset_activity: bool,
-}
-
-/// 工具条自动隐藏的**纯决策**：给定上一帧状态与指针，算出本帧是否可见、是否应重置活动计时。
-fn decide_toolbar_visibility(i: ToolbarInputs) -> ToolbarDecision {
-    if i.modal_open {
-        // 浮层打开：顶栏必须留在原地（它是浮层的召回入口，也是「当前档位」的读数）。
-        return ToolbarDecision {
-            visible: true,
-            reset_activity: true,
-        };
-    }
-    if !i.autohide {
-        return ToolbarDecision {
-            visible: true,
-            reset_activity: false,
-        };
-    }
-    let hot = i.pointer.is_some_and(|p| {
-        if i.was_visible {
-            i.toolbar_rect.contains(p)
-        } else {
-            // 隐藏时：上缘窄带，或指针停在胶囊上（隐藏态的实测矩形就是胶囊，见 `render`）。
-            p.y <= TOOLBAR_HOT || i.toolbar_rect.contains(p)
-        }
-    });
-    if i.moved || hot || i.down {
-        ToolbarDecision {
-            visible: true,
-            reset_activity: true,
-        }
-    } else if i.idle >= TOOLBAR_IDLE {
-        ToolbarDecision {
-            visible: false,
-            reset_activity: false,
-        }
-    } else {
-        ToolbarDecision {
-            visible: i.was_visible,
-            reset_activity: false,
-        }
-    }
-}
-
-/// 用户主动折叠胶囊时的点击 / 悬停判定（02 §4.6 / §8.2）：**只有点击**才展开，悬停不给展开
-/// （避免鼠标经过顶部误展开）；自动隐藏态的召回由 [`decide_toolbar_visibility`] 处理。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PillAction {
-    /// 展开控制中心。
-    Expand,
-    /// 无动作。
-    None,
-}
-
-fn pill_intent(clicked: bool, hovered: bool) -> PillAction {
-    match (clicked, hovered) {
-        (true, _) => PillAction::Expand,
-        (false, _) => PillAction::None,
-    }
-}
-
-// ── 窗口主体（v2 02 §4.1 / §4.3） ──────────────────────────────────────────────
-
-/// 控制中心胶囊的底板：48 高（内容 32 + 上下 8）、r24、padding x 10、`glass_fill` +
-/// 1px `glass_stroke` + `shadow_2`。
-///
-/// 不复用 `theme::toolbar_frame`：那个给日志页工具条用（上下 10 → 内容 32 时总高 52），
-/// 而胶囊必须正好 48——顶 52 与面板顶 110 都是按 48 算的。
-fn capsule_frame(style: &egui::Style) -> egui::Frame {
-    let p = theme::palette(style);
-    egui::Frame::new()
-        .fill(p.glass_fill)
-        .stroke(Stroke::new(1.0_f32, p.glass_stroke))
-        .corner_radius(CornerRadius::same(24))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .shadow(theme::shadow_2(&p))
-}
+// ── 窗口主体（v4：Edge 式顶栏 + 全屏 HUD） ─────────────────────────────────────
 
 /// 渲染窗口主体（非嵌入路径）。`embedded` 走 [`render_embedded`]（集成不支持多窗口时的兜底）。
 ///
-/// # 浮层，而不是面板（缺陷「隐现挪动/缩放画面」的根除）
+/// # 顶栏是布局 chrome
 ///
-/// 顶条、控制中心胶囊、下拉面板、重连条、统计角标、提示条一律是 `egui::Area` 浮层，**不参与
-/// 布局**：画面矩形只由窗口尺寸与缩放档位决定。右侧文件侧栏是**唯一的**真面板（用户主动展开，
-/// 画面随之变窄）——且必须在 `CentralPanel` **之前**展示，否则占不到右侧那一条。
+/// `top_bar` 是 `TopBottomPanel::top`：先占掉 40px，`CentralPanel` 只在剩余区域画画面/缩放/
+/// 捕获输入，所以画面永远不会被标签条或菜单按钮遮住。全屏时 chrome 隐藏，画面铺满整窗，
+/// 顶部只浮一枚倒梯形 HUD（[`fullscreen_hud`]）。
 ///
 /// # 层次（由下到上）
 ///
-/// 右侧栏（真面板）→ 画面 → 40px 顶条 → 胶囊 / 折叠胶囊（恒 y = 52）→ 下拉面板（顶 110）→
-/// 重连条（y = 112）→ 统计角标（左下）→ 8 向缩放热区（最后创建 → 同层内优先命中）。
+/// 顶栏（布局）→ 右侧栏（真面板）→ 画面 → 下拉面板（顶 48）/ 重连条（y = 52）/
+/// 统计角标（左下）/ 首次提示（底 12）/ 全屏 HUD（全屏时顶部居中）/ 锁屏确认（Modal）→
+/// 8 向缩放热区（最后创建 → 同层内优先命中）。
 fn render(
     v: &mut RemoteView,
     ctx: &egui::Context,
@@ -699,30 +568,30 @@ fn render(
         render_embedded(v, ctx, session, sessions, active, state);
         return;
     }
-    let screen_w = ctx.screen_rect().width();
-    // 右侧文件 / 剪贴板侧栏：唯一的真面板（在 CentralPanel 之前展示才真正占掉右侧一条）。
+    let p = theme::palette(ctx.style().as_ref());
+    let fullscreen = v.fullscreen;
+    // ① 浏览器式顶栏（标签条 + 菜单 + caption）。全屏时不画（chrome 隐藏）。
+    if !fullscreen && top_bar(ctx, v, session, sessions, state, active) {
+        return; // 点了 caption ✕：窗口已隐藏，本帧不再画其余内容
+    }
+    // ② 右侧文件 / 剪贴板侧栏：唯一的真面板（在 CentralPanel 之前展示才真正占掉右侧一条）。
     if v.side_panel_open {
         side_panel(ctx, v, session, state, active);
     }
-    // 画面铺满整块中央区域：浮层不推画面。
+    // ③ 画面铺满顶栏之下的剩余区域（全屏时铺满整窗，chrome 全隐）。
     egui::CentralPanel::default()
         .frame(theme::scene_frame(&ctx.style()))
         .show(ctx, |ui| scene(ui, v, session, active));
 
-    // ① 40px 常驻顶条（单会话标题 / 多会话标签条 + Windows caption 3 键）。
-    if top_bar(ctx, v, session, sessions, state, active) {
-        return; // 点了 caption ✕：窗口已隐藏，本帧不再画其余浮层
+    // ④ 下拉面板（宽 360、浮层、右缘贴近触发按钮）；全屏时没有菜单入口，强制关闭。
+    if fullscreen {
+        v.panel = None;
+        fullscreen_hud(ctx, state, &p);
+    } else {
+        control_panel(ctx, v, session, sessions, state, active);
     }
-    let p = theme::palette(ctx.style().as_ref());
 
-    // ② 控制中心胶囊 / 36px 折叠胶囊（恒 y = 52）。
-    let tier = ToolbarTier::of(screen_w);
-    render_capsule(ctx, v, session, state, active, tier, &p);
-
-    // ③ 下拉面板（顶 110、宽 360、与胶囊同轴居中）。
-    control_panel(ctx, v, session, sessions, state, active);
-
-    // ④ 重连条（胶囊下 12 → y = 112；面板打开时不画，避免与面板重叠）。
+    // ⑤ 重连条（顶栏 40 + 12 = 52；面板打开时不画，避免与面板重叠）。
     if v.reconnect_note.is_some() && v.panel.is_none() && !v.confirm_lock {
         egui::Area::new(egui::Id::new("session_reconnect"))
             .order(egui::Order::Foreground)
@@ -749,7 +618,7 @@ fn render(
         v.poll_keyframe_rate(total, Instant::now());
     }
 
-    // ⑤ 统计角标（左下 12/12，160×96）：面板开 / 模态 / 仅文件 / 首帧前不画。
+    // ⑥ 统计角标（左下 12/12，160×96）：面板开 / 模态 / 仅文件 / 首帧前不画。
     if v.stats_overlay
         && v.panel.is_none()
         && !v.confirm_lock
@@ -759,15 +628,15 @@ fn render(
         stats_overlay(ctx, v, active, state);
     }
 
-    // ⑥ 8 向缩放热区：**最后**创建——同层内后注册者先命中，指针落在上缘 5px / 四角 12×12 时
-    // 优先缩放而不是拖顶条或点标签项（02 §4.2）。最大化 / 全屏由它自己跳过。
+    // ⑦ 8 向缩放热区：**最后**创建——同层内后注册者先命中，指针落在上缘 5px / 四角 12×12 时
+    // 优先缩放而不是拖顶栏（全屏 / 最大化由它自己跳过）。
     widgets::window_resize_handles(ctx);
 }
 
-/// 嵌入兜底路径：把同样的 chrome 塞进一个 `egui::Window`（无独立视口时只有这一条路）。
+/// 嵌入兜底路径：把同样的菜单塞进一个 `egui::Window`（无独立视口时只有这一条路）。
 ///
-/// 没有无边框 titlebar / 8 向缩放热区（宿主窗口有自己的边框）；其余（胶囊、面板、重连条、
-/// 侧栏、画面）复用同一套渲染函数，只是不再用屏幕锚定的 `Area` 算外点关闭。
+/// 没有浏览器顶栏 / 标签条 / 8 向缩放热区（宿主窗口有自己的标题栏）：一行状态 + 菜单按钮、
+/// 内联面板、重连条、侧栏、画面直接按顺序叠在窗口内容里。
 fn render_embedded(
     v: &mut RemoteView,
     ctx: &egui::Context,
@@ -781,16 +650,34 @@ fn render_embedded(
         .default_size([900.0, 620.0])
         .show(ctx, |ui| {
             let p = theme::palette(ui.style());
-            let tier = ToolbarTier::of(ui.available_width());
-            if v.toolbar_collapsed || !v.toolbar_visible {
-                let _ = collapsed_pill(ui, v, state, active, &p);
-            } else {
-                let bar = capsule_frame(ui.style()).show(ui, |ui| {
-                    control_center(ui, v, session, state, active, tier);
-                });
-                v.capsule_rect = Some(bar.response.rect);
-                v.toolbar_rect = Some(bar.response.rect);
-            }
+            ui.horizontal(|ui| {
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ui.max_rect())
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                left.spacing_mut().item_spacing.x = 6.0;
+                let dot = state_dot_color(left.ctx(), state, active, &p);
+                let (dot_rect, _) =
+                    left.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                left.painter().circle_filled(dot_rect.center(), 4.0, dot);
+                left.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        active.peer_name,
+                        state_label(active.state)
+                    ))
+                    .font(icons::heading_font(14.0))
+                    .color(p.text_1),
+                );
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ui.max_rect())
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                category_buttons(&mut right, v, active, &p);
+            });
+            ui.add_space(6.0);
             if let Some(kind) = v.panel {
                 let frame = theme::panel_frame(ui.style()).show(ui, |ui| {
                     ui.set_width(PANEL_WIDTH - 32.0);
@@ -820,10 +707,10 @@ fn render_embedded(
         });
 }
 
-/// 右侧文件 / 剪贴板侧栏（真面板）：右侧贴边、顶 40（让开顶条）、宽 320（W < 900 → 280）、
-/// 底贴窗底；`card` 底 + 左上让开顶条的内边距。
+/// 右侧文件 / 剪贴板侧栏（真面板）：右侧贴边、宽 320（W < 900 → 280）、底贴窗底；`card` 底。
 ///
 /// 画面随之变窄是用户主动展开的结果（不是浮层那种隐现）——所以它是唯一不遵守「不推画面」的面板。
+/// 它排在顶栏之后自动从顶栏下方开始（顶栏是 `TopBottomPanel`，已占掉垂直空间）。
 fn side_panel(
     ctx: &egui::Context,
     v: &mut RemoteView,
@@ -837,19 +724,17 @@ fn side_panel(
     } else {
         320.0
     };
-    let top_pad = 10_i8;
     egui::SidePanel::right("session_side")
         .resizable(false)
         .exact_width(width)
         .frame(egui::Frame::new().fill(p.card).inner_margin(egui::Margin {
             left: 14,
             right: 10,
-            top: top_pad,
+            top: 10,
             bottom: 10,
         }))
         .show(ctx, |ui| {
-            // 让开 40px 顶条（顶条是 Foreground 浮层，会盖在侧栏上方）。
-            ui.add_space(TOP_BAR_HEIGHT);
+            // 顶栏是 TopBottomPanel（先占位），侧栏天然从它下方开始。
             ui.horizontal(|ui| {
                 widgets::card_header_with_icon(ui, Some(Icon::Download), "文件与剪贴板", None);
                 widgets::right_row_sized(ui, 28.0, |ui| {
@@ -865,12 +750,14 @@ fn side_panel(
         });
 }
 
-// ── 40px 常驻顶条（02 §4.1 / 01 §6.22） ───────────────────────────────────────
+// ── 40px 浏览器式顶栏（v4） ────────────────────────────────────────────────────
 
-/// 会话窗口顶部 40px 常驻条（`nav` 底 + 底边 1px `divider`）：**不消失**——无边框窗口必须有
-/// 标题与 caption 的载体（02 §4.1 的「单会话退化为条内容」）。
+/// 会话窗口顶部 40px 顶栏（`nav` 底 + 底缘 1px divider）——**布局 chrome，不消失**。
 ///
-/// 返回 `true` 表示本帧点了 caption ✕（窗口已隐藏；调用方应停止画其余浮层）。
+/// 结构（左 → 右）：标签条（每个会话一个标签；macOS 左侧 78 给原生红绿灯让位）→ 空白拖拽区 →
+/// 菜单图标（6 栏 + 全屏）→（Windows）divider + caption 3 键。
+///
+/// 返回 `true` 表示本帧点了 caption ✕（窗口已隐藏；调用方应停止画其余内容）。
 fn top_bar(
     ctx: &egui::Context,
     v: &mut RemoteView,
@@ -880,169 +767,149 @@ fn top_bar(
     active: &ActiveSessionInfo,
 ) -> bool {
     let p = theme::palette(ctx.style().as_ref());
-    let width = ctx.screen_rect().width();
-    let has_tabs = state.sessions.len() > 1;
     let mut hidden = false;
-    let mut bar_out = None;
-    egui::Area::new(egui::Id::new("session_top_bar"))
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::LEFT_TOP, egui::Vec2::ZERO)
+    let panel = egui::TopBottomPanel::top("session_top_bar")
+        .resizable(false)
+        .show_separator_line(false)
+        .exact_height(TOP_BAR_HEIGHT)
+        .frame(theme::tab_strip_frame(ctx.style().as_ref()))
         .show(ctx, |ui| {
-            // `tab_strip_frame` 的左右 8 内边距就是条内容的左 padding 8（mac 再补 70 → 78）；
-            // 内容宽 = 窗宽 − 16，加回左右 8 边距正好铺满全宽。
-            let frame = theme::tab_strip_frame(ui.style()).show(ui, |ui| {
-                let (bar, _) = ui.allocate_exact_size(
-                    egui::vec2((width - 16.0).max(1.0), TOP_BAR_HEIGHT),
-                    egui::Sense::hover(),
-                );
-                // 拖拽区先注册（整条）；标签与 caption 按钮之后注册 → 命中优先落到它们。
-                let drag = ui.interact(
-                    bar,
-                    ui.id().with("session_bar_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag.dragged() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if drag.double_clicked() {
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-                if has_tabs {
-                    tab_row(ui, bar, session, sessions, state, &p);
-                } else {
-                    single_title(ui, bar, state, active, &p);
-                }
-                if cfg!(target_os = "macos") {
-                    // macOS 用原生红绿灯：右侧不画按钮，左侧 78 让位已在标题 / 标签行里留出。
-                    return;
-                }
+            let bar = ui.max_rect();
+            // 底缘 1px 发丝线先画：激活标签底色随后的填充会盖住它自己那一段，让标签与画面连成一体。
+            ui.painter().hline(
+                bar.x_range(),
+                bar.bottom() - 0.5,
+                Stroke::new(1.0_f32, p.divider),
+            );
+
+            // 拖拽区先注册（整条）；标签 / 菜单 / window 按钮之后注册 → 命中优先落到它们。
+            let drag = ui.interact(
+                bar,
+                ui.id().with("session_bar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag.dragged() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
+            // 右侧菜单簇（右 → 左）：caption → divider → 全屏 → 6 栏菜单（块内仍按左→右排）。
+            let cluster_left = {
                 let mut right = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(bar)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
-                right.spacing_mut().item_spacing.x = 0.0;
-                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                if widgets::caption_button_sized(
-                    &mut right,
-                    widgets::CaptionKind::Close,
-                    TOP_BAR_HEIGHT,
-                )
-                .clicked()
-                {
-                    hide_window(ctx, v, session);
-                    hidden = true;
-                }
-                let max_kind = if maximized {
-                    widgets::CaptionKind::Restore
+                right.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                if cfg!(target_os = "macos") {
+                    // 红绿灯在左；右侧菜单离窗口右缘留 8px。
+                    right.add_space(8.0);
                 } else {
-                    widgets::CaptionKind::Maximize
-                };
-                if widgets::caption_button_sized(&mut right, max_kind, TOP_BAR_HEIGHT).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    // caption 3 键：先关（最右）→ 最大化/还原 → 最小化；关 = hide_window（不结束会话）。
+                    if widgets::caption_button_sized(
+                        &mut right,
+                        widgets::CaptionKind::Close,
+                        TOP_BAR_HEIGHT,
+                    )
+                    .clicked()
+                    {
+                        hidden = true;
+                        hide_window(ctx, v, session);
+                    }
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let max_kind = if maximized {
+                        widgets::CaptionKind::Restore
+                    } else {
+                        widgets::CaptionKind::Maximize
+                    };
+                    if widgets::caption_button_sized(&mut right, max_kind, TOP_BAR_HEIGHT).clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if widgets::caption_button_sized(
+                        &mut right,
+                        widgets::CaptionKind::Minimize,
+                        TOP_BAR_HEIGHT,
+                    )
+                    .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    // 菜单与 caption 之间 1px divider（左右各 6）。
+                    bar_divider(&mut right, 20.0, 6.0, &p);
                 }
-                if widgets::caption_button_sized(
+                // 全屏开关（32×32 图标）。
+                if widgets::toolbar_toggle(
                     &mut right,
-                    widgets::CaptionKind::Minimize,
-                    TOP_BAR_HEIGHT,
+                    Icon::Fullscreen,
+                    false,
+                    "切换全屏（F11；全屏时 Esc 退出）",
                 )
                 .clicked()
                 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    enter_fullscreen(ctx, v);
                 }
-                if has_tabs {
-                    // 标签与 caption 之间 1px divider（左右各 8）。
-                    bar_divider(&mut right, 24.0, 8.0, &p);
-                }
-            });
-            let rect = frame.response.rect;
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left(), rect.bottom() - 0.5),
-                    egui::pos2(rect.right(), rect.bottom() - 0.5),
-                ],
-                Stroke::new(1.0_f32, p.divider),
+                category_buttons(&mut right, v, active, &p);
+                right.min_rect().left()
+            };
+            if hidden {
+                return; // 窗口已隐藏：本帧不画标签 / 不响应其它点击
+            }
+
+            // 标签条：占满「左内边距 → 菜单簇左缘 − 8」；macOS 再补 70 = 红绿灯让位 78。
+            let tabs_right = (cluster_left - 8.0).max(bar.left() + 96.0);
+            let tabs_rect =
+                Rect::from_min_max(bar.left_top(), egui::pos2(tabs_right, bar.bottom()));
+            let mut tabs = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(tabs_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            bar_out = Some(rect);
+            tabs_ui(&mut tabs, session, sessions, state, &p);
         });
-    v.tab_strip_rect = bar_out;
+    let rect = panel.response.rect;
+    // 顶栏整条外框（含全宽）：点面板外关闭的判据之一（点在标签 / 菜单上不算点外）。
+    v.tab_strip_rect = Some(rect);
     hidden
 }
 
-/// 单会话条内容：`StatusDot` 8 →（mac 让位 78）→ 设备名 14 Semibold → `· {state_label}` 13
-/// `text_2` →（仅观看 / 仅文件）模式 Badge 22。**不做主题按钮**（02 §4.1）。
-fn single_title(
+/// 标签条：顶留 6（标签高 34、底缘贴顶栏底边）；macOS 左让位 70（加顶栏左 8 = 78）；
+/// 会话多到放不下时横向滚动（6px 浮条）。
+fn tabs_ui(
     ui: &mut Ui,
-    bar: Rect,
-    state: &RemoteUiState,
-    active: &ActiveSessionInfo,
-    p: &theme::Palette,
-) {
-    let mut left = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(bar)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    left.spacing_mut().item_spacing.x = 6.0;
-    if cfg!(target_os = "macos") {
-        // `tab_strip_frame` 已给 8；再补 70 = 78（红绿灯让位）。
-        left.add_space(70.0);
-    }
-    let dot = state_dot_color(left.ctx(), state, active, p);
-    let (dot_rect, _) = left.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-    left.painter().circle_filled(dot_rect.center(), 4.0, dot);
-    let name_font = icons::heading_font(14.0);
-    // 名称宽度上限：给状态后缀、模式徽标与 Windows caption（132）留够位置。
-    let max_name = (bar.width() - 280.0).max(60.0);
-    let name = widgets::truncate_to_width(left.painter(), &active.peer_name, &name_font, max_name);
-    left.label(RichText::new(name).font(name_font).color(p.text_1));
-    left.label(
-        RichText::new(format!("· {}", state_label(active.state)))
-            .size(13.0)
-            .color(p.text_2),
-    );
-    if active.mode != RemoteMode::Control {
-        let tip = if active.mode == RemoteMode::ViewOnly {
-            "仅观看：键鼠输入不会发送到远端；「交互」面板里可请求控制"
-        } else {
-            "仅文件传输：不传输画面，也不会发送键鼠输入"
-        };
-        let badge = widgets::badge(
-            &mut left,
-            mode_short(active.mode),
-            widgets::Tone::Accent,
-            Some(Icon::Shield),
-        );
-        widgets::tooltip(&left, &badge, tip);
-    }
-}
-
-/// 多会话条内容：横向标签行（溢出 6px 浮条横滚）。
-fn tab_row(
-    ui: &mut Ui,
-    bar: Rect,
     own: &SessionHandle,
     sessions: &Arc<SessionViews>,
     state: &RemoteUiState,
     p: &theme::Palette,
 ) {
-    let mut left = ui.new_child(
+    let avail_w = ui.available_width().max(1.0);
+    let (strip_rect, _) = ui.allocate_exact_size(
+        egui::vec2(avail_w, TAB_TOP + TAB_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let mut strip = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bar)
+            .max_rect(Rect::from_min_size(
+                egui::pos2(strip_rect.left(), strip_rect.top() + TAB_TOP),
+                egui::vec2(avail_w, TAB_HEIGHT),
+            ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    left.spacing_mut().item_spacing.x = 0.0;
+    strip.spacing_mut().item_spacing.x = 0.0;
+    strip.add_space(8.0);
     if cfg!(target_os = "macos") {
-        left.add_space(70.0);
+        strip.add_space(70.0);
     }
     egui::ScrollArea::horizontal()
         .id_salt("session_tab_strip_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .max_height(TOP_BAR_HEIGHT)
-        .auto_shrink([false, true])
-        .show(&mut left, |ui| {
-            ui.horizontal(|ui| {
+        .max_height(TAB_HEIGHT)
+        .auto_shrink([false, false])
+        .show(&mut strip, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for summary in &state.sessions {
                     session_tab(ui, own, sessions, summary, p);
@@ -1051,11 +918,12 @@ fn tab_row(
         });
 }
 
-/// 单个会话标签项（01 §6.22）：高 30、r8、padding x 8、max 宽 180；
-/// 状态点 7 + 名称 13（截断）+（被控）`Lock` 10 +（持焦点）6px `accent` 点 + ✕ 20×20（命中 28×28）。
+/// 单个会话标签（浏览器式）：高 34、底缘贴顶栏底边；激活 = `bg` 底 + 上圆角 8 + 顶部 2px accent
+/// 线（与画面连成一体），未激活 hover 淡底；状态点 7 + 名称 13（截断，最大宽 200）+
+///（被控）`Lock` 10 +（持焦点）6px `accent` 点 + ✕（视觉 18 / 命中 26；激活或悬停才显示）。
 ///
-/// 激活态表达的是**本窗口会话**（不是引擎焦点）：底 `card` + 1px `border` + 文字 `text_1`
-/// （浅色加 `shadow_1`）；被控标签禁用：无 hover 底、无 ✕、不进 Tab 序、tooltip 说明原因。
+/// 激活态表达的是**本窗口会话**（不是引擎焦点）；点未激活的控制器标签 → `sessions.activate`
+/// （激活并前置那条会话的窗口）；被控标签禁用：无 hover 底、无 ✕、tooltip 说明原因。
 #[expect(
     clippy::too_many_lines,
     reason = "标签项要按「底 / 点 / 名 / Lock / 焦点点 / ✕」同一坐标系顺序绘制并处理两处命中；拆开只会把同一组定位常量反复传递"
@@ -1070,75 +938,88 @@ fn session_tab(
     let is_own = summary.session_id == own.id();
     let controlled = summary.role == SessionRole::Controlled;
     let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
-    // 固定开销：左右 padding 16 + 点 7 + 间隔 6 +（被控）16 +（焦点点）12 + ✕ 占位 20。
-    let fixed: f32 = 16.0
-        + 7.0
-        + 6.0
-        + if controlled { 16.0 } else { 0.0 }
-        + if summary.focused { 12.0 } else { 0.0 }
-        + 20.0;
-    let max_name = (180.0 - fixed).max(40.0);
+    let pad_x = 10.0;
+    let dot_w = 7.0;
+    let gap = 6.0;
+    let lock_w = if controlled { 10.0 + 6.0 } else { 0.0 };
+    let focus_w = if summary.focused { 6.0 + 6.0 } else { 0.0 };
+    let close_w = 24.0;
+    let fixed = pad_x * 2.0 + dot_w + gap + lock_w + focus_w + close_w;
+    let max_name = (TAB_MAX_W - fixed).max(36.0);
     let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, max_name);
     let name_w = ui
         .painter()
         .layout_no_wrap(name.clone(), name_font.clone(), p.text_1)
         .size()
         .x;
-    let width = (fixed + name_w).min(180.0);
+    let width = (fixed + name_w).min(TAB_MAX_W);
     let sense = if controlled {
         egui::Sense::hover()
     } else {
         egui::Sense::click()
     };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), sense);
     let radius = CornerRadius::same(8);
     if is_own {
-        if !p.dark {
-            ui.painter()
-                .add(egui::Shape::Rect(theme::shadow_1(p).as_shape(rect, radius)));
-        }
-        ui.painter().rect_filled(rect, radius, p.card);
-        ui.painter().rect_stroke(
+        // 激活标签：bg 底（= 画面底色）+ 上圆角、底缘贴顶栏底边；盖住底缘发丝线 → 与画面连成一体。
+        ui.painter().rect_filled(
             rect,
-            radius,
-            Stroke::new(1.0_f32, p.border),
-            egui::StrokeKind::Inside,
+            CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            },
+            p.bg,
+        );
+        let bar_w = (rect.width() - 24.0).max(4.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                egui::pos2(rect.center().x - bar_w / 2.0, rect.top() + 2.0),
+                egui::vec2(bar_w, 2.0),
+            ),
+            CornerRadius::same(1),
+            p.accent,
         );
     } else if !controlled && resp.hovered() {
-        ui.painter().rect_filled(rect, radius, p.hover);
+        // 未激活 hover：淡底圆角 8，底缘留 1px 不压发丝线。
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                rect.left_top(),
+                egui::pos2(rect.right(), rect.bottom() - 1.0),
+            ),
+            radius,
+            p.hover,
+        );
     }
     let cy = rect.center().y;
-    let mut x = rect.left() + 8.0;
+    let mut x = rect.left() + pad_x;
     ui.painter().circle_filled(
         egui::pos2(x + 3.5, cy),
         3.5,
         widgets::session_dot_color(summary, p),
     );
-    x += 7.0 + 6.0;
+    x += dot_w + gap;
     let text_color = if is_own || (!controlled && resp.hovered()) {
         p.text_1
     } else {
         p.text_2
     };
-    ui.painter().text(
-        egui::pos2(x, cy),
-        egui::Align2::LEFT_CENTER,
-        name,
-        name_font,
-        text_color,
-    );
-    x += name_w + 6.0;
+    widgets::paint_text_vcentered(ui.painter(), x, cy, &name, name_font.clone(), text_color);
+    x += name_w;
     if controlled {
+        x += 6.0;
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(egui::pos2(x + 5.0, cy), egui::vec2(10.0, 10.0)),
+            Rect::from_min_size(egui::pos2(x, cy - 5.0), egui::vec2(10.0, 10.0)),
             Icon::Lock,
             p.text_3,
             1.5,
         );
-        x += 10.0 + 6.0;
+        x += 10.0;
     }
     if summary.focused {
+        x += 6.0;
         ui.painter()
             .circle_filled(egui::pos2(x + 3.0, cy), 3.0, p.accent);
     }
@@ -1155,16 +1036,14 @@ fn session_tab(
         );
         return;
     }
-    // ✕：20×20 视觉、28×28 命中；激活恒显、未激活 hover 才显（位置常驻，悬停不跳宽）。
+    // ✕：视觉 18×18、命中 26×26；激活恒显、未激活 hover 才显（位置常驻，悬停不跳宽）。
     // 后注册 → 命中优先于整项；点它只断这一条会话，不再触发切换。
     let close_id = ui.make_persistent_id(("session_tab_close", summary.session_id.as_str()));
-    let close_hit = Rect::from_center_size(
-        egui::pos2(rect.right() - 8.0 - 10.0, cy),
-        egui::vec2(28.0, 28.0),
-    );
+    let close_center = egui::pos2(rect.right() - pad_x - 9.0, cy);
+    let close_hit = Rect::from_center_size(close_center, egui::vec2(26.0, 26.0));
     let close_resp = ui.interact(close_hit, close_id, egui::Sense::click());
     if is_own || resp.hovered() || close_resp.hovered() {
-        let close_btn = Rect::from_center_size(close_hit.center(), egui::vec2(20.0, 20.0));
+        let close_btn = Rect::from_center_size(close_center, egui::vec2(20.0, 20.0));
         if close_resp.hovered() {
             ui.painter()
                 .rect_filled(close_btn, CornerRadius::same(6), p.hover);
@@ -1176,7 +1055,7 @@ fn session_tab(
         };
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(close_hit.center(), egui::vec2(10.0, 10.0)),
+            Rect::from_center_size(close_center, egui::vec2(10.0, 10.0)),
             Icon::Close,
             close_color,
             1.5,
@@ -1194,6 +1073,9 @@ fn session_tab(
         // 激活另一条控制器会话（含隐藏召回）：`sessions.activate` 设焦点并前置那个窗口。
         sessions.activate(ui.ctx(), own.manager(), &summary.session_id, summary.role);
     }
+    if !controlled && !is_own && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     widgets::tooltip(
         ui,
         &resp,
@@ -1201,161 +1083,25 @@ fn session_tab(
     );
 }
 
-// ── 控制中心胶囊 / 折叠胶囊（02 §4.3 / §4.6 / 01 §6.23） ────────────────────────
-
-/// 胶囊 / 折叠胶囊共用的定位（恒 y = 52，顶部水平居中）：展开画 48 高胶囊，折叠或自动隐藏
-/// 画 36 高延迟胶囊。两者的实测矩形都写回 `toolbar_rect`（自动隐藏热区）与 `capsule_rect`
-/// （点面板外关闭的判据之一）。
-fn render_capsule(
-    ctx: &egui::Context,
-    v: &mut RemoteView,
-    session: &SessionHandle,
-    state: &RemoteUiState,
-    active: &ActiveSessionInfo,
-    tier: ToolbarTier,
-    p: &theme::Palette,
-) {
-    let collapsed = v.toolbar_collapsed || !v.toolbar_visible;
-    let area = egui::Area::new(egui::Id::new(if collapsed {
-        "session_toolbar_pill"
-    } else {
-        "session_control_center"
-    }))
-    .order(egui::Order::Foreground)
-    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, CAPSULE_TOP))
-    .show(ctx, |ui| {
-        if collapsed {
-            let _ = collapsed_pill(ui, v, state, active, p);
-        } else {
-            let frame = capsule_frame(ui.style()).show(ui, |ui| {
-                control_center(ui, v, session, state, active, tier);
-            });
-            // 顶缘 1px 高光（沿上缘，左右各缩 24；圆角段不画，视觉上等价）。
-            let rect = frame.response.rect;
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left() + 24.0, rect.top() + 0.5),
-                    egui::pos2(rect.right() - 24.0, rect.top() + 0.5),
-                ],
-                Stroke::new(1.0_f32, p.glass_highlight),
-            );
-        }
-    });
-    let rect = area.response.rect;
-    v.toolbar_rect = Some(rect);
-    v.capsule_rect = Some(rect);
-}
-
-/// 控制中心胶囊内容：状态簇 │ 6 栏 │ 全屏 + 退出（02 §4.3）。
-///
-/// 两档（[`ToolbarTier`]）在渲染前就定好——`Area` 不会换行，事后看有没有溢出来不及。
-/// 不做「更多」面板、不做第三/四档：栏目的 tooltip 恒带当前值摘要（纯图标档的唯一信息通道）。
-fn control_center(
-    ui: &mut Ui,
-    v: &mut RemoteView,
-    session: &SessionHandle,
-    state: &RemoteUiState,
-    active: &ActiveSessionInfo,
-    tier: ToolbarTier,
-) {
-    let p = theme::palette(ui.style());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(BAR_ITEM_SPACING, 0.0);
-        status_cluster(ui, state, active, &p);
-        category_buttons(ui, v, active, tier, &p);
-        bar_divider(ui, 24.0, 8.0, &p);
-        // 全屏：32×32 图标开关（开 = accent_soft 底 + accent 图标）。
-        if widgets::toolbar_toggle(
-            ui,
-            Icon::Fullscreen,
-            v.fullscreen,
-            "切换全屏（F11；全屏时 Esc 退出）",
+/// 该栏目在当前会话模式下是否隐藏：仅文件模式隐藏 显示屏 / 画质 / 声音（无可调项）。
+#[must_use]
+fn category_hidden(kind: ControlPanelKind, mode: RemoteMode) -> bool {
+    mode == RemoteMode::FileTransfer
+        && matches!(
+            kind,
+            ControlPanelKind::Display | ControlPanelKind::Quality | ControlPanelKind::Sound
         )
-        .clicked()
-        {
-            v.fullscreen = !v.fullscreen;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
-        }
-        // 退出：Danger 文字按钮（破坏性动作不能只有图标）。
-        let exit = widgets::button_sized(
-            ui,
-            "退出",
-            Some(Icon::Logout),
-            widgets::ButtonKind::Danger,
-            32.0,
-            13.0,
-        );
-        widgets::tooltip(ui, &exit, "结束本次远程会话");
-        if exit.clicked() {
-            session.abort();
-        }
-    });
 }
 
-/// 1px 竖分隔线：占位宽 `margin * 2 + 1`，线长 `height`（垂直居中）。
-fn bar_divider(ui: &mut Ui, height: f32, margin: f32, p: &theme::Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(margin * 2.0 + 1.0, 32.0), Sense::hover());
-    let cy = rect.center().y;
-    ui.painter().vline(
-        rect.center().x,
-        egui::Rangef::new(cy - height / 2.0, cy + height / 2.0),
-        Stroke::new(1.0_f32, p.divider),
-    );
-}
-
-/// 状态簇：状态点 8（呼吸规则见 [`state_dot_color`]）+ gap 6 + 延迟 `Num` 13 `text_1`
-/// （无读数 → `—`）+ 1px×20 `divider`（左右 10）。tooltip「{状态} · {路径} · {延迟}」。
+/// 顶栏菜单的 6 个图标按钮（32×32，从左到右 = `ControlPanelKind::ALL`；仅文件模式隐藏
+/// 显示屏 / 画质 / 声音）。点同一栏关闭、点其它栏直接切换；打开时记录按钮右缘作为面板锚点。
 ///
-/// **不含**模式徽标与「请求控制」：前者移到单会话顶条 Badge，后者在「交互」面板（02 §4.3）。
-fn status_cluster(
-    ui: &mut Ui,
-    state: &RemoteUiState,
-    active: &ActiveSessionInfo,
-    p: &theme::Palette,
-) {
-    let text = state
-        .latency_ms
-        .map_or_else(|| UNKNOWN.to_owned(), |ms| format!("{ms} ms"));
-    let font = theme::font_num();
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(text.clone(), font.clone(), p.text_1)
-        .size()
-        .x;
-    let width = 14.0 + text_w + 10.0 + 1.0 + 10.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::hover());
-    let cy = rect.center().y;
-    let dot = state_dot_color(ui.ctx(), state, active, p);
-    ui.painter()
-        .circle_filled(egui::pos2(rect.left() + 4.0, cy), 4.0, dot);
-    ui.painter().text(
-        egui::pos2(rect.left() + 14.0, cy),
-        egui::Align2::LEFT_CENTER,
-        text,
-        font,
-        p.text_1,
-    );
-    ui.painter().vline(
-        rect.left() + 14.0 + text_w + 10.0,
-        egui::Rangef::new(cy - 10.0, cy + 10.0),
-        Stroke::new(1.0_f32, p.divider),
-    );
-    let path = state.transport.map_or(UNKNOWN, transport_label);
-    let latency = state
-        .latency_ms
-        .map_or_else(|| UNKNOWN.to_owned(), |ms| format!("{ms} ms"));
-    let tip = format!("{} · {path} · {latency}", state_label(active.state));
-    widgets::tooltip(ui, &resp, &tip);
-}
-
-/// 六个栏目按钮（02 §4.3 矩阵）：仅文件模式隐藏「显示屏 / 画质 / 声音」；显示屏栏在
-/// `displays.len() <= 1` 时禁用并说明原因。再做一次同栏点击即关闭、他栏直切。
+/// 为什么用固定宽子 UI：调用方常处于 `right_to_left` 布局（caption 在右）；这里先按可见栏数
+/// 占一块定宽区域，块内再按左→右排，两个方向都不乱。
 fn category_buttons(
     ui: &mut Ui,
     v: &mut RemoteView,
     active: &ActiveSessionInfo,
-    tier: ToolbarTier,
     p: &theme::Palette,
 ) {
     let displays = v.displays();
@@ -1365,49 +1111,46 @@ fn category_buttons(
     } else {
         "仅一台显示器"
     };
-    let icon_only = !tier.shows_category_text();
-    for kind in ControlPanelKind::ALL {
-        if active.mode == RemoteMode::FileTransfer
-            && matches!(
-                kind,
-                ControlPanelKind::Display | ControlPanelKind::Quality | ControlPanelKind::Sound
-            )
-        {
-            continue; // 仅文件模式：这三栏没有可调项（02 §4.3）
-        }
-        let label = category_label(kind);
-        let tip = category_tip(kind, v, &displays);
-        let disabled =
-            (kind == ControlPanelKind::Display && display_disabled).then_some(display_reason);
-        let panel_open = v.panel == Some(kind);
-        // 声音栏目图标跟随开关：关掉转发时换成带叉的喇叭（比只靠 tooltip 更早被看见）。
-        let icon = match kind {
-            ControlPanelKind::Sound if !v.audio_enabled => Icon::SpeakerMuted,
-            _ => category_icon(kind),
-        };
-        if category_button(ui, icon, label, &tip, icon_only, panel_open, disabled, p) {
-            if panel_open {
-                v.panel = None;
-                v.panel_anim = None;
-            } else {
-                v.panel = Some(kind);
-                // 换栏直切也重新起表（160ms 自 -8px 入场）。
-                v.panel_anim = Some((kind, Instant::now()));
+    let count = ControlPanelKind::ALL
+        .iter()
+        .filter(|kind| !category_hidden(**kind, active.mode))
+        .count();
+    let width = u16::try_from(count).map_or(0.0, f32::from) * MENU_BTN;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, MENU_BTN),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for kind in ControlPanelKind::ALL {
+                if category_hidden(kind, active.mode) {
+                    continue; // 仅文件模式：这三栏没有可调项
+                }
+                let tip = category_tip(kind, v, &displays);
+                let disabled = (kind == ControlPanelKind::Display && display_disabled)
+                    .then_some(display_reason);
+                let panel_open = v.panel == Some(kind);
+                // 声音栏目图标跟随开关：关掉转发时换成带叉的喇叭（比只靠 tooltip 更早被看见）。
+                let icon = match kind {
+                    ControlPanelKind::Sound if !v.audio_enabled => Icon::SpeakerMuted,
+                    _ => category_icon(kind),
+                };
+                let (clicked, rect) = category_button(ui, icon, &tip, panel_open, disabled, p);
+                if clicked {
+                    if panel_open {
+                        v.panel = None;
+                        v.panel_anim = None;
+                        v.panel_right_inset = None;
+                    } else {
+                        v.panel = Some(kind);
+                        // 换栏直切也重新起表（160ms 自 -8px 入场）。
+                        v.panel_anim = Some((kind, Instant::now()));
+                        v.panel_right_inset =
+                            Some((ui.ctx().screen_rect().right() - rect.right()).max(0.0));
+                    }
+                }
             }
-        }
-    }
-}
-
-/// 栏目的可见文字（13px；纯图标档不画但 tooltip 与单测仍按它对齐）。
-fn category_label(kind: ControlPanelKind) -> &'static str {
-    match kind {
-        ControlPanelKind::Display => "显示屏",
-        ControlPanelKind::Quality => "画质",
-        ControlPanelKind::Window => "窗口",
-        ControlPanelKind::Sound => "声音",
-        ControlPanelKind::Interact => "交互",
-        ControlPanelKind::Tools => "工具",
-    }
+        },
+    );
 }
 
 /// 栏目的图标（18px；声音栏在关闭转发时换成 `SpeakerMuted`，见 [`category_buttons`]）。
@@ -1422,7 +1165,7 @@ fn category_icon(kind: ControlPanelKind) -> Icon {
     }
 }
 
-/// 栏目按钮的 tooltip：**恒带当前值摘要**——纯图标档下它是唯一的信息通道。
+/// 栏目按钮的 tooltip：**恒带当前值摘要**（顶栏按钮只有图标，tooltip 是唯一的信息通道）。
 fn category_tip(
     kind: ControlPanelKind,
     v: &RemoteView,
@@ -1446,45 +1189,23 @@ fn category_tip(
     }
 }
 
-/// 单个栏目按钮：高 32、r8、padding x 8、icon 18 + gap 6 + 文字 13（纯图标档 32×32）。
-///
-/// 默认 `text_2`；hover `hover` 底 + `text_1`；激活（对应面板开）= `accent_soft` 底 +
-/// 1px `accent`@30% 边 + `accent` 图标/文字。禁用时 `disabled` + tooltip 说明原因。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "栏目按钮要带图标 / 文字 / tooltip / 是否纯图标 / 激活 / 禁用原因；收结构体反而让 7 个调用点更长"
-)]
+/// 单个菜单按钮：32×32、r8、图标 18。默认 `text_2`；hover `hover` 底 + `text_1`；
+/// 激活（对应面板开）= `accent_soft` 底 + 1px `accent`@30% 边 + `accent` 图标；禁用态
+/// `disabled` + tooltip 说明原因。返回（是否点击，按钮矩形供面板锚定）。
 fn category_button(
     ui: &mut Ui,
     icon: Icon,
-    label: &str,
     tip: &str,
-    icon_only: bool,
     active: bool,
     disabled: Option<&str>,
     p: &theme::Palette,
-) -> bool {
-    let font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let label_w = if icon_only {
-        0.0
-    } else {
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), font.clone(), p.text_1)
-            .size()
-            .x
-            + 6.0
-    };
-    let width = if icon_only {
-        32.0
-    } else {
-        8.0 + 18.0 + label_w + 8.0
-    };
+) -> (bool, Rect) {
     let sense = if disabled.is_some() {
         Sense::hover()
     } else {
         Sense::click()
     };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(MENU_BTN, MENU_BTN), sense);
     let radius = CornerRadius::same(8);
     if active && disabled.is_none() {
         ui.painter().rect_filled(rect, radius, p.accent_soft);
@@ -1494,8 +1215,19 @@ fn category_button(
             Stroke::new(1.0_f32, with_fade(p.accent, 0.3)),
             egui::StrokeKind::Inside,
         );
-    } else if resp.hovered() && disabled.is_none() {
-        ui.painter().rect_filled(rect, radius, p.hover);
+    } else if disabled.is_none() {
+        let hover_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("hover"),
+            resp.hovered(),
+            motion::dur::FAST,
+        );
+        if hover_t > 0.001 {
+            ui.painter().rect_filled(
+                rect,
+                radius,
+                motion::lerp_color(Color32::TRANSPARENT, p.hover, hover_t),
+            );
+        }
     }
     let fg = if disabled.is_some() {
         p.disabled
@@ -1506,73 +1238,170 @@ fn category_button(
     } else {
         p.text_2
     };
-    let icon_x = if icon_only {
-        rect.center().x - 9.0
-    } else {
-        rect.left() + 8.0
-    };
     icons::paint(
         ui.painter(),
-        Rect::from_min_size(
-            egui::pos2(icon_x, rect.center().y - 9.0),
-            egui::vec2(18.0, 18.0),
-        ),
+        Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
         icon,
         fg,
         1.6,
     );
-    if !icon_only {
-        ui.painter().text(
-            egui::pos2(rect.left() + 8.0 + 18.0 + 6.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            font,
-            fg,
-        );
-    }
     if resp.has_focus() {
         widgets::paint_focus_ring(ui.painter(), rect, 8, p);
     }
     widgets::tooltip_or_disabled(ui, &resp, disabled.is_none(), tip, disabled.unwrap_or(""));
-    disabled.is_none() && resp.clicked()
+    (disabled.is_none() && resp.clicked(), rect)
 }
 
-/// 折叠态 / 自动隐藏态的延迟胶囊（02 §4.6 / 01 §6.23）：高 36、r18、`glass_fill` +
-/// `glass_stroke` + `shadow_2`；内容 = 状态点 8 + `12 ms` `Num` 13 + `ChevronDown` 14。
-///
-/// **只有点击才展开**（[`pill_intent`]：悬停只给 hover 底 + tooltip，不主动展开——否则鼠标
-/// 经过顶部就会闪出整条控制中心）。自动隐藏态的召回由 [`decide_toolbar_visibility`] 的
-/// 「指针进顶部 6px 热带或停在胶囊上」负责，那是另一套判据。
-fn collapsed_pill(
-    ui: &mut Ui,
-    v: &mut RemoteView,
-    state: &RemoteUiState,
-    active: &ActiveSessionInfo,
-    p: &theme::Palette,
-) -> bool {
-    let dot = state_dot_color(ui.ctx(), state, active, p);
-    let (text, color) = state.latency_ms.map_or_else(
-        || ("延迟 —".to_owned(), p.text_2),
-        |ms| (format!("{ms} ms"), p.text_1),
+/// 1px 竖分隔线：占位宽 `margin * 2 + 1`，线长 `height`（垂直居中）。
+fn bar_divider(ui: &mut Ui, height: f32, margin: f32, p: &theme::Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(margin * 2.0 + 1.0, 32.0), Sense::hover());
+    let cy = rect.center().y;
+    ui.painter().vline(
+        rect.center().x,
+        egui::Rangef::new(cy - height / 2.0, cy + height / 2.0),
+        Stroke::new(1.0_f32, p.divider),
     );
-    let resp = widgets::pill_button(ui, Some(dot), &text, color, "点击展开控制中心");
-    match pill_intent(resp.clicked(), resp.hovered()) {
-        PillAction::Expand => {
-            v.expand_toolbar();
-            true
-        }
-        PillAction::None => false,
+}
+
+/// 进入全屏：关掉下拉面板（全屏没有菜单入口）并请求视口全屏。退出走 HUD / Esc / F11。
+fn enter_fullscreen(ctx: &egui::Context, v: &mut RemoteView) {
+    v.panel = None;
+    v.panel_anim = None;
+    v.panel_right_inset = None;
+    v.fullscreen = true;
+    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+}
+
+/// 延迟读数格式（HUD 用）：`—`（未知）/ `{ms} ms`（< 10 s）/ `{s} s`（≥ 10 s，避免过长）。
+#[must_use]
+pub(crate) fn format_latency_text(ms: Option<u32>) -> String {
+    match ms {
+        None => UNKNOWN.to_owned(),
+        Some(ms) if ms < 10_000 => format!("{ms} ms"),
+        Some(ms) => format!("{:.0} s", f64::from(ms) / 1000.0),
     }
 }
-// ── 控制中心下拉面板（02 §4.4 / §4.5） ─────────────────────────────────────────
 
-/// 控制中心的下拉面板：宽 **360 固定**、顶 = 胶囊底 + 10 = 110、与胶囊同轴居中；r16、
-/// 深 `glass_fill` / 浅 `card`、1px `border`、`shadow_3`、padding 16（`theme::panel_frame`）；
+/// 全屏 HUD 倒梯形的轮廓点（顺时针：左上 → 右上 → 右斜边 → 右下圆角 → 底边 → 左下圆角 →
+/// 左斜边；底边两角带圆角，贴屏幕上缘的顶边更宽）。尺寸由 [`HUD_W_TOP`] / [`HUD_W_BOTTOM`] /
+/// [`HUD_HEIGHT`] 控制（小标签，只放延迟读数）。
+///
+/// 纯几何函数便于单测：`center_x` 为中线、`top_y` 为贴屏幕上缘的 y。圆角圆心取「距左斜边与
+/// 底边都为 r」的交点，弧从底边切点扫到斜边切点（外角 ≈ 34°），得到平滑的倒梯形下缘。
+#[must_use]
+fn hud_trapezoid_points(center_x: f32, top_y: f32) -> Vec<egui::Pos2> {
+    let top_half = HUD_W_TOP * 0.5;
+    let bottom_half = HUD_W_BOTTOM * 0.5;
+    let h = HUD_HEIGHT;
+    let r = HUD_CORNER_R.min(h * 0.5).min(bottom_half * 0.5);
+    let dx = top_half - bottom_half;
+    let len = (dx * dx + h * h).sqrt().max(1e-3);
+    let (la, lb) = (dx / len, h / len);
+    // 左斜边 A(-top_half, 0) → B(-bottom_half, h)，内法向 (lb, -la)；圆心距两边都为 r。
+    let cx_off = top_half - (r + la * (h - r)) / lb.max(1e-3);
+    let center = egui::pos2(center_x - cx_off, top_y + h - r);
+    let start = std::f32::consts::FRAC_PI_2;
+    let end = la.atan2(-lb);
+    let steps = 6_usize;
+    let mut left_arc = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        #[expect(clippy::cast_precision_loss, reason = "steps = 6，i 转 f32 无精度损失")]
+        let t = i as f32 / steps as f32;
+        let angle = start + (end - start) * t;
+        let (sin, cos) = angle.sin_cos();
+        left_arc.push(egui::pos2(center.x + r * cos, center.y + r * sin));
+    }
+    let mut points = Vec::with_capacity(2 + left_arc.len() * 2);
+    points.push(egui::pos2(center_x - top_half, top_y));
+    points.push(egui::pos2(center_x + top_half, top_y));
+    // 右侧：左弧镜像（从右斜边切点下到右底边切点）。
+    for p in left_arc.iter().rev() {
+        points.push(egui::pos2(2.0 * center_x - p.x, p.y));
+    }
+    // 左侧：左底边切点 → 左斜边切点（随后闭合回左上）。
+    points.extend(left_arc.iter().copied());
+    points
+}
+
+/// 全屏 HUD（小倒梯形按钮）：贴画面上缘水平居中，**只显示当前延迟**（`12 ms` / `—`），
+/// 尽量小、少挡画面；点击退出全屏。
+///
+/// 浮在画面之上（`Order::Foreground`，`Area` 可交互）：点在它上面不会注入远端（`capture_input`
+/// 的层级判据）；填充 `glass_fill`、描边 `glass_stroke`、悬停混 22% accent 提示可点；
+/// 读数用等宽 `Num` 12 并按墨迹垂直居中。
+fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette) {
+    let text = format_latency_text(state.latency_ms);
+    let mut exit = false;
+    egui::Area::new(egui::Id::new("session_fullscreen_hud"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(HUD_W_TOP, HUD_HEIGHT), Sense::click());
+            let hover_t = ui.ctx().animate_bool_with_time(
+                resp.id.with("hud_hover"),
+                resp.hovered(),
+                motion::dur::HOVER,
+            );
+            let fill = motion::lerp_color(p.glass_fill, p.accent, 0.22 * hover_t);
+            let stroke_color =
+                motion::lerp_color(p.glass_stroke, with_fade(p.accent, 0.65), hover_t);
+            let points = hud_trapezoid_points(rect.center().x, rect.top());
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                fill,
+                Stroke::new(1.0_f32, stroke_color),
+            ));
+            // 顶部内高光（玻璃反光）：沿较宽的顶边内缩 24px 画 1px `glass_highlight`。
+            ui.painter().hline(
+                egui::Rangef::new(rect.center().x - 24.0, rect.center().x + 24.0),
+                rect.top() + 1.5,
+                Stroke::new(1.0_f32, p.glass_highlight),
+            );
+            // 只放延迟读数：等宽 `Num` 12，固定格宽（`9999 ms` 最宽）居中，位数变化不抖。
+            let font = theme::font_num();
+            let cell_w = ["9999 ms", "—"]
+                .into_iter()
+                .map(|sample| {
+                    ui.painter()
+                        .layout_no_wrap(sample.to_owned(), font.clone(), p.text_1)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max);
+            widgets::paint_text_vcentered(
+                ui.painter(),
+                rect.center().x - cell_w / 2.0,
+                rect.top() + HUD_HEIGHT * 0.46,
+                &text,
+                font,
+                p.text_1,
+            );
+            widgets::tooltip(ui, &resp, "点击退出全屏（F11 / Esc）");
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                exit = true;
+            }
+        });
+    if exit {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
+    }
+}
+
+// ── 顶部菜单下拉面板（v4） ─────────────────────────────────────────────────────
+
+/// 顶栏菜单的下拉面板：宽 **360 固定**、顶 = 顶栏底 40 + 8 = 48、**右缘贴近触发它的菜单按钮**
+/// （`panel_right_inset` 记录按钮右缘到窗口右缘的距离，夹在 [12, W−360−12]）；r16、
+/// 浅色 `card` / 深色实底、1px `border`、`shadow_3`、padding 16（`theme::panel_frame`）；
 /// 内容 > 420 高滚动（6px 浮条）。
 ///
 /// 入场 160ms：自 -8px 上移 + fade（[`PANEL_ENTER`]）；换栏直切也重新起表。关闭路径：
-/// 再点同一栏目 / 点面板外（[`panel_click_inside`]）/ `Esc`（`handle_shortcuts` 里先于全屏）。
-/// 点面板外时不算点在面板、胶囊、顶条或打开的下拉弹层上——那些是面板自己的地盘。
+/// 再点同一菜单 / 点面板外（[`panel_click_inside`]）/ `Esc`（`handle_shortcuts` 里先于全屏）。
+/// 点面板外时不算点在面板、打开的下拉弹层或顶栏（标签 / 菜单）上——那些是面板自己的地盘。
 fn control_panel(
     ctx: &egui::Context,
     v: &mut RemoteView,
@@ -1599,9 +1428,19 @@ fn control_panel(
     // 内容区上限 420；同时受窗口剩余高度约束（最小 640×480 时别把面板伸出窗底）。
     let body_max =
         (ctx.screen_rect().height() - PANEL_TOP - 12.0 - 32.0).clamp(160.0, PANEL_MAX_BODY_HEIGHT);
+    // 面板右缘贴着触发按钮（像浏览器工具栏菜单），并夹在窗口左右各 12px 边距内。
+    let screen_w = ctx.screen_rect().width();
+    let max_inset = (screen_w - PANEL_WIDTH - PANEL_EDGE_MARGIN).max(PANEL_EDGE_MARGIN);
+    let right_inset = v
+        .panel_right_inset
+        .unwrap_or(PANEL_DEFAULT_RIGHT_INSET)
+        .clamp(PANEL_EDGE_MARGIN, max_inset);
     let area = egui::Area::new(egui::Id::new("session_control_panel"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, PANEL_TOP + dy))
+        .anchor(
+            egui::Align2::RIGHT_TOP,
+            egui::vec2(-right_inset, PANEL_TOP + dy),
+        )
         .show(ctx, |ui| {
             // 入场 fade（0 → 1）；不给 0 是为了首帧仍参与命中与布局。
             ui.multiply_opacity(eased.max(0.001));
@@ -1629,12 +1468,13 @@ fn control_panel(
     if pressed && pos.is_some_and(|pos| !panel_click_inside(v, pos, panel_rect, popup)) {
         v.panel = None;
         v.panel_anim = None;
+        v.panel_right_inset = None;
         v.panel_rect = None;
         ctx.request_repaint();
     }
 }
 
-/// 指针是否落在「面板自己的地盘」上（面板 / 打开的下拉弹层 / 胶囊 / 40px 顶条）——
+/// 指针是否落在「面板自己的地盘」上（面板 / 打开的下拉弹层 / 顶栏）——
 /// 点这些地方不算「点面板外」；点空白画面才关。
 fn panel_click_inside(
     v: &RemoteView,
@@ -1644,7 +1484,6 @@ fn panel_click_inside(
 ) -> bool {
     panel_rect.contains(pos)
         || popup.is_some_and(|rect| rect.contains(pos))
-        || v.capsule_rect.is_some_and(|rect| rect.contains(pos))
         || v.tab_strip_rect.is_some_and(|rect| rect.contains(pos))
 }
 
@@ -1923,11 +1762,11 @@ fn quality_card(
 
 // ── C. 窗口 ──────────────────────────────────────────────────────────────────
 
-/// 「窗口」面板（02 §4.5 C）：尺寸 / 缩放 / 放大增强与算法 / 锐化强度 / 全屏 / 收起 / 自动隐藏 /
-/// 隐藏此窗口。四处禁用联动：算法与锐化随「放大时增强」、自动隐藏随「收起工具条」。
+/// 「窗口」面板：尺寸 / 缩放 / 放大增强与算法 / 锐化强度 / 全屏 / 隐藏此窗口。
+/// 两处禁用联动：算法与锐化随「放大时增强」（关着时选了也不生效）。
 #[expect(
     clippy::too_many_lines,
-    reason = "九项都读写同一组 RemoteView 字段，按项拆函数只会把 v/session 反复传一遍"
+    reason = "七项都读写同一组 RemoteView 字段，按项拆函数只会把 v/session 反复传一遍"
 )]
 fn panel_window(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     panel_group_title(ui, "窗口", true);
@@ -2009,47 +1848,23 @@ fn panel_window(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
         v.sharpen_strength = strength;
     }
     panel_divider(ui);
-    // 全屏：等价于胶囊上的全屏图标按钮。
+    // 全屏：与顶栏全屏按钮等价；全屏时 chrome 隐藏、顶部倒梯形 HUD 点一下退出。
     let mut fullscreen = v.fullscreen;
     if widgets::panel_switch_row(
         ui,
         "全屏",
-        Some("F11 切换；全屏时 Esc 退出"),
+        Some("F11 切换；全屏时 Esc 退出，或点顶部倒梯形 HUD 退出"),
         &mut fullscreen,
     ) {
         v.fullscreen = fullscreen;
+        if fullscreen {
+            v.panel = None;
+            v.panel_anim = None;
+            v.panel_right_inset = None;
+        }
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
     }
-    // 收起工具条：走一对方法而不是裸改字段（展开还要置可见并重置自动隐藏计时）。
-    let mut collapsed = v.toolbar_collapsed;
-    if widgets::panel_switch_row(
-        ui,
-        "收起工具条",
-        Some("只显示延迟胶囊；点它可展开"),
-        &mut collapsed,
-    ) {
-        if collapsed {
-            v.collapse_toolbar();
-        } else {
-            v.expand_toolbar();
-        }
-    }
-    // 自动隐藏只作用于展开态（收起态本来就不参与），收起期间禁用并说明原因。
-    let autohide_on = !v.toolbar_collapsed;
-    let autohide_note = if autohide_on {
-        "静止后淡出；移到窗口上缘召回"
-    } else {
-        "收起工具条时不生效"
-    };
-    ui.add_enabled_ui(autohide_on, |ui| {
-        widgets::panel_switch_row(
-            ui,
-            "工具条自动隐藏",
-            Some(autohide_note),
-            &mut v.toolbar_autohide,
-        );
-    });
     ui.add_space(8.0);
     if panel_action_row(
         ui,
@@ -2208,7 +2023,7 @@ fn panel_tools(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle, state: 
         v.stats_detail = detail;
     }
     panel_divider(ui);
-    // 测延迟：点击后 1.2s 内按钮文字显示「已发送」（延迟读数在胶囊 / 角标更新）。
+    // 测延迟：点击后 1.2s 内按钮文字显示「已发送」（延迟读数在标签 / 全屏 HUD / 角标更新）。
     let sent = v
         .ping_sent_at
         .is_some_and(|at| at.elapsed() < PING_FEEDBACK);
@@ -2239,6 +2054,20 @@ fn panel_tools(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle, state: 
         )
     {
         session.trigger_migration();
+    }
+    panel_divider(ui);
+    // 断开本次会话（破坏性动作放最后、Danger 色；与标签页上的 ✕ 同一语义，给不习惯点标签 ✕
+    // 的用户一个明确的文字入口）。
+    if panel_action_row(
+        ui,
+        "断开此会话",
+        Some(Icon::Logout),
+        widgets::ButtonKind::Danger,
+        true,
+        "结束本次远程会话（不影响其它会话；等同标签页上的 ✕）",
+        "",
+    ) {
+        session.abort();
     }
 }
 
@@ -2327,11 +2156,10 @@ fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, session: &Session
     }
     if confirmed || cancelled || should_close {
         v.confirm_lock = false;
-        v.last_pointer_move = Instant::now();
     }
 }
 
-/// 重连条内容（外层 Frame 由调用方给：玻璃胶囊 r18 高 36）：`Refresh` 16 `warn` 旋转 1.2s +
+/// 重连条内容（外层 Frame 由调用方给：玻璃浮条 r18 高 36）：`Refresh` 16 `warn` 旋转 1.2s +
 /// 文案 13 + Ghost「立即重试」（重连进行中才有按钮；「停止」保留取消自动重连的能力）。
 fn reconnect_strip(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     let Some(note) = v.reconnect_note.clone() else {
@@ -2402,7 +2230,7 @@ fn paint_arc(
 ///
 /// 它是**可交互** `Area`（里面有按钮）：`capture_input` 用 `layer_id_at(pos) == 画面层`
 /// 判定指针是否在画面上——点在提示上的按钮不会注入远端。
-fn session_hint(ctx: &egui::Context, v: &mut RemoteView, has_tabs: bool, has_frame: bool) {
+fn session_hint(ctx: &egui::Context, v: &mut RemoteView, has_frame: bool) {
     if v.session_hint_dismissed || v.confirm_lock || v.panel.is_some() || !has_frame {
         return;
     }
@@ -2418,13 +2246,8 @@ fn session_hint(ctx: &egui::Context, v: &mut RemoteView, has_tabs: bool, has_fra
         return;
     }
     ctx.request_repaint_after(HINT_LIFETIME.saturating_sub(elapsed));
-    let text = if has_tabs {
-        "点击画面可操作远端；顶部控制中心可调画质 / 窗口 / 声音 / 交互；F11 全屏、Esc 退出全屏；\
-         结束会话请用右上角「退出」。多会话时窗口顶部会出现标签条，Ctrl+Tab 切换。"
-    } else {
-        "点击画面可操作远端；顶部控制中心可调画质 / 窗口 / 声音 / 交互；F11 全屏、Esc 退出全屏；\
-         结束会话请用右上角「退出」。"
-    };
+    let text = "点击画面可操作远端；右上角菜单可调画质 / 窗口 / 声音 / 交互；F11 全屏（顶部 HUD 点一下退出）；\
+         点标签页 ✕ 断开该会话，Ctrl+Tab 切换标签。";
     let mut dismissed = false;
     egui::Area::new(egui::Id::new("session_first_hint"))
         .order(egui::Order::Foreground)
@@ -2531,8 +2354,10 @@ fn waiting_scene_icon(state: SessionState) -> Icon {
 
 /// 居中块（`surface_2` r16 56×56 盒 + 28 图标 + 标题 14 Semibold + 说明 13 `text_2` max 320）。
 ///
-/// 几何中心在 `(0, 40) – (W, H)` 区间，且块顶 ≥ 112（不叠胶囊）；等待阶段不画角标 / 提示条，
-/// 但胶囊仍在（允许先调画质再等首帧，02 §4.6）。
+/// 几何中心就是**画面区**（`ui.available_size()`）的中心——顶栏已是布局 chrome
+/// （`TopBottomPanel` 先占位），`CentralPanel` 的可用区天然在它之下，不再需要手工加
+/// `TOP_BAR_HEIGHT` 偏移（旧公式会把整块往下推半屏）。块顶至少留 24px 不贴边；
+/// 等待阶段不画角标 / 提示条，但顶栏菜单仍在（允许先调画质再等首帧）。
 fn centered_block(
     ui: &mut Ui,
     icon: Icon,
@@ -2544,8 +2369,8 @@ fn centered_block(
     let p = theme::palette(ui.style());
     let size = ui.available_size();
     let approx_h = 56.0 + 12.0 + 20.0 + 6.0 + 40.0 + extra_h;
-    let center_y = TOP_BAR_HEIGHT + (size.y - TOP_BAR_HEIGHT) * 0.5;
-    let top = (center_y - approx_h * 0.5).max(RECONNECT_TOP);
+    let center_y = size.y * 0.5;
+    let top = (center_y - approx_h * 0.5).max(24.0);
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
         ui.add_space(top);
         ui.vertical_centered(|ui| {
@@ -2682,7 +2507,7 @@ fn stats_overlay(
     egui::Area::new(egui::Id::new("session_stats_overlay"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
-        // 不参与贴边约束：内容比视口高时默认约束会把底边整体上推，盖到胶囊上。
+        // 不参与贴边约束：内容比视口高时默认约束会把底边整体上推，盖到底部提示条上。
         .constrain(false)
         .interactable(false)
         .show(ctx, |ui| {
@@ -4120,48 +3945,10 @@ fn join_virtual(dir: &str, name: &str) -> String {
         format!("{}/{}", dir.trim_end_matches('/'), name)
     }
 }
-/// 控制中心胶囊宽度的**估算预算**（只在单测里用）。
-///
-/// 这是「改文案 / 加控件别把胶囊撑出窗口」的机械锁：`toolbar_tier_degrades_without_overflow`
-/// 断言 [`bar_estimate`] + 容器内边距 ≤ 档位下界。数值与 `control_center` / `status_cluster` /
-/// `category_button` 里的尺寸一一对应——**改那边要同步这里**，否则测试会在截图之前先炸。
-#[cfg(test)]
-mod bar_budget {
-    use super::{ToolbarTier, BAR_ITEM_SPACING};
-
-    /// 延迟文字「12 ms」`Num` 13 的估算宽。
-    const LATENCY_TEXT_W: f32 = 36.0;
-    /// 状态簇：左 8 + 6 点 + 延迟文字 + 10 + 1px×20 divider 的左右 10（总宽 `14 + text + 21`）。
-    const CLUSTER_W: f32 = 14.0 + LATENCY_TEXT_W + 21.0;
-    /// 分隔线占位（1px 线 + 左右各 8）。
-    const DIVIDER_W: f32 = 17.0;
-    /// 6 个栏目按钮带文字时的宽度（17 padding x 2 + icon 18 + gap 6 + 文字：三字 39 / 两字 26）。
-    const CATEGORY_TEXT_WIDTHS: [f32; 6] = [79.0, 66.0, 66.0, 66.0, 66.0, 66.0];
-    /// 纯图标档栏目按钮（32×32）。
-    const ICON_COLUMN_W: f32 = 32.0;
-    /// 全屏开关（32×32）。
-    const FULLSCREEN_W: f32 = 32.0;
-    /// 「退出」Danger 文字按钮（padding x 10×2 + `Logout` 16 + gap 6 + 文字 26）。
-    const EXIT_BTN_W: f32 = 68.0;
-
-    /// 胶囊内容在给定档位下的**估算宽度**（不含容器左右 padding 10×2）。
-    pub(super) fn bar_estimate(tier: ToolbarTier) -> f32 {
-        let mut widths: Vec<f32> = vec![CLUSTER_W];
-        match tier {
-            ToolbarTier::Full => widths.extend(CATEGORY_TEXT_WIDTHS),
-            ToolbarTier::IconsOnly => widths.extend([ICON_COLUMN_W; 6]),
-        }
-        widths.extend([DIVIDER_W, FULLSCREEN_W, EXIT_BTN_W]);
-        let gaps = f32::from(u16::try_from(widths.len().saturating_sub(1)).unwrap_or(u16::MAX));
-        widths.iter().sum::<f32>() + BAR_ITEM_SPACING * gaps
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    //! 纯逻辑单测：顶栏 / 胶囊分档预算、自动隐藏状态机、Esc 优先级、折叠胶囊点击判据、
-    //! 缩放热区与数据面格式化。真实的 egui 布局（浮层锚点、模态层、面板入场）无法在无头
-    //! 环境验证，只能由这些单测锁住判定规则。
+    //! 纯逻辑单测：全屏 HUD 倒梯形与读数格式、Esc 优先级、8 向缩放热区、页面/面板锚点格式化。
+    //! 真实的 egui 布局（顶栏 40 + 画面起点、面板锚定、标签条）由无头 egui 用例锁住。
 
     use super::*;
 
@@ -4200,12 +3987,7 @@ mod tests {
         assert_eq!(view_scale_permille(rect, (0, 0), 1.5), 0);
     }
 
-    /// 三条路径的标签**必须互不相同**。
-    ///
-    /// `transport_label` 的 match 已经是穷尽的（加变体会编译失败），但穷尽**管不住写错值**：
-    /// 把 `Punch` 写成「中继」照样编译通过，而它恰好是用户唯一能看见的「字节有没有过服务器」
-    /// 的信号——中继与打洞的差别正是本项目要暴露给用户的那一件事。这条锁住「别把两条路合并
-    /// 成一个标签」。
+    /// 三条路径的标签**必须互不相同**（中继与打洞的差别是用户唯一能看见的路径信号）。
     #[test]
     fn transport_labels_are_distinct() {
         let labels = [
@@ -4221,167 +4003,12 @@ mod tests {
         }
     }
 
-    /// 造一条位于胶囊位置（恒 y = 52）、指定高度的胶囊矩形（满宽近似）。
-    fn toolbar_rect(height: f32) -> egui::Rect {
-        egui::Rect::from_min_size(egui::pos2(0.0, CAPSULE_TOP), egui::vec2(1000.0, height))
-    }
-
-    /// 造一份决策输入（默认指针未移动、未按下、无浮层）。
-    fn inputs(
-        autohide: bool,
-        was_visible: bool,
-        pointer: Option<egui::Pos2>,
-        height: f32,
-        idle: Duration,
-    ) -> ToolbarInputs {
-        ToolbarInputs {
-            autohide,
-            was_visible,
-            pointer,
-            toolbar_rect: toolbar_rect(height),
-            moved: false,
-            down: false,
-            idle,
-            modal_open: false,
-        }
-    }
-
-    #[test]
-    fn autohide_off_keeps_toolbar_always_visible() {
-        // autohide=false：无论指针在哪、空闲多久，都可见，且不重置活动计时。
-        for pointer in [None, Some(egui::pos2(500.0, 400.0))] {
-            for idle in [Duration::ZERO, Duration::from_secs(60)] {
-                let d = decide_toolbar_visibility(inputs(false, false, pointer, 48.0, idle));
-                assert!(d.visible, "关闭自动隐藏后胶囊必须常驻");
-                assert!(!d.reset_activity);
-            }
-        }
-    }
-
-    #[test]
-    fn pointer_on_wrapped_second_row_keeps_toolbar_visible() {
-        // 指针停在胶囊实测矩形内（y=70 已在 52..140 内，哪怕不在按钮文字上）也算热区。
-        let d = decide_toolbar_visibility(inputs(
-            true,
-            true,
-            Some(egui::pos2(300.0, 70.0)),
-            88.0,
-            Duration::from_secs(10),
-        ));
-        assert!(d.visible, "指针停在胶囊内，胶囊不该消失");
-        assert!(d.reset_activity, "停在胶囊上应重置空闲计时");
-    }
-
-    #[test]
-    fn idle_pointer_away_hides_toolbar() {
-        // 指针不在胶囊矩形内且空闲超时 → 隐藏。
-        let d = decide_toolbar_visibility(inputs(
-            true,
-            true,
-            Some(egui::pos2(500.0, 400.0)),
-            48.0,
-            TOOLBAR_IDLE,
-        ));
-        assert!(!d.visible);
-        assert!(!d.reset_activity);
-    }
-
-    #[test]
-    fn pointer_at_top_edge_recalls_hidden_toolbar() {
-        // 隐藏后指针移到上缘窄带（y <= TOOLBAR_HOT = 6）→ 重新可见。
-        let d = decide_toolbar_visibility(inputs(
-            true,
-            false,
-            Some(egui::pos2(500.0, 2.0)),
-            48.0,
-            Duration::from_secs(10),
-        ));
-        assert!(d.visible);
-    }
-
-    /// 可见的折叠胶囊（36 高、恒 y=52）也算热区：隐藏态指针停在胶囊上（y=70 超出 6px 窄带）
-    /// 也要重新展开。隐藏态的实测矩形就是胶囊（见 `render_capsule`）。
-    #[test]
-    fn pointer_on_latency_pill_recalls_hidden_toolbar() {
-        let mut i = inputs(
-            true,
-            false,
-            Some(egui::pos2(500.0, CAPSULE_TOP + 18.0)),
-            40.0,
-            Duration::from_secs(10),
-        );
-        i.toolbar_rect = egui::Rect::from_min_size(
-            egui::pos2(460.0, CAPSULE_TOP),
-            egui::vec2(80.0, widgets::PILL_HEIGHT),
-        );
-        let d = decide_toolbar_visibility(i);
-        assert!(d.visible, "指针停在折叠胶囊上应展开控制中心");
-        assert!(d.reset_activity);
-    }
-
-    #[test]
-    fn modal_open_keeps_toolbar_visible() {
-        // 模态级浮层打开时胶囊恒可见（它是浮层的召回入口），并重置空闲计时——
-        // 关掉浮层后还该完整停留一个 `TOOLBAR_IDLE` 窗口，而不是立刻收成折叠胶囊。
-        for was_visible in [true, false] {
-            for idle in [Duration::ZERO, Duration::from_secs(60)] {
-                let mut i = inputs(
-                    true,
-                    was_visible,
-                    Some(egui::pos2(500.0, 400.0)),
-                    48.0,
-                    idle,
-                );
-                i.modal_open = true;
-                let d = decide_toolbar_visibility(i);
-                assert!(
-                    d.visible,
-                    "浮层打开时胶囊必须可见（was_visible={was_visible}）"
-                );
-                assert!(d.reset_activity, "浮层打开时应重置空闲计时");
-            }
-        }
-    }
-
-    /// 胶囊两档的断点（02 §4.3）与**防溢出预算**：每档「估算宽度 + 容器左右 padding 10×2」
-    /// 都必须留在该档的窗口下界内（且 02 §8.3 的 `+24` 口径同样成立）。
-    #[test]
-    fn toolbar_tier_degrades_without_overflow() {
-        use super::bar_budget::bar_estimate;
-        // 断点：≥900 Full（6 栏带文字）/ <900 IconsOnly（6 栏 32×32 纯图标）。
-        assert_eq!(ToolbarTier::of(1280.0), ToolbarTier::Full);
-        assert_eq!(ToolbarTier::of(900.0), ToolbarTier::Full);
-        assert_eq!(ToolbarTier::of(899.0), ToolbarTier::IconsOnly);
-        assert_eq!(ToolbarTier::of(640.0), ToolbarTier::IconsOnly);
-
-        let full = bar_estimate(ToolbarTier::Full);
-        let icons = bar_estimate(ToolbarTier::IconsOnly);
-        assert!(full + 24.0 <= 900.0, "Full 估算 {full} (+24) 超出 900");
-        assert!(
-            icons + 24.0 <= 640.0,
-            "IconsOnly 估算 {icons} (+24) 超出 640（最小窗 640 也要放得下）"
-        );
-        // 降档必须真的省出宽度（否则「降级」是假的）。
-        assert!(full > icons, "纯图标档必须比带文字档窄：{full} / {icons}");
-        // 与 02 §4.3 的参考估算对齐（≈645 / ≈420，含容器左右 padding 10×2）。
-        assert!(
-            (full + 20.0 - 645.0).abs() <= 30.0,
-            "Full 含内边距应≈645：{}",
-            full + 20.0
-        );
-        assert!(
-            (icons + 20.0 - 420.0).abs() <= 30.0,
-            "IconsOnly 含内边距应≈420：{}",
-            icons + 20.0
-        );
-    }
-
-    /// 胶囊收口为**六个栏目**（含声音、无「更多」）：顺序即 `ControlPanelKind::ALL`
+    /// 顶栏菜单收口为**六个栏目**（含声音）：顺序即 `ControlPanelKind::ALL`
     /// （枚举里没有 `More`，编译期已锁；这条钉住常量顺序与「声音」在册）。
     #[test]
     fn toolbar_has_six_columns_with_sound() {
         let all = ControlPanelKind::ALL;
-        assert_eq!(all.len(), 6, "v2 收口为六栏（含声音、无「更多」）");
+        assert_eq!(all.len(), 6, "六栏（含声音、无「更多」）");
         assert_eq!(
             all,
             [
@@ -4394,19 +4021,6 @@ mod tests {
             ]
         );
         assert!(all.contains(&ControlPanelKind::Sound));
-    }
-
-    /// 主动折叠的胶囊：**只有点击**才展开，悬停不给展开（否则鼠标经过顶部就会闪出控制中心）。
-    #[test]
-    fn collapsed_pill_expands_on_click_only() {
-        assert_eq!(pill_intent(true, false), PillAction::Expand);
-        assert_eq!(pill_intent(true, true), PillAction::Expand);
-        assert_eq!(
-            pill_intent(false, true),
-            PillAction::None,
-            "悬停只给 hover 底 + tooltip，不展开"
-        );
-        assert_eq!(pill_intent(false, false), PillAction::None);
     }
 
     /// 8 向缩放热区（与主窗口同源）：角优先于边、最大化 / 全屏不生效；标题栏让位读数按平台。
@@ -4458,39 +4072,6 @@ mod tests {
         assert_eq!(decide_esc(false, false), EscAction::Passthrough);
     }
 
-    /// 下拉面板与锁屏确认同属「模态级浮层」：胶囊恒可见 + 重置空闲计时。
-    ///
-    /// 与 `modal_open_keeps_toolbar_visible` 同构，但钉住的是「面板也算浮层」这条判据
-    /// （`modal_layer_open` 里漏掉 `panel` 时这里先炸）。
-    #[test]
-    fn panel_open_keeps_toolbar_visible() {
-        let mut v = RemoteView::new();
-        assert!(!modal_layer_open(&v), "初始既无面板也无锁屏确认");
-        v.panel = Some(ControlPanelKind::Quality);
-        assert!(modal_layer_open(&v), "面板打开必须算作浮层打开");
-        v.panel = None;
-        v.confirm_lock = true;
-        assert!(modal_layer_open(&v), "锁屏确认同样算浮层打开");
-
-        v.confirm_lock = false;
-        v.panel = Some(ControlPanelKind::Window);
-        for was_visible in [true, false] {
-            for idle in [Duration::ZERO, Duration::from_secs(60)] {
-                let mut i = inputs(
-                    true,
-                    was_visible,
-                    Some(egui::pos2(500.0, 400.0)),
-                    48.0,
-                    idle,
-                );
-                i.modal_open = modal_layer_open(&v);
-                let d = decide_toolbar_visibility(i);
-                assert!(d.visible, "面板打开时必须可见（was_visible={was_visible}）");
-                assert!(d.reset_activity, "面板打开时应重置空闲计时");
-            }
-        }
-    }
-
     /// 端到端换算：两端时钟经 offset 对齐后求差；负值饱和到 0（时钟抖动不该显示负延迟）。
     #[test]
     fn e2e_ms_aligns_clocks_and_saturates_to_zero() {
@@ -4528,7 +4109,7 @@ mod tests {
         assert_eq!(format_duration(125), "02:05");
     }
 
-    /// 首帧未到的等待文案必须按会话阶段区分（等待确认 / 建立通道 / 等待首帧）。
+    /// 首帧未到时的等待文案必须按会话阶段区分（等待确认 / 建立通道 / 等待首帧）。
     #[test]
     fn waiting_copy_distinguishes_session_phases() {
         let negotiating = waiting_copy(SessionState::Negotiating);
@@ -4621,5 +4202,225 @@ mod tests {
         assert_eq!(format_eta(1024, 1024, 512.0), None, "已传完不再估算");
         assert_eq!(format_eta(0, 1024, 0.0), None, "无有效速度不估算");
         assert_eq!(format_eta(0, 0, 512.0), None, "总量未知不估算");
+    }
+
+    /// 延迟读数格式：未知 = `—`，10 s 以内毫秒，以上换秒。
+    #[test]
+    fn format_latency_text_switches_unit_at_ten_seconds() {
+        assert_eq!(format_latency_text(None), "—");
+        assert_eq!(format_latency_text(Some(0)), "0 ms");
+        assert_eq!(format_latency_text(Some(9)), "9 ms");
+        assert_eq!(format_latency_text(Some(12)), "12 ms");
+        assert_eq!(format_latency_text(Some(999)), "999 ms");
+        assert_eq!(format_latency_text(Some(9999)), "9999 ms");
+        assert_eq!(format_latency_text(Some(10_000)), "10 s");
+        assert_eq!(format_latency_text(Some(12_345)), "12 s");
+    }
+
+    /// 全屏 HUD 倒梯形：顶边贴屏幕上缘且比底边宽（倒梯形），左右对称、底角带圆角且不越界。
+    #[test]
+    fn fullscreen_hud_trapezoid_is_inverted_and_centered() {
+        let cx = 640.0_f32;
+        let top = 0.0_f32;
+        let pts = hud_trapezoid_points(cx, top);
+        assert!(pts.len() >= 8, "底角圆角应采样出足够的轮廓点");
+        assert!(
+            HUD_W_TOP <= 120.0 && HUD_HEIGHT <= 26.0,
+            "全屏 HUD 应尽量小（只显示延迟）"
+        );
+        // 所有人 y 落在 [top, top + HUD_HEIGHT]。
+        for p in &pts {
+            assert!(p.y >= top - 1e-4 && p.y <= top + HUD_HEIGHT + 1e-4, "{p:?}");
+            assert!((p.x - cx).abs() <= HUD_W_TOP * 0.5 + 1e-4, "{p:?}");
+        }
+        // 前两点 = 贴屏幕上缘的顶边：宽 = HUD_W_TOP，居中。
+        assert!((pts[0].y - top).abs() < 1e-4 && (pts[1].y - top).abs() < 1e-4);
+        assert!(((pts[1].x - pts[0].x) - HUD_W_TOP).abs() < 1e-3);
+        assert!(((pts[0].x + pts[1].x) * 0.5 - cx).abs() < 1e-3);
+        // 最低点 y = top + HUD_HEIGHT，且最底部（y > top + h - 0.5 的点）宽度 < 顶宽（倒梯形）。
+        let max_y = pts.iter().fold(f32::MIN, |m, p| m.max(p.y));
+        assert!((max_y - (top + HUD_HEIGHT)).abs() < 1e-3);
+        let bottom_xs: Vec<f32> = pts
+            .iter()
+            .filter(|p| p.y > top + HUD_HEIGHT - 0.5)
+            .map(|p| p.x)
+            .collect();
+        assert!(!bottom_xs.is_empty());
+        let bottom_w = bottom_xs.iter().fold(f32::MIN, |m, x| m.max(*x))
+            - bottom_xs.iter().fold(f32::MAX, |m, x| m.min(*x));
+        assert!(
+            bottom_w <= HUD_W_BOTTOM + 1e-2,
+            "底部宽度 {bottom_w} 不应超过 HUD_W_BOTTOM"
+        );
+        assert!(bottom_w >= HUD_W_BOTTOM - 2.0 * HUD_CORNER_R - 1.0);
+        assert!(bottom_w < HUD_W_TOP, "底边必须比顶边窄（倒梯形）");
+        // 左右对称：每个点的镜像点都在点集里（1e-3 容差）。
+        for p in &pts {
+            let mirrored = egui::pos2(2.0 * cx - p.x, p.y);
+            assert!(
+                pts.iter()
+                    .any(|q| (q.x - mirrored.x).abs() < 1e-3 && (q.y - mirrored.y).abs() < 1e-3),
+                "缺镜像点 {mirrored:?}（原点 {p:?}）"
+            );
+        }
+    }
+
+    /// 顶栏右簇宽度预算（菜单 7×32 + divider + Windows caption 3×44）在最小窗宽 640 下仍给标签条
+    /// 留出至少一枚标签的空间（含 78 的 mac 让位也不挤掉右键菜单）。
+    #[test]
+    fn top_bar_menu_cluster_fits_min_window_with_room_for_tabs() {
+        // 菜单 6 栏 + 全屏 = 7×32 = 224；divider = 1 + 6×2 = 13；Windows caption = 3×44 = 132；
+        // 菜单簇与标签条之间留 8。
+        let cluster = MENU_BTN * 7.0 + 13.0 + 44.0 * 3.0 + 8.0;
+        assert!((cluster - 377.0).abs() < 1e-3, "右簇宽度应≈377：{cluster}");
+        assert!(
+            MIN_INNER.x - cluster >= 220.0,
+            "最小窗 {MIN_INNER:?} 扣掉菜单后应至少容得下一枚标签（{cluster}）"
+        );
+        // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 32px 按钮，右簇更窄。
+        let file_cluster = MENU_BTN * 4.0 + 13.0 + 44.0 * 3.0 + 8.0;
+        assert!(file_cluster < cluster);
+        // macOS 无 caption（红绿灯在左）：右簇只剩 7×32 + 8 右留白。
+        let mac_cluster = MENU_BTN * 7.0 + 8.0;
+        assert!(mac_cluster < cluster);
+    }
+
+    /// 面板点外关闭判据：面板内 / 顶栏 / 打开的下拉弹层都算「面板自己的地盘」；画面算外面。
+    #[test]
+    fn panel_click_inside_ignores_top_bar_but_not_scene() {
+        let mut v = RemoteView::new();
+        let bar =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, TOP_BAR_HEIGHT));
+        v.tab_strip_rect = Some(bar);
+        let panel =
+            egui::Rect::from_min_size(egui::pos2(600.0, PANEL_TOP), egui::vec2(PANEL_WIDTH, 300.0));
+        assert!(
+            panel_click_inside(&v, egui::pos2(700.0, 80.0), panel, None),
+            "面板内"
+        );
+        assert!(
+            panel_click_inside(&v, egui::pos2(300.0, 20.0), panel, None),
+            "顶栏标签 / 菜单算面板地盘（点菜单切换不应被判为点外）"
+        );
+        assert!(
+            panel_click_inside(
+                &v,
+                egui::pos2(100.0, 500.0),
+                panel,
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(50.0, 470.0),
+                    egui::vec2(120.0, 100.0)
+                ))
+            ),
+            "打开的下拉弹层"
+        );
+        assert!(
+            !panel_click_inside(&v, egui::pos2(300.0, 300.0), panel, None),
+            "画面空白处必须算点外 → 关面板"
+        );
+    }
+
+    /// 垂直居中：按 `mesh_bounds`（墨迹紧致框）居中后，墨迹中心恰在 `cy`。
+    #[test]
+    fn glyph_ink_is_vertically_centered() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            let font = theme::font_num();
+            let galley = ctx.fonts(|fonts| {
+                fonts.layout_no_wrap("18 ms".to_owned(), font.clone(), Color32::WHITE)
+            });
+            let bounds = galley.mesh_bounds;
+            assert!(bounds.height() > 1.0, "测试字体应有墨迹框（{bounds:?}）");
+            let cy = 155.5_f32;
+            let top = widgets::galley_vcentered_top(&galley, cy);
+            assert!(
+                (top + bounds.center().y - cy).abs() < 0.01,
+                "墨迹中心应落在 cy：{} vs {cy}",
+                top + bounds.center().y
+            );
+            // 空文本回退行盒中心（不 panic、无 NaN）。
+            let empty =
+                ctx.fonts(|fonts| fonts.layout_no_wrap(String::new(), font, Color32::WHITE));
+            assert!(widgets::galley_vcentered_top(&empty, cy).is_finite());
+        });
+    }
+
+    /// 布局回归：顶栏（40）是布局 chrome → 画面区必须从 40 开始、全宽铺到底；面板顶 = 48（顶栏底 + 8）；
+    /// 全屏分支不建顶栏 → 画面从 0 开始（chrome 全隐）。
+    #[test]
+    fn top_bar_is_layout_and_scene_starts_below_it() {
+        assert!((TOP_BAR_HEIGHT - 40.0).abs() < 1e-3);
+        assert!((PANEL_TOP - 48.0).abs() < 1e-3);
+        assert!((RECONNECT_TOP - 52.0).abs() < 1e-3);
+        assert!(TAB_TOP + TAB_HEIGHT == TOP_BAR_HEIGHT, "标签底缘贴顶栏底边");
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut rects = (Rect::NOTHING, Rect::NOTHING);
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let top = egui::TopBottomPanel::top("layout_test_top")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_height(TOP_BAR_HEIGHT)
+                .frame(theme::tab_strip_frame(ctx.style().as_ref()))
+                .show(ctx, |ui| {
+                    ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                        Sense::hover(),
+                    );
+                });
+            let scene = egui::CentralPanel::default()
+                .frame(theme::scene_frame(ctx.style().as_ref()))
+                .show(ctx, |ui| ui.max_rect());
+            rects = (top.response.rect, scene.inner);
+        });
+        let (top, scene) = rects;
+        assert!(
+            top.top().abs() < 0.01 && (top.height() - TOP_BAR_HEIGHT).abs() < 0.01,
+            "顶栏 {top:?}"
+        );
+        assert!(
+            (top.width() - 1000.0).abs() < 0.01,
+            "顶栏应撑满窗口宽：{top:?}"
+        );
+        assert!(
+            (scene.top() - TOP_BAR_HEIGHT).abs() < 0.01,
+            "画面区应从顶栏之下开始（不被标签/菜单遮挡）：{scene:?}"
+        );
+        assert!(
+            (scene.width() - 1000.0).abs() < 0.01,
+            "画面区撑满宽：{scene:?}"
+        );
+        assert!(
+            (scene.bottom() - 700.0).abs() < 0.01,
+            "画面区铺到底：{scene:?}"
+        );
+
+        // 全屏：不画顶栏 → 画面从 0 开始铺满整窗。
+        let ctx2 = egui::Context::default();
+        let mut full = Rect::NOTHING;
+        let _ = ctx2.run(raw, |ctx| {
+            full = egui::CentralPanel::default()
+                .frame(theme::scene_frame(ctx.style().as_ref()))
+                .show(ctx, |ui| ui.max_rect())
+                .inner;
+        });
+        assert!(
+            full.top().abs() < 0.01 && (full.height() - 700.0).abs() < 0.01,
+            "全屏 {full:?}"
+        );
     }
 }

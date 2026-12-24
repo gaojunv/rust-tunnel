@@ -167,24 +167,21 @@ pub struct GuiPrefs {
     /// 的显式选择。旧配置文件缺此字段时落到 `false`。
     #[serde(default)]
     pub remote_auto_lock_on_disconnect: bool,
-    /// 远程会话窗口：工具条是否自动隐藏（指针静止后淡出，移到上缘或移动指针再现）。
+    /// 远程会话窗口：旧的「工具条自动隐藏」开关——**自 v4（Edge 式标签顶栏）起已废弃**，
+    /// UI 不再读写（顶栏是常驻浏览器式 chrome，全屏时整体隐藏）。
     ///
-    /// **默认关闭**：工具条是会话里唯一的操作入口，默认常驻最省心；要淡出的人可开。
-    /// 注意 `save()` 会序列化每个字段，所以**现有用户的 `gui.toml` 早已把旧默认 `true` 钉死**，
-    /// 改这里的默认值只对**全新配置**生效——真正让老用户能关掉它的是工具条上的「自动隐藏」开关
-    /// （见 `ui::session_window::toolbar`），不是这个默认值。
+    /// 字段与 `migrate_toolbar_autohide` 迁移仅为兼容旧 `gui.toml` 保留（serde 默认 + 既有迁移
+    /// 测试）；新代码不要再引用。
     #[serde(default)]
     pub remote_toolbar_autohide: bool,
-    /// 远程会话窗口：悬浮工具条是否**收起到只显示延迟**。
-    ///
-    /// 默认展开。收起是显式选择，跨会话与重启保留；自动隐藏（`remote_toolbar_autohide`）
-    /// 只作用于展开态——收起态已经足够小，再淡出就看不到延迟了。
+    /// 远程会话窗口：旧的「悬浮工具条收起到延迟胶囊」开关——**自 v4 起已废弃**，UI 不再读写
+    /// （胶囊控制中心已被顶栏菜单取代）；字段仅为旧配置兼容保留。
     #[serde(default)]
     pub remote_toolbar_collapsed: bool,
     /// 一次性迁移标志：`remote_toolbar_autohide` 的旧默认 `true` 是否已强制改为 `false`。
     ///
-    /// 缺键读作 `false`（= 尚未迁移），见 `migrate_toolbar_autohide`。置位后**永不再迁移**，
-    /// 否则用户手动重新打开「自动隐藏」会被每次启动悄悄改回去。
+    /// 缺键读作 `false`（= 尚未迁移），见 `migrate_toolbar_autohide`。置位后**永不再迁移**；
+    /// v4 起自动隐藏本身已废弃，迁移仍保留以兼容旧配置的落盘形态。
     #[serde(default)]
     pub remote_toolbar_autohide_migrated: bool,
     /// 远程会话窗口：画面缩放档位（持久化的是上次选择，不是每场的运行时值）。

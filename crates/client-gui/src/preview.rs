@@ -63,7 +63,8 @@ pub fn seed(app_state: &AppState) {
 /// `RUST_TUNNEL_GUI_DEMO_SESSION=` 取值：
 /// - 面板：`settings`（旧名，兼容已有截图脚本 → 画质面板）、`quality` / `window` / `sound` /
 ///   `interact` / `tools` / `display`；
-/// - 其它：`stats` / `detail`（统计角标）、`collapsed`（折叠态延迟胶囊）；
+/// - 其它：`stats` / `detail`（统计角标）、`fullscreen`（强制按全屏渲染：只画画面 + 顶部倒梯形
+///   HUD，截图评审用，见 [`demo_fullscreen`]）；
 /// - `tabs`：**不是**视图开关，而是给 `RUST_TUNNEL_GUI_DEMO_REMOTE=other` 的演示会话追加
 ///   第二条控制器会话（「Mac mini」，不持焦点），用来截多会话标签条。
 ///
@@ -96,11 +97,21 @@ pub fn apply_view_flags(view: &mut crate::remote::RemoteView) {
             view.stats_overlay = true;
             view.stats_detail = true;
         }
-        Some("collapsed") => {
-            view.collapse_toolbar();
-        }
         _ => {}
     }
+}
+
+/// 演示模式下的「全屏画面 + 顶部 HUD」截图开关（`RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen`）。
+///
+/// 不改真实窗口状态、只让 `session_window` 按全屏分支渲染：自动化截图没法稳定把窗口切到真
+/// 全屏，但 HUD 的几何/读数/配色与全屏时走的是同一段代码。正常启动恒为 `false`。
+#[must_use]
+pub fn demo_fullscreen() -> bool {
+    enabled()
+        && std::env::var("RUST_TUNNEL_GUI_DEMO_SESSION")
+            .ok()
+            .as_deref()
+            == Some("fullscreen")
 }
 
 /// 演示用的远程状态预设名。
