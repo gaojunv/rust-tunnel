@@ -77,7 +77,10 @@ name = "rust-tunnel-client-gui"
 # 0.37.3 = 远程断开/关窗后的资源占用：音频播放线程空闲自动退出、WGC 显式 Close 捕获会话；
 #          会话窗口关闭/隐藏时暂停本机视频解码（重开请求关键帧重建）；NVENC 两遍编码改按
 #          像素吞吐预算（1080p60 / 2K / 4K 默认单遍）。数据面仍 v16，与 0.36.0 可互控。
-version = "0.37.3"
+# 0.37.4 = 修复主窗口关闭到托盘后事件循环空转吃满一个线程：eframe 0.31.1 的
+#          `check_redraw_requests` 在到期重绘处理完且无后续排程时把 ControlFlow 留在 Poll
+#          （隐藏窗口 request_redraw 不再产生 RedrawRequested）；vendor 到 vendor/eframe 打补丁。
+version = "0.37.4"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
