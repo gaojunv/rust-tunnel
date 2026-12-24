@@ -190,6 +190,16 @@ impl WinAudioSink {
 impl AudioSink for WinAudioSink {
     fn on_packet(&self, packet: ReceivedAudio) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // 播放线程空闲后会自行退出并释放 WASAPI 设备（断开/停发音频超过阈值）：
+        // 这里发现旧播放器已结束就丢弃它，按「首次收到音频包」重建。
+        if state
+            .playback
+            .as_ref()
+            .is_some_and(|playback| !playback.is_alive())
+        {
+            tracing::info!("音频播放线程已空闲退出，按新音频包重建");
+            state.playback = None;
+        }
         if !self.ensure_started(&mut state) {
             return;
         }

@@ -183,7 +183,7 @@ struct WgcSource {
     /// 明确化。
     _item: GraphicsCaptureItem,
     /// 捕获会话（`StartCapture` 之后持续生效）。
-    _session: GraphicsCaptureSession,
+    session: GraphicsCaptureSession,
     /// 自由线程帧池。
     pool: Direct3D11CaptureFramePool,
     /// `FrameArrived` 事件注册；`None` 表示事件创建/注册失败，等待逻辑回退 1 ms 轮询。
@@ -281,6 +281,12 @@ impl Drop for WgcSource {
             if let Err(err) = self.pool.RemoveFrameArrived(reg.token) {
                 tracing::debug!(error = %err, "WGC 注销 FrameArrived 回调失败（帧池释放时会一并回收）");
             }
+        }
+        // 显式关闭捕获会话停止向帧池投帧：`Drop` 只释放 COM 引用，不会调用
+        // `IClosable::Close`（与上面的帧对象同理）。不显式关闭的话，桌面合成器仍会持续
+        // 捕获/投递帧，直到 COM 引用恰好全部释放——会话结束后的后台 GPU/CPU 开销由此而来。
+        if let Err(err) = self.session.Close() {
+            tracing::debug!(error = %err, "WGC 关闭捕获会话失败");
         }
     }
 }
@@ -679,7 +685,7 @@ pub(super) fn open(monitor: &MonitorInfo) -> Result<Box<dyn CaptureSource>, WinV
     );
     Ok(Box::new(WgcSource {
         _item: item,
-        _session: session,
+        session,
         pool,
         frame_arrived,
         d3d,

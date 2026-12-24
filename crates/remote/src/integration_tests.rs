@@ -2365,3 +2365,59 @@ async fn migration_failure_keeps_the_relay_session_alive() {
         .unwrap();
     assert!(ctrl_result.is_ok(), "迁移失败不应结束会话：{ctrl_result:?}");
 }
+
+/// 视频暂停（会话窗口关闭/隐藏）：控制器不再解码、不向 sink 输出画面；恢复后请求关键帧重新出画。
+#[tokio::test]
+async fn video_pause_stops_frames_and_resume_rebuilds() {
+    let (a, b) = tokio::io::duplex(256 * 1024);
+    let ctrl = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(a), true)),
+        false,
+        "home-nas",
+    );
+    let ctld = manager(
+        Arc::new(OneShotEstablisher::new(Box::new(b), false)),
+        true,
+        "office-pc",
+    );
+
+    let (ctrl_sink, _frame_rx) = RecordingSink::with_notify();
+    ctrl.install_frame_sink(ctrl_sink.clone());
+    let screen = Arc::new(MutableScreen::new(solid(0, 192, 128, [10, 20, 30, 255])));
+    ctld.install_platform(screen.clone(), Arc::new(RecordingInput::default()));
+
+    establish_session(&ctrl, &ctld).await;
+    assert!(
+        poll_until(|| ctrl_sink.frames.load(Ordering::Relaxed) >= 1).await,
+        "应收到首帧关键帧"
+    );
+
+    // 暂停：命令到达主循环前在途的帧可能还会进来，先让状态稳定再取基线。
+    ctrl.session_handle("sess-1").set_video_paused(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let paused_base = ctrl_sink.frames.load(Ordering::Relaxed);
+
+    // 暂停期间画面仍有变化：被控端照常采集/编码/发送，但控制器不解码、不交给 sink。
+    {
+        let mut frame = screen
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fill_rect(&mut frame, 10, 10, 20, 20, [250, 10, 10, 255]);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        ctrl_sink.frames.load(Ordering::Relaxed),
+        paused_base,
+        "暂停期间不得再向 sink 输出画面"
+    );
+
+    // 恢复：控制器请求一张关键帧，画面重新到达 sink。
+    ctrl.session_handle("sess-1").set_video_paused(false);
+    assert!(
+        poll_until(|| ctrl_sink.frames.load(Ordering::Relaxed) > paused_base).await,
+        "恢复后应重新出画（请求关键帧）"
+    );
+
+    ctrl.abort_active();
+}

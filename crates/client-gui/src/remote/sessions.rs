@@ -84,6 +84,11 @@ struct SessionSlot {
     /// 该槽位是否已在 [`SessionViews::sync`] 里认领过来源（消费过连接意图 / 与重连槽位合并）。
     /// 帧工厂预建的槽位为 `false`，由紧随其后的第一次 sync 认领；认领只做一次。
     claimed: bool,
+    /// 最近一次已下发给会话的「视频暂停」状态（与视图的 `window_open` 取反）。
+    ///
+    /// 只在它与当前 `!window_open` 不一致时才发 [`SessionHandle::set_video_paused`]：
+    /// 窗口关闭/隐藏时暂停该会话的解码与合成，重开时恢复（控制器请求关键帧重建画面）。
+    video_paused: bool,
 }
 
 /// 取互斥锁（中毒时取回内部值：单条视图/槽位表的锁中毒不该拖垮整个 UI）。
@@ -150,6 +155,7 @@ fn ensure_slot_locked(
             peer_client: String::new(),
             reconnecting: false,
             claimed: false,
+            video_paused: false,
         },
     );
     view
@@ -491,6 +497,26 @@ impl SessionViews {
             guard.reconcile(&handle, &snap);
             guard.poll_clipboard(&handle, active_controller, now);
             guard.poll_fps(now);
+            // 窗口关闭/隐藏（`window_open == false`）时暂停该会话的视频解码与合成：
+            // 关闭的窗口不再需要画面，继续解码/合成只是白耗 CPU/GPU。重开时恢复并由
+            // 控制器请求关键帧整帧重建。只在状态变化的那一帧发一次命令。
+            let want_paused = !guard.window_open;
+            // 锁序约定：先放掉视图锁再锁槽位表（见模块文档）。
+            drop(guard);
+            let changed = {
+                let mut inner = lock(&self.inner);
+                inner.slots.get_mut(handle.id()).is_some_and(|slot| {
+                    if slot.video_paused == want_paused {
+                        false
+                    } else {
+                        slot.video_paused = want_paused;
+                        true
+                    }
+                })
+            };
+            if changed {
+                handle.set_video_paused(want_paused);
+            }
         }
 
         // ── C. 重连中的槽位：推进退避状态机；放弃或用户点了「停止」后回收槽位 ──────────
@@ -1018,5 +1044,44 @@ mod tests {
                 at + Duration::from_secs(1)
             )
             .is_empty());
+    }
+
+    /// 窗口隐藏（`window_open = false`）暂停该会话视频；重开窗口恢复。只在状态变化时下发。
+    #[test]
+    fn hiding_window_pauses_video_and_reopening_resumes() {
+        let manager = manager();
+        let views = SessionViews::new(GuiPrefs::default(), None);
+        let now = Instant::now();
+        seed(
+            &manager,
+            vec![summary("s1", "home-nas")],
+            Some(info("s1", "HOME-NAS")),
+            None,
+        );
+        views.sync(&manager, &manager.snapshot(), true, now);
+        let view = views.slot_view("s1").expect("槽位");
+        {
+            let inner = lock(&views.inner);
+            assert!(
+                !inner.slots["s1"].video_paused,
+                "新会话默认开窗，不应处于视频暂停"
+            );
+        }
+
+        // 用户关闭/隐藏会话窗口：同步后该会话进入视频暂停。
+        lock(&view).set_window_open(false);
+        views.sync(&manager, &manager.snapshot(), true, now);
+        {
+            let inner = lock(&views.inner);
+            assert!(inner.slots["s1"].video_paused, "窗口隐藏后应暂停视频解码");
+        }
+
+        // 重新打开窗口：恢复视频（控制器会请求关键帧重建画面）。
+        lock(&view).set_window_open(true);
+        views.sync(&manager, &manager.snapshot(), true, now);
+        {
+            let inner = lock(&views.inner);
+            assert!(!inner.slots["s1"].video_paused, "窗口重开后应恢复视频解码");
+        }
     }
 }

@@ -33,6 +33,13 @@ const QUEUE_DEPTH: usize = 64;
 /// 输出设备打开失败后的重试间隔。
 const RENDER_RETRY: Duration = Duration::from_secs(2);
 
+/// 空闲自动停止阈值：连续这么久收不到音频包就退出播放线程并释放 WASAPI 设备。
+///
+/// 播放器是进程级懒启动的（[`crate::playback::Playback`] 由控制端的 `AudioSink` 长期持有）：
+/// 不退出的话，会话断开后线程仍常驻轮询、WASAPI 播放流也保持打开。静音/断开超过这个时长
+/// 后线程自行结束；下一个音频包到达时由上层（`WinAudioSink`）重建。
+const IDLE_STOP: Duration = Duration::from_secs(3);
+
 /// 播放线程的统计快照。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaybackSnapshot {
@@ -139,6 +146,14 @@ impl Playback {
         }
     }
 
+    /// 播放线程是否仍存活（空闲超时会自行退出，见 [`IDLE_STOP`]）。
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
     /// 停止播放线程并等待退出（最坏约一个 WASAPI 缓冲周期）。
     pub fn stop(&mut self) {
         let _ = self.tx.send(Command::Stop);
@@ -175,18 +190,18 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
     let mut next_open_at = Instant::now();
     let mut pcm = vec![0.0_f32; FRAME_FLOATS];
     let mut next_tick = Instant::now() + Duration::from_millis(u64::from(FRAME_MS));
+    let mut last_packet_at = Instant::now();
 
     loop {
-        // 命令泵：最多等 2 ms，保证 20 ms 节拍不被长阻塞。
-        let wait = next_tick
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(2));
+        // 有包就被立刻唤醒；没有包时直接睡到下一拍（不再 2 ms 轮询：断开/静音后那是纯浪费）。
+        let wait = next_tick.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(Command::Packet {
                 seq,
                 capture_ts_us,
                 data,
             }) => {
+                last_packet_at = Instant::now();
                 stats.received.fetch_add(1, Ordering::Relaxed);
                 match jitter.push_ts(seq, capture_ts_us, data, Instant::now()) {
                     crate::jitter::Push::Late => {
@@ -247,6 +262,12 @@ fn playback_thread(rx: Receiver<Command>, volume: Arc<AtomicU32>, stats: Arc<Sta
         }
         stats.underruns.store(jitter.underruns(), Ordering::Relaxed);
         stats.buffer_ms.store(jitter.target_ms(), Ordering::Relaxed);
+        // 长时间没有音频包（会话已断开 / 对端停发）：退出线程并释放 WASAPI 设备；
+        // 下一个音频包到达时由上层（`WinAudioSink::on_packet`）重建播放线程。
+        if last_packet_at.elapsed() >= IDLE_STOP {
+            tracing::info!("音频播放空闲超过阈值，停止播放线程并释放输出设备");
+            break;
+        }
     }
 }
 

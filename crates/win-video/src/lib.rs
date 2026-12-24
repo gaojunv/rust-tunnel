@@ -108,15 +108,48 @@ pub(crate) fn parse_max_qp(raw: Option<&str>) -> u32 {
         .unwrap_or(MAX_QP)
 }
 
-/// NVENC 两遍编码（四分之一分辨率）开关的环境变量名：设 `0`/`off` 关闭，做延迟 A/B 用。
+/// NVENC 两遍编码（四分之一分辨率）开关的环境变量名：设 `0`/`off` 强制关闭，设 `1`/`on`
+/// 强制开启（跳过下面的像素吞吐预算），不设则按预算自动决定。
 pub(crate) const NVENC_MULTIPASS_ENV: &str = "RUST_TUNNEL_NVENC_MULTIPASS";
 
-/// 本次进程是否启用 NVENC 四分之一分辨率两遍编码（默认启用；见 [`NVENC_MULTIPASS_ENV`]）。
-pub(crate) fn nvenc_multipass_enabled() -> bool {
-    std::env::var(NVENC_MULTIPASS_ENV).map_or(true, |raw| {
-        let value = raw.trim();
-        !(value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false"))
-    })
+/// 两遍编码默认开启的像素吞吐上限：1080p30 等效（像素/秒）。
+///
+/// 两遍（四分之一分辨率第一遍分析 + 第二遍编码）显著抬高 NVENC 的 Video Encode 引擎占用，
+/// 而它的收益（桌面文本的比特分配）在低吞吐时最明显。默认只在 `fps × 宽 × 高` 不超过
+/// 1080p30 时启用：1080p30 及以下保持现状；1080p60 档（高清）、2K60 与 4K 各档改为单遍，
+/// GPU 编码占用大致减半。需要强制时用 [`NVENC_MULTIPASS_ENV`]。
+pub(crate) const MULTIPASS_MAX_PIXELS_PER_SEC: u64 = 1920 * 1080 * 30;
+
+/// 解析 [`NVENC_MULTIPASS_ENV`]：`Some(true)` 强制开、`Some(false)` 强制关、`None` = 未设置
+/// 或无法识别（走自动预算）。
+pub(crate) fn parse_multipass_override(raw: Option<&str>) -> Option<bool> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else if value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// 按像素吞吐预算决定是否启用两遍编码（不含环境变量覆盖）：不超过
+/// [`MULTIPASS_MAX_PIXELS_PER_SEC`] 才启用。
+pub(crate) fn multipass_by_budget(fps: u32, width: u32, height: u32) -> bool {
+    let pixels_per_sec = u64::from(fps.max(1)) * u64::from(width) * u64::from(height);
+    pixels_per_sec <= MULTIPASS_MAX_PIXELS_PER_SEC
+}
+
+/// 本次进程/本次编码器创建是否启用 NVENC 四分之一分辨率两遍编码。
+///
+/// 环境变量未设置时按像素吞吐预算自动决定（见 [`multipass_by_budget`]）。
+pub(crate) fn nvenc_multipass_enabled(fps: u32, width: u32, height: u32) -> bool {
+    parse_multipass_override(std::env::var(NVENC_MULTIPASS_ENV).ok().as_deref())
+        .unwrap_or_else(|| multipass_by_budget(fps, width, height))
 }
 
 /// 本 crate 的错误类型。
@@ -151,7 +184,36 @@ pub enum WinVideoError {
 
 #[cfg(all(windows, test))]
 mod tests {
-    use super::{parse_max_qp, MAX_QP};
+    use super::{multipass_by_budget, parse_max_qp, parse_multipass_override, MAX_QP};
+
+    /// 两遍编码的默认预算：1080p30 及以下开，1080p60 / 4K 各档关；高帧率一律关。
+    #[test]
+    fn multipass_budget_follows_pixel_rate() {
+        assert!(multipass_by_budget(30, 1920, 1080), "1080p30 在预算内");
+        assert!(multipass_by_budget(20, 1920, 1080), "低于预算");
+        assert!(multipass_by_budget(60, 1280, 720), "720p60 ≈ 0.67× 预算");
+        assert!(!multipass_by_budget(60, 1920, 1080), "1080p60 超预算");
+        assert!(!multipass_by_budget(30, 3840, 2160), "4K30 超预算");
+        assert!(!multipass_by_budget(60, 3840, 2160), "4K60 超预算");
+        assert!(
+            multipass_by_budget(0, 1920, 1080),
+            "fps=0 按 1 兜底，不除零"
+        );
+    }
+
+    /// 环境变量覆盖：`0/off/false` 关、`1/on/true` 开、空/其它回落到自动。
+    #[test]
+    fn multipass_override_parses_both_directions() {
+        assert_eq!(parse_multipass_override(None), None);
+        assert_eq!(parse_multipass_override(Some("")), None);
+        assert_eq!(parse_multipass_override(Some("maybe")), None);
+        assert_eq!(parse_multipass_override(Some("0")), Some(false));
+        assert_eq!(parse_multipass_override(Some("off")), Some(false));
+        assert_eq!(parse_multipass_override(Some("FALSE")), Some(false));
+        assert_eq!(parse_multipass_override(Some("1")), Some(true));
+        assert_eq!(parse_multipass_override(Some("on")), Some(true));
+        assert_eq!(parse_multipass_override(Some(" True ")), Some(true));
+    }
 
     /// QP 上限的环境变量解析：缺省/非法/越界都回落到 [`MAX_QP`]，合法值原样采用。
     #[test]

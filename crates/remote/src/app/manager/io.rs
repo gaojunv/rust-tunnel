@@ -98,6 +98,14 @@ impl RemoteManager {
         self.send_command_for(session_id, ControllerCommand::MigrateNow);
     }
 
+    /// 向**指定**会话发送「暂停/恢复视频解码」（纯进程内命令，不上线）。
+    ///
+    /// 控制端会话窗口关闭/隐藏时 UI 置 `paused = true`：该会话不再解码/合成画面；
+    /// 重新打开窗口时置 `false`，控制器请求一张关键帧重建画面。不改全局偏好。
+    pub fn set_video_paused_for(&self, session_id: &str, paused: bool) {
+        self.send_command_for(session_id, ControllerCommand::SetVideoPaused(paused));
+    }
+
     /// 把本机剪贴板文本发给被控端（焦点会话）。
     pub fn send_clipboard(&self, text: String) {
         self.send_command(ControllerCommand::Clipboard(text));

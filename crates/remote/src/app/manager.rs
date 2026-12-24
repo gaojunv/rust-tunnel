@@ -294,6 +294,11 @@ impl SessionHandle {
         self.mgr.trigger_migration_for(&self.session_id);
     }
 
+    /// 暂停/恢复该会话的视频解码（会话窗口关闭/隐藏时暂停，重开时恢复）。
+    pub fn set_video_paused(&self, paused: bool) {
+        self.mgr.set_video_paused_for(&self.session_id, paused);
+    }
+
     /// 中断该会话（只影响它，不影响其它会话）。
     pub fn abort(&self) {
         self.mgr.abort_session(&self.session_id);

@@ -23,7 +23,7 @@ use crate::session::{
     trusted_rtt, CodecId, ControllerHandshake, SessionEnd, SessionFrame, SessionMessage,
     HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT,
 };
-use crate::stats::{SessionStats, SessionStatsReporter};
+use crate::stats::{KeyframeReason, SessionStats, SessionStatsReporter};
 use crate::transfer::{TransferCommand, TransferHub, CHUNK_PAUSE};
 use crate::transport::{BoxDuplex, Role, TransportPath};
 pub use decode::set_slow_decode_threshold_us;
@@ -127,6 +127,12 @@ pub enum ControllerCommand {
     /// 忽略自动尝试的首次延迟与退避，只在迁移状态机空闲时生效；当前路径不是中继、或本会话
     /// 没有迁移运行时时静默无操作（见 [`crate::migrate`]）。
     MigrateNow,
+    /// 暂停/恢复本会话的视频解码（**纯进程内命令，不上线**）。
+    ///
+    /// 控制端会话窗口被用户关闭/隐藏时由 UI 置 `true`：主循环此后丢弃画面包与补丁、
+    /// 解码任务跳过失联前已入队的积压，窗口不可见时不再为画面消耗 CPU/GPU。恢复 `false`
+    /// 时主循环请求一张关键帧，画面从那张 IDR 重建。
+    SetVideoPaused(bool),
 }
 
 /// 控制器会话配置。
@@ -634,6 +640,32 @@ pub(crate) async fn run_controller_inner(
                             }
                         }
                     }
+                    ControllerCommand::SetVideoPaused(paused) => {
+                        let was_paused = decode_shared.paused.swap(paused, Ordering::Relaxed);
+                        if paused && !was_paused {
+                            // 暂停：参考链作废（暂停期间丢弃一切画面包/补丁，见
+                            // `IngestPipeline`），等恢复时重新请求关键帧。
+                            chain.on_drop();
+                        } else if !paused && was_paused {
+                            // 恢复：请求一张关键帧，窗口重开后从那张 IDR 整帧重建画面。
+                            if let Some(request) = keyframe_gate.on_break(
+                                selected_display,
+                                KeyframeReason::Manual,
+                                Instant::now(),
+                            ) {
+                                if let Err(err) = dispatch_keyframe_request(
+                                    &mut queues,
+                                    &cancel,
+                                    &config.stats,
+                                    request,
+                                )
+                                .await
+                                {
+                                    break 'session Err(err);
+                                }
+                            }
+                        }
+                    }
                     ControllerCommand::MigrateNow => {
                         // 手动「立即尝试 P2P」：忽略首次延迟与退避，但仍在空闲且**确实走中继**时
                         // 才发起（打洞/直连会话没有可迁移的目标）。
@@ -854,6 +886,7 @@ pub(crate) async fn run_controller_inner(
                                 reported_dims: &mut reported_dims,
                                 selected_codec,
                                 qos: &mut qos,
+                                paused: decode_shared.paused.load(Ordering::Relaxed),
                             };
                             if let Err(err) = ctx
                                 .on_video_packet(
@@ -892,6 +925,7 @@ pub(crate) async fn run_controller_inner(
                                 reported_dims: &mut reported_dims,
                                 selected_codec,
                                 qos: &mut qos,
+                                paused: decode_shared.paused.load(Ordering::Relaxed),
                             };
                             if let Err(err) = ctx
                                 .on_region_update(monitor, width, height, rects, capture_ts_us)

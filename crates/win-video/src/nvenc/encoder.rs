@@ -1739,10 +1739,12 @@ fn build_encode_config(
     // 笔画一起量化掉。四分之一分辨率是延迟/画质的最佳折衷（增益接近全分辨率两遍，
     // 开销小一个量级）。
     //
-    // 高帧率（>60，如 4K120）关掉两遍：120 Hz 的帧间隔只有 8.33 ms，4K 单帧两遍编码
-    // 实测 p95 10.8–12.2 ms（吞吐撑不到 120 fps、每帧都超一档节拍）；单遍后 p95 7.6 ms，
-    // 重新落回 8.33 ms 预算内（实测 4K120 档位 enc p95 10.8→7.0 ms）。
-    config.rcParams.multiPass = if crate::nvenc_multipass_enabled() && fps <= 60 {
+    // **按像素吞吐预算开关**（见 `crate::multipass_by_budget`）：两遍会显著抬高 NVENC
+    // 的 Video Encode 引擎占用。1080p30 等效吞吐以内默认开启保持画质；更高吞吐（1080p60
+    // 高清档、2K60、4K 各档）默认关掉换回一半左右的编码占用——高帧率/高分辨率下编码
+    // 时间本来就紧张（旧注释：4K120 两遍单帧 p95 10.8–12.2 ms，单遍 7.6 ms 才落回预算）。
+    // `RUST_TUNNEL_NVENC_MULTIPASS=1|0` 可强制开/关覆盖。
+    config.rcParams.multiPass = if crate::nvenc_multipass_enabled(fps, width, height) {
         sys::_NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
     } else {
         sys::_NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED

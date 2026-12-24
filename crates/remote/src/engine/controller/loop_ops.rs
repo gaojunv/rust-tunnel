@@ -336,6 +336,8 @@ pub(super) struct IngestPipeline<'a> {
     pub(super) selected_codec: Option<CodecId>,
     /// QoS/带宽采样状态。
     pub(super) qos: &'a mut QosSampler,
+    /// 视频暂停（会话窗口关闭/隐藏）：画面包与补丁只记到达统计，不入解码队列、不进 sink。
+    pub(super) paused: bool,
 }
 
 impl IngestPipeline<'_> {
@@ -413,6 +415,13 @@ impl IngestPipeline<'_> {
             debug!(?codec, ?self.selected_codec, "视频包 codec 与已选 codec 不一致");
         }
         let keyframe = flags & VIDEO_FLAG_KEYFRAME != 0;
+        // 视频暂停（窗口关闭/隐藏）：统计照常（收码率/带宽/抖动/看门狗「收到帧」），
+        // 但不再入队解码——窗口不可见时解码与合成全是白做的。参考链标为断，恢复时由
+        // `ControllerCommand::SetVideoPaused(false)` 请求一张关键帧重新起链。
+        if self.paused {
+            self.chain.on_drop();
+            return Ok(());
+        }
         // 第一道闸门：参考链断了、且还没有新的关键帧**入队** → P 帧不入队。
         //
         // 旧实现读的是解码任务共享的 `awaiting_keyframe`，而它在 **IDR 解码
@@ -592,6 +601,12 @@ impl IngestPipeline<'_> {
         self.qos.prev_packet_interval = None;
         // 空批 = 保活：不入队、不重绘，只让上面的看门狗计时生效。
         if rects.is_empty() {
+            return Ok(());
+        }
+        // 视频暂停（窗口关闭/隐藏）：补丁不入队不应用；参考链/合成帧基底同样作废，
+        // 恢复时由上层请求关键帧整帧重建（见 `SetVideoPaused(false)`）。
+        if self.paused {
+            self.chain.on_drop();
             return Ok(());
         }
         // 补丁载荷同样是接收码率的一部分：补丁模式下几乎没有全帧，

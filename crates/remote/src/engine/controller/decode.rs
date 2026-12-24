@@ -679,6 +679,12 @@ pub(super) struct DecodeShared {
     pub(super) e2e_ms: Arc<AtomicU32>,
     /// 诊断：主循环与解码任务共享的分阶段延迟窗口（见 [`crate::latency`]）。
     pub(super) latency: Arc<std::sync::Mutex<LatencyWindow>>,
+    /// 视频暂停标志（会话窗口关闭/隐藏时由 UI 置位，恢复时清除）。
+    ///
+    /// 主循环在暂停期间把画面包/补丁/丢弃（见 [`super::loop_ops::IngestPipeline`]），解码
+    /// 任务也会跳过失联前已入队的积压——两条路都不解码、不进 sink，窗口不可见时零解码开销。
+    /// 恢复时主循环请求一张关键帧，参考链从那张 IDR 重建。
+    pub(super) paused: Arc<AtomicBool>,
 }
 
 impl DecodeShared {
@@ -692,6 +698,7 @@ impl DecodeShared {
             clock_offset_us: Arc::new(AtomicI64::new(UNKNOWN_OFFSET)),
             e2e_ms: Arc::new(AtomicU32::new(0)),
             latency: Arc::new(std::sync::Mutex::new(LatencyWindow::new())),
+            paused: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1015,6 +1022,13 @@ pub(super) async fn decode_loop(
                 None => break,
             },
         };
+        // 视频暂停期间：暂停前已入队的画面包/补丁直接丢弃（不调解码器、不进 sink），
+        // 避免窗口关闭后仍为不可见的画面解码。恢复时主循环会请求关键帧。
+        if decode_shared.paused.load(Ordering::Relaxed)
+            && matches!(&job, DecodeJob::Packet { .. } | DecodeJob::Region { .. })
+        {
+            continue;
+        }
         // `display` 会与 tracing 宏展开里引入的 `field::display` 撞名，故绑定名用 monitor。
         let (monitor, seq, packet_codec, flags, width, height, data, capture_ts_us, recv_us) =
             match job {

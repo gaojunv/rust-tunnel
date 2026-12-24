@@ -306,6 +306,17 @@ impl FrameSink for GuiFrameSink {
     }
 
     fn on_frame(&self, mut frame: DecodedFrame) {
+        // 窗口隐藏/关闭（唤醒闸门关闭）期间：整帧直接丢弃，不组装合成缓冲、不写共享槽。
+        // 零拷贝占位帧例外——必须把收件箱里对应的 GPU 帧取出并立刻归还渲染信用（同
+        // `on_frame_stale`），否则解码器 slot 环复用时的等待会卡死。
+        if !self.wakeup.load(Ordering::Relaxed) {
+            if frame.is_surface_frame() {
+                if let Some(entry) = zero_copy::pop() {
+                    zero_copy::release_gpu(&entry.gpu);
+                }
+            }
+            return;
+        }
         // 采集时刻与被控端时钟（协议 v8）；`on_frame` 之后 `frame` 的其余字段会 move 进合成缓冲，
         // 故先取出。`0` 表示对端未填，按未知处理。
         let capture_ts = capture_timestamp(frame.capture_ts_us);
@@ -381,6 +392,10 @@ impl FrameSink for GuiFrameSink {
     /// （批次层先逐块校验、全部合法才写，不需要克隆整帧做回滚副本），保持上一次完整画面，等引擎
     /// 请求回来的全帧（解码任务在丢弃补丁前已经请求关键帧）。
     fn on_patch(&self, patch: DecodedPatch) {
+        // 窗口隐藏/关闭期间不再把补丁 memcpy 进合成帧（窗口重开时控制器会请求关键帧整帧重建）。
+        if !self.wakeup.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut guard) = self.shared.lock() else {
             return;
         };
