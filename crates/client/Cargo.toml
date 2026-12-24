@@ -49,7 +49,8 @@ name = "rust-tunnel-client"
 #          Windows 远程五段延迟优化，NVENC 异步流水默认开启。
 # 0.37.0 = 与 client-gui 同版本列车：无人值守并入单 exe、设置页一个开关 + 实例自动更新重启；
 #          数据面仍 v16，与 0.36.0 可互控。
-version = "0.37.0"
+# 0.37.1 = 与 client-gui 同版本列车：缩放热区透明层遮挡点击/拖动的 UI 修复。
+version = "0.37.1"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

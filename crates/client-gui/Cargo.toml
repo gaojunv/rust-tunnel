@@ -70,7 +70,9 @@ name = "rust-tunnel-client-gui"
 # 0.37.0 = 无人值守并入单 exe（GUI/服务主机/无头实例同一程序），设置页改成一个开关，去掉独立
 #          服务 exe 的安装/启停流程；无人值守实例自更新后就地换入并退出，由服务主机自动拉起新版本。
 #          数据面仍 v16，与 0.36.0 可互控。
-version = "0.37.0"
+# 0.37.1 = 修复 v2 无边框窗口的 8 个缩放热区把屏幕坐标矩形直接登记进 Area，导致 Area 维持默认
+#          600×400 的透明 Foreground 层盖住半窗、吞掉按钮点击与标题栏拖动/关闭按钮。
+version = "0.37.1"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
