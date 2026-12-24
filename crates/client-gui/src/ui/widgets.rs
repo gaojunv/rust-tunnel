@@ -710,8 +710,15 @@ pub fn window_resize_handles(ctx: &egui::Context) {
         egui::Area::new(Id::new(("rt_resize_handle", dir as u8)))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
+            .constrain(false)
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+                // **必须用 `allocate_exact_size`（相对 Area 左上角）而不是
+                // `allocate_rect(屏幕坐标)`**：`Area` 首帧以默认 600×400 作尺寸，
+                // 直接把绝对矩形登记成 widget 会让 Area 自身维持默认大小并被挪到屏幕内，
+                // 变成一大块透明 Foreground 层盖住半个窗口——所有按钮点击/标题栏拖动都会被它
+                // 吞掉（表现为「很卡、按钮没反应、关闭按钮点不到」）。只分配边缘条带自身的
+                // 大小，Area 的交互矩形才会和 5px/12px 热区一致。
+                let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
                 let resp = resp.on_hover_cursor(dir.cursor());
                 if resp.hovered() || resp.dragged() {
                     ctx.set_cursor_icon(dir.cursor());
@@ -3953,5 +3960,176 @@ mod tests {
         });
         assert!(!output.shapes.is_empty(), "预留控件必须真的产出绘制形状");
         let _ = Vec2::ZERO;
+    }
+
+    /// 回归：8 个缩放热区是**透明 Foreground 层**，曾经因为把屏幕坐标矩形直接
+    /// `allocate_rect` 进 `Area`，使 Area 保持默认 600×400 大小并盖住大半个窗口——
+    /// 所有按钮点击、标题栏拖动与关闭按钮都被吞掉（「程序很卡/按钮没反应」）。
+    /// 修复后：只有边缘 5px / 角 12px 被热区占用，窗口内部与标题栏按钮必须可点。
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "回归测试把热区布局、关闭按钮与标题栏拖动三个断言按同一场景顺序铺开"
+    )]
+    fn resize_handles_only_cover_window_edges_and_do_not_block_titlebar_buttons() {
+        use super::{title_bar_windows, window_resize_handles, TitleBarAction};
+        use egui::{pos2, vec2, LayerId, Order, Pos2, Rect};
+
+        let resize_layer = |dir: u8| {
+            LayerId::new(
+                Order::Foreground,
+                egui::Id::new(("rt_resize_handle", dir)),
+            )
+        };
+        let is_resize_layer = |layer: Option<LayerId>| {
+            (0..8u8).any(|dir| layer == Some(resize_layer(dir)))
+        };
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 780.0));
+        let mut action = TitleBarAction::None;
+        // 两帧：第一帧让 Area 完成 sizing pass，第二帧再命中。
+        for _ in 0..2 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events = vec![egui::Event::PointerMoved(pos2(600.0, 390.0))];
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+                egui::TopBottomPanel::top("tmp_title")
+                    .exact_height(super::TITLE_BAR_H)
+                    .frame(egui::Frame::new())
+                    .show(ctx, |ui| {
+                        action = title_bar_windows(
+                            ui,
+                            ctx,
+                            false,
+                            super::super::icons::Icon::Sun,
+                            "tip",
+                        );
+                    });
+                window_resize_handles(ctx);
+            });
+        }
+
+        // 窗口内部：不能被任何一个缩放热区的 Foreground 层覆盖。
+        for pos in [
+            pos2(600.0, 390.0),
+            pos2(200.0, 50.0),
+            pos2(1178.0, 22.0),
+            pos2(10.0, 390.0),
+            pos2(600.0, 770.0),
+        ] {
+            assert!(
+                !is_resize_layer(ctx.layer_id_at(pos)),
+                "缩放热区不该覆盖内部点 {pos:?}：{:?}",
+                ctx.layer_id_at(pos)
+            );
+        }
+        // 边缘条带仍要命中对应的热区：上边（North=0）、右边（East=2）、右下角（SouthEast=7）。
+        assert_eq!(ctx.layer_id_at(pos2(600.0, 2.0)), Some(resize_layer(0)));
+        assert_eq!(ctx.layer_id_at(pos2(1198.0, 390.0)), Some(resize_layer(2)));
+        assert_eq!(ctx.layer_id_at(pos2(1192.0, 772.0)), Some(resize_layer(7)));
+
+        // 标题栏关闭按钮仍可点：点击后必须返回 Close。
+        let close_pos = pos2(1200.0 - 22.0, 22.0);
+        let press = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(close_pos),
+                egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(press, |ctx| {
+            egui::TopBottomPanel::top("tmp_title")
+                .exact_height(super::TITLE_BAR_H)
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    action = title_bar_windows(
+                        ui,
+                        ctx,
+                        false,
+                        super::super::icons::Icon::Sun,
+                        "tip",
+                    );
+                });
+            window_resize_handles(ctx);
+        });
+        let release = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(release, |ctx| {
+            egui::TopBottomPanel::top("tmp_title")
+                .exact_height(super::TITLE_BAR_H)
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    action = title_bar_windows(
+                        ui,
+                        ctx,
+                        false,
+                        super::super::icons::Icon::Sun,
+                        "tip",
+                    );
+                });
+            window_resize_handles(ctx);
+        });
+        assert_eq!(action, TitleBarAction::Close, "关闭按钮必须可点击");
+
+        // 标题栏中段拖动：按下后移动必须发出 StartDrag（窗口可拖动）。
+        let bar_pos = pos2(600.0, 22.0);
+        let title_ui = |ctx: &egui::Context, action: &mut TitleBarAction| {
+            egui::TopBottomPanel::top("tmp_title")
+                .exact_height(super::TITLE_BAR_H)
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    *action =
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
+                });
+            window_resize_handles(ctx);
+        };
+        let press = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(bar_pos),
+                egui::Event::PointerButton {
+                    pos: bar_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut drag_action = TitleBarAction::None;
+        let _ = ctx.run(press, |ctx| title_ui(ctx, &mut drag_action));
+        let drag = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(pos2(650.0, 40.0))],
+            ..Default::default()
+        };
+        let output = ctx.run(drag, |ctx| title_ui(ctx, &mut drag_action));
+        let started_drag = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|vo| {
+                vo.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))
+            });
+        assert!(started_drag, "标题栏拖动必须发出 StartDrag");
     }
 }
