@@ -95,6 +95,29 @@ fn initial_remote_page() -> ui::remote::RemotePage {
     }
 }
 
+/// 上次已写入托盘的文案集合（逐字段比较，只写变化字段，见 `refresh_tray`）。
+///
+/// 为什么是一整个结构而不是各自 `Option`：托盘菜单的 5 行文字 + tooltip + 重连项启用态
+/// 都来自同一份 `ClientStatus` / 归属 / 策略快照，一起算、一起比；字段各自比较后在同一个
+/// 分支里只写变化的那些（菜单开着时写未变化的项会让它闪烁/掉高亮，04 §8）。
+#[derive(PartialEq, Eq)]
+struct TrayTexts {
+    /// 首行只读状态（含「 · 待确认接入」后缀）。
+    status: String,
+    /// 服务器行。
+    server: String,
+    /// 服务行（`service_ui::service_menu_text`）。
+    service: String,
+    /// 重连动作行文案（随状态动态变化）。
+    reconnect: String,
+    /// 「允许被远程控制」勾选项标签（策略进括号）。
+    allow_remote: String,
+    /// tooltip（pending 时是单行覆盖文案）。
+    tooltip: String,
+    /// 重连项是否启用（已连接 / 未配置时置灰）。
+    reconnect_enabled: bool,
+}
+
 struct GuiApp {
     app_state: Arc<app::AppState>,
     settings: ui::settings::SettingsState,
@@ -102,10 +125,10 @@ struct GuiApp {
     /// 托盘句柄（保持 `TrayIcon` 生命周期，随窗口同生共死）。
     tray: Option<tray::TrayHandle>,
     /// 托盘事件线程与 GUI 之间的桥：托盘线程负责窗口级操作，这里每帧取走它留给
-    /// UI 的结果（切 Tab、被控开关镜像）。
+    /// UI 的结果（切 Tab、设置分类、被控开关镜像）。
     tray_bridge: Arc<tray_worker::TrayBridge>,
-    /// 上次已写入托盘的文案签名（首行/服务器行/tooltip/服务行），逐字段比较避免每帧写托盘。
-    last_tray_texts: Option<(String, String, String, String)>,
+    /// 上次已写入托盘的文案签名（逐字段比较避免每帧写托盘）。
+    last_tray_texts: Option<TrayTexts>,
     /// 上次已写入托盘的图标状态 `(连接态, 待确认)`。
     ///
     /// 与文案签名分开判：`set_icon` 走 IPC，每帧调一次会让 Windows 托盘闪烁，而且图标的
@@ -306,8 +329,9 @@ impl GuiApp {
 ///
 /// 返回 `None` 表示构造失败——调用方保留旧图标即可，不要让整个托盘挂掉。
 ///
-/// 尺寸：系统缩放 < 1.5 用 16，否则用 32（`tray-icon` 会把 32 下采样到 20/24，比直接放大
-/// 16 清晰）。`dark_taskbar` 只在 Windows 有意义（macOS 的模板图由系统反相）。
+/// 尺寸：Windows 按系统 DPI 取 `tray_icon::tray_px_for`（100%→16、125%→20、150%→24、
+/// 175%→28、200%→32）——正好对上系统槽位，系统不必再缩放（旧 16/32 二档在 125% 上是放大糊）。
+/// macOS 恒 36（18pt @2x 模板图）。`dark_taskbar` 只在 Windows 有意义（macOS 由系统反相）。
 fn tray_icon_for(
     state: tray::TrayState,
     pending: bool,
@@ -321,11 +345,7 @@ fn tray_icon_for(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let size = if ctx.pixels_per_point() >= 1.5 {
-            32
-        } else {
-            16
-        };
+        let size = tray_icon::tray_px_for(ctx.pixels_per_point());
         let dark_taskbar = !system_uses_light_taskbar();
         let rgba = tray_icon::rgba_for(state, pending, size, dark_taskbar);
         ::tray_icon::Icon::from_rgba(rgba, size, size).ok()
@@ -336,7 +356,8 @@ fn tray_icon_for(
 ///
 /// 读 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`
 /// （DWORD，1 = 浅色任务栏）。**读不到 / 值异常时按浅色任务栏处理**（`dark_taskbar = false`），
-/// 因为浅色底上的 `#8A97A8` 比深色底上的 `#4A586B` 在灰度下更容易读出来。
+/// 因为浅色底上的离线线稿 `#5B6472` 比深色底上的 `#9AA0AE` 更稳妥地落进「深色任务栏用亮灰」的
+/// 对称关系里（03 §3.2：浅色任务栏用深灰、深色任务栏用亮灰）。
 ///
 /// **只在真正要 `set_icon` 时调用**（`refresh_tray` 的图标分支），不要每帧读注册表。
 #[cfg(target_os = "windows")]
@@ -431,6 +452,11 @@ impl GuiApp {
             // 上限保护：桥里的值只由本 crate 写入，越界说明有人加了 Tab 却漏改这里。
             self.selected_tab = tab.min(4);
         }
+        // 「无人值守服务…」额外带一份设置分类（`SettingsPage::Service`）；「设置…」不带，
+        // 保持上次分类（04 §4.4）。
+        if let Some(page) = self.tray_bridge.take_pending_settings_page() {
+            self.settings_page = page;
+        }
     }
 
     /// 把托盘勾选态（**唯一事实来源**，见 [`tray::TrayHandle`]）回写到内存偏好与桥镜像。
@@ -453,7 +479,9 @@ impl GuiApp {
     ///
     /// 三件事各自独立判变化，互不干扰：
     /// - **图标**：只在 `(连接态, 待确认)` 变化时 `set_icon`（每帧写会闪烁 + 走 IPC，01 §4.5.1）；
-    /// - **文案**：四字段签名比较（首行含待确认后缀，见 [`tray::status_menu_text_with_pending`]）；
+    /// - **文案**（[`TrayTexts`]）：首行含待确认后缀（[`tray::status_menu_text_with_pending`]）、
+    ///   重连行动态文案与启用态（[`tray::reconnect_menu_text`]）、勾选项标签的策略后缀
+    ///   （[`tray::allow_remote_menu_text`]，只在策略/归属变化时改，**不随勾选翻转**）；
     /// - **勾选项启用态**：服务接管时「允许被远程控制」必须置灰（本窗口不承载被控身份）。
     fn refresh_tray(&mut self, ctx: &egui::Context, status: &ClientStatus, pending_approval: bool) {
         // 服务接管身份时托盘不能再说「已连接/离线」——本窗口根本没注册，那两句话都是假的。
@@ -477,39 +505,56 @@ impl GuiApp {
             self.last_tray_icon = Some((state, pending_approval));
         }
 
-        // ── ② 文案：四字段签名 ──
-        let tooltip = if pending_approval {
-            "rust-tunnel — 有远程接入请求待确认".to_owned()
-        } else {
-            tray::tooltip_text_with_service(status, owner)
+        // ── ② 文案 + 重连项启用态：整组算好，按字段比较后只写变化的那些 ──
+        // 托盘线程在窗口隐藏时仍要工作（那边另有 `set_icon` 之外的入口），这里每帧把
+        // 「当前应该是什么」算全：状态行/服务器行/服务行/重连行/勾选项标签/tooltip 与重连启用态。
+        let configured = !status.server.trim().is_empty();
+        let (reconnect_label, reconnect_enabled) = tray::reconnect_menu_text(state, configured);
+        // 策略只读自持久化偏好：勾选项翻转不改标签（04 §4.3：标签不随勾选态变化）。
+        let auto_accept = self.prefs.remote_approval == ApprovalPolicy::Auto;
+        let texts = TrayTexts {
+            status: tray::status_menu_text_with_pending(status, owner, pending_approval),
+            server: tray::server_menu_text(status),
+            // 服务状态行（只读项）：装/没装、跑/没跑由它给出（1 秒缓存，见 `service_ui::ServiceOps`）。
+            service: service_ui::service_menu_text(self.service_ui.presence()),
+            reconnect: reconnect_label.to_owned(),
+            allow_remote: tray::allow_remote_menu_text(owner, auto_accept).to_owned(),
+            tooltip: if pending_approval {
+                "rust-tunnel — 有远程接入请求待确认".to_owned()
+            } else {
+                tray::tooltip_text_with_service(status, owner)
+            },
+            reconnect_enabled,
         };
-        // 服务状态行（只读项）：装/没装、跑/没跑由它给出（1 秒缓存，见 `service_ui::ServiceOps`）。
-        let service_text = service_ui::service_menu_text(self.service_ui.presence());
-        let sig = (
-            tray::status_menu_text_with_pending(status, owner, pending_approval),
-            tray::server_menu_text(status),
-            tooltip,
-            service_text,
-        );
-        if self.last_tray_texts.as_ref() != Some(&sig) {
+        if self.last_tray_texts.as_ref() != Some(&texts) {
             if let Some(handle) = self.tray.as_ref() {
                 let prev = self.last_tray_texts.as_ref();
-                if prev.map(|p| &p.0) != Some(&sig.0) {
-                    handle.status_item.set_text(&sig.0);
+                if prev.map(|p| &p.status) != Some(&texts.status) {
+                    handle.status_item.set_text(&texts.status);
                 }
-                if prev.map(|p| &p.1) != Some(&sig.1) {
-                    handle.server_item.set_text(&sig.1);
+                if prev.map(|p| &p.server) != Some(&texts.server) {
+                    handle.server_item.set_text(&texts.server);
                 }
-                if prev.map(|p| &p.3) != Some(&sig.3) {
-                    handle.service_item.set_text(&sig.3);
+                if prev.map(|p| &p.service) != Some(&texts.service) {
+                    handle.service_item.set_text(&texts.service);
                 }
-                if prev.map(|p| &p.2) != Some(&sig.2) {
-                    if let Err(e) = handle.icon.set_tooltip(Some(sig.2.clone())) {
+                if prev.map(|p| &p.reconnect) != Some(&texts.reconnect) {
+                    handle.reconnect_item.set_text(&texts.reconnect);
+                }
+                if prev.map(|p| p.reconnect_enabled) != Some(texts.reconnect_enabled) {
+                    handle.reconnect_item.set_enabled(texts.reconnect_enabled);
+                }
+                // 勾选项只改标签（策略/归属变化时）；勾选态由 muda 自己管，不在这里写。
+                if prev.map(|p| &p.allow_remote) != Some(&texts.allow_remote) {
+                    handle.allow_remote_item.set_text(&texts.allow_remote);
+                }
+                if prev.map(|p| &p.tooltip) != Some(&texts.tooltip) {
+                    if let Err(e) = handle.icon.set_tooltip(Some(texts.tooltip.clone())) {
                         tracing::warn!("托盘 tooltip 更新失败：{e}");
                     }
                 }
             }
-            self.last_tray_texts = Some(sig);
+            self.last_tray_texts = Some(texts);
         }
 
         // ── ③ 服务接管时「允许被远程控制」不可拨：本窗口不承载被控身份，拨它没有效果 ──
@@ -2287,7 +2332,10 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
 
     // 托盘在 eframe 初始化前需有事件循环；tray-icon 内部自行处理跨平台事件循环差异，
     // 此处先构建托盘（句柄随 GuiApp 持有生命周期），再起 eframe。
-    let tray: Option<tray::TrayHandle> = match tray::build_tray(prefs.allow_remote) {
+    let tray: Option<tray::TrayHandle> = match tray::build_tray(
+        prefs.allow_remote,
+        prefs.remote_approval == ApprovalPolicy::Auto,
+    ) {
         Ok(t) => Some(t),
         Err(e) => {
             tracing::warn!("托盘初始化失败（无桌面环境时可忽略）：{e}");

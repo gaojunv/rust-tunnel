@@ -23,6 +23,7 @@ use std::time::Duration;
 use crate::app::AppState;
 use crate::prefs;
 use crate::tray::{self, TrayAction};
+use crate::ui::settings::SettingsPage;
 
 /// 托盘事件轮询间隔。50 ms 足够让点击「跟手」，又几乎不占 CPU（每轮只是两次
 /// `try_recv` + 一次远程状态快照）。
@@ -31,8 +32,21 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// 退出请求的兜底时限：用户点了「退出」之后，进程**必须**结束。
 const QUIT_WATCHDOG: Duration = Duration::from_secs(5);
 
-/// `pending_tab` 的哨兵值（`usize::MAX` 不可能是合法 Tab 下标）。
+/// `pending_tab` / `pending_settings_page` 的哨兵值（`usize::MAX` 不可能是合法下标）。
 const NO_TAB: usize = usize::MAX;
+
+/// 设置分类 → 下标（按 [`SettingsPage::ALL`] 的导航顺序；索引即该枚举在设置子导航里的位置）。
+fn page_index(page: SettingsPage) -> usize {
+    SettingsPage::ALL
+        .iter()
+        .position(|candidate| *candidate == page)
+        .unwrap_or(0)
+}
+
+/// 下标 → 设置分类（越界返回 `None`；桥里的值只由本 crate 写入，正常不会越界）。
+fn page_from_index(index: usize) -> Option<SettingsPage> {
+    SettingsPage::ALL.get(index).copied()
+}
 
 /// 托盘线程与 GUI 之间的共享状态。
 ///
@@ -46,6 +60,9 @@ pub struct TrayBridge {
     ctx: OnceLock<egui::Context>,
     /// 待应用的 Tab 下标（[`NO_TAB`] = 无）。
     pending_tab: AtomicUsize,
+    /// 待应用的设置分类下标（[`NO_TAB`] = 无；与 `pending_tab` 分开，因为「设置…」要保持
+    /// 上次分类，而「无人值守服务…」要强制切到 `SettingsPage::Service`）。
+    pending_settings_page: AtomicUsize,
     /// 「允许被远程控制」的镜像。muda 会自己翻转菜单勾选态，托盘线程读不到
     /// `CheckMenuItem`（`Rc`，非 `Send`），故用同一方向的翻转来预测新状态；
     /// GUI 每帧再用真实勾选态把它校正回来。
@@ -61,6 +78,7 @@ impl TrayBridge {
             hwnd: AtomicIsize::new(0),
             ctx: OnceLock::new(),
             pending_tab: AtomicUsize::new(NO_TAB),
+            pending_settings_page: AtomicUsize::new(NO_TAB),
             allow_remote: AtomicBool::new(allow_remote),
         }
     }
@@ -91,6 +109,24 @@ impl TrayBridge {
         match self.pending_tab.swap(NO_TAB, Ordering::SeqCst) {
             NO_TAB => None,
             tab => Some(tab),
+        }
+    }
+
+    /// 登记「下一帧把设置子导航切到某个分类」（只留最后一次请求）。
+    ///
+    /// 与 `pending_tab` 同款：托盘线程不能直接改 `GuiApp` 里的 `settings_page`（它在 eframe
+    /// 闭包里），也不该靠「按 Tab 顺序猜下标」——分类顺序是 UI 的事，这里只传枚举下标。
+    fn set_settings_page(&self, page: SettingsPage) {
+        self.pending_settings_page
+            .store(page_index(page), Ordering::SeqCst);
+    }
+
+    /// 取走待应用的设置分类（`update` 每帧调用；取走即清）。
+    #[must_use]
+    pub fn take_pending_settings_page(&self) -> Option<SettingsPage> {
+        match self.pending_settings_page.swap(NO_TAB, Ordering::SeqCst) {
+            NO_TAB => None,
+            index => page_from_index(index),
         }
     }
 
@@ -214,10 +250,15 @@ fn handle(bridge: &TrayBridge, app_state: &AppState, action: TrayAction) {
             bridge.set_tab(2);
             bridge.show();
         }
-        // 「设置」与「服务设置」同落地（设置就是那个 Tab），下标见 `show_tabs`：
-        // 状态/映射/远程/设置/日志。
-        TrayAction::Settings | TrayAction::Service => {
+        // 「设置…」只切到设置 Tab（分类保持上次）；「无人值守服务…」额外把设置子导航
+        // 切到 `Service`——菜单文案已经写成「无人值守服务…」，落在通用页会让人以为点错了（04 §4.4）。
+        TrayAction::Settings => {
             bridge.set_tab(3);
+            bridge.show();
+        }
+        TrayAction::Service => {
+            bridge.set_tab(3);
+            bridge.set_settings_page(SettingsPage::Service);
             bridge.show();
         }
         TrayAction::Reconnect => {
@@ -346,6 +387,38 @@ mod tests {
         bridge.set_tab(1);
         bridge.set_tab(4);
         assert_eq!(bridge.take_pending_tab(), Some(4));
+    }
+
+    /// 设置分类请求与 Tab 请求同款：取走即清、只留最后一次（连点不会排队切一串分类）。
+    #[test]
+    fn pending_settings_page_is_consumed_exactly_once() {
+        let bridge = TrayBridge::new(false);
+        assert_eq!(bridge.take_pending_settings_page(), None, "初始应为空");
+
+        bridge.set_settings_page(SettingsPage::Service);
+        assert_eq!(
+            bridge.take_pending_settings_page(),
+            Some(SettingsPage::Service)
+        );
+        assert_eq!(bridge.take_pending_settings_page(), None, "取走后必须清空");
+
+        // 覆盖写：只保留最后一次请求。
+        bridge.set_settings_page(SettingsPage::General);
+        bridge.set_settings_page(SettingsPage::Remote);
+        assert_eq!(
+            bridge.take_pending_settings_page(),
+            Some(SettingsPage::Remote)
+        );
+
+        // 与 pending_tab 互不干扰（各自的哨兵/槽位独立）。
+        bridge.set_tab(3);
+        bridge.set_settings_page(SettingsPage::Service);
+        assert_eq!(bridge.take_pending_tab(), Some(3));
+        assert_eq!(
+            bridge.take_pending_settings_page(),
+            Some(SettingsPage::Service)
+        );
+        assert_eq!(bridge.take_pending_tab(), None);
     }
 
     #[test]
