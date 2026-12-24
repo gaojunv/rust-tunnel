@@ -54,7 +54,9 @@ name = "rust-tunnel-client"
 # 0.37.3 = 与 client-gui 同版本列车：远程断开/关窗后的资源占用优化（音频线程空闲退出、
 #          WGC 显式关闭、关窗暂停解码、NVENC 两遍编码按像素吞吐预算）。
 # 0.37.4 = 与 client-gui 同版本列车：修复主窗口隐藏到托盘后 eframe 事件循环空转（vendor 补丁）。
-version = "0.37.4"
+# 0.38.0 = 与 client-gui 同版本列车：界面 v2 重做 + 托盘 v3 + 会话窗口 Edge 式标签顶栏 /
+#          全屏 HUD + 无边框最大化边界与通知来源修复；数据面仍 v16，与 0.37.x 可互控。
+version = "0.38.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

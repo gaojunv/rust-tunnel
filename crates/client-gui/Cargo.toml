@@ -80,7 +80,13 @@ name = "rust-tunnel-client-gui"
 # 0.37.4 = 修复主窗口关闭到托盘后事件循环空转吃满一个线程：eframe 0.31.1 的
 #          `check_redraw_requests` 在到期重绘处理完且无后续排程时把 ControlFlow 留在 Poll
 #          （隐藏窗口 request_redraw 不再产生 RedrawRequested）；vendor 到 vendor/eframe 打补丁。
-version = "0.37.4"
+# 0.38.0 = 桌面客户端界面 v2 彻底重做（无边框外壳 + 44px 自绘标题栏、石墨色板 + 品牌靛蓝、
+#          全自绘控件库、设置页顶部横向标签 / 远程页单列、本机被控迁入设置）；托盘/菜单栏 v3
+#          （图标加大加粗、在线/离线形状区分、菜单状态文案重写）；会话窗口改 Edge 式标签顶栏
+#          （一会话一标签 + 右上角菜单，去掉胶囊控制中心）与全屏顶部细拉手 HUD；修复无边框
+#          窗口最大化外溢工作区（win_frame 子类）；通知与 UAC 改用自有来源标识/版本信息。
+#          数据面仍 v16，与 0.37.x 可互控。
+version = "0.38.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
