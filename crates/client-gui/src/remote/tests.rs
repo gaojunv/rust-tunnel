@@ -471,7 +471,10 @@ fn code_to_enigo_round_trips_specials_and_f_keys() {
     assert_eq!(code_to_enigo(keycode::CTRL), Some(enigo::Key::Control));
     assert_eq!(code_to_enigo(keycode::INSERT), Some(insert_key()));
     assert!(code_to_enigo(keycode::INSERT).is_some());
-    assert_eq!(code_to_enigo(keycode::CAPS_LOCK), Some(enigo::Key::CapsLock));
+    assert_eq!(
+        code_to_enigo(keycode::CAPS_LOCK),
+        Some(enigo::Key::CapsLock)
+    );
     assert_eq!(code_to_enigo(keycode::F1), Some(enigo::Key::F1));
     assert_eq!(code_to_enigo(keycode::F1 + 11), Some(enigo::Key::F12));
     assert_eq!(code_to_enigo(keycode::F13), Some(enigo::Key::F13));
