@@ -72,7 +72,9 @@ name = "rust-tunnel-client-gui"
 #          数据面仍 v16，与 0.36.0 可互控。
 # 0.37.1 = 修复 v2 无边框窗口的 8 个缩放热区把屏幕坐标矩形直接登记进 Area，导致 Area 维持默认
 #          600×400 的透明 Foreground 层盖住半窗、吞掉按钮点击与标题栏拖动/关闭按钮。
-version = "0.37.1"
+# 0.37.2 = 设置页表单铺满可用宽（去掉 720 封顶留白）；滚动条加宽到 8px/hover 12px，默认改
+#          Inset（条与外框内命中，hover 展开生效），修复细条拖不动/悬停不响应。
+version = "0.37.2"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
