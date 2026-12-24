@@ -1,4 +1,8 @@
-//! Windows 图标嵌入：把 `icons/app.rc`（内含 `icon.ico`）编成资源并链进 exe。
+//! Windows 资源嵌入：把 `icons/app.rc`（内含 `icon.ico` 与生成到 OUT_DIR 的
+//! `version.rc`）编成 COFF 目标文件并链进 exe。
+//!
+//! 图标之外还带 VERSIONINFO：UAC 弹窗的「程序名称」、文件属性里的描述/版本都取自这里；
+//! 缺了它，UAC 只能把 exe 文件名 `rust-tunnel-client-gui.exe` 当程序名显示。
 //!
 //! 只对 `*-pc-windows-gnu` 目标做事——本仓 GUI 的 Windows leg 只有这一个 target。
 //! 其余目标（macOS / Linux，以及 MSVC）不需要资源文件，直接返回。
@@ -11,6 +15,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=icons/app.rc");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let target = env::var("TARGET").unwrap_or_default();
     if !target.ends_with("-pc-windows-gnu") {
@@ -27,6 +32,54 @@ fn main() {
     }
 }
 
+/// 生成 `version.rc`（VERSIONINFO 资源）到 OUT_DIR，版本号取自 `CARGO_PKG_VERSION`。
+///
+/// UAC 弹窗的「程序名称」读的是 `FileDescription`；没有它 Windows 会退回到 exe 文件名
+/// （`rust-tunnel-client-gui.exe`）。`ProductName` / `FileVersion` 同时供文件属性、任务
+/// 管理器等展示。
+fn write_version_rc(out_dir: &std::path::Path) -> Result<(), String> {
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.0.0"));
+    let mut nums = [0_u16; 4];
+    for (slot, part) in nums
+        .iter_mut()
+        .zip(version.split(['-', '+']).next().unwrap_or("0").split('.'))
+    {
+        *slot = part.parse().unwrap_or(0);
+    }
+    let [major, minor, patch, build] = nums;
+    let content = format!(
+        "1 VERSIONINFO\n\
+         FILEVERSION {major},{minor},{patch},{build}\n\
+         PRODUCTVERSION {major},{minor},{patch},{build}\n\
+         FILEFLAGSMASK 0x3F\n\
+         FILEFLAGS 0x0\n\
+         FILEOS 0x40004\n\
+         FILETYPE 0x1\n\
+         FILESUBTYPE 0x0\n\
+         BEGIN\n\
+         \x20   BLOCK \"StringFileInfo\"\n\
+         \x20   BEGIN\n\
+         \x20       BLOCK \"080404b0\"\n\
+         \x20       BEGIN\n\
+         \x20           VALUE \"CompanyName\", \"rust-tunnel\"\n\
+         \x20           VALUE \"FileDescription\", \"rust-tunnel 远程客户端\"\n\
+         \x20           VALUE \"FileVersion\", \"{version}\"\n\
+         \x20           VALUE \"InternalName\", \"rust-tunnel-client-gui\"\n\
+         \x20           VALUE \"OriginalFilename\", \"rust-tunnel-client-gui.exe\"\n\
+         \x20           VALUE \"ProductName\", \"rust-tunnel\"\n\
+         \x20           VALUE \"ProductVersion\", \"{version}\"\n\
+         \x20       END\n\
+         \x20   END\n\
+         \x20   BLOCK \"VarFileInfo\"\n\
+         \x20   BEGIN\n\
+         \x20       VALUE \"Translation\", 0x804, 1200\n\
+         \x20   END\n\
+         END\n"
+    );
+    let path = out_dir.join("version.rc");
+    std::fs::write(&path, content).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
 /// 用 `windres` 把 `icons/app.rc` 编成 COFF 目标文件，经 `cargo:rustc-link-arg-bins`
 /// 交给链接器。
 ///
@@ -41,6 +94,7 @@ fn main() {
 /// 两个候选名都跑不起来，或 `windres` 跑起来但非零退出，或读不到 `OUT_DIR`。
 fn compile_resource_gnu(target: &str) -> Result<(), String> {
     let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| format!("读不到 OUT_DIR：{e}"))?);
+    write_version_rc(&out_dir)?;
     let obj = out_dir.join("app-res.o");
 
     let arch = target.split('-').next().unwrap_or("x86_64");
@@ -67,7 +121,10 @@ fn compile_resource_gnu(target: &str) -> Result<(), String> {
             "--output-format=coff",
             "--include-dir",
             "icons",
+            "--codepage=65001",
         ])
+        .arg("--include-dir")
+        .arg(&out_dir)
         .arg("--output")
         .arg(&obj);
 
