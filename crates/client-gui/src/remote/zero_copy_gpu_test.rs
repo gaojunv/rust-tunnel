@@ -446,9 +446,20 @@ fn run_gpu_test() -> Result<String, String> {
     ))
 }
 
+/// 真机 GPU 测试串行锁：`zero_copy` 的消费端 / `present_enabled` 是进程级全局状态，
+/// 两个真机测试并发会互相安装/争用 D3D12 消费端。
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_gpu_test() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// **真机 GPU 主测**：wgpu DX12 导入 win-video 解码器的共享 BGRA 纹理并着色器绘制上屏（8 帧）。
 #[test]
 fn zero_copy_wgpu_dx12_import_and_render_real_gpu() {
+    let _guard = lock_gpu_test();
     let (tx, rx) = mpsc::channel::<Result<String, String>>();
     let spawned = std::thread::Builder::new()
         .name("zero-copy-gpu-test".to_owned())
@@ -461,9 +472,348 @@ fn zero_copy_wgpu_dx12_import_and_render_real_gpu() {
     match rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(report)) => println!("{report}"),
         Ok(Err(err)) => panic!("真机零拷贝 GPU 测试失败：{err}"),
-        Err(_) => panic!(
-            "真机零拷贝 GPU 测试超时（>5 s）：可能卡在 D3D12 Wait / map_async（slot 复用 release 漏发？）"
+        Err(err) => panic!(
+            "真机零拷贝 GPU 测试超时（>5 s）：可能卡在 D3D12 Wait / map_async（slot 复用 release 漏发？）: {err}"
         ),
+    }
+}
+
+/// 用指定放大增强参数把 `frame` 画到 `out_size` 离屏目标并读回 RGBA 字节。
+fn render_zero_copy_variant(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    callback_resources: &mut egui_wgpu::CallbackResources,
+    frame: &Arc<GpuPresentFrame>,
+    sharpen: f32,
+    use_fsr: bool,
+    out_size: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let (width, height) = out_size;
+    let row_bytes = width * 4;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("zero_copy_sharpen_target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("zero_copy_sharpen_readback"),
+        size: u64::from(row_bytes * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("zero_copy_sharpen_encoder"),
+    });
+    let drew = zero_copy_renderer::render_frame_for_test_with_sharpen(
+        device,
+        queue,
+        &mut encoder,
+        &view,
+        TARGET_FORMAT,
+        callback_resources,
+        frame,
+        sharpen,
+        use_fsr,
+        out_size,
+    );
+    if !drew {
+        return Err(format!(
+            "sharpen={sharpen} use_fsr={use_fsr} out={out_size:?} 没有录制绘制命令"
+        ));
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = readback.slice(..);
+    let (map_tx, map_rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = map_tx.send(result);
+    });
+    let _ = device.poll(wgpu::Maintain::Wait);
+    match map_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(format!("读回 map_async 失败: {err}")),
+        Err(_) => return Err("等待读回 map_async 超时".to_owned()),
+    }
+    let pixels = {
+        let data = slice.get_mapped_range();
+        data.to_vec()
+    };
+    readback.unmap();
+    Ok(pixels)
+}
+
+/// 任一 RGB 通道差超过 `threshold` 的像素数。
+fn changed_pixels_over(a: &[u8], b: &[u8], threshold: u8) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(p, q)| {
+            p[0].abs_diff(q[0]) > threshold
+                || p[1].abs_diff(q[1]) > threshold
+                || p[2].abs_diff(q[2]) > threshold
+        })
+        .count()
+}
+
+/// 亮度相邻差分绝对和（边缘越锐 → 能量越高）。
+fn luma_gradient_energy(rgba: &[u8], width: u32, height: u32) -> f64 {
+    let luma = |x: u32, y: u32| -> f64 {
+        let offset = ((y * width + x) * 4) as usize;
+        0.2126 * f64::from(rgba[offset])
+            + 0.7152 * f64::from(rgba[offset + 1])
+            + 0.0722 * f64::from(rgba[offset + 2])
+    };
+    let mut sum = 0.0;
+    for y in 0..height {
+        for x in 0..width.saturating_sub(1) {
+            sum += (luma(x, y) - luma(x + 1, y)).abs();
+        }
+    }
+    for y in 0..height.saturating_sub(1) {
+        for x in 0..width {
+            sum += (luma(x, y) - luma(x, y + 1)).abs();
+        }
+    }
+    sum
+}
+
+/// 真机验证零拷贝路径的放大增强：2× 时 CAS / FSR 确实改变输出并提升边缘梯度、平场不偏色；
+/// 1:1 时 CAS / FSR 都必须逐字节等于双线性基准（不进锐化 / 平滑淡出）。
+fn run_sharpen_gpu_test() -> Result<String, String> {
+    let mut encoder = MfVideoEncoder::new_software(WIDTH, HEIGHT, 30, 4000)
+        .map_err(|err| format!("系统自带软件 H.264 编码器不可用: {err}"))?;
+    let rgba = test_pattern(WIDTH, HEIGHT, 0);
+    let packet = encoder
+        .encode_rgba(&rgba, true)
+        .map_err(|err| format!("软件 H.264 编码失败: {err}"))?;
+    if packet.data.is_empty() {
+        return Err("编码结果为空".to_owned());
+    }
+    let mut decoder = MfVideoDecoder::new_with_codec_preference_and_output(
+        WIDTH,
+        HEIGHT,
+        CodecKind::H264,
+        H264HardwarePreference::RequireHardware,
+        H264OutputMode::GpuShared,
+    )
+    .map_err(|err| format!("DXVA 硬件解码器（GpuShared）不可用: {err}"))?;
+    let luid = decoder
+        .gpu_adapter_luid()
+        .ok_or_else(|| "DXVA 解码器没有给出适配器 LUID".to_owned())?;
+    let adapter_name = decoder.adapter_name().unwrap_or("?").to_owned();
+    let decoded = decoder
+        .decode(&packet.data)
+        .map_err(|err| format!("首帧 GpuShared 解码失败: {err}"))?;
+    let frame = decoded.ok_or_else(|| "首帧解码没有产出帧".to_owned())?;
+    let gpu = frame.gpu.ok_or_else(|| {
+        format!(
+            "首帧没有产出 GPU 共享帧（fallback={:?}）",
+            decoder.gpu_fallback_reason()
+        )
+    })?;
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..wgpu::InstanceDescriptor::default()
+    });
+    let adapter = instance
+        .enumerate_adapters(wgpu::Backends::DX12)
+        .into_iter()
+        .find(|adapter| zero_copy::adapter_luid(adapter) == Some(luid))
+        .ok_or_else(|| format!("没有与解码器 LUID {luid:#x} 匹配的 DX12 适配器"))?;
+    let (device, queue) = block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("zero_copy_sharpen_gpu_test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    ))
+    .map_err(|err| format!("request_device（LUID {luid:#x}）失败: {err}"))?;
+    zero_copy::set_present_adapter_luid(Some(luid));
+
+    let present = Arc::new(GpuPresentFrame::new(InboxFrame {
+        gpu: GpuFrameInfo {
+            width: gpu.width,
+            height: gpu.height,
+            texture_handle: gpu.texture_handle,
+            produce_fence_handle: gpu.produce_fence_handle,
+            produce_value: gpu.produce_value,
+            release_fence_handle: gpu.release_fence_handle,
+            release_value: gpu.release_value,
+            slot: gpu.slot,
+        },
+        decoder: 1,
+        adapter_luid: decoder.gpu_adapter_luid(),
+    }));
+    let mut callback_resources = egui_wgpu::CallbackResources::default();
+    let upscaled = (WIDTH * 2, HEIGHT * 2);
+    let native = (WIDTH, HEIGHT);
+
+    let plain_upscaled = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.0,
+        false,
+        upscaled,
+    )?;
+    let cas_2x = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.42,
+        false,
+        upscaled,
+    )?;
+    let fsr_2x = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.42,
+        true,
+        upscaled,
+    )?;
+    let plain_native = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.0,
+        false,
+        native,
+    )?;
+    let cas_1x = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.42,
+        false,
+        native,
+    )?;
+    let fsr_1x = render_zero_copy_variant(
+        &device,
+        &queue,
+        &mut callback_resources,
+        &present,
+        0.42,
+        true,
+        native,
+    )?;
+    drop(callback_resources);
+    zero_copy::release_present(&present);
+
+    if cas_1x != plain_native {
+        return Err(format!(
+            "CAS 1:1 应逐字节等于双线性（差异像素 {}）",
+            changed_pixels_over(&cas_1x, &plain_native, 0)
+        ));
+    }
+    if fsr_1x != plain_native {
+        return Err(format!(
+            "FSR 1:1 应逐字节等于双线性（差异像素 {}）",
+            changed_pixels_over(&fsr_1x, &plain_native, 0)
+        ));
+    }
+
+    let cas_vs_off = changed_pixels_over(&plain_upscaled, &cas_2x, 4);
+    let fsr_vs_off = changed_pixels_over(&plain_upscaled, &fsr_2x, 4);
+    let cas_vs_fsr = changed_pixels_over(&fsr_2x, &cas_2x, 4);
+    let energy_off = luma_gradient_energy(&plain_upscaled, upscaled.0, upscaled.1);
+    let energy_cas = luma_gradient_energy(&cas_2x, upscaled.0, upscaled.1);
+    let energy_fsr = luma_gradient_energy(&fsr_2x, upscaled.0, upscaled.1);
+    if cas_vs_off < 1_000 {
+        return Err(format!("2× CAS 只改了 {cas_vs_off} 个像素（应 ≥1000）"));
+    }
+    if fsr_vs_off < 1_000 {
+        return Err(format!("2× FSR 只改了 {fsr_vs_off} 个像素（应 ≥1000）"));
+    }
+    if cas_vs_fsr < 200 {
+        return Err(format!(
+            "2× CAS 与 FSR 只差 {cas_vs_fsr} 个像素（应为两种算法）"
+        ));
+    }
+    if energy_cas <= energy_off * 1.02 {
+        return Err(format!(
+            "2× CAS 未提升边缘梯度：双线性 {energy_off:.0} → CAS {energy_cas:.0}"
+        ));
+    }
+    if energy_fsr <= energy_off * 1.02 {
+        return Err(format!(
+            "2× FSR 未提升边缘梯度：双线性 {energy_off:.0} → FSR {energy_fsr:.0}"
+        ));
+    }
+    // 第一条色条内部（源 (40,180) → 2× 目标 (80,360)）：平场颜色不得被锐化推偏。
+    let probe = ((360 * upscaled.0 + 80) * 4) as usize;
+    for (name, image) in [("CAS", &cas_2x), ("FSR", &fsr_2x)] {
+        for channel in 0..3 {
+            let diff = plain_upscaled[probe + channel].abs_diff(image[probe + channel]);
+            if diff > 4 {
+                return Err(format!(
+                    "2× {name} 平场颜色漂移：通道 {channel} 与双线性差 {diff}/255"
+                ));
+            }
+        }
+    }
+
+    Ok(format!(
+        "\n=== 零拷贝放大增强真机结果 ===\n解码适配器：{adapter_name}（LUID {luid:#x}）\n2× 改像素数：CAS {cas_vs_off} / FSR {fsr_vs_off}（二者互差 {cas_vs_fsr}）\n边缘梯度能量：双线性 {energy_off:.0} → CAS {energy_cas:.0} / FSR {energy_fsr:.0}\n1:1 逐字节不变：CAS 与 FSR 均与双线性完全一致\n平场颜色保持（色条内部 RGB 与双线性差 ≤4/255）\n"
+    ))
+}
+
+/// **真机 GPU 放大增强测**：零拷贝路径在 2× 放大下 CAS / FSR 生效且提升边缘梯度，1:1 逐字节不变。
+#[test]
+fn zero_copy_sharpen_paths_real_gpu() {
+    let _guard = lock_gpu_test();
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let spawned = std::thread::Builder::new()
+        .name("zero-copy-sharpen-gpu-test".to_owned())
+        .spawn(move || {
+            let _ = tx.send(run_sharpen_gpu_test());
+        });
+    if let Err(err) = spawned {
+        panic!("无法启动真机 GPU 测试线程：{err}");
+    }
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(report)) => println!("{report}"),
+        Ok(Err(err)) => panic!("零拷贝放大增强真机测试失败：{err}"),
+        Err(err) => panic!("零拷贝放大增强真机测试超时（>10 s）: {err}"),
     }
 }
 
