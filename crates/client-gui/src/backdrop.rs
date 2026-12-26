@@ -333,12 +333,12 @@ mod macos_impl {
             if !window.title().to_string().starts_with(SESSION_TITLE_PREFIX) {
                 continue;
             }
-            let key = std::ptr::from_ref(window).expose_provenance();
+            let key = std::ptr::from_ref(&*window).expose_provenance();
             alive.push(key);
             if applied.get(&key) == Some(&dark) {
                 continue;
             }
-            install(window, dark, mtm);
+            install(&window, dark, mtm);
             applied.insert(key, dark);
         }
         applied.retain(|key, _| alive.contains(key));
@@ -373,7 +373,11 @@ mod macos_impl {
         fx.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         fx.setState(NSVisualEffectState::Active);
         fx.setAppearance(Some(&appearance));
-        fx.setTag(FX_TAG);
+        // SAFETY: `fx` 是有效的 NSVisualEffectView；`setTag:` 是 NSView 的标准方法，
+        // 参数是 NSInteger（isize）。objc2-app-kit 0.3.2 的生成绑定只暴露了 getter `tag()`。
+        unsafe {
+            let _: () = objc2::msg_send![&*fx, setTag: FX_TAG];
+        }
         fx.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
