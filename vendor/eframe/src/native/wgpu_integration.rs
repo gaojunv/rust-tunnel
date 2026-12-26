@@ -275,7 +275,7 @@ impl<'app> WgpuWinitApp<'app> {
         viewport_from_window.insert(window.id(), ViewportId::ROOT);
 
         let mut info = ViewportInfo::default();
-        egui_winit::update_viewport_info(&mut info, &egui_ctx, &window, true);
+        crate::native::macos_fullscreen::update_viewport_info(&mut info, &egui_ctx, &window, true);
 
         let mut viewports = Viewports::default();
         viewports.insert(
@@ -590,7 +590,7 @@ impl WgpuWinitRunning<'_> {
             let Some(window) = window else {
                 return Ok(EventResult::Wait);
             };
-            egui_winit::update_viewport_info(info, &integration.egui_ctx, window, false);
+            crate::native::macos_fullscreen::update_viewport_info(info, &integration.egui_ctx, window, false);
 
             {
                 profiling::scope!("set_window");
@@ -887,7 +887,7 @@ impl Viewport {
                     painter.max_texture_side(),
                 ));
 
-                egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
+                crate::native::macos_fullscreen::update_viewport_info(&mut self.info, egui_ctx, &window, true);
                 self.window = Some(window);
             }
             Err(err) => {
@@ -958,7 +958,7 @@ fn render_immediate_viewport(
         let (Some(window), Some(egui_winit)) = (&viewport.window, &mut viewport.egui_winit) else {
             return;
         };
-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        crate::native::macos_fullscreen::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
         let mut input = egui_winit.take_egui_input(window);
         input.viewports = viewports
@@ -1077,11 +1077,17 @@ fn handle_viewport_output(
             let old_inner_size = window.inner_size();
 
             viewport.deferred_commands.append(&mut commands);
+            let mut deferred_commands = std::mem::take(&mut viewport.deferred_commands);
+            crate::native::macos_fullscreen::filter_commands(
+                &mut deferred_commands,
+                &mut viewport.info,
+                window,
+            );
 
             egui_winit::process_viewport_commands(
                 egui_ctx,
                 &mut viewport.info,
-                std::mem::take(&mut viewport.deferred_commands),
+                deferred_commands,
                 window,
                 &mut viewport.actions_requested,
             );
