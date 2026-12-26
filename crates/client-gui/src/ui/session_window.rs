@@ -5,6 +5,15 @@
 //! 把画面塞进主窗口的「远程」页，等于给画面判了死刑：可用区域被页头、横幅、工具条层层压缩，
 //! 无法放大、无法全屏，切页还会丢上下文。deferred viewport 是 egui 给原生多窗口的正规通道。
 //!
+//! # 一扇窗口，多会话切换（v4.2）
+//!
+//! 多开（同时控制多台机器）时**只开一扇**远程会话窗口：固定 viewport ID
+//! [`window_viewport_id`]，窗口里显示哪条会话由 [`SessionViews::displayed_window`] 决定
+//! （焦点控制器会话优先，否则按会话顺序第一枚未隐藏的）。标签条 / Ctrl+Tab / 主窗口会话条
+//! 切的是「这扇窗里显示哪条会话」——原生窗口的尺寸、位置、全屏状态都延续，不会每多一条
+//! 会话就多弹一扇窗。关闭 / 隐藏窗口会把所有控制器视图一起收起（`window_open = false`），
+//! 之后从主窗口会话条召回任意一条，再开仍是这一扇。
+//!
 //! # 窗口 chrome（v5：悬浮玻璃胶囊，取代 v4 的贴边 Edge 标签栏）
 //!
 //! 会话窗口与主窗口同款**无边框**（Windows `decorations(false)`；macOS fullsize content view +
@@ -17,7 +26,7 @@
 //!   一个标签（单会话也显示一枚）；激活标签 = 胶囊内浅色 chip（`glass_chip`）+ 顶缘高光，
 //!   未激活 hover 淡底；被控标签禁用；✕ 只断开该会话；放不下先压名称宽（每枚名称下限 36），
 //!   仍放不下才在胶囊内横向滚动（无浮条，激活标签自动滚进可视区）。点未激活标签
-//!   = 激活那条会话的窗口。
+//!   = 把窗口切到那条会话（同时切引擎焦点）。
 //! - **右胶囊**（同款 r16 玻璃、距右 16）：6 个 32×32 菜单图标（显示屏 / 画质 / 窗口 / 声音 /
 //!   交互 / 工具，激活 = 靛→紫渐变实底 + 光晕 + 白图标；tooltip 恒带当前值摘要）→ 细竖线 →
 //!   全屏开关 →（Windows）细竖线 + caption 3 键（最小化 / 最大化·还原 / 关闭，28×32 r10）。
@@ -36,14 +45,13 @@
 //! `egui::Area` 浮层（不参与布局）。右侧文件侧栏是真面板（用户主动展开、画面随之变窄），
 //! 必须在 `CentralPanel` **之前**、顶栏**之后**展示。
 //!
-//! # 多开隔离（v4.1）
+//! # 多会话状态隔离（v4.1）
 //!
 //! egui 0.31 的 `Memory::data`（滚动偏移、动画进度、下拉开关）、`PanelState` 与 `Id` 键
 //! 临时槽是整个 `Context` 共享的（只有 `Memory::areas` / 交互状态按 viewport 分开）。多条
-//! 会话同时开窗时，凡是窗口级容器（顶栏 / 侧栏面板 / 各个 `Area` / 动画 Id / 滚动区）都必须
-//! 经 [`sid`] 拼上 `session_id`——否则两扇窗读写同一格状态：一扇滚动另一扇跟着跳、一扇展开
-//! 下拉另一扇也冒出面板、动画进度互相顶替，看起来就是「多开界面错乱」。`Ui` 后代 Id 由父
-//! `Ui` id 派生，隔离了容器即自动隔离。
+//! 会话共用一扇窗口、按标签切换时，凡是窗口级容器（顶栏 / 侧栏面板 / 各个 `Area` / 动画 Id /
+//! 滚动区）都经 [`sid`] 拼上 `session_id`——切换会话时各条会话的滚动位置 / 下拉 / 面板状态
+//! 各归各，不会串到上一条会话留着的状态上。`Ui` 后代 Id 由父 `Ui` id 派生，隔离了容器即自动隔离。
 //!
 //! [`RemoteView::reconcile`]: crate::remote::RemoteView::reconcile
 
@@ -72,13 +80,14 @@ use crate::remote::{
 };
 use crate::ui::remote::state_label;
 
-/// 指定会话的独立窗口 viewport ID（父窗口定位子窗口、子窗口发给自身、帧通道唤醒都用它）。
+/// 唯一的远程会话窗口 viewport ID（父窗口注册窗口、会话窗口给自己发命令、帧通道唤醒都用它）。
 ///
-/// 用 `("remote-session", session_id)` 哈希：多开时每条会话一个稳定 ID，同一进程里唯一，
-/// 父窗口每帧按当前会话列表重新注册即可；不需要再维护一张全局 ID 表。
+/// 多开时引擎里可以同时有多条控制器会话，但界面只有**一扇**远程会话窗口：所有会话共用这个
+/// 固定 ID，窗口内标签条 / 快捷键 / 主窗口会话条切换的是「窗口里显示哪条会话」
+/// （见 [`SessionViews::displayed_window`]），而不是再弹一扇原生窗口。
 #[must_use]
-pub fn viewport_id_for(session_id: &str) -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(("remote-session", session_id))
+pub fn window_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("remote-session-window")
 }
 
 /// 会话窗口内 egui 状态 Id 的命名空间（多开防串台）。
@@ -266,106 +275,79 @@ fn state_dot_color(
     }
 }
 
-/// 渲染 / 维护全部远程会话窗口。每帧由 `GuiApp::update` 调用一次。
+/// 渲染 / 维护唯一的远程会话窗口。每帧由 `GuiApp::update` 调用一次。
 ///
-/// 遍历引擎当前的控制器会话（`state.sessions` 顺序）：取对应槽位的视图，`window_open` 为真则按
-/// 该会话专属的 viewport ID 注册 / 续约窗口；为假（用户隐藏 / 最小化）时不注册——父窗口不再
-/// 注册的 viewport 会被 egui 摘掉、eframe 随之销毁原生窗口。
+/// 多开共用**这一扇**原生窗口（固定 viewport ID [`window_viewport_id`]），窗口里显示哪条会话由
+/// [`SessionViews::displayed_window`] 决定：焦点控制器会话优先（其视图未隐藏），否则按会话
+/// 顺序第一枚未隐藏的控制器会话。切换会话只换内容、不换窗口——原生窗口的尺寸 / 位置 / 全屏
+/// 都延续。没有可显示的会话（无控制器会话，或窗口被隐藏：所有控制器视图 `window_open = false`）
+/// 时不注册 viewport——父窗口不再注册的 viewport 会被 egui 摘掉、eframe 随之销毁原生窗口。
 pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<RemoteManager>) {
-    // 给当前进程里已存在的会话窗口补套系统模糊背景（新窗口下一帧的 `session_viewport_ui`
+    // 给当前进程里已存在的会话窗口补套系统模糊背景（新窗口下一帧的 `window_ui`
     // 也会再同步一次；这里覆盖「新窗口创建后父窗口先醒」的帧）。
     crate::backdrop::sync(ctx.style().visuals.dark_mode);
     let state = manager.snapshot();
-    let total = state.sessions.len();
-    for (index, summary) in state
-        .sessions
-        .iter()
-        .filter(|summary| summary.role == SessionRole::Controller)
-        .enumerate()
+    let Some((summary, view, _handle)) = sessions.displayed_window(&state) else {
+        // 没有可显示的会话（全部隐藏 / 没有控制器会话）：不注册窗口，清掉初始尺寸缓存。
+        sessions.reset_window_size();
+        return;
+    };
+    let title = session_window_title(summary.mode, &summary.peer_name, summary.state);
+    // 初始尺寸只在窗口从无到有时算一次并缓存（切会话不跟着换视图重算，见 `window_inner_size`）。
+    let inner = sessions.window_inner_size(ctx, &view);
+
+    // 会话窗口同样无边框：Windows `decorations(false)`（顶部 68px 浮光玻璃顶栏提供标签/
+    // 拖拽/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，左侧让位 78）。
+    // 透明交换链由 `backdrop::real_alpha()` 决定：macOS（Metal）与 Windows（wgpu DX12 +
+    // DirectComposition visual，见 `vendor/egui-wgpu` / `vendor/wgpu-hal` 的补丁）为真，
+    // 顶栏透出系统模糊；Glow / 非 DX12 后端为假，顶栏改画极光玻璃底。
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_resizable(true)
+        .with_inner_size(inner)
+        .with_min_inner_size(MIN_INNER);
+    #[cfg(target_os = "windows")]
     {
-        let Some((view, handle)) = sessions.slot(&summary.session_id) else {
-            continue; // 槽位尚未建立（下一帧 sync 会补）：本帧先不注册窗口
-        };
-        let title = if total > 1 {
-            // 多开时标题带序号：任务栏 / Alt+Tab 里一眼区分是哪一台。
-            format!(
-                "{} ({}/{total})",
-                session_window_title(summary.mode, &summary.peer_name, summary.state),
-                index + 1
-            )
-        } else {
-            session_window_title(summary.mode, &summary.peer_name, summary.state)
-        };
-
-        // 锁内取值算好 builder 参数，**锁外**再注册（见模块文档：持锁注册会自死锁）。
-        let inner = {
-            let mut v = lock(&view);
-            if !v.window_open {
-                continue; // 用户隐藏 / 关窗（会话仍在引擎里）：本帧不注册即销毁窗口
-            }
-            // 初始尺寸只在远端首帧到达前反复重算，之后锁死——否则会每帧和用户拖拽抢窗口。
-            if !v.size_initialized {
-                let monitor = ctx.input(|i| i.viewport().monitor_size);
-                v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
-                if v.frame_dims().0 > 0 {
-                    v.size_initialized = true;
-                }
-            }
-            v.inner_size
-        };
-
-        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 68px 浮光玻璃顶栏提供标签/
-        // 拖拽/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，左侧让位 78）。
-        // 透明交换链由 `backdrop::real_alpha()` 决定：macOS（Metal）与 Windows（wgpu DX12 +
-        // DirectComposition visual，见 `vendor/egui-wgpu` / `vendor/wgpu-hal` 的补丁）为真，
-        // 顶栏透出系统模糊；Glow / 非 DX12 后端为假，顶栏改画极光玻璃底。
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_resizable(true)
-            .with_inner_size(inner)
-            .with_min_inner_size(MIN_INNER);
-        #[cfg(target_os = "windows")]
-        {
-            builder = builder
-                .with_decorations(false)
-                .with_transparent(crate::backdrop::real_alpha());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder
-                .with_fullsize_content_view(true)
-                .with_title_shown(false)
-                .with_titlebar_buttons_shown(true)
-                .with_transparent(crate::backdrop::real_alpha());
-        }
-        if let Some(icon) = window_icon() {
-            builder = builder.with_icon(icon);
-        }
-
-        let view_cb = Arc::clone(&view);
-        let handle_cb = handle.clone();
-        let sessions_cb = Arc::clone(sessions);
-        ctx.show_viewport_deferred(
-            viewport_id_for(&summary.session_id),
-            builder,
-            move |ctx, class| {
-                session_viewport_ui(ctx, class, &view_cb, &handle_cb, &sessions_cb);
-            },
-        );
+        builder = builder
+            .with_decorations(false)
+            .with_transparent(crate::backdrop::real_alpha());
     }
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(true)
+            .with_transparent(crate::backdrop::real_alpha());
+    }
+    if let Some(icon) = window_icon() {
+        builder = builder.with_icon(icon);
+    }
+
+    let sessions_cb = Arc::clone(sessions);
+    let manager_cb = Arc::clone(manager);
+    ctx.show_viewport_deferred(window_viewport_id(), builder, move |ctx, class| {
+        window_ui(ctx, class, &sessions_cb, &manager_cb)
+    });
 }
 
-/// 关闭 / 隐藏会话窗口（顶部条 X 与面板「隐藏此窗口」共用）：**不结束会话**，只把窗口收起来。
+/// 关闭 / 隐藏唯一的会话窗口（顶栏 caption ✕ 与面板「隐藏此窗口」共用）：**不结束任何会话**。
 ///
 /// 三步缺一不可：
-/// 1. 当场补发输入抬起（[`RemoteView::release_input`]）——回调随后不再运行，否则此刻按住的键
-///    会在远端一直按着（会话仍在，没人替它收尾）；
-/// 2. 置 `window_open = false`（同时关掉帧通道的唤醒闸门）并立刻 `Visible(false)` 隐藏原生
-///    窗口——不能只靠「父窗口停止注册 viewport」：主窗口空闲时 600 ms 才重绘一帧、隐藏到
-///    托盘时干脆没有帧，关窗就会驻留成「点了 X 没反应」的僵尸窗口；
-/// 3. 叫醒根窗口跑一帧，让它停止注册本 viewport、egui 摘掉它、eframe 完成窗口销毁与
+/// 1. 当场补发输入抬起（当前显示的会话 + 其余控制器视图的 `window_ui` 可能停在按住的键上）——
+///    回调随后不再运行，没人替它们收尾；
+/// 2. 把所有控制器视图的 `window_open` 置 false（同时关掉帧通道的唤醒闸门，且不会因为焦点
+///    切到另一条会话又「换条会话冒出来」）并立刻 `Visible(false)` 隐藏原生窗口——不能只靠
+///    「父窗口停止注册 viewport」：主窗口空闲时 600 ms 才重绘一帧、隐藏到托盘时干脆没有帧，
+///    关窗就会驻留成「点了 X 没反应」的僵尸窗口；
+/// 3. 叫醒根窗口跑一帧，让它停止注册这个 viewport、egui 摘掉它、eframe 完成窗口销毁与
 ///    swapchain 回收。
-fn hide_window(ctx: &egui::Context, v: &mut RemoteView, session: &SessionHandle) {
+fn hide_window(
+    ctx: &egui::Context,
+    v: &mut RemoteView,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+) {
     v.release_input(session);
     // 面板 / 菜单锚点属于这个窗口的 UI 状态：下次从主窗口召回时不该带着旧面板一起回来。
     v.panel = None;
@@ -373,35 +355,81 @@ fn hide_window(ctx: &egui::Context, v: &mut RemoteView, session: &SessionHandle)
     v.panel_right_inset = None;
     v.panel_rect = None;
     v.set_window_open(false);
+    // 其余会话的视图一起收起（当前视图的锁在调用方手里，不能在这里再锁它，
+    // 见 `SessionViews::hide_other_windows`）。
+    sessions.hide_other_windows(&session.snapshot(), session.id());
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
-/// 子窗口每个 pass 的入口（`session` 是本窗口对应的那条会话，所有命令只发它）。
-fn session_viewport_ui(
+/// 唯一会话窗口每个 pass 的入口：按 [`SessionViews::displayed_window`] 选出当前要显示的会话，
+/// 再用那条会话自己的视图（[`RemoteView`]：纹理 / 输入门控 / 面板 / 缩放档位）渲染。
+///
+/// 标签条、Ctrl+Tab / Ctrl+1…9 与主窗口会话条切的都是「窗口里显示哪条会话」：`activate` 改焦点
+/// 并把目标的 `window_open` 置 true，下一帧这里自然选中它——同一个 viewport / 同一扇原生窗口。
+#[expect(
+    clippy::too_many_lines,
+    reason = "窗口每个 pass 的编排按时间线铺开（选显示会话 / 切会话收尾 / 焦点同步 / 关窗隐藏 / 全屏与快捷键 / 渲染 / 弹层与提示 / 输入抬起）；拆开只会把十几项共享状态反复传"
+)]
+fn window_ui(
     ctx: &egui::Context,
     class: egui::ViewportClass,
-    view: &Arc<Mutex<RemoteView>>,
-    session: &SessionHandle,
     sessions: &Arc<SessionViews>,
+    manager: &Arc<RemoteManager>,
 ) {
+    let Some((_, view, session)) = sessions.displayed_window(&manager.snapshot()) else {
+        return; // 没有可显示的会话（窗口下一帧会被父窗口摘掉）
+    };
+    // 换会话了（标签 / 快捷键 / 主窗口会话条）：给换下来的会话补发输入抬起——它本帧不再
+    // 渲染，否则离开那一刻按住的键会在远端一直按着（`release_all` 幂等）。
+    let switched = if let Some(previous_id) = sessions.note_displayed(session.id()) {
+        if let Some((prev_view, prev_handle)) = sessions.slot(&previous_id) {
+            let mut previous = lock(&prev_view);
+            previous.release_input(&prev_handle);
+            previous.capture_this_frame = false;
+            previous.exclusive_keyboard = false;
+        }
+        true
+    } else {
+        false
+    };
     let state = session.snapshot();
-    let Some(active) = state.active.as_ref().filter(|active| {
+    // 本会话的 `active` 信息：真机由引擎按会话槽位投影；演示 / 合成快照没有槽位可投影时
+    // （`snapshot_for` 回退到全局快照）用会话摘要拼一份，保证多开演示也能切标签看到内容。
+    let session_summary = state.sessions.iter().find(|summary| {
+        summary.session_id == session.id() && summary.role == SessionRole::Controller
+    });
+    let derived_active;
+    let active = if let Some(active) = state.active.as_ref().filter(|active| {
         active.role == SessionRole::Controller && active.session_id == session.id()
-    }) else {
-        return; // 本会话已结束（父窗口会停止注册）；这里只是兜底
+    }) {
+        active
+    } else {
+        let Some(summary) = session_summary else {
+            return; // 本会话已结束（父窗口同帧会改显示其它会话 / 停止注册）；这里只是兜底
+        };
+        derived_active = ActiveSessionInfo {
+            session_id: summary.session_id.clone(),
+            role: summary.role,
+            peer_name: summary.peer_name.clone(),
+            peer_platform: summary.peer_platform.clone(),
+            mode: summary.mode,
+            state: summary.state,
+            started_at_ms: summary.started_at_ms,
+        };
+        &derived_active
     };
     // 会话窗口的系统模糊背景（DWM Acrylic / NSVisualEffectView）：新窗口在这里第一帧就会被
     // 套上；已套过且主题没变时只做一次本线程窗口枚举，开销可忽略。
     crate::backdrop::sync(ctx.style().visuals.dark_mode);
-    let mut v = lock(view);
+    let mut v = lock(&view);
     // 统计胶囊的延迟迷你折线：每 300ms 采一个 `latency_ms` 样本（内部节流）。
     v.sample_latency(state.latency_ms, Instant::now());
 
-    // 窗口从失焦变为获得焦点（用户点进本窗口 / Alt+Tab 切过来）时把引擎焦点切到本会话：
-    // 主窗口活动会话条的高亮与「当前」随之更新。只认「失焦 → 聚焦」跳变（`window_focused`）：
-    // 若每帧按 `vp.focused` 强行对齐，刚用快捷键切走的那一帧旧窗口可能还没收到 OS 失焦事件，
-    // 会把引擎焦点又抢回自己。
+    // 窗口从失焦变为获得焦点（用户点进本窗口 / Alt+Tab 切过来）时把引擎焦点切到当前显示的
+    // 会话：主窗口活动会话条的高亮与「当前」随之更新。只认「失焦 → 聚焦」跳变（`window_focused`）：
+    // 若每帧按 `vp.focused` 强行对齐，刚用快捷键切走的那一帧窗口可能还没收到 OS 失焦事件，
+    // 会把引擎焦点又抢回来。
     let window_focused = ctx.input(|i| i.viewport().focused == Some(true));
     if window_focused
         && !v.window_focused
@@ -413,7 +441,7 @@ fn session_viewport_ui(
         session.focus();
     }
     if window_focused && !v.window_focused {
-        // 窗口被激活（点进来 / 从菜单召回 / Alt+Tab）：把本窗口的激活标签滚进可视区。
+        // 窗口被激活（点进来 / 从菜单召回 / Alt+Tab）：把当前会话的标签滚进可视区。
         v.tab_scroll_to_own = true;
     }
     v.window_focused = window_focused;
@@ -422,7 +450,7 @@ fn session_viewport_ui(
     // 同一套心智）；会话仍在主窗口「进行中的会话」里可召回。
     let vp = ctx.input(|i| i.viewport().clone());
     if vp.close_requested() {
-        hide_window(ctx, &mut v, session);
+        hide_window(ctx, &mut v, &session, sessions);
         return;
     }
     if !v.window_open {
@@ -433,6 +461,11 @@ fn session_viewport_ui(
 
     // 全屏状态以 viewport 为准（用户可能用系统快捷键或顶栏 F11 切的）；演示截图环境变量
     // `RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen` 强制走全屏渲染分支（正常启动恒 false）。
+    // 换会话进来时先把本视图的旧全屏态对齐到窗口现状，避免把「本来就全屏」误判成刚进入
+    // 全屏而重弹首次提示条。
+    if switched {
+        v.fullscreen = vp.fullscreen.unwrap_or(false) || crate::preview::demo_fullscreen();
+    }
     let was_fullscreen = v.fullscreen;
     v.fullscreen = vp.fullscreen.unwrap_or(false) || crate::preview::demo_fullscreen();
     if v.fullscreen && !was_fullscreen && v.fullscreen_hint_at.is_none() {
@@ -446,14 +479,14 @@ fn session_viewport_ui(
         // 进入全屏时收起下拉面板：全屏里没有顶栏菜单，孤零零的面板会挡住画面。
         v.panel = None;
     }
-    handle_shortcuts(ctx, &mut v, session, sessions, &state);
+    handle_shortcuts(ctx, &mut v, &session, sessions, &state);
 
     // 首帧前把默认显示器同步给引擎：输入坐标按**所选显示器**的尺寸映射，而 `reset_session`
     // 会把 `selected_display` 清成 `None`。
     if v.selected_display().is_none() {
         let displays = v.displays();
         if let Some(display) = displays.first() {
-            v.set_selected_display(display.id, session);
+            v.set_selected_display(display.id, &session);
         }
     }
 
@@ -461,7 +494,7 @@ fn session_viewport_ui(
     v.capture_this_frame = false;
     // 「仅文件传输」且侧栏被用户收起时，画面区仍要接收拖入的文件。
     if active.mode == RemoteMode::FileTransfer && !v.side_panel_open {
-        let uploaded = upload_dropped_files(ctx, session, &state.remote_dir);
+        let uploaded = upload_dropped_files(ctx, &session, &state.remote_dir);
         if uploaded > 0 {
             tracing::info!(count = uploaded, dir = %state.remote_dir, "已把拖入的文件加入上传队列");
         }
@@ -469,19 +502,19 @@ fn session_viewport_ui(
     let embedded = matches!(class, egui::ViewportClass::Embedded);
     // 会话视口的样式覆盖：必须在**本视口的第一次绘制之前**装上，且守卫活到回调结束。
     let _style = theme::scoped_session_style(ctx);
-    render(&mut v, ctx, session, sessions, active, &state, embedded);
+    render(&mut v, ctx, &session, sessions, active, &state, embedded);
     // 首帧到达（有画面）是统计角标 / 提示条 / 等待场景的判据：`render` 里的 `scene` 刚刷过。
     let has_frame = v.frame_dims().0 > 0;
     // 锁屏二次确认弹层：模态期间不注入输入、Esc 只关弹层。
-    lock_confirm_modal(ctx, &mut v, session);
+    lock_confirm_modal(ctx, &mut v, &session);
     // 首次会话操作提示：不抢焦点、不挡操作；面板打开 / 等待画面 / 首帧前不画。
-    session_hint(ctx, session, &mut v, has_frame);
+    session_hint(ctx, &session, &mut v, has_frame);
 
     // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下 / 面板展开），或窗口
     // 失焦/最小化 → 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等。
     let view_unfocused = vp.minimized.unwrap_or(false) || vp.focused == Some(false);
     if !v.capture_this_frame || view_unfocused {
-        v.release_input(session);
+        v.release_input(&session);
     }
 
     // 标签状态点（呼吸）与统计读数都在变：窗口打开期间按 400ms 续帧（静止画面不成片重绘）。
@@ -968,7 +1001,7 @@ fn top_bar(
                         .clicked()
                     {
                         hidden = true;
-                        hide_window(ctx, v, session);
+                        hide_window(ctx, v, session, sessions);
                     }
                 }
             }
@@ -1133,7 +1166,7 @@ fn count_f32(n: usize) -> f32 {
 /// 截断——放不下时各标签一起收窄而不是越界压右侧菜单或叠滚动条。
 ///
 /// 激活态表达的是**本窗口会话**（不是引擎焦点）；点未激活的控制器标签 → `sessions.activate`
-/// （激活并前置那条会话的窗口）；被控标签禁用：无 hover 底、无 ✕、tooltip 说明原因。
+/// （窗口切到那条会话并切焦点）；被控标签禁用：无 hover 底、无 ✕、tooltip 说明原因。
 /// 返回标签实测矩形（`tabs_ui` 用来把激活标签滚进可视区）。
 #[expect(
     clippy::too_many_lines,
@@ -1261,7 +1294,7 @@ fn session_tab(
         return rect;
     }
     if resp.clicked() && !is_own {
-        // 激活另一条控制器会话（含隐藏召回）：`sessions.activate` 设焦点并前置那个窗口。
+        // 激活另一条控制器会话：`sessions.activate` 设焦点，窗口随之切到它（窗口隐藏时一并召回）。
         sessions.activate(ui.ctx(), own.manager(), &summary.session_id, summary.role);
     }
     if !controlled && !is_own && resp.hovered() {
@@ -1831,7 +1864,7 @@ fn panel_body(
     match kind {
         ControlPanelKind::Display => panel_display(ui, v, session),
         ControlPanelKind::Quality => panel_quality(ui, v, session),
-        ControlPanelKind::Window => panel_window(ui, v, session),
+        ControlPanelKind::Window => panel_window(ui, v, session, sessions),
         ControlPanelKind::Sound => panel_sound(ui, v, session, state),
         ControlPanelKind::Interact => panel_interact(ui, v, session, sessions, state, active),
         ControlPanelKind::Tools => panel_tools(ui, v, session, state),
@@ -2166,7 +2199,12 @@ fn quality_card(
     clippy::too_many_lines,
     reason = "七项都读写同一组 RemoteView 字段，按项拆函数只会把 v/session 反复传一遍"
 )]
-fn panel_window(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
+fn panel_window(
+    ui: &mut Ui,
+    v: &mut RemoteView,
+    session: &SessionHandle,
+    sessions: &Arc<SessionViews>,
+) {
     panel_group_title(ui, "窗口", true);
     let sizes: Vec<_> = WindowSize::ALL.iter().map(|s| (*s, s.label())).collect();
     if let Some(picked) = widgets::panel_select_row(
@@ -2273,10 +2311,10 @@ fn panel_window(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
         Some(Icon::ChevronDown),
         widgets::ButtonKind::Secondary,
         true,
-        "隐藏窗口但保留会话；可在主窗口「远程」页或标签条召回",
+        "隐藏窗口但保留会话；可在主窗口「远程」页的会话条召回",
         "",
     ) {
-        hide_window(ui.ctx(), v, session);
+        hide_window(ui.ctx(), v, session, sessions);
     }
 }
 
@@ -4029,7 +4067,7 @@ fn show_files(
 
     // 拖入文件上传：仅当「仅文件传输」会话，或侧栏打开且指针位于侧栏内（控制会话里往画面上
     // 拖文件不该被当成上传）。`raw.dropped_files` 是每帧事件，同一帧只能由一个地方消费：
-    // 侧栏被收起的「仅文件传输」会话由 `session_viewport_ui` 处理。
+    // 侧栏被收起的「仅文件传输」会话由 `window_ui` 处理。
     let pointer_in_panel = ui
         .ctx()
         .pointer_hover_pos()

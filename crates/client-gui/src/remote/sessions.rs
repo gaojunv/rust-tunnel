@@ -3,9 +3,10 @@
 //! # 为什么需要这一层
 //!
 //! 远程控制多开后，引擎里可以同时存在多条会话（控制别人的 + 别人控制本机的），每条控制端
-//! 会话都需要**自己的**画面槽、纹理、输入门控与独立窗口。旧实现只有一个全局 `RemoteView`，
-//! 多条会话的帧会混进同一个槽里。这里按 `session_id` 维护 `session_id → 槽位（视图 + 会话句柄）`
-//! 的映射：
+//! 会话都需要**自己的**画面槽、纹理与输入门控。旧实现只有一个全局 `RemoteView`，多条会话的
+//! 帧会混进同一个槽里。这里按 `session_id` 维护 `session_id → 槽位（视图 + 会话句柄）` 的映射；
+//! 界面侧只有**一扇**远程会话窗口（[`crate::ui::session_window::window_viewport_id`]），
+//! 窗口内标签条切换当前显示的会话（[`Self::displayed_window`]）：
 //!
 //! - **帧通道工厂**（[`Self::install_factory`]）：引擎在收到 `RemoteConnectGrant`、创建控制器
 //!   会话槽位时按 `session_id` 调一次工厂，返回的 [`GuiFrameSink`] 固定给那条会话。工厂在
@@ -30,7 +31,7 @@ use rust_tunnel_remote::{
 };
 
 use crate::prefs::GuiPrefs;
-use crate::ui::session_window::viewport_id_for;
+use crate::ui::session_window::window_viewport_id;
 
 use super::{GuiFrameSink, ReconnectStep, ReconnectTarget, RemoteView};
 
@@ -69,11 +70,19 @@ struct SessionInner {
     audio_focus: Option<String>,
     /// 用户已发起、但会话尚未出现的连接意图（FIFO，按目标客户端名认领；带登记时刻用于过期）。
     pending_targets: VecDeque<(ReconnectTarget, Instant)>,
+    /// 单窗口已下发给 builder 的初始内尺寸缓存。
+    ///
+    /// eframe 每帧用 `ViewportBuilder::patch` 比对：`inner_size` 一变就发 `InnerSize` 命令把
+    /// 窗口改回该值。多会话共用一扇窗口时不能跟着当前显示的视图换尺寸（切标签会把用户
+    /// 拖过的窗改回去），故只在窗口从无到有时取一次；窗口隐藏 / 销毁后清空，重开时重取。
+    window_size: Option<egui::Vec2>,
+    /// 单窗口上一次渲染的会话 ID（检测切换：换下来的视图要补发输入抬起）。
+    displayed: Option<String>,
 }
 
 /// 单个会话的槽位：视图 + 会话句柄 + 用于重连认领的元数据。
 struct SessionSlot {
-    /// 该会话的 GUI 侧视图（独立窗口持有它的 `Arc`）。
+    /// 该会话的 GUI 侧视图（单窗口换会话时由 `displayed_window` 取用它的 `Arc`）。
     view: Arc<Mutex<RemoteView>>,
     /// 绑定到该会话的句柄（重连改绑新会话时整体替换）。
     handle: SessionHandle,
@@ -143,7 +152,7 @@ fn ensure_slot_locked(
         return Arc::clone(&slot.view);
     }
     let mut view = RemoteView::from_prefs(&inner.prefs, inner.wgpu_target_format);
-    // 新会话默认开独立窗口；「隐藏窗口」只把它置 false，槽位与视图保留供召回。
+    // 新会话默认允许显示在会话窗口里；「隐藏窗口」把所有控制器视图置 false，槽位与视图保留供召回。
     view.set_window_open(true);
     let view = Arc::new(Mutex::new(view));
     let handle = manager.session_handle(session_id);
@@ -163,22 +172,49 @@ fn ensure_slot_locked(
 
 /// 会话帧通道要唤醒的 viewport：与 [`crate::ui::session_window::show`] 注册时完全一致的规则。
 ///
+/// 多开只有**一扇**远程会话窗口（所有控制端会话共用同一 viewport，标签条切内容）；
 /// `embed_viewports()`（后端不能开原生多窗口）时画面嵌在根窗口，只能退回 `ROOT`。
-fn viewport_for(ctx: &egui::Context, session_id: &str) -> egui::ViewportId {
+fn window_vp(ctx: &egui::Context) -> egui::ViewportId {
     if ctx.embed_viewports() {
         egui::ViewportId::ROOT
     } else {
-        viewport_id_for(session_id)
+        window_viewport_id()
     }
 }
 
-/// 给某个会话的独立窗口发 viewport 命令；嵌入模式下不碰 `ROOT`（那是主窗口自己）。
-fn send_session_cmd(ctx: &egui::Context, session_id: &str, cmd: egui::ViewportCommand) {
-    let vp = viewport_for(ctx, session_id);
+/// 给唯一的会话窗口发 viewport 命令；嵌入模式下不碰 `ROOT`（那是主窗口自己）。
+fn send_window_cmd(ctx: &egui::Context, cmd: egui::ViewportCommand) {
+    let vp = window_vp(ctx);
     if vp == egui::ViewportId::ROOT {
         return;
     }
     ctx.send_viewport_cmd_to(vp, cmd);
+}
+
+/// 单窗口当前应显示哪条会话（纯选择逻辑，便于单测）：
+/// 1. 焦点控制器会话，且它的视图窗口未隐藏（`window_open`）；
+/// 2. 否则按 `state.sessions` 顺序第一个未隐藏的控制器会话；
+/// 3. 都没有 → `None`（窗口不注册 / 隐藏）。
+///
+/// 被控会话（别人连本机）没有窗口，不参与。
+#[must_use]
+pub fn pick_window_session(
+    state: &RemoteUiState,
+    is_open: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let focused = state
+        .active
+        .as_ref()
+        .filter(|active| active.role == SessionRole::Controller)
+        .map(|active| active.session_id.as_str())
+        .filter(|id| is_open(id));
+    focused.map(str::to_owned).or_else(|| {
+        state
+            .sessions
+            .iter()
+            .find(|summary| summary.role == SessionRole::Controller && is_open(&summary.session_id))
+            .map(|summary| summary.session_id.clone())
+    })
 }
 
 impl SessionViews {
@@ -198,6 +234,8 @@ impl SessionViews {
                 focused: None,
                 audio_focus: None,
                 pending_targets: VecDeque::new(),
+                window_size: None,
+                displayed: None,
             }),
         }
     }
@@ -234,13 +272,115 @@ impl SessionViews {
             .map(|slot| Arc::clone(&slot.view))
     }
 
-    /// 取某个会话的视图与会话句柄（独立窗口渲染入口用）。
+    /// 取某个会话的视图与会话句柄（会话切换时给换下来的视图补发输入抬起等）。
     #[must_use]
     pub fn slot(&self, session_id: &str) -> Option<(Arc<Mutex<RemoteView>>, SessionHandle)> {
         lock(&self.inner)
             .slots
             .get(session_id)
             .map(|slot| (Arc::clone(&slot.view), slot.handle.clone()))
+    }
+
+    /// 单窗口当前应显示的会话 `(会话摘要, 视图, 句柄)`；`None` = 没有可显示 / 窗口已全部隐藏。
+    ///
+    /// 选择规则见 [`pick_window_session`]（焦点控制器会话优先，且它的视图 `window_open`；
+    /// 否则按会话顺序第一枚未隐藏的控制器会话）。槽位表锁与视图锁不同时持有；渲染用的会话
+    /// 级读数由句柄各自的快照给出。
+    #[must_use]
+    pub fn displayed_window(
+        &self,
+        state: &RemoteUiState,
+    ) -> Option<(SessionSummary, Arc<Mutex<RemoteView>>, SessionHandle)> {
+        let candidates: Vec<(SessionSummary, Arc<Mutex<RemoteView>>, SessionHandle)> = {
+            let inner = lock(&self.inner);
+            state
+                .sessions
+                .iter()
+                .filter(|summary| summary.role == SessionRole::Controller)
+                .filter_map(|summary| {
+                    inner
+                        .slots
+                        .get(&summary.session_id)
+                        .map(|slot| (summary.clone(), Arc::clone(&slot.view), slot.handle.clone()))
+                })
+                .collect()
+        };
+        let picked = pick_window_session(state, |session_id| {
+            candidates
+                .iter()
+                .find(|(summary, ..)| summary.session_id == session_id)
+                .is_some_and(|(_, view, _)| lock(view).window_open)
+        })?;
+        candidates
+            .into_iter()
+            .find(|(summary, ..)| summary.session_id == picked)
+    }
+
+    /// 记下单窗口本帧显示的是哪条会话；返回被换下来的会话 ID（同一条或首次显示 → `None`）。
+    ///
+    /// 切标签时旧会话的视图不再运行，必须在切换当帧由调用方给它补发输入抬起（否则此刻按住的
+    /// 键会在远端一直按着）。
+    pub fn note_displayed(&self, session_id: &str) -> Option<String> {
+        let mut inner = lock(&self.inner);
+        let prev = inner.displayed.replace(session_id.to_owned());
+        prev.filter(|previous| previous != session_id)
+    }
+
+    /// 单窗口的初始内尺寸：只在窗口本帧将从无到有时计算一次并缓存（见 `SessionInner::window_size`）。
+    pub fn window_inner_size(
+        &self,
+        ctx: &egui::Context,
+        view: &Arc<Mutex<RemoteView>>,
+    ) -> egui::Vec2 {
+        if let Some(size) = lock(&self.inner).window_size {
+            return size;
+        }
+        let computed = {
+            let mut v = lock(view);
+            if !v.size_initialized {
+                let monitor = ctx.input(|i| i.viewport().monitor_size);
+                v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
+                if v.frame_dims().0 > 0 {
+                    v.size_initialized = true;
+                }
+            }
+            v.inner_size
+        };
+        *lock(&self.inner).window_size.get_or_insert(computed)
+    }
+
+    /// 窗口已不存在（无控制器会话 / 全部隐藏）：下次重开时重新取初始尺寸。
+    pub fn reset_window_size(&self) {
+        lock(&self.inner).window_size = None;
+    }
+
+    /// 隐藏窗口时把**其它**会话视图也置 `window_open = false` 并补发输入抬起。
+    ///
+    /// 当前显示的视图由调用方（持有它的 `Mutex`）直接置位后调这里——不能在这把非重入锁上
+    /// 再锁一次自己。
+    pub fn hide_other_windows(&self, state: &RemoteUiState, except_session_id: &str) {
+        let others: Vec<(Arc<Mutex<RemoteView>>, SessionHandle)> = {
+            let inner = lock(&self.inner);
+            state
+                .sessions
+                .iter()
+                .filter(|summary| {
+                    summary.role == SessionRole::Controller
+                        && summary.session_id != except_session_id
+                })
+                .filter_map(|summary| {
+                    inner
+                        .slots
+                        .get(&summary.session_id)
+                        .map(|slot| (Arc::clone(&slot.view), slot.handle.clone()))
+                })
+                .collect()
+        };
+        for (view, handle) in others {
+            let mut guard = lock(&view);
+            guard.release_input(&handle);
+            guard.set_window_open(false);
+        }
     }
 
     /// 按「焦点会话优先」的顺序克隆全部槽位视图（`GuiApp::sync_display_prefs` 用）。
@@ -281,7 +421,7 @@ impl SessionViews {
     ///
     /// 工厂闭包在**引擎线程**被调用（收到 `RemoteConnectGrant`、创建控制器槽位时），故：
     /// - 只做短临界区的槽位创建（缺视图时按最新偏好快照新建）与 `Arc` 克隆；
-    /// - 不在持锁时构造/注册任何会回调 UI 的东西（`viewport` 只是按 `session_id` 哈希出的 ID）。
+    /// - 不在持锁时构造/注册任何会回调 UI 的东西（`viewport` 是固定的单窗口 ID）。
     pub fn install_factory(self: &Arc<Self>, ctx: &egui::Context, manager: &Arc<RemoteManager>) {
         {
             let mut inner = lock(&self.inner);
@@ -309,7 +449,7 @@ impl SessionViews {
             Arc::new(GuiFrameSink {
                 shared,
                 ctx: ctx.clone(),
-                viewport: viewport_for(&ctx, session_id),
+                viewport: window_vp(&ctx),
                 wakeup,
             }) as Arc<dyn FrameSink>
         }));
@@ -623,10 +763,11 @@ impl SessionViews {
         alerts
     }
 
-    /// 切到某个会话：设引擎焦点；控制器会话同时打开并前置它的独立窗口。
+    /// 切到某个会话：设引擎焦点；控制器会话同时打开并前置那扇**唯一的**会话窗口
+    /// （窗口内显示的会话随之切到它——`show` 按焦点选 `displayed_window`）。
     ///
-    /// 主窗口会话条、工具条切换菜单与快捷键共用这一入口，保证三处行为一致。被控会话没有
-    /// 独立窗口，只切焦点（顶部的被控横幅随之可见）。
+    /// 主窗口会话条、顶栏标签、切换菜单与快捷键共用这一入口，保证几处行为一致。被控会话
+    /// 没有窗口，只切焦点（顶部的被控横幅随之可见）。
     pub fn activate(
         &self,
         ctx: &egui::Context,
@@ -640,24 +781,26 @@ impl SessionViews {
         if role == SessionRole::Controller {
             if let Some(view) = self.slot_view(session_id) {
                 lock(&view).set_window_open(true);
-                send_session_cmd(ctx, session_id, egui::ViewportCommand::Visible(true));
-                send_session_cmd(ctx, session_id, egui::ViewportCommand::Focus);
+                send_window_cmd(ctx, egui::ViewportCommand::Visible(true));
+                send_window_cmd(ctx, egui::ViewportCommand::Focus);
             }
         }
         ctx.request_repaint();
     }
 
-    /// 「全部显示 / 全部隐藏」：遍历全部控制器会话的窗口（不发 abort，会话继续运行）。
+    /// 「显示窗口 / 隐藏窗口」：把全部控制器会话的 `window_open` 一起置位（不发 abort，
+    /// 会话继续运行），并只对那扇唯一的会话窗口发一次显隐 / 前置命令。
     ///
-    /// 隐藏前先让对应视图补发输入抬起（[`RemoteView::release_input`]）：父窗口随后停止注册
-    /// 该 viewport，回调不再运行，没人替它收尾。嵌入模式下窗口不是原生窗口，只改
-    /// `window_open`（`send_session_cmd` 对 `ROOT` 不发命令）。
+    /// 隐藏前先让各视图补发输入抬起（[`RemoteView::release_input`]）：父窗口随后停止注册
+    /// viewport，回调不再运行，没人替它收尾。嵌入模式下窗口不是原生窗口，只改 `window_open`
+    /// （`send_window_cmd` 对 `ROOT` 不发命令）。
     pub fn set_controller_windows_open(
         &self,
         ctx: &egui::Context,
         state: &RemoteUiState,
         open: bool,
     ) {
+        let mut any = false;
         for summary in &state.sessions {
             if summary.role != SessionRole::Controller {
                 continue;
@@ -665,28 +808,21 @@ impl SessionViews {
             let Some((view, handle)) = self.slot(&summary.session_id) else {
                 continue;
             };
-            {
-                let mut guard = lock(&view);
-                if open {
-                    guard.set_window_open(true);
-                } else {
-                    guard.release_input(&handle);
-                    guard.set_window_open(false);
-                }
-            }
+            any = true;
+            let mut guard = lock(&view);
             if open {
-                send_session_cmd(
-                    ctx,
-                    &summary.session_id,
-                    egui::ViewportCommand::Visible(true),
-                );
-                send_session_cmd(ctx, &summary.session_id, egui::ViewportCommand::Focus);
+                guard.set_window_open(true);
             } else {
-                send_session_cmd(
-                    ctx,
-                    &summary.session_id,
-                    egui::ViewportCommand::Visible(false),
-                );
+                guard.release_input(&handle);
+                guard.set_window_open(false);
+            }
+        }
+        if any {
+            if open {
+                send_window_cmd(ctx, egui::ViewportCommand::Visible(true));
+                send_window_cmd(ctx, egui::ViewportCommand::Focus);
+            } else {
+                send_window_cmd(ctx, egui::ViewportCommand::Visible(false));
             }
         }
         ctx.request_repaint();
@@ -1083,5 +1219,142 @@ mod tests {
             let inner = lock(&views.inner);
             assert!(!inner.slots["s1"].video_paused, "窗口重开后应恢复视频解码");
         }
+    }
+
+    /// 单窗口显示选择：焦点控制器会话优先；它被隐藏则退到第一枚未隐藏的控制器会话；
+    /// 焦点是被控会话 / 全部隐藏 / 无控制器会话都不选（被控会话没有窗口）。
+    #[test]
+    fn single_window_picks_focused_controller_or_first_open() {
+        let manager = manager();
+        let mut s = manager.snapshot();
+        s.sessions = vec![summary("s1", "home-nas"), summary("s2", "mac-mini")];
+        s.sessions[0].focused = true;
+        s.active = Some(info("s1", "HOME-NAS"));
+        assert_eq!(
+            pick_window_session(&s, |_| true).as_deref(),
+            Some("s1"),
+            "焦点控制器会话优先"
+        );
+        // 焦点切到第二条。
+        s.sessions[0].focused = false;
+        s.sessions[1].focused = true;
+        s.active = Some(info("s2", "MAC-MINI"));
+        assert_eq!(pick_window_session(&s, |_| true).as_deref(), Some("s2"));
+        // 焦点的 s2 被隐藏（正常隐藏是全体一起收；这里模拟只有 s2 关）：退回第一枚未隐藏的。
+        assert_eq!(
+            pick_window_session(&s, |id| id != "s2").as_deref(),
+            Some("s1"),
+            "焦点会话隐藏后回退到第一枚未隐藏的控制器会话"
+        );
+        assert_eq!(
+            pick_window_session(&s, |_| false),
+            None,
+            "全部隐藏不显示窗口"
+        );
+
+        // 焦点是被控会话：被控没有窗口，仍显示未隐藏的第一枚控制器会话。
+        s.active = Some(ActiveSessionInfo {
+            session_id: "c1".to_owned(),
+            role: SessionRole::Controlled,
+            peer_name: "OFFICE-PC".to_owned(),
+            peer_platform: "windows".to_owned(),
+            mode: RemoteMode::Control,
+            state: SessionState::Active,
+            started_at_ms: 1,
+        });
+        assert_eq!(
+            pick_window_session(&s, |_| true).as_deref(),
+            Some("s1"),
+            "被控会话不占窗口"
+        );
+        // 只有被控会话：没有可显示的窗口。
+        let mut only_controlled = s.clone();
+        only_controlled.sessions[0].role = SessionRole::Controlled;
+        only_controlled.sessions[1].role = SessionRole::Controlled;
+        assert_eq!(pick_window_session(&only_controlled, |_| true), None);
+    }
+
+    /// 单窗口显示在真实槽位上：焦点会话显示；隐藏窗口把其它视图一并收起（不会换条会话又
+    /// 冒出来）；之后召回另一条会话，同一扇窗口切到它。
+    #[test]
+    fn single_window_displayed_switches_and_hide_covers_all_views() {
+        let manager = manager();
+        let views = SessionViews::new(GuiPrefs::default(), None);
+        let now = Instant::now();
+        seed(
+            &manager,
+            vec![summary("s1", "home-nas"), summary("s2", "mac-mini")],
+            Some(info("s2", "MAC-MINI")),
+            None,
+        );
+        views.sync(&manager, &manager.snapshot(), true, now);
+        let state = manager.snapshot();
+        let (picked, ..) = views.displayed_window(&state).expect("焦点 s2 应显示");
+        assert_eq!(picked.session_id, "s2");
+
+        // 隐藏窗口：当前显示视图（s2）由调用方置 false，其余由 hide_other_windows 收起。
+        let v2 = views.slot_view("s2").expect("s2 槽位");
+        let v1 = views.slot_view("s1").expect("s1 槽位");
+        lock(&v2).set_window_open(false);
+        views.hide_other_windows(&state, "s2");
+        assert!(
+            !lock(&v1).window_open,
+            "隐藏窗口必须把其它会话视图一起收起，否则焦点切换会再冒出窗口"
+        );
+        assert!(
+            views.displayed_window(&state).is_none(),
+            "全部收起后没有可显示的会话"
+        );
+
+        // 从主窗口召回 s1：只有 s1 打开 → 同一扇窗口显示 s1（焦点仍在 s2 也不影响）。
+        lock(&v1).set_window_open(true);
+        let (picked, ..) = views
+            .displayed_window(&manager.snapshot())
+            .expect("召回 s1 后应显示它");
+        assert_eq!(picked.session_id, "s1");
+
+        // 切换检测：首次 / 同一条不算切换；切走时返回上一条（调用方据此补发输入抬起）。
+        assert_eq!(views.note_displayed("s2"), None, "首次渲染不算切换");
+        assert_eq!(views.note_displayed("s2"), None, "同一会话不算切换");
+        assert_eq!(
+            views.note_displayed("s1").as_deref(),
+            Some("s2"),
+            "换到 s1 应报告换下的是 s2"
+        );
+        assert_eq!(views.note_displayed("s1"), None);
+    }
+
+    /// 隐藏窗口 → 两视图都收起；「显示窗口」→ 全部控制器视图重新允许显示（单窗口恢复显示焦点会话）。
+    #[test]
+    fn hiding_and_showing_window_toggles_all_controller_views() {
+        let manager = manager();
+        let views = SessionViews::new(GuiPrefs::default(), None);
+        let now = Instant::now();
+        seed(
+            &manager,
+            vec![summary("s1", "home-nas"), summary("s2", "mac-mini")],
+            Some(info("s1", "HOME-NAS")),
+            None,
+        );
+        views.sync(&manager, &manager.snapshot(), true, now);
+        let ctx = egui::Context::default();
+        let state = manager.snapshot();
+
+        views.set_controller_windows_open(&ctx, &state, false);
+        assert!(views.displayed_window(&state).is_none(), "隐藏后不显示窗口");
+        let v1 = views.slot_view("s1").expect("s1");
+        let v2 = views.slot_view("s2").expect("s2");
+        assert!(
+            !lock(&v1).window_open && !lock(&v2).window_open,
+            "两视图都收起"
+        );
+
+        views.set_controller_windows_open(&ctx, &state, true);
+        assert!(
+            lock(&v1).window_open && lock(&v2).window_open,
+            "显示窗口：全部恢复"
+        );
+        let (picked, ..) = views.displayed_window(&state).expect("恢复后显示焦点会话");
+        assert_eq!(picked.session_id, "s1");
     }
 }

@@ -281,7 +281,8 @@ pub fn show(
 }
 
 /// 区块 1：进行中的会话（`state.sessions` 非空时）：18 标题 + Pill「N 条」+
-/// （控制器会话 ≥ 2 时）全部显示 / 全部隐藏；chips 流式换行（gap 8，行高 36）。
+/// （存在控制器会话时）显示窗口 / 隐藏窗口（多开共用一扇会话窗口，标签条负责切会话）；
+/// chips 流式换行（gap 8，行高 36）。
 fn sessions_section(
     ui: &mut Ui,
     sessions: &Arc<SessionViews>,
@@ -302,15 +303,15 @@ fn sessions_section(
             Some("Ctrl+Tab 切换会话 · Ctrl+1…9 直达"),
         )),
         |ui| {
-            if controller_count >= 2 {
-                if widgets::button_sized(ui, "全部显示", None, ButtonKind::Secondary, 28.0, 12.5)
-                    .on_hover_text("显示并前置全部远程会话窗口")
+            if controller_count >= 1 {
+                if widgets::button_sized(ui, "显示窗口", None, ButtonKind::Secondary, 28.0, 12.5)
+                    .on_hover_text("显示并前置远程会话窗口（当前焦点会话）")
                     .clicked()
                 {
                     sessions.set_controller_windows_open(ui.ctx(), state, true);
                 }
-                if widgets::button_sized(ui, "全部隐藏", None, ButtonKind::Secondary, 28.0, 12.5)
-                    .on_hover_text("隐藏全部远程会话窗口（会话继续运行，可随时单独显示）")
+                if widgets::button_sized(ui, "隐藏窗口", None, ButtonKind::Secondary, 28.0, 12.5)
+                    .on_hover_text("隐藏远程会话窗口（会话继续运行，可随时重新显示）")
                     .clicked()
                 {
                     sessions.set_controller_windows_open(ui.ctx(), state, false);
@@ -730,7 +731,7 @@ fn show_permissions(ui: &mut Ui, actions: &mut LocalControlActions) -> bool {
     true
 }
 
-/// 断线自动重连提示条（与独立窗口里那条同源，这里给隐藏窗口时的可见入口）。
+/// 断线自动重连提示条（与会话窗口里那条同源，这里给窗口隐藏时的可见入口）。
 ///
 /// 重连中的槽位可能有多条（多开时同时断了两条）：逐条给出提示与「立即重试 / 停止」。
 fn show_reconnect(ui: &mut Ui, sessions: &Arc<SessionViews>, manager: &Arc<RemoteManager>) {
@@ -1164,7 +1165,8 @@ fn peer_meta(peer: &RemotePeerInfo) -> String {
 
 /// 发起连接：只记下连接意图（新会话出现时由 `SessionViews::sync` 据此写入重连目标）并发请求。
 ///
-/// 多开语义下**不中止**任何已有会话；目标客户端名 + 模式由引擎排队，授权到达后各自开窗口。
+/// 多开语义下**不中止**任何已有会话；目标客户端名 + 模式由引擎排队，授权到达后新会话成为
+/// 焦点，共用的那扇会话窗口随之切到它（标签条可切回其它会话）。
 fn connect(
     sessions: &Arc<SessionViews>,
     manager: &Arc<RemoteManager>,
