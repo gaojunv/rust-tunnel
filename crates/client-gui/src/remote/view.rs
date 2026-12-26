@@ -409,6 +409,12 @@ pub struct RemoteView {
     ///
     /// 瞬态：每帧渲染时覆盖；会话切换（[`Self::reset_session`]）清空。
     pub tab_strip_rect: Option<egui::Rect>,
+    /// 标签条下一次渲染是否把本窗口的激活标签横滚进可视区（首次开窗 / 窗口重新获得焦点时置
+    /// `true`，滚过一次即清）。
+    ///
+    /// 多开时标签挤不下会横向滚动（滚动条隐藏），本窗口自己的标签可能被压在可视区外；
+    /// 只在「需要看自己」的时机请求滚动，平时不与用户的手动滚动抢方向。
+    pub tab_scroll_to_own: bool,
     /// 下拉面板右缘相对窗口右缘的内缩（最近一次点击的菜单按钮右缘，像浏览器菜单贴着自己的按钮展开）。
     ///
     /// 瞬态：打开面板时记录；`None` 时面板贴右 12px（演示/程序化打开面板没有点击点可用）。
@@ -575,6 +581,7 @@ impl RemoteView {
             frame_rate_sent: false,
             panel: None,
             tab_strip_rect: None,
+            tab_scroll_to_own: true,
             panel_right_inset: None,
             panel_rect: None,
             panel_anim: None,
@@ -782,6 +789,7 @@ impl RemoteView {
         // 顶部菜单面板、顶栏/面板矩形、菜单锚点与提示计时都属于上一场的 UI 状态：不带进下一场。
         self.panel = None;
         self.tab_strip_rect = None;
+        self.tab_scroll_to_own = true;
         self.panel_right_inset = None;
         self.panel_rect = None;
         self.panel_anim = None;
@@ -1414,6 +1422,10 @@ impl RemoteView {
     pub fn set_window_open(&mut self, open: bool) {
         self.window_open = open;
         self.window_visible.store(open, Ordering::Relaxed);
+        if open {
+            // 重新召回 / 首次打开：下一帧把本窗口的激活标签滚进可视区（汇切时它可能被挤出）。
+            self.tab_scroll_to_own = true;
+        }
     }
 
     /// 新会话开始：复位上一场的残留、打开窗口、清掉独占键盘/全屏等一次性状态。

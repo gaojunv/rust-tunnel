@@ -15,7 +15,8 @@
 //! 自绘极光玻璃底（与方案 A 效果图一致）：
 //! - **左胶囊**（r16 玻璃、42 高、距左 16；macOS 距左 78 让开红绿灯）：每个连上的远程桌面
 //!   一个标签（单会话也显示一枚）；激活标签 = 胶囊内浅色 chip（`glass_chip`）+ 顶缘高光，
-//!   未激活 hover 淡底；被控标签禁用；✕ 只断开该会话；溢出在胶囊内横向滚动。点未激活标签
+//!   未激活 hover 淡底；被控标签禁用；✕ 只断开该会话；放不下先压名称宽（每枚名称下限 36），
+//!   仍放不下才在胶囊内横向滚动（无浮条，激活标签自动滚进可视区）。点未激活标签
 //!   = 激活那条会话的窗口。
 //! - **右胶囊**（同款 r16 玻璃、距右 16）：6 个 32×32 菜单图标（显示屏 / 画质 / 窗口 / 声音 /
 //!   交互 / 工具，激活 = 靛→紫渐变实底 + 光晕 + 白图标；tooltip 恒带当前值摘要）→ 细竖线 →
@@ -34,6 +35,15 @@
 //! 画面不再被任何常驻条遮挡。下拉面板、重连条、统计角标、首次提示、锁屏确认、全屏 HUD 仍是
 //! `egui::Area` 浮层（不参与布局）。右侧文件侧栏是真面板（用户主动展开、画面随之变窄），
 //! 必须在 `CentralPanel` **之前**、顶栏**之后**展示。
+//!
+//! # 多开隔离（v4.1）
+//!
+//! egui 0.31 的 `Memory::data`（滚动偏移、动画进度、下拉开关）、`PanelState` 与 `Id` 键
+//! 临时槽是整个 `Context` 共享的（只有 `Memory::areas` / 交互状态按 viewport 分开）。多条
+//! 会话同时开窗时，凡是窗口级容器（顶栏 / 侧栏面板 / 各个 `Area` / 动画 Id / 滚动区）都必须
+//! 经 [`sid`] 拼上 `session_id`——否则两扇窗读写同一格状态：一扇滚动另一扇跟着跳、一扇展开
+//! 下拉另一扇也冒出面板、动画进度互相顶替，看起来就是「多开界面错乱」。`Ui` 后代 Id 由父
+//! `Ui` id 派生，隔离了容器即自动隔离。
 //!
 //! [`RemoteView::reconcile`]: crate::remote::RemoteView::reconcile
 
@@ -71,6 +81,19 @@ pub fn viewport_id_for(session_id: &str) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("remote-session", session_id))
 }
 
+/// 会话窗口内 egui 状态 Id 的命名空间（多开防串台）。
+///
+/// egui 0.31 的 `Memory::data`（滚动偏移、动画进度、下拉开关、输入框状态）、`PanelState`
+/// 与 `Id` 键的临时槽都是**整个 `Context` 共享**的（只有 `Memory::areas` / 交互状态按
+/// viewport 分开）。多条会话各开一扇窗口时，若都写死同名 Id（`"session_top_bar"`、
+/// `"session_control_panel"` ……），一扇窗滚动 / 展开下拉 / 播动画会同时改到另一扇窗，
+/// 表现为标签错位、面板飘到别的窗口或互相遮挡。凡窗口级容器与 `ctx` 键状态一律经本函数
+/// 拼上 `session_id`；`Ui` 后代 Id 由父 `Ui` id 派生，自动跟着隔离。
+#[must_use]
+fn sid(session_id: &str, tag: &'static str) -> egui::Id {
+    egui::Id::new((session_id, tag))
+}
+
 /// 会话窗口顶部浮光玻璃顶栏高度（68 = 上 13 + 胶囊 42 + 下 13；下方紧接画面）。
 const TOP_BAR_HEIGHT: f32 = 68.0;
 
@@ -95,7 +118,7 @@ const CAPSULE_GAP: f32 = 10.0;
 /// 标签高度（32，正好填满胶囊内高）。
 const TAB_HEIGHT: f32 = 32.0;
 
-/// 单个标签最大宽度（超出截断名称；再多的会话在胶囊内横向滚动）。
+/// 单个标签自然最大宽度（超出截断名称；放不下先压名称列，见 [`fit_tab_widths`]）。
 const TAB_MAX_W: f32 = 200.0;
 
 /// 顶栏菜单按钮（32×32）与全屏开关的边长。
@@ -389,6 +412,10 @@ fn session_viewport_ui(
     {
         session.focus();
     }
+    if window_focused && !v.window_focused {
+        // 窗口被激活（点进来 / 从菜单召回 / Alt+Tab）：把本窗口的激活标签滚进可视区。
+        v.tab_scroll_to_own = true;
+    }
     v.window_focused = window_focused;
 
     // 点窗口关闭按钮 / Alt+F4 = 只隐藏窗口、**不结束会话**（与「隐藏此窗口」、主窗口 X 隐藏到托盘
@@ -448,7 +475,7 @@ fn session_viewport_ui(
     // 锁屏二次确认弹层：模态期间不注入输入、Esc 只关弹层。
     lock_confirm_modal(ctx, &mut v, session);
     // 首次会话操作提示：不抢焦点、不挡操作；面板打开 / 等待画面 / 首帧前不画。
-    session_hint(ctx, &mut v, has_frame);
+    session_hint(ctx, session, &mut v, has_frame);
 
     // 本帧没捕获到（模式非完全控制 / 画面还没到 / 独占组合键刚被拦下 / 面板展开），或窗口
     // 失焦/最小化 → 补发一次输入抬起，避免远端残留按下的键。`release_all` 幂等。
@@ -659,15 +686,15 @@ fn render(
     // ④ 下拉面板（宽 382、r24 玻璃浮层、右缘贴近触发按钮）；全屏时没有菜单入口，强制关闭。
     if fullscreen {
         v.panel = None;
-        fullscreen_hud(ctx, state, &p);
-        fullscreen_hint(ctx, v, &p);
+        fullscreen_hud(ctx, session, state, &p);
+        fullscreen_hint(ctx, session, v, &p);
     } else {
         control_panel(ctx, v, session, sessions, state, active);
     }
 
     // ⑤ 重连条（顶栏 40 + 12 = 52；面板打开时不画，避免与面板重叠）。
     if v.reconnect_note.is_some() && v.panel.is_none() && !v.confirm_lock {
-        egui::Area::new(egui::Id::new("session_reconnect"))
+        egui::Area::new(sid(session.id(), "session_reconnect"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, RECONNECT_TOP))
             .show(ctx, |ui| {
@@ -699,7 +726,7 @@ fn render(
         && active.mode != RemoteMode::FileTransfer
         && (v.frame_dims().0 > 0 || crate::preview::demo_stats())
     {
-        stats_overlay(ctx, v, active, state);
+        stats_overlay(ctx, session, v, active, state);
     }
 
     // ⑦ 8 向缩放热区：**最后**创建——同层内后注册者先命中，指针落在上缘 5px / 四角 12×12 时
@@ -720,7 +747,7 @@ fn render_embedded(
     state: &RemoteUiState,
 ) {
     egui::Window::new("远程控制")
-        .id(egui::Id::new("session_window_embedded"))
+        .id(sid(session.id(), "session_window_embedded"))
         .default_size([900.0, 620.0])
         .show(ctx, |ui| {
             let p = theme::palette(ui.style());
@@ -798,7 +825,7 @@ fn side_panel(
     } else {
         320.0
     };
-    egui::SidePanel::right("session_side")
+    egui::SidePanel::right(sid(session.id(), "session_side"))
         .resizable(false)
         .exact_width(width)
         .frame(egui::Frame::new().fill(p.card).inner_margin(egui::Margin {
@@ -859,7 +886,7 @@ fn top_bar(
 ) -> bool {
     let p = theme::palette(ctx.style().as_ref());
     let mut hidden = false;
-    let panel = egui::TopBottomPanel::top("session_top_bar")
+    let panel = egui::TopBottomPanel::top(sid(session.id(), "session_top_bar"))
         .resizable(false)
         .show_separator_line(false)
         .exact_height(TOP_BAR_HEIGHT)
@@ -956,13 +983,18 @@ fn top_bar(
                 CAPSULE_MARGIN
             };
             let max_left_w = (right_rect.left() - CAPSULE_GAP - (bar.left() + left_x)).max(120.0);
-            let tab_widths: Vec<f32> = state
+            // 标签宽度预算（多开 v4.1）：放不下先压各标签名称列（下限 36），仍放不下才在
+            // 胶囊内横向滚动；预算只按胶囊内可用宽算，不越界压右侧菜单胶囊。
+            let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
+            let fixed: Vec<f32> = state.sessions.iter().map(tab_fixed_width).collect();
+            let names: Vec<f32> = state
                 .sessions
                 .iter()
-                .map(|summary| session_tab_width(ui, summary))
+                .map(|summary| measure_tab_name_width(ui.painter(), &summary.peer_name, &name_font))
                 .collect();
-            let gaps =
-                f32::from(u16::try_from(tab_widths.len().saturating_sub(1)).unwrap_or(0)) * 2.0;
+            let inner_avail = (max_left_w - CAPSULE_PAD * 2.0).max(1.0);
+            let (tab_widths, _fits) = fit_tab_widths(&fixed, &names, inner_avail);
+            let gaps = TAB_SPACING * count_f32(tab_widths.len().saturating_sub(1));
             let natural_w = CAPSULE_PAD * 2.0 + tab_widths.iter().sum::<f32>() + gaps;
             let left_w = natural_w.min(max_left_w);
             let left_rect = Rect::from_min_size(
@@ -970,7 +1002,7 @@ fn top_bar(
                 egui::vec2(left_w, CAPSULE_H),
             );
             theme::paint_glass_capsule(ui.painter(), left_rect, CAPSULE_R, p.glass_chrome, &p);
-            tabs_ui(ui, left_rect, session, sessions, state, &tab_widths, &p);
+            tabs_ui(ui, left_rect, v, session, sessions, state, &tab_widths, &p);
         });
     let rect = panel.response.rect;
     // 顶栏整条外框（含全宽：胶囊之间透出模糊背景的空白段也算顶栏）：点它的任何位置都不算点外。
@@ -978,11 +1010,20 @@ fn top_bar(
     hidden
 }
 
-/// 标签条：铺在左胶囊内（四周 `CAPSULE_PAD` 内边距、32 高居中）；会话多到放不下时在胶囊内
-/// 横向滚动（6px 浮条）。
+/// 标签条：铺在左胶囊内（四周 `CAPSULE_PAD` 内边距、32 高居中）；宽度由 `top_bar` 用
+/// [`fit_tab_widths`] 按胶囊可用宽统一预算后传入。
+///
+/// # 多开（v4.1）
+///
+/// 放得下时每枚标签取自然宽（名称封顶 `TAB_MAX_W`）；放不下先把各标签的名称列等比压窄
+/// （每枚不少于 `TAB_MIN_NAME_W`）直到恰好铺满胶囊——**不画横向滚动条**：egui 的悬浮滚动条
+/// 在 32px 标签高里正好压在名称上（且多窗口共享滚动偏移时更乱）。真压到最小宽还放不下时
+/// 退回横向滚动（滚动条隐藏，滚轮 / 触控板横滑可用），并在窗口获得焦点 / 首次打开时把
+/// 本窗口的激活标签滚进可视区（`RemoteView::tab_scroll_to_own`）。
 fn tabs_ui(
     ui: &mut Ui,
     capsule: Rect,
+    v: &mut RemoteView,
     own: &SessionHandle,
     sessions: &Arc<SessionViews>,
     state: &RemoteUiState,
@@ -998,54 +1039,102 @@ fn tabs_ui(
             .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    strip.spacing_mut().item_spacing.x = 2.0;
+    strip.spacing_mut().item_spacing.x = TAB_SPACING;
+    let want_scroll = v.tab_scroll_to_own;
     egui::ScrollArea::horizontal()
-        .id_salt("session_tab_strip_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .id_salt(sid(own.id(), "session_tab_strip_scroll"))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .max_height(TAB_HEIGHT)
         .auto_shrink([false, false])
         .show(&mut strip, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = TAB_SPACING;
                 for (summary, width) in state.sessions.iter().zip(widths.iter().copied()) {
-                    session_tab(ui, own, sessions, summary, width, p);
+                    let rect = session_tab(ui, own, sessions, summary, width, p);
+                    if want_scroll && summary.session_id == own.id() {
+                        // `None` = 只滚到「恰好露出」为止；滚过一次就清请求，不跟用户抢滚动。
+                        ui.scroll_to_rect(rect, None);
+                    }
                 }
             });
         });
+    if want_scroll {
+        v.tab_scroll_to_own = false;
+    }
 }
 
-/// 标签的固定占位宽（不含名称）：左右 pad 10 + 状态点 7 + 间距 6 + 可选 Lock / 焦点点 + ✕ 24。
-fn session_tab_fixed_width(summary: &SessionSummary) -> f32 {
-    let controlled = summary.role == SessionRole::Controlled;
-    let pad_x = 10.0;
-    let dot_w = 7.0;
-    let gap = 6.0;
-    let lock_w = if controlled { 10.0 + 6.0 } else { 0.0 };
+/// 相邻标签间距。
+const TAB_SPACING: f32 = 2.0;
+/// 名称列压窄后的下限（再窄只剩「…」没意义）。
+const TAB_MIN_NAME_W: f32 = 36.0;
+
+/// 单枚标签里**不随名称伸缩**的固定部分：左右 padding 10 + 状态点 7 + 间距 6 +（被控）
+/// Lock 10+6 +（持焦点）6+6 + 关闭位 24。
+fn tab_fixed_width(summary: &SessionSummary) -> f32 {
+    let lock_w = if summary.role == SessionRole::Controlled {
+        10.0 + 6.0
+    } else {
+        0.0
+    };
     let focus_w = if summary.focused { 6.0 + 6.0 } else { 0.0 };
-    let close_w = 24.0;
-    pad_x * 2.0 + dot_w + gap + lock_w + focus_w + close_w
+    10.0 * 2.0 + 7.0 + 6.0 + lock_w + focus_w + 24.0
 }
 
-/// 单个标签的测量宽（固定占位 + 截断后的名称宽，封顶 [`TAB_MAX_W`]）。
-fn session_tab_width(ui: &Ui, summary: &SessionSummary) -> f32 {
-    let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let fixed = session_tab_fixed_width(summary);
-    let max_name = (TAB_MAX_W - fixed).max(36.0);
-    let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, max_name);
-    let name_w = ui
-        .painter()
-        .layout_no_wrap(name, name_font, Color32::WHITE)
+/// 名称在 13px 字体下的自然宽。
+fn measure_tab_name_width(painter: &egui::Painter, name: &str, font: &FontId) -> f32 {
+    painter
+        .layout_no_wrap(name.to_owned(), font.clone(), Color32::WHITE)
         .size()
-        .x;
-    (fixed + name_w).min(TAB_MAX_W)
+        .x
+}
+
+/// 按可用宽算出每枚标签的最终宽（纯函数，单测锁死）：
+/// 1. 自然宽总和放得下 → 原样（名称封顶 `TAB_MAX_W - fixed`）；
+/// 2. 放不下 → 每枚先压到最小宽（名称列 ≤ `TAB_MIN_NAME_W`），把剩余余量均分回名称列，
+///    不超过各自自然宽；返回 `fits = true`（不滚动）；
+/// 3. 连最小宽总和都放不下 → 全取最小宽，返回 `fits = false`（调用方横向滚动）。
+fn fit_tab_widths(fixed: &[f32], names: &[f32], avail: f32) -> (Vec<f32>, bool) {
+    let n = fixed.len();
+    if n == 0 || names.len() != n {
+        return (Vec::new(), true);
+    }
+    let spacing = TAB_SPACING * count_f32(n.saturating_sub(1));
+    let natural: Vec<f32> = (0..n)
+        .map(|i| fixed[i] + names[i].min((TAB_MAX_W - fixed[i]).max(0.0)))
+        .collect();
+    let natural_total = natural.iter().sum::<f32>() + spacing;
+    if natural_total <= avail {
+        return (natural, true);
+    }
+    let mins: Vec<f32> = (0..n)
+        .map(|i| fixed[i] + names[i].min(TAB_MIN_NAME_W))
+        .collect();
+    let min_total = mins.iter().sum::<f32>() + spacing;
+    if min_total >= avail {
+        return (mins, min_total <= avail);
+    }
+    let budget = (avail - min_total) / count_f32(n);
+    let widths = (0..n)
+        .map(|i| (mins[i] + budget).min(natural[i]))
+        .collect();
+    (widths, true)
+}
+
+/// `usize` → `f32`（数量级最多几十枚标签，f32 精确表示；走 `u16` 避开 pedantic 精度告警）。
+fn count_f32(n: usize) -> f32 {
+    u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
 /// 单个会话标签（浮光玻璃胶囊内）：高 32、r10；激活 = `glass_chip` 浅色块 + 顶缘内高光；
 /// 未激活 hover 淡底；状态点 7 + 名称 13（截断，最大宽 200）+（被控）`Lock` 10 +
 /// （持焦点）6px `accent` 点 + ✕（视觉 18 / 命中 26；激活或悬停才显示）。
 ///
+/// 宽度由 [`tabs_ui`] 按可用宽统一预算（[`fit_tab_widths`]）后传入，名称列按 `width - fixed`
+/// 截断——放不下时各标签一起收窄而不是越界压右侧菜单或叠滚动条。
+///
 /// 激活态表达的是**本窗口会话**（不是引擎焦点）；点未激活的控制器标签 → `sessions.activate`
 /// （激活并前置那条会话的窗口）；被控标签禁用：无 hover 底、无 ✕、tooltip 说明原因。
+/// 返回标签实测矩形（`tabs_ui` 用来把激活标签滚进可视区）。
 #[expect(
     clippy::too_many_lines,
     reason = "标签项要按「底 / 点 / 名 / Lock / 焦点点 / ✕」同一坐标系顺序绘制并处理两处命中；拆开只会把同一组定位常量反复传递"
@@ -1057,21 +1146,22 @@ fn session_tab(
     summary: &SessionSummary,
     width: f32,
     p: &theme::Palette,
-) {
+) -> egui::Rect {
     let is_own = summary.session_id == own.id();
     let controlled = summary.role == SessionRole::Controlled;
     let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
     let pad_x = 10.0;
     let dot_w = 7.0;
     let gap = 6.0;
-    let fixed = session_tab_fixed_width(summary);
-    let max_name = (TAB_MAX_W - fixed).max(36.0);
-    let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, max_name);
+    let fixed = tab_fixed_width(summary);
+    let name_cap = (width - fixed).max(0.0);
+    let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, name_cap);
     let name_w = ui
         .painter()
         .layout_no_wrap(name.clone(), name_font.clone(), p.text_1)
         .size()
-        .x;
+        .x
+        .min(name_cap);
     let sense = if controlled {
         egui::Sense::hover()
     } else {
@@ -1132,7 +1222,7 @@ fn session_tab(
             "",
             "被控会话没有独立窗口；切换焦点后请看主窗口顶部的被控横幅",
         );
-        return;
+        return rect;
     }
     // ✕：视觉 18×18、命中 26×26；激活恒显、未激活 hover 才显（位置常驻，悬停不跳宽）。
     // 后注册 → 命中优先于整项；点它只断这一条会话，不再触发切换。
@@ -1168,7 +1258,7 @@ fn session_tab(
     }
     if close_resp.clicked() {
         own.manager().abort_session(&summary.session_id);
-        return;
+        return rect;
     }
     if resp.clicked() && !is_own {
         // 激活另一条控制器会话（含隐藏召回）：`sessions.activate` 设焦点并前置那个窗口。
@@ -1182,6 +1272,7 @@ fn session_tab(
         &resp,
         "Ctrl+Tab 切换 · Ctrl+Shift+Tab 反向 · Ctrl+1…9 直达",
     );
+    rect
 }
 
 /// 该栏目在当前会话模式下是否隐藏：仅文件模式隐藏 显示屏 / 画质 / 声音（无可调项）。
@@ -1411,7 +1502,12 @@ fn fullscreen_hud_wants_expand(pointer: Option<egui::Pos2>, screen: Rect, pill_r
     clippy::too_many_lines,
     reason = "拉手 / 胶囊 / 命中矩形共用一个 Area 与一套动画进度；拆开只会把 rect 与 eased 反复传递"
 )]
-fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette) {
+fn fullscreen_hud(
+    ctx: &egui::Context,
+    session: &SessionHandle,
+    state: &RemoteUiState,
+    p: &theme::Palette,
+) {
     let screen = ctx.screen_rect();
     let latency_text = format_latency_text(state.latency_ms);
     let latency_font = theme::font_num();
@@ -1445,7 +1541,7 @@ fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette
     let pointer = ctx.input(|i| i.pointer.hover_pos());
     let want = fullscreen_hud_wants_expand(pointer, screen, pill_rect);
     let t = ctx.animate_bool_with_time(
-        egui::Id::new("session_fullscreen_hud_open"),
+        sid(session.id(), "session_fullscreen_hud_open"),
         want,
         motion::dur::EXPAND,
     );
@@ -1454,7 +1550,7 @@ fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette
     let hit_h = HUD_HIT_H_COLLAPSED + (HUD_HIT_H_EXPANDED - HUD_HIT_H_COLLAPSED) * eased;
 
     let mut exit = false;
-    egui::Area::new(egui::Id::new("session_fullscreen_hud"))
+    egui::Area::new(sid(session.id(), "session_fullscreen_hud"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
         .constrain(false)
@@ -1560,7 +1656,12 @@ fn fullscreen_hud(ctx: &egui::Context, state: &RemoteUiState, p: &theme::Palette
 ///
 /// `.interactable(false)`：纯提示，不拦截点击（点击穿透到远端 / HUD 命中区）；到点后清
 /// `v.fullscreen_hint_at`，不常驻重绘。
-fn fullscreen_hint(ctx: &egui::Context, v: &mut RemoteView, p: &theme::Palette) {
+fn fullscreen_hint(
+    ctx: &egui::Context,
+    session: &SessionHandle,
+    v: &mut RemoteView,
+    p: &theme::Palette,
+) {
     let Some(started) = v.fullscreen_hint_at else {
         return;
     };
@@ -1581,7 +1682,7 @@ fn fullscreen_hint(ctx: &egui::Context, v: &mut RemoteView, p: &theme::Palette) 
     ctx.request_repaint_after(remaining.min(Duration::from_millis(50)));
     const TOAST_TEXT: &str = "已进入全屏 · 点击顶部小条或按 Esc 退出";
     let font = FontId::new(12.5, egui::FontFamily::Proportional);
-    egui::Area::new(egui::Id::new("session_fullscreen_toast"))
+    egui::Area::new(sid(session.id(), "session_fullscreen_toast"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 40.0))
         .constrain(false)
@@ -1665,7 +1766,7 @@ fn control_panel(
         .panel_right_inset
         .unwrap_or(PANEL_DEFAULT_RIGHT_INSET)
         .clamp(PANEL_EDGE_MARGIN, max_inset);
-    let area = egui::Area::new(egui::Id::new("session_control_panel"))
+    let area = egui::Area::new(sid(session.id(), "session_control_panel"))
         .order(egui::Order::Foreground)
         .anchor(
             egui::Align2::RIGHT_TOP,
@@ -2417,7 +2518,7 @@ fn lock_confirm_modal(ctx: &egui::Context, v: &mut RemoteView, session: &Session
     let mut confirmed = false;
     let mut cancelled = false;
     let ((), should_close) =
-        widgets::modal_scaffold(ctx, egui::Id::new("session_lock_confirm"), 400.0, |ui| {
+        widgets::modal_scaffold(ctx, sid(session.id(), "session_lock_confirm"), 400.0, |ui| {
             let p = theme::palette(ui.style());
             ui.horizontal(|ui| {
                 icons::icon(ui, Icon::Lock, 18.0, p.warn);
@@ -2530,7 +2631,12 @@ fn paint_arc(
 ///
 /// 它是**可交互** `Area`（里面有按钮）：`capture_input` 用 `layer_id_at(pos) == 画面层`
 /// 判定指针是否在画面上——点在提示上的按钮不会注入远端。
-fn session_hint(ctx: &egui::Context, v: &mut RemoteView, has_frame: bool) {
+fn session_hint(
+    ctx: &egui::Context,
+    session: &SessionHandle,
+    v: &mut RemoteView,
+    has_frame: bool,
+) {
     if v.session_hint_dismissed || v.confirm_lock || v.panel.is_some() || !has_frame {
         return;
     }
@@ -2549,7 +2655,7 @@ fn session_hint(ctx: &egui::Context, v: &mut RemoteView, has_frame: bool) {
     let text = "点击画面可操作远端；右上角菜单可调画质 / 窗口 / 声音 / 交互；F11 全屏（顶部 HUD 点一下退出）；\
          点标签页 ✕ 断开该会话，Ctrl+Tab 切换标签。";
     let mut dismissed = false;
-    egui::Area::new(egui::Id::new("session_first_hint"))
+    egui::Area::new(sid(session.id(), "session_first_hint"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
         .show(ctx, |ui| {
@@ -2800,6 +2906,7 @@ const STATS_SPARK_W: f32 = 54.0;
 /// [`RemoteView::latency_hist`]）；详细档仍是玻璃卡里的三组指标（[`stats_detail`]）。
 fn stats_overlay(
     ctx: &egui::Context,
+    session: &SessionHandle,
     v: &RemoteView,
     active: &ActiveSessionInfo,
     state: &RemoteUiState,
@@ -2811,7 +2918,7 @@ fn stats_overlay(
             u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
         });
     let secs = now_ms.saturating_sub(active.started_at_ms) / 1000;
-    egui::Area::new(egui::Id::new("session_stats_overlay"))
+    egui::Area::new(sid(session.id(), "session_stats_overlay"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0))
         // 不参与贴边约束：内容比视口高时默认约束会把底边整体上推，盖到底部提示条上。
@@ -4695,6 +4802,55 @@ mod tests {
         assert!(
             mac_left_room >= 200.0,
             "mac 最小窗左胶囊仍应容得下一枚标签（{mac_left_room}）"
+        );
+    }
+
+    /// 标签宽预算：放得下保持自然宽（名称封顶 `TAB_MAX_W`）；两枚长名在最小窗宽下先压缩
+    /// 名称列而不是叠滚动条 / 越界；实在放不下才退回最小宽 + 横向滚动。
+    #[test]
+    fn tab_widths_shrink_to_fit_before_scrolling() {
+        // 最小窗 640 扣掉右簇（377-8 间距）与左内边距 8 后标签条可用宽约 263。
+        let (w, fits) = fit_tab_widths(&[57.0, 57.0], &[140.0, 140.0], 263.0);
+        assert!(fits, "两枚长名应压缩名称后放下，不进入滚动");
+        let total: f32 = w.iter().sum::<f32>() + TAB_SPACING;
+        assert!(total <= 263.0 + 0.01, "总宽 {total} 不得超过可用宽 263");
+        assert!(
+            w.iter()
+                .all(|x| *x >= 57.0 + TAB_MIN_NAME_W - 0.01 && *x <= TAB_MAX_W),
+            "标签宽应落在 [最小, 最大] 内：{w:?}"
+        );
+        // 放得下：原样自然宽，名称封顶 TAB_MAX_W。
+        let (natural, fits) = fit_tab_widths(&[57.0, 57.0], &[60.0, 300.0], 600.0);
+        assert!(fits);
+        assert!((natural[0] - 117.0).abs() < 0.01);
+        assert!((natural[1] - TAB_MAX_W).abs() < 0.01);
+        // 六枚会话在最小窗宽下：连最小宽都放不下 → 全取最小宽并交回 false（横向滚动）。
+        let (mins, fits) = fit_tab_widths(&[57.0; 6], &[120.0; 6], 250.0);
+        assert!(!fits);
+        assert!(
+            mins.iter()
+                .all(|x| (*x - (57.0 + TAB_MIN_NAME_W)).abs() < 0.01),
+            "放不下时统一取最小宽：{mins:?}"
+        );
+        assert!(fit_tab_widths(&[], &[], 100.0).1, "空会话列表不 panic");
+    }
+
+    /// 多开会话窗口的状态 Id 必须按会话隔离：egui 0.31 的 `data` / 面板状态跨视口共享，
+    /// 同名 Id 会让一扇窗的滚动、下拉、动画改到另一扇窗。
+    #[test]
+    fn session_state_ids_are_namespaced() {
+        let a = sid("session-a", "session_control_panel");
+        let b = sid("session-b", "session_control_panel");
+        assert_ne!(a, b, "不同会话的同名容器 Id 不得相同");
+        assert_eq!(
+            a,
+            sid("session-a", "session_control_panel"),
+            "同一会话同标签应稳定（每帧复用来命中缓存）"
+        );
+        assert_ne!(
+            a,
+            sid("session-a", "session_top_bar"),
+            "同会话不同容器也不能撞 Id"
         );
     }
 

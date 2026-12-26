@@ -740,7 +740,7 @@ pub fn window_resize_handles(ctx: &egui::Context) {
         ),
     ];
     for (dir, rect) in handles {
-        egui::Area::new(Id::new(("rt_resize_handle", dir as u8)))
+        egui::Area::new(Id::new((ctx.viewport_id(), "rt_resize_handle", dir as u8)))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .constrain(false)
@@ -1723,7 +1723,7 @@ fn select_trigger<T: Copy + PartialEq>(
 
     if !open {
         ui.ctx()
-            .data_mut(|d| d.remove::<Rect>(egui::Id::new(SELECT_POPUP_RECT_KEY)));
+            .data_mut(|d| d.remove::<Rect>(select_popup_rect_id(ui.ctx())));
         return (resp, None);
     }
     let popup_w = width.max(168.0);
@@ -1798,7 +1798,7 @@ fn select_trigger<T: Copy + PartialEq>(
     // 记录弹层实测矩形：外层（控制中心面板）用它判断「点面板外关闭」——点下拉选项的弹层
     // 在面板矩形之外，不登记的话选中一项会被当成点外面，整块面板还没生效就关掉了。
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(SELECT_POPUP_RECT_KEY), area.response.rect));
+        .data_mut(|d| d.insert_temp(select_popup_rect_id(ui.ctx()), area.response.rect));
     let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
     let pressed = ui.ctx().input(|i| i.pointer.any_pressed());
     if pressed {
@@ -1814,7 +1814,7 @@ fn select_trigger<T: Copy + PartialEq>(
     if closed {
         ui.data_mut(|d| d.insert_temp(open_id, false));
         ui.ctx()
-            .data_mut(|d| d.remove::<Rect>(egui::Id::new(SELECT_POPUP_RECT_KEY)));
+            .data_mut(|d| d.remove::<Rect>(select_popup_rect_id(ui.ctx())));
     }
     (resp, picked)
 }
@@ -1822,10 +1822,16 @@ fn select_trigger<T: Copy + PartialEq>(
 /// 自绘下拉弹层上一帧的实测矩形（`ctx.data` 临时槽，供外层浮层判断「点外面」时排除它）。
 pub(crate) const SELECT_POPUP_RECT_KEY: &str = "v2_open_select_popup_rect";
 
+/// 下拉弹层矩形临时槽的 Id：按 `viewport` 分开——egui 的 `Context::data` 跨视口共享，
+/// 多开会话窗口各自打开下拉时，不分开的话一扇窗选中的弹层矩形会把另一扇窗的面板关掉。
+fn select_popup_rect_id(ctx: &egui::Context) -> Id {
+    Id::new((ctx.viewport_id(), SELECT_POPUP_RECT_KEY))
+}
+
 /// 当前打开的自绘下拉弹层矩形（没有弹层时为 `None`）。
 #[must_use]
 pub(crate) fn open_select_popup_rect(ctx: &egui::Context) -> Option<Rect> {
-    ctx.data_mut(|d| d.get_temp::<Rect>(egui::Id::new(SELECT_POPUP_RECT_KEY)))
+    ctx.data_mut(|d| d.get_temp::<Rect>(select_popup_rect_id(ctx)))
 }
 
 // ── 滑块（v2 §6.7） ───────────────────────────────────────────────────────────
@@ -3973,12 +3979,14 @@ mod tests {
         use super::{title_bar_windows, window_resize_handles, TitleBarAction};
         use egui::{pos2, vec2, LayerId, Order, Pos2, Rect};
 
+        let ctx = egui::Context::default();
+        // 热区 Area Id 按 viewport 命名空间隔离（多窗口各自一套，互不共享 `ctx.data`）。
+        let vp = ctx.viewport_id();
         let resize_layer =
-            |dir: u8| LayerId::new(Order::Foreground, egui::Id::new(("rt_resize_handle", dir)));
+            |dir: u8| LayerId::new(Order::Foreground, egui::Id::new((vp, "rt_resize_handle", dir)));
         let is_resize_layer =
             |layer: Option<LayerId>| (0..8u8).any(|dir| layer == Some(resize_layer(dir)));
 
-        let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 780.0));
         let mut action = TitleBarAction::None;
         // 两帧：第一帧让 Area 完成 sizing pass，第二帧再命中。
