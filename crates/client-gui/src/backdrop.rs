@@ -343,18 +343,32 @@ mod macos_impl {
         applied.retain(|key, _| alive.contains(key));
     }
 
-    /// 在内容视图最底层垫一扇 `NSVisualEffectView`（`BehindWindow` = 模糊窗口背后的桌面）。
+    /// 在内容视图**下方**垫一扇 `NSVisualEffectView`（`BehindWindow` = 模糊窗口背后的桌面）。
+    ///
+    /// 挂载位置很关键：wgpu 在 macOS 上把 `CAMetalLayer` 挂到内容视图的图层树上，而 Core
+    /// Animation 里**子视图的图层永远盖在父视图自身图层之上**——早先把它加为内容视图的子视图，
+    /// 等于整窗盖了一层磨砂板，远程窗口看起来一片空白。因此这里挂到内容视图的 `superview`
+    ///（`NSThemeFrame`）上，并以 `NSWindowOrderingMode::Below` 排在内容视图之下：模糊层是
+    /// 同级兄弟图层、位于透明交换链后方，egui 画的不透明区域照常盖住它，只有顶栏透明区透出模糊。
     ///
     /// 先摘掉旧的（主题切换会重建：深色 `HUDWindow` / 浅色 `UnderWindowBackground` 的
-    /// 材质与 Appearance 都要换），再挂新的；`NSWindowBelow` 保证它在透明渲染层之下。
+    /// 材质与 Appearance 都要换），再挂新的。
     fn install(window: &NSWindow, dark: bool, mtm: MainThreadMarker) {
         let Some(content) = window.contentView() else {
             return;
         };
-        // 识别自己垫的那层：NSView 的 `tag` 是只读属性（没有 `setTag:`），改为按类判断。
-        // eframe 的窗口内容视图里不会有其它 NSVisualEffectView，直接摘掉同类子视图即可。
-        let subviews = content.subviews();
-        for view in subviews.iter() {
+        // SAFETY: `mtm` 保证当前在主线程；`content` 是窗口当前有效的内容视图。
+        let Some(superview) = (unsafe { content.superview() }) else {
+            return;
+        };
+        // 清理旧层：既查 superview（正常路径），也清一遍 content 的子视图（防御同进程内
+        // 旧实现挂进去的残留）。
+        for view in superview.subviews().iter() {
+            if view.isKindOfClass(NSVisualEffectView::class()) {
+                view.removeFromSuperview();
+            }
+        }
+        for view in content.subviews().iter() {
             if view.isKindOfClass(NSVisualEffectView::class()) {
                 view.removeFromSuperview();
             }
@@ -369,7 +383,8 @@ mod macos_impl {
             return;
         };
         let fx = NSVisualEffectView::new(mtm);
-        fx.setFrame(content.bounds());
+        // 与内容视图同框（都在 superview 坐标系），随窗口尺寸联动。
+        fx.setFrame(content.frame());
         fx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         fx.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         fx.setState(NSVisualEffectState::Active);
@@ -378,7 +393,8 @@ mod macos_impl {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        content.addSubview_positioned_relativeTo(&fx, NSWindowOrderingMode::Below, None);
+        // Below + 相对 content：插在内容视图正下方，绝不遮挡 Metal 渲染层。
+        superview.addSubview_positioned_relativeTo(&fx, NSWindowOrderingMode::Below, Some(&content));
     }
 }
 
