@@ -140,7 +140,7 @@ struct GuiApp {
     last_tray_allow_enabled: Option<bool>,
     /// GUI 偏好（主题等），切换时落盘 gui.toml。
     prefs: prefs::GuiPrefs,
-    /// 多会话视图容器：每个控制端会话一份 `RemoteView`（含独立窗口状态）与帧通道工厂。
+    /// 多会话视图容器：每个控制端会话一份 `RemoteView`（各自的纹理 / 输入门控 / 展示态）与帧通道工厂。
     /// 共享给独立会话窗口回调与引擎线程的帧工厂，故用 `Arc`；临界区必须短，且绝不在持锁时
     /// 注册 deferred viewport（规则见 `remote::sessions` 模块文档）。
     sessions: Arc<remote::sessions::SessionViews>,
@@ -712,7 +712,7 @@ impl GuiApp {
     /// 这些字段在 [`remote::RemoteView`] 上是运行时镜像——改动发生在 deferred viewport 的回调里
     /// （与 `update` 不在同一时刻），只能靠每帧比对把差异落盘。`save` 只在确有变化时才写。
     fn sync_display_prefs(&mut self) {
-        // 多开后每个会话窗口视图各持一份「持久化展示档位」镜像（`remote::ViewPrefs`）。改动发生
+        // 多开后每条会话视图各持一份「持久化展示档位」镜像（`remote::ViewPrefs`）。改动发生
         // 在 deferred viewport 回调里（与 `update` 不在同一时刻），所以：
         // 1) 找出第一个与 `self.prefs` 不一致的视图（**焦点会话的槽位优先**）——那就是用户刚在
         //    某个窗口里改过的值，把它收编进 `self.prefs` 并落盘；
