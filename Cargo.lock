@@ -2956,8 +2956,6 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d319dfef570f699b6e9114e235e862a2ddcf75f0d1a061de9e1328d92146d820"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2966,10 +2964,12 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
+ "raw-window-handle",
  "thiserror 1.0.69",
  "type-map",
  "web-time",
  "wgpu",
+ "windows 0.58.0",
  "winit",
 ]
 
@@ -8941,8 +8941,11 @@ dependencies = [
  "muda 0.15.3",
  "naga",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-video",
+ "objc2-foundation 0.3.2",
  "open",
  "raw-window-handle",
  "rust-tunnel-client",
@@ -13033,8 +13036,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "24.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f112f464674ca69f3533248508ee30cb84c67cf06c25ff6800685f5e0294e259"
 dependencies = [
  "android_system_properties",
  "arrayvec 0.7.9",

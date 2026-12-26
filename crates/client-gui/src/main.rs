@@ -9,6 +9,7 @@
 
 mod app;
 mod autostart;
+mod backdrop;
 mod config_store;
 mod fonts;
 mod instance;
@@ -786,6 +787,16 @@ fn handle_main_switch_shortcuts(
 }
 
 impl eframe::App for GuiApp {
+    /// 清屏色：全透明（α=0）。
+    ///
+    /// 主窗口是不透明交换链（`with_transparent(false)`），alpha 通道被合成器忽略，等价于清成
+    /// 黑色（各面板的实底会盖满整窗）；远程会话窗口是透明交换链（`with_transparent(true)`）+
+    /// 系统模糊背景（DWM Acrylic / NSVisualEffectView），顶栏透明区必须让出 alpha，才能透出
+    /// 系统磨砂的桌面（见 `backdrop` 与 `ui::session_window` 的 v5 顶栏）。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "每帧编排：托盘、远程会话、自更新、弹窗与重绘节奏都在这里收敛，拆分只会把共享状态再传一遍"
@@ -2492,6 +2503,12 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     let tray_bridge = Arc::new(tray_worker::TrayBridge::new(prefs.allow_remote));
     tray_worker::spawn(Arc::clone(&tray_bridge), Arc::clone(&app_state));
 
+    // Windows 的透明顶栏依赖 wgpu DX12 的 DirectComposition 交换链（见 `backdrop`）：
+    // 渲染器要先选出来，透明开关（根视口的 transparent 是 egui-wgpu 的进程级透明 backbuffer
+    // 开关）才能定；根视口与会话窗口一起在 `configure_for_renderer` 里定调。
+    let renderer = select_renderer();
+    crate::backdrop::configure_for_renderer(matches!(renderer, eframe::Renderer::Wgpu));
+    let alpha = crate::backdrop::real_alpha();
     let viewport = {
         // 默认 1200×780（v2 §8.1 蓝图尺寸），最小 720×540（保证设置页双栏与三块统计卡可读）。
         let mut vp = egui::ViewportBuilder::default()
@@ -2500,16 +2517,20 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             .with_visible(true);
         #[cfg(target_os = "windows")]
         {
-            // Windows：无边框（标题栏 44px 自绘，见 `show_title_bar`）+ 不透明底。
-            vp = vp.with_decorations(false).with_transparent(false);
+            // Windows：无边框（标题栏 44px 自绘，见 `show_title_bar`）+ 透明交换链
+            // （DirectComposition visual；主窗口内容本身不透明，开透明是给 egui-wgpu 的透明
+            // backbuffer 开关与思会话窗口铺路——主窗口像素全为 α=255，视觉不变）。
+            vp = vp.with_decorations(false).with_transparent(alpha);
         }
         #[cfg(target_os = "macos")]
         {
-            // macOS：全尺寸内容视图 + 隐藏系统标题，但保留红绿灯（左侧让位 78，v2 §5.3）。
+            // macOS：全尺寸内容视图 + 隐藏系统标题，但保留红绿灯（左侧让位 78，v2 §5.3）+
+            // 透明交换链（会话窗口顶栏的 NSVisualEffectView 要透过它显出来，见 `backdrop`）。
             vp = vp
                 .with_fullsize_content_view(true)
                 .with_title_shown(false)
-                .with_titlebar_buttons_shown(true);
+                .with_titlebar_buttons_shown(true)
+                .with_transparent(alpha);
         }
         if let Some(icon) = load_window_icon() {
             vp = vp.with_icon(icon);
@@ -2518,7 +2539,6 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     };
 
     // Windows 默认 wgpu（NV12 着色器上屏需要它），可用 RUST_TUNNEL_RENDERER 覆盖。
-    let renderer = select_renderer();
     let renderer_env = std::env::var("RUST_TUNNEL_RENDERER").ok();
     if let Some(path) = log_path {
         append_startup_log(path, &format!("renderer: {renderer:?}"));

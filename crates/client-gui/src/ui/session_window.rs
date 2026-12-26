@@ -1,21 +1,27 @@
-//! 独立的远程会话窗口（egui deferred viewport）· v4 浏览器式顶栏。
+//! 独立的远程会话窗口（egui deferred viewport）· v5 浮光玻璃顶栏。
 //!
 //! # 为什么是独立窗口
 //!
 //! 把画面塞进主窗口的「远程」页，等于给画面判了死刑：可用区域被页头、横幅、工具条层层压缩，
 //! 无法放大、无法全屏，切页还会丢上下文。deferred viewport 是 egui 给原生多窗口的正规通道。
 //!
-//! # 窗口 chrome（v4：Edge 式标签栏，取代旧的悬浮胶囊控制中心）
+//! # 窗口 chrome（v5：悬浮玻璃胶囊，取代 v4 的贴边 Edge 标签栏）
 //!
 //! 会话窗口与主窗口同款**无边框**（Windows `decorations(false)`；macOS fullsize content view +
-//! 原生红绿灯，左侧让位 78）。顶部 **40px 顶栏**（`TopBottomPanel::top`，**布局占位**，不遮画面）：
-//! - **左侧标签条**：每个连上的远程桌面一个标签（单会话也显示一枚）。标签高 34、底缘贴顶栏
-//!   底边；激活标签（本窗口会话）= `bg` 底 + 顶部 2px accent 线，与下方画面连成一体；未激活
-//!   hover 淡底；被控标签禁用；✕ 只断开该会话；溢出横向滚动。点未激活标签 = 激活那条会话的窗口。
-//! - **右侧菜单**：6 个 32×32 图标按钮（显示屏 / 画质 / 窗口 / 声音 / 交互 / 工具，tooltip 恒带
-//!   当前值摘要）+ 全屏开关；Windows 再往右是 caption 3 键（最小化 / 最大化·还原 / 关闭）。
-//!   菜单按钮在 caption 左边，像浏览器工具栏。macOS 不画 caption（原生红绿灯在左）。
-//! - 点菜单向下展开 **360 宽面板**（r16、浅色 `card` / 深色实底、`shadow_3`、160ms 自 -8px 滑入），
+//! 原生红绿灯，左侧让位 78）。顶部 **68px 顶栏**（`TopBottomPanel::top`，**布局占位**，不遮画面）
+//! 是一块透明玻璃架：`backdrop::real_alpha() == true`（macOS 的 NSVisualEffectView、Windows
+//! 的 wgpu DX12 + DirectComposition visual → DWM Acrylic，见 `crate::backdrop`）时顶条不画
+//! 底色、透出系统模糊；为 `false`（Glow / 非 DX12 后端）时由 `theme::paint_glass_backdrop`
+//! 自绘极光玻璃底（与方案 A 效果图一致）：
+//! - **左胶囊**（r16 玻璃、42 高、距左 16；macOS 距左 78 让开红绿灯）：每个连上的远程桌面
+//!   一个标签（单会话也显示一枚）；激活标签 = 胶囊内浅色 chip（`glass_chip`）+ 顶缘高光，
+//!   未激活 hover 淡底；被控标签禁用；✕ 只断开该会话；溢出在胶囊内横向滚动。点未激活标签
+//!   = 激活那条会话的窗口。
+//! - **右胶囊**（同款 r16 玻璃、距右 16）：6 个 32×32 菜单图标（显示屏 / 画质 / 窗口 / 声音 /
+//!   交互 / 工具，激活 = 靛→紫渐变实底 + 光晕 + 白图标；tooltip 恒带当前值摘要）→ 细竖线 →
+//!   全屏开关 →（Windows）细竖线 + caption 3 键（最小化 / 最大化·还原 / 关闭，28×32 r10）。
+//!   菜单按钮像浏览器工具栏一样排在 caption 左边；macOS 不画 caption（原生红绿灯在左）。
+//! - 点菜单向下展开 **382 宽玻璃面板**（r24、`glass_panel`、`shadow_3`、160ms 自 -8px 滑入），
 //!   右缘贴近触发它的菜单按钮；面板互斥、点外 / Esc 关闭；面板开着时键鼠不注入远端。
 //! - **全屏**（F11 / 顶栏全屏按钮 / 窗口面板）：chrome 全部隐藏，画面铺满；顶部正中常驻一条
 //!   **36×4 细拉手**，鼠标移到顶部热区 / 停在拉手上时向下滑出一枚小胶囊（`18 ms │ ⤢ 退出全屏`），
@@ -65,29 +71,51 @@ pub fn viewport_id_for(session_id: &str) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("remote-session", session_id))
 }
 
-/// 会话窗口顶部浏览器式顶栏高度（40：标签 34 贴底 + 菜单/caption 按钮居中）。
-const TOP_BAR_HEIGHT: f32 = 40.0;
+/// 会话窗口顶部浮光玻璃顶栏高度（68 = 上 13 + 胶囊 42 + 下 13；下方紧接画面）。
+const TOP_BAR_HEIGHT: f32 = 68.0;
 
-/// 标签距顶栏上缘的高度（40 − 34）：标签底缘贴顶栏底边，与下方画面连成一体。
-const TAB_TOP: f32 = 6.0;
+/// 玻璃胶囊高度（42 = 上下各 5 内边距 + 32 控件高）。
+const CAPSULE_H: f32 = 42.0;
 
-/// 标签高度（底缘 = 顶栏底边）。
-const TAB_HEIGHT: f32 = 34.0;
+/// 胶囊距顶栏上缘（(68 − 42) / 2 = 13）。
+const CAPSULE_TOP: f32 = 13.0;
 
-/// 单个标签最大宽度（超出截断名称；再多的会话横向滚动）。
+/// 胶囊圆角（r16，与主窗口卡片同族）。
+const CAPSULE_R: u8 = 16;
+
+/// 胶囊内边距（左右；上下正好 5 + 32 + 5 = 42）。
+const CAPSULE_PAD: f32 = 5.0;
+
+/// 胶囊距窗口左右缘的边距。
+const CAPSULE_MARGIN: f32 = 16.0;
+
+/// 左胶囊与右胶囊之间的最小间距。
+const CAPSULE_GAP: f32 = 10.0;
+
+/// 标签高度（32，正好填满胶囊内高）。
+const TAB_HEIGHT: f32 = 32.0;
+
+/// 单个标签最大宽度（超出截断名称；再多的会话在胶囊内横向滚动）。
 const TAB_MAX_W: f32 = 200.0;
 
 /// 顶栏菜单按钮（32×32）与全屏开关的边长。
 const MENU_BTN: f32 = 32.0;
 
-/// 下拉面板与顶栏底边的间距（面板顶 = 顶栏底 40 + 8 = 48）。
-const PANEL_GAP: f32 = 8.0;
+/// 胶囊内竖向分隔线：1px 线 + 左右各 5 内缩。
+const BAR_DIVIDER_H: f32 = 18.0;
+const BAR_DIVIDER_MARGIN: f32 = 5.0;
+
+/// Windows caption 三键宽（28×32 r10）；三键总宽 84。
+const CAPTION_BTN_W: f32 = 28.0;
+
+/// 下拉面板与顶栏底边的间距（0：面板顶 = 胶囊底 55 + 13 = 68 = 顶栏底）。
+const PANEL_GAP: f32 = 0.0;
 
 /// 下拉面板顶（浮层锚点 y；不参与布局）。
 const PANEL_TOP: f32 = TOP_BAR_HEIGHT + PANEL_GAP;
 
-/// 下拉面板固定宽（不随内容伸缩；角度/对齐按 360 调过）。
-const PANEL_WIDTH: f32 = 360.0;
+/// 下拉面板固定宽（v5：382；内容宽 346 → 两张票券各 168 + gap 10）。
+const PANEL_WIDTH: f32 = 382.0;
 
 /// 面板贴右缘的默认内缩（无点击锚点：演示态 / 程序化打开）。
 const PANEL_DEFAULT_RIGHT_INSET: f32 = 12.0;
@@ -104,7 +132,7 @@ const PANEL_ENTER: Duration = Duration::from_millis(160);
 /// 面板入场的位移（像素）。
 const PANEL_SLIDE_PX: f32 = 8.0;
 
-/// 重连条距窗口上缘：顶栏 40 + 12 = 52（浮层）。
+/// 重连条距窗口上缘：顶栏 68 + 12 = 80（浮层）。
 const RECONNECT_TOP: f32 = TOP_BAR_HEIGHT + 12.0;
 
 /// 「测延迟」点击后按钮文字保持「已发送」的时长。
@@ -221,6 +249,9 @@ fn state_dot_color(
 /// 该会话专属的 viewport ID 注册 / 续约窗口；为假（用户隐藏 / 最小化）时不注册——父窗口不再
 /// 注册的 viewport 会被 egui 摘掉、eframe 随之销毁原生窗口。
 pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<RemoteManager>) {
+    // 给当前进程里已存在的会话窗口补套系统模糊背景（新窗口下一帧的 `session_viewport_ui`
+    // 也会再同步一次；这里覆盖「新窗口创建后父窗口先醒」的帧）。
+    crate::backdrop::sync(ctx.style().visuals.dark_mode);
     let state = manager.snapshot();
     let total = state.sessions.len();
     for (index, summary) in state
@@ -260,8 +291,11 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
             v.inner_size
         };
 
-        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 40px 浏览器式顶栏提供标签/
+        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 68px 浮光玻璃顶栏提供标签/
         // 拖拽/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，左侧让位 78）。
+        // 透明交换链由 `backdrop::real_alpha()` 决定：macOS（Metal）与 Windows（wgpu DX12 +
+        // DirectComposition visual，见 `vendor/egui-wgpu` / `vendor/wgpu-hal` 的补丁）为真，
+        // 顶栏透出系统模糊；Glow / 非 DX12 后端为假，顶栏改画极光玻璃底。
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_resizable(true)
@@ -269,14 +303,17 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
             .with_min_inner_size(MIN_INNER);
         #[cfg(target_os = "windows")]
         {
-            builder = builder.with_decorations(false).with_transparent(false);
+            builder = builder
+                .with_decorations(false)
+                .with_transparent(crate::backdrop::real_alpha());
         }
         #[cfg(target_os = "macos")]
         {
             builder = builder
                 .with_fullsize_content_view(true)
                 .with_title_shown(false)
-                .with_titlebar_buttons_shown(true);
+                .with_titlebar_buttons_shown(true)
+                .with_transparent(crate::backdrop::real_alpha());
         }
         if let Some(icon) = window_icon() {
             builder = builder.with_icon(icon);
@@ -331,7 +368,12 @@ fn session_viewport_ui(
     }) else {
         return; // 本会话已结束（父窗口会停止注册）；这里只是兜底
     };
+    // 会话窗口的系统模糊背景（DWM Acrylic / NSVisualEffectView）：新窗口在这里第一帧就会被
+    // 套上；已套过且主题没变时只做一次本线程窗口枚举，开销可忽略。
+    crate::backdrop::sync(ctx.style().visuals.dark_mode);
     let mut v = lock(view);
+    // 统计胶囊的延迟迷你折线：每 300ms 采一个 `latency_ms` 样本（内部节流）。
+    v.sample_latency(state.latency_ms, Instant::now());
 
     // 窗口从失焦变为获得焦点（用户点进本窗口 / Alt+Tab 切过来）时把引擎焦点切到本会话：
     // 主窗口活动会话条的高亮与「当前」随之更新。只认「失焦 → 聚焦」跳变（`window_focused`）：
@@ -583,7 +625,7 @@ fn handle_switch_shortcuts(
 ///
 /// # 层次（由下到上）
 ///
-/// 顶栏（布局）→ 右侧栏（真面板）→ 画面 → 下拉面板（顶 48）/ 重连条（y = 52）/
+/// 顶栏（布局）→ 右侧栏（真面板）→ 画面 → 下拉面板（顶 68）/ 重连条（y = 80）/
 /// 统计角标（左下）/ 首次提示（底 12）/ 全屏 HUD（全屏时顶部居中）/ 锁屏确认（Modal）→
 /// 8 向缩放热区（最后创建 → 同层内优先命中）。
 fn render(
@@ -614,7 +656,7 @@ fn render(
         .frame(theme::scene_frame(&ctx.style()))
         .show(ctx, |ui| scene(ui, v, session, active));
 
-    // ④ 下拉面板（宽 360、浮层、右缘贴近触发按钮）；全屏时没有菜单入口，强制关闭。
+    // ④ 下拉面板（宽 382、r24 玻璃浮层、右缘贴近触发按钮）；全屏时没有菜单入口，强制关闭。
     if fullscreen {
         v.panel = None;
         fullscreen_hud(ctx, state, &p);
@@ -655,7 +697,7 @@ fn render(
         && v.panel.is_none()
         && !v.confirm_lock
         && active.mode != RemoteMode::FileTransfer
-        && v.frame_dims().0 > 0
+        && (v.frame_dims().0 > 0 || crate::preview::demo_stats())
     {
         stats_overlay(ctx, v, active, state);
     }
@@ -712,7 +754,7 @@ fn render_embedded(
             ui.add_space(6.0);
             if let Some(kind) = v.panel {
                 let frame = theme::panel_frame(ui.style()).show(ui, |ui| {
-                    ui.set_width(PANEL_WIDTH - 32.0);
+                    ui.set_width(PANEL_WIDTH - 36.0);
                     widgets::scroll_area_with(
                         ui,
                         "session_panel_embedded_scroll",
@@ -782,14 +824,31 @@ fn side_panel(
         });
 }
 
-// ── 40px 浏览器式顶栏（v4） ────────────────────────────────────────────────────
+// ── 68px 浮光玻璃顶栏（v5） ───────────────────────────────────────────────────
 
-/// 会话窗口顶部 40px 顶栏（`nav` 底 + 底缘 1px divider）——**布局 chrome，不消失**。
+/// 右胶囊宽度：左右 pad 5 + 菜单钮 n×32 +（分隔 11 + 全屏 32）+（非 mac：分隔 11 + caption 3×28）。
+fn right_capsule_width(category_count: usize, macos: bool) -> f32 {
+    let count = u16::try_from(category_count).map_or(0.0, f32::from);
+    let divider_and_fullscreen = 1.0 + BAR_DIVIDER_MARGIN * 2.0 + MENU_BTN;
+    let captions = if macos {
+        0.0
+    } else {
+        1.0 + BAR_DIVIDER_MARGIN * 2.0 + CAPTION_BTN_W * 3.0
+    };
+    CAPSULE_PAD * 2.0 + count * MENU_BTN + divider_and_fullscreen + captions
+}
+
+/// 会话窗口顶部 68px 玻璃顶栏：**布局 chrome，不消失**；透明底（透出系统模糊）+ 左右两枚
+/// r16 玻璃胶囊。
 ///
-/// 结构（左 → 右）：标签条（每个会话一个标签；macOS 左侧 78 给原生红绿灯让位）→ 空白拖拽区 →
-/// 菜单图标（6 栏 + 全屏）→（Windows）divider + caption 3 键。
+/// 结构（左 → 右）：左胶囊 = 会话标签条（macOS 距左 78 让开原生红绿灯）→ 空白拖拽区 →
+/// 右胶囊 = 6 栏菜单 + 分隔 + 全屏 +（Windows）分隔 + caption 3 键。
 ///
 /// 返回 `true` 表示本帧点了 caption ✕（窗口已隐藏；调用方应停止画其余内容）。
+#[expect(
+    clippy::too_many_lines,
+    reason = "顶栏按「右胶囊 → 左胶囊」的绘制顺序读：拖拽区、胶囊宽度预算、按钮、标签条在同一闭包里按几何依次排布，拆开只会反复传状态"
+)]
 fn top_bar(
     ctx: &egui::Context,
     v: &mut RemoteView,
@@ -807,14 +866,12 @@ fn top_bar(
         .frame(theme::tab_strip_frame(ctx.style().as_ref()))
         .show(ctx, |ui| {
             let bar = ui.max_rect();
-            // 底缘 1px 发丝线先画：激活标签底色随后的填充会盖住它自己那一段，让标签与画面连成一体。
-            ui.painter().hline(
-                bar.x_range(),
-                bar.bottom() - 0.5,
-                Stroke::new(1.0_f32, p.divider),
-            );
-
-            // 拖拽区先注册（整条）；标签 / 菜单 / window 按钮之后注册 → 命中优先落到它们。
+            // 透明交换链不可用时（Glow / 非 DX12 后端）画极光玻璃底；可用时（macOS 的
+            // NSVisualEffectView、Windows 的 DWM Acrylic）保持 α=0，让系统模糊直接透出来。
+            if !crate::backdrop::real_alpha() {
+                theme::paint_glass_backdrop(ui.painter(), bar, &p);
+            }
+            // 拖拽区先注册（整条）；胶囊里的标签 / 菜单 / caption 之后注册 → 命中优先落进去。
             let drag = ui.interact(
                 bar,
                 ui.id().with("session_bar_drag"),
@@ -828,52 +885,30 @@ fn top_bar(
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
             }
 
-            // 右侧菜单簇（右 → 左）：caption → divider → 全屏 → 6 栏菜单（块内仍按左→右排）。
-            let cluster_left = {
+            // ── 右胶囊：菜单 + 全屏 + caption（贴右 16、与左胶囊同高）────────────────
+            let category_count = ControlPanelKind::ALL
+                .iter()
+                .filter(|kind| !category_hidden(**kind, active.mode))
+                .count();
+            let right_w = right_capsule_width(category_count, cfg!(target_os = "macos"));
+            let right_rect = Rect::from_min_size(
+                egui::pos2(
+                    bar.right() - CAPSULE_MARGIN - right_w,
+                    bar.top() + CAPSULE_TOP,
+                ),
+                egui::vec2(right_w, CAPSULE_H),
+            );
+            theme::paint_glass_capsule(ui.painter(), right_rect, CAPSULE_R, p.glass_chrome, &p);
+            {
+                let inner = right_rect.shrink2(egui::vec2(CAPSULE_PAD, 0.0));
                 let mut right = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(bar)
-                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        .max_rect(inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 right.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                if cfg!(target_os = "macos") {
-                    // 红绿灯在左；右侧菜单离窗口右缘留 8px。
-                    right.add_space(8.0);
-                } else {
-                    // caption 3 键：先关（最右）→ 最大化/还原 → 最小化；关 = hide_window（不结束会话）。
-                    if widgets::caption_button_sized(
-                        &mut right,
-                        widgets::CaptionKind::Close,
-                        TOP_BAR_HEIGHT,
-                    )
-                    .clicked()
-                    {
-                        hidden = true;
-                        hide_window(ctx, v, session);
-                    }
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    let max_kind = if maximized {
-                        widgets::CaptionKind::Restore
-                    } else {
-                        widgets::CaptionKind::Maximize
-                    };
-                    if widgets::caption_button_sized(&mut right, max_kind, TOP_BAR_HEIGHT).clicked()
-                    {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                    }
-                    if widgets::caption_button_sized(
-                        &mut right,
-                        widgets::CaptionKind::Minimize,
-                        TOP_BAR_HEIGHT,
-                    )
-                    .clicked()
-                    {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    // 菜单与 caption 之间 1px divider（左右各 6）。
-                    bar_divider(&mut right, 20.0, 6.0, &p);
-                }
-                // 全屏开关（32×32 图标）。
+                category_buttons(&mut right, v, active, &p);
+                bar_divider(&mut right, &p);
                 if widgets::toolbar_toggle(
                     &mut right,
                     Icon::Fullscreen,
@@ -884,57 +919,86 @@ fn top_bar(
                 {
                     enter_fullscreen(ctx, v);
                 }
-                category_buttons(&mut right, v, active, &p);
-                right.min_rect().left()
-            };
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bar_divider(&mut right, &p);
+                    // caption 3 键（左→右：最小化 / 最大化·还原 / 关闭）。
+                    if widgets::glass_caption_button(&mut right, widgets::CaptionKind::Minimize)
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let max_kind = if maximized {
+                        widgets::CaptionKind::Restore
+                    } else {
+                        widgets::CaptionKind::Maximize
+                    };
+                    if widgets::glass_caption_button(&mut right, max_kind).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if widgets::glass_caption_button(&mut right, widgets::CaptionKind::Close)
+                        .clicked()
+                    {
+                        hidden = true;
+                        hide_window(ctx, v, session);
+                    }
+                }
+            }
             if hidden {
                 return; // 窗口已隐藏：本帧不画标签 / 不响应其它点击
             }
 
-            // 标签条：占满「左内边距 → 菜单簇左缘 − 8」；macOS 再补 70 = 红绿灯让位 78。
-            let tabs_right = (cluster_left - 8.0).max(bar.left() + 96.0);
-            let tabs_rect =
-                Rect::from_min_max(bar.left_top(), egui::pos2(tabs_right, bar.bottom()));
-            let mut tabs = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(tabs_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            // ── 左胶囊：会话标签条（macOS 左让位 78 给原生红绿灯）──────────────────
+            let left_x = if cfg!(target_os = "macos") {
+                theme::MACOS_TRAFFIC_LIGHTS_W
+            } else {
+                CAPSULE_MARGIN
+            };
+            let max_left_w = (right_rect.left() - CAPSULE_GAP - (bar.left() + left_x)).max(120.0);
+            let tab_widths: Vec<f32> = state
+                .sessions
+                .iter()
+                .map(|summary| session_tab_width(ui, summary))
+                .collect();
+            let gaps =
+                f32::from(u16::try_from(tab_widths.len().saturating_sub(1)).unwrap_or(0)) * 2.0;
+            let natural_w = CAPSULE_PAD * 2.0 + tab_widths.iter().sum::<f32>() + gaps;
+            let left_w = natural_w.min(max_left_w);
+            let left_rect = Rect::from_min_size(
+                egui::pos2(bar.left() + left_x, bar.top() + CAPSULE_TOP),
+                egui::vec2(left_w, CAPSULE_H),
             );
-            tabs_ui(&mut tabs, session, sessions, state, &p);
+            theme::paint_glass_capsule(ui.painter(), left_rect, CAPSULE_R, p.glass_chrome, &p);
+            tabs_ui(ui, left_rect, session, sessions, state, &tab_widths, &p);
         });
     let rect = panel.response.rect;
-    // 顶栏整条外框（含全宽）：点面板外关闭的判据之一（点在标签 / 菜单上不算点外）。
+    // 顶栏整条外框（含全宽：胶囊之间透出模糊背景的空白段也算顶栏）：点它的任何位置都不算点外。
     v.tab_strip_rect = Some(rect);
     hidden
 }
 
-/// 标签条：顶留 6（标签高 34、底缘贴顶栏底边）；macOS 左让位 70（加顶栏左 8 = 78）；
-/// 会话多到放不下时横向滚动（6px 浮条）。
+/// 标签条：铺在左胶囊内（四周 `CAPSULE_PAD` 内边距、32 高居中）；会话多到放不下时在胶囊内
+/// 横向滚动（6px 浮条）。
 fn tabs_ui(
     ui: &mut Ui,
+    capsule: Rect,
     own: &SessionHandle,
     sessions: &Arc<SessionViews>,
     state: &RemoteUiState,
+    widths: &[f32],
     p: &theme::Palette,
 ) {
-    let avail_w = ui.available_width().max(1.0);
-    let (strip_rect, _) = ui.allocate_exact_size(
-        egui::vec2(avail_w, TAB_TOP + TAB_HEIGHT),
-        egui::Sense::hover(),
+    let inner = Rect::from_min_max(
+        egui::pos2(capsule.left() + CAPSULE_PAD, capsule.top() + CAPSULE_PAD),
+        egui::pos2(capsule.right() - CAPSULE_PAD, capsule.bottom() - CAPSULE_PAD),
     );
     let mut strip = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                egui::pos2(strip_rect.left(), strip_rect.top() + TAB_TOP),
-                egui::vec2(avail_w, TAB_HEIGHT),
-            ))
+            .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    strip.spacing_mut().item_spacing.x = 0.0;
-    strip.add_space(8.0);
-    if cfg!(target_os = "macos") {
-        strip.add_space(70.0);
-    }
+    strip.spacing_mut().item_spacing.x = 2.0;
     egui::ScrollArea::horizontal()
         .id_salt("session_tab_strip_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -943,16 +1007,42 @@ fn tabs_ui(
         .show(&mut strip, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for summary in &state.sessions {
-                    session_tab(ui, own, sessions, summary, p);
+                for (summary, width) in state.sessions.iter().zip(widths.iter().copied()) {
+                    session_tab(ui, own, sessions, summary, width, p);
                 }
             });
         });
 }
 
-/// 单个会话标签（浏览器式）：高 34、底缘贴顶栏底边；激活 = `bg` 底 + 上圆角 8 + 顶部 2px accent
-/// 线（与画面连成一体），未激活 hover 淡底；状态点 7 + 名称 13（截断，最大宽 200）+
-///（被控）`Lock` 10 +（持焦点）6px `accent` 点 + ✕（视觉 18 / 命中 26；激活或悬停才显示）。
+/// 标签的固定占位宽（不含名称）：左右 pad 10 + 状态点 7 + 间距 6 + 可选 Lock / 焦点点 + ✕ 24。
+fn session_tab_fixed_width(summary: &SessionSummary) -> f32 {
+    let controlled = summary.role == SessionRole::Controlled;
+    let pad_x = 10.0;
+    let dot_w = 7.0;
+    let gap = 6.0;
+    let lock_w = if controlled { 10.0 + 6.0 } else { 0.0 };
+    let focus_w = if summary.focused { 6.0 + 6.0 } else { 0.0 };
+    let close_w = 24.0;
+    pad_x * 2.0 + dot_w + gap + lock_w + focus_w + close_w
+}
+
+/// 单个标签的测量宽（固定占位 + 截断后的名称宽，封顶 [`TAB_MAX_W`]）。
+fn session_tab_width(ui: &Ui, summary: &SessionSummary) -> f32 {
+    let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
+    let fixed = session_tab_fixed_width(summary);
+    let max_name = (TAB_MAX_W - fixed).max(36.0);
+    let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, max_name);
+    let name_w = ui
+        .painter()
+        .layout_no_wrap(name, name_font, Color32::WHITE)
+        .size()
+        .x;
+    (fixed + name_w).min(TAB_MAX_W)
+}
+
+/// 单个会话标签（浮光玻璃胶囊内）：高 32、r10；激活 = `glass_chip` 浅色块 + 顶缘内高光；
+/// 未激活 hover 淡底；状态点 7 + 名称 13（截断，最大宽 200）+（被控）`Lock` 10 +
+/// （持焦点）6px `accent` 点 + ✕（视觉 18 / 命中 26；激活或悬停才显示）。
 ///
 /// 激活态表达的是**本窗口会话**（不是引擎焦点）；点未激活的控制器标签 → `sessions.activate`
 /// （激活并前置那条会话的窗口）；被控标签禁用：无 hover 底、无 ✕、tooltip 说明原因。
@@ -965,6 +1055,7 @@ fn session_tab(
     own: &SessionHandle,
     sessions: &Arc<SessionViews>,
     summary: &SessionSummary,
+    width: f32,
     p: &theme::Palette,
 ) {
     let is_own = summary.session_id == own.id();
@@ -973,10 +1064,7 @@ fn session_tab(
     let pad_x = 10.0;
     let dot_w = 7.0;
     let gap = 6.0;
-    let lock_w = if controlled { 10.0 + 6.0 } else { 0.0 };
-    let focus_w = if summary.focused { 6.0 + 6.0 } else { 0.0 };
-    let close_w = 24.0;
-    let fixed = pad_x * 2.0 + dot_w + gap + lock_w + focus_w + close_w;
+    let fixed = session_tab_fixed_width(summary);
     let max_name = (TAB_MAX_W - fixed).max(36.0);
     let name = widgets::truncate_to_width(ui.painter(), &summary.peer_name, &name_font, max_name);
     let name_w = ui
@@ -984,45 +1072,23 @@ fn session_tab(
         .layout_no_wrap(name.clone(), name_font.clone(), p.text_1)
         .size()
         .x;
-    let width = (fixed + name_w).min(TAB_MAX_W);
     let sense = if controlled {
         egui::Sense::hover()
     } else {
         egui::Sense::click()
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), sense);
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(theme::R_MD);
     if is_own {
-        // 激活标签：bg 底（= 画面底色）+ 上圆角、底缘贴顶栏底边；盖住底缘发丝线 → 与画面连成一体。
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius {
-                nw: 8,
-                ne: 8,
-                sw: 0,
-                se: 0,
-            },
-            p.bg,
-        );
-        let bar_w = (rect.width() - 24.0).max(4.0);
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                egui::pos2(rect.center().x - bar_w / 2.0, rect.top() + 2.0),
-                egui::vec2(bar_w, 2.0),
-            ),
-            CornerRadius::same(1),
-            p.accent,
+        // 激活标签：胶囊内浅色 chip（白 10% 深 / 墨 8% 浅）+ 顶缘内高光。
+        ui.painter().rect_filled(rect, radius, p.glass_chip);
+        ui.painter().hline(
+            egui::Rangef::new(rect.left() + 6.0, rect.right() - 6.0),
+            rect.top() + 1.0,
+            Stroke::new(1.0_f32, theme::glass_rim(p)),
         );
     } else if !controlled && resp.hovered() {
-        // 未激活 hover：淡底圆角 8，底缘留 1px 不压发丝线。
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                rect.left_top(),
-                egui::pos2(rect.right(), rect.bottom() - 1.0),
-            ),
-            radius,
-            p.hover,
-        );
+        ui.painter().rect_filled(rect, radius, p.hover);
     }
     let cy = rect.center().y;
     let mut x = rect.left() + pad_x;
@@ -1056,7 +1122,7 @@ fn session_tab(
             .circle_filled(egui::pos2(x + 3.0, cy), 3.0, p.accent);
     }
     if resp.has_focus() {
-        widgets::paint_focus_ring(ui.painter(), rect, 8, p);
+        widgets::paint_focus_ring(ui.painter(), rect, theme::R_MD, p);
     }
     if controlled {
         widgets::tooltip_or_disabled(
@@ -1077,8 +1143,11 @@ fn session_tab(
     if is_own || resp.hovered() || close_resp.hovered() {
         let close_btn = Rect::from_center_size(close_center, egui::vec2(20.0, 20.0));
         if close_resp.hovered() {
-            ui.painter()
-                .rect_filled(close_btn, CornerRadius::same(6), p.hover);
+            ui.painter().rect_filled(
+                close_btn,
+                CornerRadius::same(theme::R_XS),
+                p.glass_chip,
+            );
         }
         let close_color = if close_resp.hovered() {
             p.text_1
@@ -1093,7 +1162,7 @@ fn session_tab(
             1.5,
         );
         if close_resp.has_focus() {
-            widgets::paint_focus_ring(ui.painter(), close_btn, 6, p);
+            widgets::paint_focus_ring(ui.painter(), close_btn, theme::R_XS, p);
         }
         widgets::tooltip(ui, &close_resp, "断开此会话（不影响其它会话）");
     }
@@ -1221,8 +1290,8 @@ fn category_tip(
     }
 }
 
-/// 单个菜单按钮：32×32、r8、图标 18。默认 `text_2`；hover `hover` 底 + `text_1`；
-/// 激活（对应面板开）= `accent_soft` 底 + 1px `accent`@30% 边 + `accent` 图标；禁用态
+/// 单个菜单按钮（玻璃胶囊内）：32×32、r10、图标 18。默认 `text_2`；hover 叠 `glass_chip` +
+/// `text_1`；激活（对应面板开）= 靛→紫渐变实底 + `accent_glow` 光晕 + 白色图标；禁用态
 /// `disabled` + tooltip 说明原因。返回（是否点击，按钮矩形供面板锚定）。
 fn category_button(
     ui: &mut Ui,
@@ -1238,14 +1307,18 @@ fn category_button(
         Sense::click()
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(MENU_BTN, MENU_BTN), sense);
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(theme::R_MD);
     if active && disabled.is_none() {
-        ui.painter().rect_filled(rect, radius, p.accent_soft);
-        ui.painter().rect_stroke(
+        // 激活：渐变实底 + 光晕（方案 A「选中即发光」），与顶栏的靛紫品牌渐变同源。
+        ui.painter()
+            .add(egui::Shape::Rect(theme::accent_shadow(p).as_shape(rect, radius)));
+        theme::brand_fill(
+            ui.painter(),
             rect,
-            radius,
-            Stroke::new(1.0_f32, with_fade(p.accent, 0.3)),
-            egui::StrokeKind::Inside,
+            f32::from(theme::R_MD),
+            p.accent_fill,
+            p.accent_to,
+            None,
         );
     } else if disabled.is_none() {
         let hover_t = ui.ctx().animate_bool_with_time(
@@ -1257,14 +1330,14 @@ fn category_button(
             ui.painter().rect_filled(
                 rect,
                 radius,
-                motion::lerp_color(Color32::TRANSPARENT, p.hover, hover_t),
+                motion::lerp_color(Color32::TRANSPARENT, p.glass_chip, hover_t),
             );
         }
     }
     let fg = if disabled.is_some() {
         p.disabled
     } else if active {
-        p.accent
+        p.on_accent
     } else if resp.hovered() {
         p.text_1
     } else {
@@ -1278,20 +1351,21 @@ fn category_button(
         1.6,
     );
     if resp.has_focus() {
-        widgets::paint_focus_ring(ui.painter(), rect, 8, p);
+        widgets::paint_focus_ring(ui.painter(), rect, theme::R_MD, p);
     }
     widgets::tooltip_or_disabled(ui, &resp, disabled.is_none(), tip, disabled.unwrap_or(""));
     (disabled.is_none() && resp.clicked(), rect)
 }
 
-/// 1px 竖分隔线：占位宽 `margin * 2 + 1`，线长 `height`（垂直居中）。
-fn bar_divider(ui: &mut Ui, height: f32, margin: f32, p: &theme::Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(margin * 2.0 + 1.0, 32.0), Sense::hover());
+/// 胶囊内 1px 竖分隔线：左右各 5 内缩、线长 18；颜色用玻璃描边（`glass_stroke`）。
+fn bar_divider(ui: &mut Ui, p: &theme::Palette) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(BAR_DIVIDER_MARGIN * 2.0 + 1.0, MENU_BTN), Sense::hover());
     let cy = rect.center().y;
     ui.painter().vline(
         rect.center().x,
-        egui::Rangef::new(cy - height / 2.0, cy + height / 2.0),
-        Stroke::new(1.0_f32, p.divider),
+        egui::Rangef::new(cy - BAR_DIVIDER_H / 2.0, cy + BAR_DIVIDER_H / 2.0),
+        Stroke::new(1.0_f32, p.glass_stroke),
     );
 }
 
@@ -1548,12 +1622,12 @@ fn fullscreen_hint(ctx: &egui::Context, v: &mut RemoteView, p: &theme::Palette) 
         });
 }
 
-// ── 顶部菜单下拉面板（v4） ─────────────────────────────────────────────────────
+// ── 顶部菜单下拉面板（v5 玻璃浮层） ─────────────────────────────────────────────
 
-/// 顶栏菜单的下拉面板：宽 **360 固定**、顶 = 顶栏底 40 + 8 = 48、**右缘贴近触发它的菜单按钮**
-/// （`panel_right_inset` 记录按钮右缘到窗口右缘的距离，夹在 [12, W−360−12]）；r16、
-/// 浅色 `card` / 深色实底、1px `border`、`shadow_3`、padding 16（`theme::panel_frame`）；
-/// 内容 > 420 高滚动（6px 浮条）。
+/// 顶栏菜单的下拉面板：宽 **382 固定**、顶 = 顶栏底 68、**右缘贴近触发它的菜单按钮**
+/// （`panel_right_inset` 记录按钮右缘到窗口右缘的距离，夹在 [12, W−382−12]）；r24、
+/// `glass_panel` 高不透明玻璃底、1px `glass_stroke`、`shadow_3`、padding 18
+/// （`theme::panel_frame`）；内容 > 420 高滚动（6px 浮条）。
 ///
 /// 入场 160ms：自 -8px 上移 + fade（[`PANEL_ENTER`]）；换栏直切也重新起表。关闭路径：
 /// 再点同一菜单 / 点面板外（[`panel_click_inside`]）/ `Esc`（`handle_shortcuts` 里先于全屏）。
@@ -1601,7 +1675,7 @@ fn control_panel(
             // 入场 fade（0 → 1）；不给 0 是为了首帧仍参与命中与布局。
             ui.multiply_opacity(eased.max(0.001));
             theme::panel_frame(ui.style()).show(ui, |ui| {
-                ui.set_width(PANEL_WIDTH - 32.0);
+                ui.set_width(PANEL_WIDTH - 36.0);
                 // padding 16 正好容纳借位的 8px 悬浮条（不压内容宽 → 画质卡 158×2 + gap 8 不折行）。
                 widgets::scroll_area_with(
                     ui,
@@ -1663,14 +1737,52 @@ fn panel_body(
     }
 }
 
-/// 面板分组标题：12 `text_3`；上 12（首组 0）、下 8（01 §6.23）。
+/// 面板分组标题（v5）：14 Semibold `text_1`；上 12（首组 0）、下 10。
 fn panel_group_title(ui: &mut Ui, title: &str, first: bool) {
+    panel_group_title_meta(ui, title, None, first);
+}
+
+/// 面板分组标题 + 右侧当前值摘要（v5 画质面板：`均衡 · 6 Mbps · 30 fps`）。
+fn panel_group_title_meta(ui: &mut Ui, title: &str, meta: Option<&str>, first: bool) {
     let p = theme::palette(ui.style());
     if !first {
         ui.add_space(12.0);
     }
-    ui.label(RichText::new(title).size(12.0).color(p.text_3));
-    ui.add_space(8.0);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), Sense::hover());
+    let cy = rect.center().y;
+    widgets::paint_text_vcentered(
+        ui.painter(),
+        rect.left(),
+        cy,
+        title,
+        icons::heading_font(14.0),
+        p.text_1,
+    );
+    if let Some(meta) = meta {
+        ui.painter().text(
+            egui::pos2(rect.right(), cy),
+            egui::Align2::RIGHT_CENTER,
+            meta,
+            theme::font_num_s(),
+            p.text_2,
+        );
+    }
+    ui.add_space(10.0);
+}
+
+/// 画质预设的副行文案（`6 Mbps · 30 fps`；原生 = `最高码率 · 60 fps`）：票券副行与面板
+/// 标题摘要共用同一份口径（文案取自 `QualityPreset::options()`，不新造数字）。
+fn quality_meta(preset: QualityPreset, frame_rate: u8) -> String {
+    let opts = preset.options();
+    let bitrate = if preset == QualityPreset::Native {
+        "最高码率".to_owned()
+    } else if opts.target_bitrate_kbps >= 1000 {
+        format!("{} Mbps", opts.target_bitrate_kbps / 1000)
+    } else {
+        format!("{} kbps", opts.target_bitrate_kbps)
+    };
+    format!("{bitrate} · {frame_rate} fps")
 }
 
 /// 面板卡底 caption：12 `text_3`，上 8。
@@ -1798,8 +1910,14 @@ fn display_radio_row(
 /// 「画质」面板（02 §4.5 B）：2×2 预设小卡 + 帧率上限 + H.265 / 4:4:4 两个下次连接生效的开关。
 fn panel_quality(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     let p = theme::palette(ui.style());
-    panel_group_title(ui, "画质", true);
-    let gap = 8.0;
+    let meta = format!(
+        "{} · {}",
+        v.quality.label(),
+        quality_meta(v.quality, v.frame_rate())
+    );
+    panel_group_title_meta(ui, "画质", Some(&meta), true);
+    let gap = 10.0;
+    let card_w = ((ui.available_width() - gap) / 2.0).max(120.0);
     let presets = QualityPreset::all();
     let mut picked = None;
     for (row, chunk) in presets.chunks(2).enumerate() {
@@ -1809,7 +1927,7 @@ fn panel_quality(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for preset in chunk {
-                if quality_card(ui, *preset, 158.0, v.quality == *preset, &p) {
+                if quality_card(ui, *preset, card_w, v.quality == *preset, &p) {
                     picked = Some(*preset);
                 }
             }
@@ -1849,9 +1967,14 @@ fn panel_quality(ui: &mut Ui, v: &mut RemoteView, session: &SessionHandle) {
     panel_caption(ui, "下次连接生效");
 }
 
-/// 画质预设小卡（01 §6.23）：158×62、r10、padding 10；名称 14 Semibold + 副行 `NumS` 12
-/// （`6 Mbps · 60 fps`；原生 = `最高码率 · 60 fps`）；未选中透明底 + 1px `border`（hover `hover`），
-/// 选中 `accent_soft` + 1px `accent` + 右上 14 实心 `accent_fill` 圆 + `Check` 10 白。
+/// 画质预设票券（v5 浮光玻璃）：宽 = 面板内容半宽（≈168）、高 68、r16、padding 14/13。
+///
+/// - 未选中：`glass_plate` 底 + 1px `glass_plate_line` 边（hover 抬到 `glass_plate_hover`）；
+/// - 选中：靛→紫渐变实底 + `accent_glow` 光晕 + 1px `glass_rim` 边；名称 14 Semibold
+///   白字、副行 `NumS` 白 82%；右上 16 半透明玻璃圆 + 描边 + 白色 `Check` 10。
+///
+/// 副行文案取自 [`quality_meta`]（数据来自 `QualityPreset::options()`，不新造数字）：原生档
+/// 写「最高码率」。
 fn quality_card(
     ui: &mut Ui,
     preset: QualityPreset,
@@ -1859,59 +1982,77 @@ fn quality_card(
     selected: bool,
     p: &theme::Palette,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 62.0), Sense::click());
-    let radius = CornerRadius::same(10);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 68.0), Sense::click());
+    let radius = CornerRadius::same(theme::R_LG);
     if selected {
-        ui.painter().rect_filled(rect, radius, p.accent_soft);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, radius, p.hover);
+        ui.painter()
+            .add(egui::Shape::Rect(theme::accent_shadow(p).as_shape(rect, radius)));
+        theme::brand_fill(
+            ui.painter(),
+            rect,
+            f32::from(theme::R_LG),
+            p.accent_fill,
+            p.accent_to,
+            None,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, theme::glass_rim(p)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let fill = if resp.hovered() {
+            p.glass_plate_hover
+        } else {
+            p.glass_plate
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, p.glass_plate_line),
+            egui::StrokeKind::Inside,
+        );
     }
-    let edge = if selected { p.accent } else { p.border };
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0_f32, edge),
-        egui::StrokeKind::Inside,
-    );
-    let name_color = if selected { p.accent } else { p.text_1 };
+    let name_color = if selected { p.on_accent } else { p.text_1 };
     ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
+        egui::pos2(rect.left() + 14.0, rect.top() + 12.0),
         egui::Align2::LEFT_TOP,
         preset.label(),
         icons::heading_font(14.0),
         name_color,
     );
-    // 副行文案取自 `QualityPreset::options()`（不新造数字）：原生档写「最高码率」。
-    let opts = preset.options();
-    let bitrate = if preset == QualityPreset::Native {
-        "最高码率".to_owned()
-    } else if opts.target_bitrate_kbps >= 1000 {
-        format!("{} Mbps", opts.target_bitrate_kbps / 1000)
+    let sub_color = if selected {
+        with_fade(p.on_accent, 0.82)
     } else {
-        format!("{} kbps", opts.target_bitrate_kbps)
+        p.text_2
     };
-    let sub_color = if selected { p.text_2 } else { p.text_3 };
     ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.bottom() - 10.0),
+        egui::pos2(rect.left() + 14.0, rect.bottom() - 12.0),
         egui::Align2::LEFT_BOTTOM,
-        format!("{bitrate} · {} fps", opts.max_fps),
+        quality_meta(preset, preset.options().max_fps),
         theme::font_num_s(),
         sub_color,
     );
     if selected {
-        // 右上 14 实心圆（圆心距卡右 10、距卡顶 10）+ 白色 Check 10。
-        let center = egui::pos2(rect.right() - 10.0, rect.top() + 10.0);
-        ui.painter().circle_filled(center, 7.0, p.accent_fill);
+        // 右上 16 玻璃圆 + 白色 Check 10（圆心距右 16、距顶 16）。
+        let center = egui::pos2(rect.right() - 16.0, rect.top() + 16.0);
+        let badge = Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+        ui.painter()
+            .circle_filled(center, 8.0, with_fade(Color32::WHITE, 0.22));
+        ui.painter()
+            .circle_stroke(center, 8.0, Stroke::new(1.0_f32, with_fade(Color32::WHITE, 0.55)));
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(center, egui::vec2(10.0, 10.0)),
+            Rect::from_center_size(badge.center(), egui::vec2(10.0, 10.0)),
             Icon::Check,
             p.on_accent,
-            1.6,
+            1.8,
         );
     }
     if resp.has_focus() {
-        widgets::paint_focus_ring(ui.painter(), rect, 10, p);
+        widgets::paint_focus_ring(ui.painter(), rect, theme::R_LG, p);
     }
     resp.clicked()
 }
@@ -2639,9 +2780,13 @@ fn file_transfer_scene(ui: &mut Ui, v: &mut RemoteView) {
     }
 }
 
-// ── 统计角标（02 §4.7 / 01 §6.23） ────────────────────────────────────────────
+// ── 统计角标（v5 浮光玻璃胶囊） ──────────────────────────────────────────────
 
-/// 统计角标：**左下** 12/12、160×96、r10、α200/218、无投影、`interactable(false)`。
+/// 统计胶囊高度（40）与延迟迷你折线框宽（54）。
+const STATS_CAPSULE_H: f32 = 40.0;
+const STATS_SPARK_W: f32 = 54.0;
+
+/// 统计角标：**左下 16/16** 的玻璃胶囊（`interactable(false)`，点击穿透到远端）。
 ///
 /// # 为什么是 `Area` + `interactable(false)`
 ///
@@ -2650,6 +2795,9 @@ fn file_transfer_scene(ui: &mut Ui, v: &mut RemoteView) {
 /// `Memory::layer_id_at` **只遍历 `AreaState::interactable` 为真的层**。`egui::Window` 永远
 /// 是可交互层；`Area` 调 `.interactable(false)` 后被直接跳过 → 点击穿透到画面。**不要**在
 /// 角标里放任何按钮 / 滚动控件——它们会把层重新变成可交互。
+///
+/// 简洁档（默认）是一枚 40 高胶囊：`● 18 ms ∿ 60 fps · 6.2 Mbps`（延迟折线取
+/// [`RemoteView::latency_hist`]）；详细档仍是玻璃卡里的三组指标（[`stats_detail`]）。
 fn stats_overlay(
     ctx: &egui::Context,
     v: &RemoteView,
@@ -2665,68 +2813,156 @@ fn stats_overlay(
     let secs = now_ms.saturating_sub(active.started_at_ms) / 1000;
     egui::Area::new(egui::Id::new("session_stats_overlay"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0))
         // 不参与贴边约束：内容比视口高时默认约束会把底边整体上推，盖到底部提示条上。
         .constrain(false)
         .interactable(false)
         .show(ctx, |ui| {
-            theme::stats_frame(ui.style()).show(ui, |ui| {
-                if v.stats_detail {
+            if v.stats_detail {
+                theme::stats_frame(ui.style()).show(ui, |ui| {
                     // 详细档：同样锚左下，宽卡（≤ 616，保证 640 最小窗里不顶到右边）。
                     let width = (ctx.screen_rect().width() - 48.0).clamp(280.0, 616.0);
                     stats_detail(ui, v, active, state, secs, width, &p);
-                } else {
-                    stats_compact(ui, v, state, &p);
-                }
-            });
+                });
+            } else {
+                stats_capsule(ui, v, state, &p);
+            }
         });
 }
 
-/// 简洁档：160×96 三行读数（分辨率 / 帧率 / 延迟），行高 22、label 12 `text_3` +
-/// 值 `Num` 12 `text_1`（延迟按分档上色）。
-fn stats_compact(ui: &mut Ui, v: &RemoteView, state: &RemoteUiState, p: &theme::Palette) {
-    ui.set_min_size(egui::vec2(160.0, 76.0));
-    let (width, height) = v.frame_dims();
-    let resolution = if width > 0 && height > 0 {
-        format!("{width}×{height}")
+/// 简洁档：单行玻璃胶囊（高 40、r14、`glass_panel` 底 + 玻璃高光 + shadow_3）。
+///
+/// 从左到右：状态点 8（有延迟读数 = `ok`，否则 `disabled`）→ 延迟（`Num` 13 Semibold，
+/// 固定格宽，位数变化不抖；按分档上色）→ 延迟迷你折线 54×18（`accent_to`，取最近 28 个样本）
+/// → 帧率 `NumS` 12 → `·` → 收码率 `NumS` 12（无读数显示 `—`）。
+fn stats_capsule(ui: &mut Ui, v: &RemoteView, state: &RemoteUiState, p: &theme::Palette) {
+    let lat_font = theme::font_num();
+    let num_font = theme::font_num_s();
+    let latency_text = format_latency_text(state.latency_ms);
+    let latency_w = ["9999 ms", "—"]
+        .into_iter()
+        .map(|sample| {
+            ui.painter()
+                .layout_no_wrap(sample.to_owned(), lat_font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let fps_text = format!("{} fps", v.fps);
+    let fps_w = ui
+        .painter()
+        .layout_no_wrap("120 fps".to_owned(), num_font.clone(), Color32::WHITE)
+        .size()
+        .x
+        .max(
+            ui.painter()
+                .layout_no_wrap(fps_text.clone(), num_font.clone(), Color32::WHITE)
+                .size()
+                .x,
+        );
+    let kbps_text = state
+        .recv_kbps
+        .map_or_else(|| "—".to_owned(), format_kbps);
+    let kbps_w = ui
+        .painter()
+        .layout_no_wrap("99.9 Mbps".to_owned(), num_font.clone(), Color32::WHITE)
+        .size()
+        .x
+        .max(
+            ui.painter()
+                .layout_no_wrap(kbps_text.clone(), num_font.clone(), Color32::WHITE)
+                .size()
+                .x,
+        );
+    let pad_x = 14.0;
+    let dot = 8.0;
+    let gap = 10.0;
+    let sep = 6.0;
+    let width = pad_x * 2.0
+        + dot
+        + gap
+        + latency_w
+        + gap
+        + STATS_SPARK_W
+        + gap
+        + fps_w
+        + sep * 2.0
+        + kbps_w;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width.ceil(), STATS_CAPSULE_H),
+        Sense::hover(),
+    );
+    theme::paint_glass_capsule(ui.painter(), rect, 14, p.glass_panel, p);
+    let cy = rect.center().y;
+    let mut x = rect.left() + pad_x;
+    let dot_color = if state.latency_ms.is_some() {
+        p.ok
     } else {
-        UNKNOWN.to_owned()
+        p.disabled
     };
-    hud_row(ui, 160.0, "分辨率", &resolution, p.text_1, p);
-    hud_row(ui, 160.0, "帧率", &format!("{} fps", v.fps), p.text_1, p);
-    let (latency, latency_col) = match state.latency_ms {
-        Some(ms) => (format!("{ms} ms"), latency_color(ms)),
-        None => (UNKNOWN.to_owned(), p.disabled),
-    };
-    hud_row(ui, 160.0, "延迟", &latency, latency_col, p);
+    ui.painter().circle_filled(egui::pos2(x + 4.0, cy), 4.0, dot_color);
+    x += dot + gap;
+    let lat_color = state.latency_ms.map_or(p.disabled, latency_color);
+    widgets::paint_text_vcentered(ui.painter(), x, cy, &latency_text, lat_font, lat_color);
+    x += latency_w + gap;
+    paint_latency_spark(
+        ui.painter(),
+        Rect::from_min_size(egui::pos2(x, cy - 9.0), egui::vec2(STATS_SPARK_W, 18.0)),
+        &v.latency_hist,
+        p,
+    );
+    x += STATS_SPARK_W + gap;
+    widgets::paint_text_vcentered(ui.painter(), x, cy, &fps_text, num_font.clone(), p.text_2);
+    x += fps_w + sep;
+    ui.painter()
+        .circle_filled(egui::pos2(x, cy), 1.5, with_fade(p.text_2, 0.55));
+    x += sep;
+    widgets::paint_text_vcentered(ui.painter(), x, cy, &kbps_text, num_font, p.text_2);
 }
 
-/// 角标一行读数：左 label 12 `text_3`、右值 `Num` 12（`value_color`），行高 22。
-fn hud_row(
-    ui: &mut Ui,
-    width: f32,
-    label: &str,
-    value: &str,
-    value_color: Color32,
-    p: &theme::Palette,
-) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::hover());
-    let cy = rect.center().y;
-    ui.painter().text(
-        egui::pos2(rect.left(), cy),
-        egui::Align2::LEFT_CENTER,
-        label,
-        theme::font_caption(),
-        p.text_3,
-    );
-    ui.painter().text(
-        egui::pos2(rect.right(), cy),
-        egui::Align2::RIGHT_CENTER,
-        value,
-        theme::font_num_s(),
-        value_color,
-    );
+/// 延迟迷你折线：把样本按 min..max 归一（全相等时画中线），折线 `accent_to` 1.6px；
+/// 少于 2 个样本时只画一条基线段（不伪造数据）。
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "样本下标 / 延迟毫秒都是小整数，转 f32 归一化折线坐标精度足够"
+)]
+fn paint_latency_spark(painter: &egui::Painter, rect: Rect, samples: &[u32], p: &theme::Palette) {
+    let mid = rect.center().y;
+    if samples.len() < 2 {
+        painter.hline(
+            rect.x_range(),
+            mid,
+            Stroke::new(1.2_f32, with_fade(p.accent_to, 0.35)),
+        );
+        return;
+    }
+    let mut lo = u32::MAX;
+    let mut hi = 0_u32;
+    for &sample in samples {
+        lo = lo.min(sample);
+        hi = hi.max(sample);
+    }
+    let span = hi.saturating_sub(lo);
+    let last = (samples.len() - 1) as f32;
+    let pts: Vec<egui::Pos2> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &sample)| {
+            let t = i as f32 / last;
+            let level = if span == 0 {
+                0.5
+            } else {
+                (sample - lo) as f32 / span as f32
+            };
+            egui::pos2(
+                rect.left() + rect.width() * t,
+                rect.bottom() - 2.0 - (rect.height() - 4.0) * level,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, p.accent_to)));
 }
+
 
 /// 详细档：三组宽面板（链路 / 被控端 / 画面），每组一行 `pairs` 对「标签 + 值」。
 fn stats_detail(
@@ -4435,24 +4671,31 @@ mod tests {
         assert!(!fullscreen_hud_wants_expand(None, screen, pill));
     }
 
-    /// 顶栏右簇宽度预算（菜单 7×32 + divider + Windows caption 3×44）在最小窗宽 640 下仍给标签条
-    /// 留出至少一枚标签的空间（含 78 的 mac 让位也不挤掉右键菜单）。
+    /// 顶栏右胶囊宽度预算：在最小窗宽 640 下仍给左胶囊留出至少一枚标签的空间
+    /// （含 78 的 mac 红绿灯让位也不挤掉右键菜单）。
     #[test]
     fn top_bar_menu_cluster_fits_min_window_with_room_for_tabs() {
-        // 菜单 6 栏 + 全屏 = 7×32 = 224；divider = 1 + 6×2 = 13；Windows caption = 3×44 = 132；
-        // 菜单簇与标签条之间留 8。
-        let cluster = MENU_BTN * 7.0 + 13.0 + 44.0 * 3.0 + 8.0;
-        assert!((cluster - 377.0).abs() < 1e-3, "右簇宽度应≈377：{cluster}");
+        // 右胶囊：pad 5×2 + 菜单 6×32 + (分隔 11 + 全屏 32) + (分隔 11 + caption 3×28) = 340。
+        let cluster = right_capsule_width(6, false);
+        assert!((cluster - 340.0).abs() < 1e-3, "右胶囊宽度应≈340：{cluster}");
+        // 最小窗 640：扣掉右胶囊、左右边距与胶囊间距后，左胶囊仍有 274（容得下两枚短标签）。
+        let left_room = MIN_INNER.x - CAPSULE_MARGIN - cluster - CAPSULE_GAP;
         assert!(
-            MIN_INNER.x - cluster >= 220.0,
-            "最小窗 {MIN_INNER:?} 扣掉菜单后应至少容得下一枚标签（{cluster}）"
+            left_room >= 200.0,
+            "最小窗 {MIN_INNER:?} 扣掉右胶囊后应至少容得下一枚标签（{left_room}）"
         );
-        // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 32px 按钮，右簇更窄。
-        let file_cluster = MENU_BTN * 4.0 + 13.0 + 44.0 * 3.0 + 8.0;
+        // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 32px 按钮，右胶囊更窄。
+        let file_cluster = right_capsule_width(3, false);
         assert!(file_cluster < cluster);
-        // macOS 无 caption（红绿灯在左）：右簇只剩 7×32 + 8 右留白。
-        let mac_cluster = MENU_BTN * 7.0 + 8.0;
-        assert!(mac_cluster < cluster);
+        // macOS 无 caption（红绿灯在左）：右胶囊只剩 10 + 6×32 + 43 = 245。
+        let mac_cluster = right_capsule_width(6, true);
+        assert!((mac_cluster - 245.0).abs() < 1e-3, "mac 右胶囊≈245：{mac_cluster}");
+        let mac_left_room =
+            MIN_INNER.x - theme::MACOS_TRAFFIC_LIGHTS_W - mac_cluster - CAPSULE_GAP;
+        assert!(
+            mac_left_room >= 200.0,
+            "mac 最小窗左胶囊仍应容得下一枚标签（{mac_left_room}）"
+        );
     }
 
     /// 面板点外关闭判据：面板内 / 顶栏 / 打开的下拉弹层都算「面板自己的地盘」；画面算外面。
@@ -4522,14 +4765,21 @@ mod tests {
         });
     }
 
-    /// 布局回归：顶栏（40）是布局 chrome → 画面区必须从 40 开始、全宽铺到底；面板顶 = 48（顶栏底 + 8）；
-    /// 全屏分支不建顶栏 → 画面从 0 开始（chrome 全隐）。
+    /// 布局回归：顶栏（68）是布局 chrome → 画面区必须从 68 开始、全宽铺到底；面板顶 = 68
+    /// （胶囊底 55 + 13）；全屏分支不建顶栏 → 画面从 0 开始（chrome 全隐）。
     #[test]
     fn top_bar_is_layout_and_scene_starts_below_it() {
-        assert!((TOP_BAR_HEIGHT - 40.0).abs() < 1e-3);
-        assert!((PANEL_TOP - 48.0).abs() < 1e-3);
-        assert!((RECONNECT_TOP - 52.0).abs() < 1e-3);
-        assert!(TAB_TOP + TAB_HEIGHT == TOP_BAR_HEIGHT, "标签底缘贴顶栏底边");
+        assert!((TOP_BAR_HEIGHT - 68.0).abs() < 1e-3);
+        assert!((PANEL_TOP - 68.0).abs() < 1e-3);
+        assert!((RECONNECT_TOP - 80.0).abs() < 1e-3);
+        assert!(
+            (CAPSULE_TOP * 2.0 + CAPSULE_H - TOP_BAR_HEIGHT).abs() < 1e-3,
+            "胶囊在顶栏内垂直居中"
+        );
+        assert!(
+            (CAPSULE_PAD * 2.0 + TAB_HEIGHT - CAPSULE_H).abs() < 1e-3,
+            "标签正好填满胶囊内高"
+        );
 
         let ctx = egui::Context::default();
         let raw = egui::RawInput {

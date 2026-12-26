@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 use crate::prefs::AccentSource;
 
 // ── 圆角阶梯（v2 §4.1）：同一屏最多 3 种 ──────────────────────────────────────────
+/// 会话窗口 v5 玻璃面板 / 浮层大圆角（r24）：控制面板、锁屏确认、命令面板一族。
+pub const R_2XL: u8 = 24;
 /// hero 卡 / Modal / 命令面板。
 pub const R_XL: u8 = 20;
 /// 普通卡 / 浮层面板 / 下拉弹层 / Toast。
@@ -157,6 +159,25 @@ pub struct Palette {
     pub glass_stroke: egui::Color32,
     /// 玻璃顶部 1px 高光。
     pub glass_highlight: egui::Color32,
+    /// 会话窗口 v5 · 顶栏胶囊填充（半透明，透出系统模糊背景：DWM Acrylic / NSVisualEffect）。
+    pub glass_chrome: egui::Color32,
+    /// 会话窗口 v5 · 控制面板填充（高不透明度玻璃底，透一点画面又不脏字）。
+    pub glass_panel: egui::Color32,
+    /// 会话窗口 v5 · 面板内默认块（未选中预设票券 / 段控槽）：**定值不透明色**。
+    ///
+    /// 刻意不用「白色低 alpha」叠加：egui 0.31 的 `from_rgba_unmultiplied` 在线性空间做预乘，
+    /// 低 alpha 的浅色在画面上会明显偏亮（α14 的白 ≈ α66 的效果），定值色才能稳稳匹配设计稿。
+    pub glass_plate: egui::Color32,
+    /// 会话窗口 v5 · 面板内默认块悬停。
+    pub glass_plate_hover: egui::Color32,
+    /// 会话窗口 v5 · 面板内默认块 1px 描边 / 胶囊内分隔线。
+    pub glass_plate_line: egui::Color32,
+    /// 会话窗口 v5 · 胶囊内激活标签 / 胶囊内选中块（定值色，压在半透明胶囊上）。
+    pub glass_chip: egui::Color32,
+    /// 强调渐变终点（靛 → 紫：选中票券 / 激活菜单钮 / 勾选徽标）。
+    pub accent_to: egui::Color32,
+    /// 强调光晕（激活菜单钮 / 选中票券的外发光投影色，已带透明度）。
+    pub accent_glow: egui::Color32,
     /// 自绘 Tooltip 底。
     pub tooltip_bg: egui::Color32,
     /// 自绘 Tooltip 文字。
@@ -380,6 +401,18 @@ pub fn palette(style: &egui::Style) -> Palette {
     // 派生：accent_soft = accent @ α41(深)/α26(浅)；focus_ring = accent @ α140/α115。
     let accent_soft = with_alpha(accent, if dark { 41 } else { 26 });
     let focus_ring = with_alpha(accent, if dark { 140 } else { 115 });
+    // v5 玻璃：强调渐变终点由当前强调色向紫偏 55–60%（换系统强调色 / RUST_TUNNEL_ACCENT 时
+    // 渐变仍然成套）；光晕 = 实底强调色带透明度。
+    let accent_to = rgb(mix(
+        set.accent,
+        if dark {
+            [0xA7, 0x8B, 0xFA]
+        } else {
+            [0x7B, 0x6A, 0xF0]
+        },
+        if dark { 0.6 } else { 0.55 },
+    ));
+    let accent_glow = with_alpha(accent_fill, if dark { 110 } else { 70 });
     let soft_alpha: u8 = if dark { 36 } else { 26 };
     if dark {
         let teal = rgb(TEAL_DARK);
@@ -428,6 +461,14 @@ pub fn palette(style: &egui::Style) -> Palette {
             glass_fill: egui::Color32::from_rgba_unmultiplied(21, 22, 26, 235),
             glass_stroke: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             glass_highlight: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            glass_chrome: egui::Color32::from_rgba_unmultiplied(18, 21, 34, 150),
+            glass_panel: egui::Color32::from_rgba_unmultiplied(15, 18, 31, 236),
+            glass_plate: rgb([0x1B, 0x1F, 0x2C]),
+            glass_plate_hover: rgb([0x26, 0x2A, 0x39]),
+            glass_plate_line: rgb([0x2F, 0x33, 0x44]),
+            glass_chip: rgb([0x2A, 0x2E, 0x44]),
+            accent_to,
+            accent_glow,
             tooltip_bg: rgb([0x2A, 0x2D, 0x36]),
             tooltip_text: rgb([0xF2, 0xF4, 0xF8]),
             toggle_off: rgb([0x3A, 0x3F, 0x4A]),
@@ -486,6 +527,14 @@ pub fn palette(style: &egui::Style) -> Palette {
             glass_fill: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
             glass_stroke: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 26),
             glass_highlight: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+            glass_chrome: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+            glass_panel: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+            glass_plate: rgb([0xEE, 0xF0, 0xF7]),
+            glass_plate_hover: rgb([0xE5, 0xE8, 0xF3]),
+            glass_plate_line: rgb([0xDC, 0xE0, 0xEE]),
+            glass_chip: rgb([0xE7, 0xEA, 0xF4]),
+            accent_to,
+            accent_glow,
             tooltip_bg: rgb([0x1B, 0x1E, 0x26]),
             tooltip_text: egui::Color32::WHITE,
             toggle_off: rgb([0xD5, 0xD9, 0xE0]),
@@ -867,38 +916,175 @@ pub fn toolbar_frame(style: &egui::Style) -> egui::Frame {
         .shadow(shadow_2(&p))
 }
 
-/// L2 浮层 · 顶栏菜单下拉面板：r16 / padding 16 / 实底 `card` / 1px `border` / shadow_3。
+/// L2 浮层 · 会话窗口 v5 玻璃面板：r24 / padding 18 / `glass_panel`（α236 深、238 浅）/
+/// 1px `glass_stroke` / shadow_3。面板下压着远端画面或等待场景，所以用高不透明度玻璃底
+/// （egui 无法对「本窗口内已画的内容」做背景模糊，只有窗口背后的桌面由系统模糊）。
 pub fn panel_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
-    // 实底 `card`（而非 glass 半透明）：面板下常压着等待画面/远端画面，透出底字会显得脏。
     egui::Frame::new()
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(R_LG))
-        .inner_margin(egui::Margin::symmetric(16, 16))
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(R_2XL))
+        .inner_margin(egui::Margin::symmetric(18, 18))
         .shadow(shadow_3(&p))
 }
 
-/// 会话窗口顶栏底板：高 40、`nav` 底、无圆角（底缘 1px `divider` 由调用方先画，激活标签的
-/// 底色会盖住自己那一段）。无内边距：标签左留白与 macOS 红绿灯让位、caption 贴右缘由顶栏
-/// 自己按平台控制（见 `session_window::top_bar`）。
-pub fn tab_strip_frame(style: &egui::Style) -> egui::Frame {
-    let p = palette(style);
-    egui::Frame::new().fill(p.nav)
+/// 会话窗口 v5 顶栏底板：**全透明**、零内边距。
+///
+/// 顶条本身不画像素（α=0）——透明交换链下透出系统模糊背景（Windows DWM Acrylic /
+/// macOS NSVisualEffectView，见 `crate::backdrop`）；左右两枚玻璃胶囊由
+/// `session_window::top_bar` 自己用 [`paint_glass_capsule`] 画。
+pub fn tab_strip_frame(_style: &egui::Style) -> egui::Frame {
+    egui::Frame::new()
 }
 
-/// 统计角标：**半透明**浮层底板（盖在画面上，不能挡成实心板）。
+/// 会话窗口 v5 玻璃胶囊的统一画法（顶栏左右胶囊 / 统计角标共用）。
 ///
-/// v2 §9.1：底色 `card` @ **α200（深）/ 218（浅）**，1px `border`，r**10**（单测锁），
-/// padding 12/10，**无投影**（投影会在画面边缘投出一圈灰雾）。
+/// 顺序：shadow_3 投影 → 半透明填充 `fill` → 1px `glass_stroke` 内描边 → 顶缘内缩
+/// `radius + 6` 的 1px `glass_highlight` 高光（玻璃反光）。`fill` 传 `glass_chrome` 时
+/// 透出系统模糊背景；撑在远端画面上时传 `glass_panel` 这类高不透明度填充。
+pub fn paint_glass_capsule(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: u8,
+    fill: egui::Color32,
+    p: &Palette,
+) {
+    let r = egui::CornerRadius::same(radius);
+    painter.add(egui::Shape::Rect(shadow_3(p).as_shape(rect, r)));
+    painter.rect_filled(rect, r, fill);
+    painter.rect_stroke(
+        rect,
+        r,
+        egui::Stroke::new(1.0_f32, p.glass_stroke),
+        egui::StrokeKind::Inside,
+    );
+    let inset = f32::from(radius) + 6.0;
+    if rect.width() > inset * 2.0 {
+        painter.hline(
+            egui::Rangef::new(rect.left() + inset, rect.right() - inset),
+            rect.top() + 1.5,
+            egui::Stroke::new(1.0_f32, glass_rim(p)),
+        );
+    }
+}
+
+/// 会话窗口 v5 顶栏的「极光」玻璃底（`backdrop::real_alpha() == false` 时由 `top_bar` 画）。
+///
+/// 透明交换链不可用时（Glow 渲染器，或显式选了非 DX12 后端的 wgpu，见 `crate::backdrop`），
+/// 顶栏用深蓝→靛紫→青的横向五段渐变模拟「透出模糊桌面」的观感，与方案 A 的效果图一致；
+/// 可用时（macOS 的 NSVisualEffectView、Windows wgpu DX12 的 DWM Acrylic）顶条保持全透明、
+/// **不画**它，让系统模糊直接透出来。
+pub fn paint_glass_backdrop(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    let stops: [(f32, egui::Color32); 5] = if p.dark {
+        [
+            (0.00, rgb([0x0A, 0x10, 0x2A])),
+            (0.26, rgb([0x1A, 0x1E, 0x50])),
+            (0.55, rgb([0x25, 0x1D, 0x4E])),
+            (0.80, rgb([0x12, 0x36, 0x52])),
+            (1.00, rgb([0x0B, 0x12, 0x22])),
+        ]
+    } else {
+        [
+            (0.00, rgb([0xDD, 0xE4, 0xFF])),
+            (0.30, rgb([0xE6, 0xE0, 0xFF])),
+            (0.62, rgb([0xDC, 0xEE, 0xFA])),
+            (0.84, rgb([0xE4, 0xEF, 0xF2])),
+            (1.00, rgb([0xEA, 0xEC, 0xF8])),
+        ]
+    };
+    paint_horizontal_stops(painter, rect, &stops);
+}
+
+/// 横向多段线性渐变（整矩形铺满）：按 `stops`（位置 0..1 升序 + 颜色）抽样成 48 条竖条，
+/// 每条用 `Mesh` 逐顶点着色（epaint 0.31 没有线性渐变填充）。
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "竖条下标是最多 48 的小整数，转 f32 采样渐变精度足够"
+)]
+fn paint_horizontal_stops(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    stops: &[(f32, egui::Color32)],
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.is_empty() {
+        return;
+    }
+    let sample = |t: f32| -> egui::Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let mut prev = stops[0];
+        for &(pos, color) in stops {
+            if t <= pos {
+                let span = (pos - prev.0).max(f32::EPSILON);
+                return lerp_color(prev.1, color, (t - prev.0) / span);
+            }
+            prev = (pos, color);
+        }
+        stops[stops.len() - 1].1
+    };
+    let steps = 48_usize;
+    let mut mesh = egui::epaint::Mesh::default();
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let x0 = rect.left() + rect.width() * t0;
+        let x1 = rect.left() + rect.width() * t1;
+        let c0 = sample(t0);
+        let c1 = sample(t1);
+        let Ok(base) = u32::try_from(mesh.vertices.len()) else {
+            break;
+        };
+        for (pos, color) in [
+            (egui::pos2(x0, rect.top()), c0),
+            (egui::pos2(x1, rect.top()), c1),
+            (egui::pos2(x1, rect.bottom()), c1),
+            (egui::pos2(x0, rect.bottom()), c0),
+        ] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color,
+            });
+        }
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    if !mesh.vertices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// 玻璃顶缘内高光（r16 胶囊 / 选中票券描边 / 激活标签顶线）：**定值色**（深色冷灰蓝、
+/// 浅色纯白）。不用半透明白：egui 0.31 的线性预乘会把低 alpha 白放大成耀眼的亮线。
+pub fn glass_rim(p: &Palette) -> egui::Color32 {
+    if p.dark {
+        egui::Color32::from_rgb(0x45, 0x4A, 0x62)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+/// 强调光晕投影（激活菜单钮 / 选中票券）：`accent_glow` 色、向下 4、模糊 14。
+pub fn accent_shadow(p: &Palette) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: p.accent_glow,
+    }
+}
+
+/// 统计 · 详细档容器（会话窗口 v5 玻璃卡）：`glass_panel` + 1px `glass_stroke` + r16 +
+/// padding 12/10 + shadow_2。简洁档（单行胶囊）不走 Frame，由 `session_window` 用
+/// [`paint_glass_capsule`] 自绘（含延迟迷你折线）。
 pub fn stats_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
-    let fill = with_alpha(p.card, if p.dark { 200 } else { 218 });
     egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(R_MD))
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(R_LG))
         .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(shadow_2(&p))
 }
 
 /// 画面容器：纸面底色，无描边（不抢视频画面的注意力）。
@@ -1003,9 +1189,9 @@ mod tests {
     //! 对比度一律走 WCAG 相对亮度（v2 §9.4 / 02 v2 §8.3 的数值口径）。
 
     use super::{
-        card_frame, contrast_ratio, fluent_style, palette, relative_luminance, session_style,
-        shadow_1, stats_frame, FONT_BODY, FONT_BODY_S, FONT_CAPTION, FONT_DISPLAY, FONT_H2,
-        FONT_H3, FONT_HERO, FONT_LABEL, FONT_NUM, FONT_NUM_S,
+        contrast_ratio, fluent_style, palette, relative_luminance, session_style, shadow_1,
+        stats_frame, FONT_BODY, FONT_BODY_S, FONT_CAPTION, FONT_DISPLAY, FONT_H2, FONT_H3,
+        FONT_HERO, FONT_LABEL, FONT_NUM, FONT_NUM_S,
     };
     use crate::prefs::AccentSource;
     use egui::Style;
@@ -1135,27 +1321,42 @@ mod tests {
         assert_eq!(body.family, egui::FontFamily::Proportional);
     }
 
-    /// 统计角标底板必须**半透明、无投影**：它盖在画面上，实心底板或投影都会挡住视频。
-    /// v2 把透明度提到 α200（深）/ 218（浅），其余断言不变。
+    /// 统计详细档容器（v5）：玻璃卡 = 高不透明 `glass_panel` + 1px 玻璃边 + r16 + 轻投影。
     #[test]
-    fn stats_frame_is_translucent_without_shadow() {
+    fn stats_frame_is_glass_card_with_soft_shadow() {
         for dark in [true, false] {
             let base = style(dark);
             let stats = stats_frame(&base);
-            let card = card_frame(&base);
-            let expected_alpha = if dark { 200 } else { 218 };
             assert_eq!(
                 stats.fill.a(),
-                expected_alpha,
-                "角标底色 alpha 应可透出画面"
+                if dark { 236 } else { 238 },
+                "详细统计卡底色 alpha 由 glass_panel 给定（dark={dark}）"
+            );
+            assert!(stats.fill.a() >= 230, "详细统计要读得清，不能太透（dark={dark}）");
+            assert_eq!(stats.corner_radius, egui::CornerRadius::same(16));
+            assert!(stats.shadow.color.a() > 0, "玻璃卡带轻投影（dark={dark}）");
+        }
+    }
+
+    /// 会话窗口 v5 玻璃令牌：胶囊比面板更透（要透出系统模糊背景），选中块 / 描边都是浅叠加。
+    #[test]
+    fn glass_chrome_is_more_translucent_than_panel() {
+        for dark in [true, false] {
+            let p = palette(&style(dark));
+            assert!(
+                p.glass_chrome.a() < p.glass_panel.a(),
+                "顶栏胶囊必须比面板更透（dark={dark}）"
             );
             assert!(
-                stats.fill.a() < card.fill.a(),
-                "角标必须比实心卡片更透明（dark={dark}）"
+                p.glass_chrome.a() >= 130,
+                "胶囊太透会读不清字（dark={dark}）"
             );
-            assert_eq!(stats.shadow.blur, 0, "角标不得带投影");
-            assert_eq!(stats.shadow.color.a(), 0, "角标投影必须完全透明");
-            assert_eq!(stats.corner_radius, egui::CornerRadius::same(10));
+            assert_eq!(p.glass_plate.a(), 255, "面板内默认块必须是定值不透明色");
+            assert_ne!(p.glass_plate_hover, p.glass_plate);
+            assert_eq!(p.glass_chip.a(), 255, "胶囊内激活标签必须是定值不透明色");
+            assert_ne!(p.glass_plate_line, p.glass_plate);
+            assert_ne!(p.accent_to, p.accent, "强调渐变终点必须与强调色有区分");
+            assert!(p.accent_glow.a() >= 60, "光晕要看得出来");
         }
     }
 

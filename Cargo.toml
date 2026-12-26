@@ -22,6 +22,17 @@ shiguredo_libvpx = { path = "vendor/shiguredo_libvpx" }
 # `src/native/run.rs` 这一个函数（见其中的 `PATCH(rust-tunnel)` 注释）。0.31.x 没有
 # 修复版，升级 0.32+ 会带 egui API 大改，故以最小 patch 形式固定。
 eframe = { path = "vendor/eframe" }
+# wgpu-hal 24.0.4：DX12 交换链原本把全部 CompositeAlphaMode 映射成 DXGI_ALPHA_MODE_IGNORE，
+# 且门控只报 Opaque —— 而 `CreateSwapChainForHwnd` 确实不支持 alpha 混合（DXGI 要求走
+# `CreateSwapChainForComposition`）。vendor 仅改 DX12 两个点：组合类目标（DirectComposition
+# visual / SurfaceHandle / SwapChainPanel）上报 `PreMultiplied` 并映射到
+# `DXGI_ALPHA_MODE_PREMULTIPLIED`；HWND 目标维持 Opaque。见源文件里的 `PATCH(rust-tunnel)`。
+wgpu-hal = { path = "vendor/wgpu-hal" }
+# egui-wgpu 0.31.1：Windows 上为每个窗口建 DirectComposition 视觉树，让 wgpu 以
+# `SurfaceTargetUnsafe::CompositionVisual` 建交换链（逐像素预乘 alpha → 顶栏能透出 DWM Acrylic）。
+# 仅改 `src/winit.rs` + `Cargo.toml`（加 windows 0.58 / raw-window-handle 依赖），见其中的
+# `PATCH(rust-tunnel)`。失败时自动退回原 HWND 交换链（不透明）。
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [workspace.lints.clippy]
 # 企业级 lint 基线：pedantic 组已在批次 9/10 全仓清零，转 deny 硬门禁。

@@ -101,6 +101,19 @@ pub fn apply_view_flags(view: &mut crate::remote::RemoteView) {
     }
 }
 
+/// 演示模式下允许「首帧前也画统计角标」（`RUST_TUNNEL_GUI_DEMO_SESSION=stats|detail`）。
+///
+/// 真实会话要等首帧到达才画角标（`frame_dims().0 > 0`），而演示快照没有真实解码帧；
+/// 截图评审需要看到统计胶囊/详细卡，故在演示模式下放行。正常启动恒为 `false`。
+#[must_use]
+pub fn demo_stats() -> bool {
+    enabled()
+        && matches!(
+            std::env::var("RUST_TUNNEL_GUI_DEMO_SESSION").ok().as_deref(),
+            Some("stats" | "detail")
+        )
+}
+
 /// 演示模式下的「全屏画面 + 顶部 HUD」截图开关（`RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen`）。
 ///
 /// 不改真实窗口状态、只让 `session_window` 按全屏分支渲染：自动化截图没法稳定把窗口切到真
@@ -276,6 +289,7 @@ fn seed_remote(app_state: &AppState, mode: &str) {
                     });
                 }
                 s.latency_ms = Some(18);
+                s.recv_kbps = Some(6200);
                 s.transport = Some(TransportPath::Punch);
                 s.audio_available = true;
                 s.audio_enabled = false;

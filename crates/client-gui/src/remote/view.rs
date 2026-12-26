@@ -34,6 +34,9 @@ use super::{
 };
 use super::{keycode, modifier};
 
+/// 延迟迷你折线的样本上限（统计胶囊按 300ms 一个点画最近 ~8 秒）。
+const LATENCY_HIST_CAP: usize = 28;
+
 /// 会话窗口顶部菜单（栏目）的种类与顺序（6 栏：显示屏 / 画质 / 窗口 / 声音 / 交互 / 工具）。
 ///
 /// 顶栏是浏览器式布局：菜单按钮固定在右上角（最小化 / 最大化 / 关闭按钮左侧）；窄窗口下按钮
@@ -511,6 +514,11 @@ pub struct RemoteView {
     pub reconnect_active: bool,
     /// 帧率（每秒结算一次）。
     pub fps: u32,
+    /// 延迟历史（统计胶囊里的迷你折线）：每 300ms 采一次 [`RemoteUiState::latency_ms`]，
+    /// 至多 [`LATENCY_HIST_CAP`] 个样本（最旧的丢弃）。
+    pub latency_hist: Vec<u32>,
+    /// 上一次采延迟样本的时刻（节流 300ms；`None` = 本会话还没采过）。
+    latency_sample_at: Option<Instant>,
     /// 上一次结算帧率时的累计帧数基线。
     fps_base: u32,
     /// 上一次结算帧率的时刻（`None` = 尚未开始统计）。
@@ -604,6 +612,8 @@ impl RemoteView {
             fps: 0,
             fps_base: 0,
             fps_since: None,
+            latency_hist: Vec::new(),
+            latency_sample_at: None,
             keyframe_rate: 0,
             keyframe_base: 0,
             keyframe_since: None,
@@ -775,6 +785,8 @@ impl RemoteView {
         self.panel_right_inset = None;
         self.panel_rect = None;
         self.panel_anim = None;
+        self.latency_hist.clear();
+        self.latency_sample_at = None;
         self.hint_shown_at = None;
         self.ping_sent_at = None;
         self.fullscreen_hint_at = None;
@@ -1567,6 +1579,26 @@ impl RemoteView {
             &mut self.input_since,
             now,
         );
+    }
+
+    /// 采一个延迟样本喂统计胶囊的迷你折线：距上次不足 300ms 不动；没有读数时不补点
+    /// （折线只画真实有值的时段）。
+    pub fn sample_latency(&mut self, latency_ms: Option<u32>, now: Instant) {
+        let due = self
+            .latency_sample_at
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(300));
+        if !due {
+            return;
+        }
+        self.latency_sample_at = Some(now);
+        let Some(ms) = latency_ms else {
+            return;
+        };
+        if self.latency_hist.len() >= LATENCY_HIST_CAP {
+            let overflow = self.latency_hist.len() + 1 - LATENCY_HIST_CAP;
+            self.latency_hist.drain(..overflow);
+        }
+        self.latency_hist.push(ms);
     }
 
     /// 每秒结算一次关键帧请求速率（累计值来自 [`RemoteUiState::keyframe_requests`] 的各原因之和）。

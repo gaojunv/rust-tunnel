@@ -448,6 +448,42 @@ pub fn caption_button_sized(ui: &mut Ui, kind: CaptionKind, height: f32) -> Resp
     resp
 }
 
+/// 玻璃胶囊里的 caption 按钮（会话窗口 v5）：28×32、r10；图标 12（线宽 1.7）。
+/// 悬停：普通键叠 `glass_chip`，关闭键 `win_close` 红底 + 白图标（胶囊里唯一用红处）。
+pub fn glass_caption_button(ui: &mut Ui, kind: CaptionKind) -> Response {
+    let p = palette(ui.style());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 32.0), Sense::click());
+    let is_close = matches!(kind, CaptionKind::Close);
+    let t = hover_amount(ui, resp.id.with("bg"), resp.hovered(), motion::dur::FAST);
+    if t > 0.001 {
+        let base = if is_close { p.win_close } else { p.glass_chip };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(R_MD), motion::lerp_color(Color32::TRANSPARENT, base, t));
+    }
+    let icon = match kind {
+        CaptionKind::Minimize => Icon::Minimize,
+        CaptionKind::Maximize => Icon::Maximize,
+        CaptionKind::Restore => Icon::Restore,
+        CaptionKind::Close => Icon::Close,
+    };
+    let icon_color = if is_close && resp.hovered() {
+        Color32::WHITE
+    } else if resp.hovered() {
+        p.text_1
+    } else {
+        p.text_2
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+        icon,
+        icon_color,
+        1.7,
+    );
+    focus_ring(ui, &resp, R_MD, &p);
+    resp
+}
+
 /// 标题栏右侧的主题按钮：32×32、r8、hover 叠加 `hover`，图标 16。
 fn title_theme_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     let p = palette(ui.style());
@@ -2703,19 +2739,24 @@ fn icon_button_sized_impl(
     }
 }
 
-/// 工具条开关（会话窗口用）：32×32、r8；激活 = `accent_soft` 底 + 1px `accent`@30% 边 +
-/// `accent` 图标。与普通图标按钮的区别只在激活态。
+/// 工具条开关（会话窗口 v5 玻璃胶囊用）：32×32、r10。
+///
+/// 激活 = 靛→紫渐变实底 + `accent_glow` 光晕 + 白色图标（方案 A「选中即发光」）；未激活
+/// hover 叠 `glass_chip`。与普通图标按钮的区别只在激活态。
 pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Response {
     let p = palette(ui.style());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    let corner = CornerRadius::same(R_SM);
+    let corner = CornerRadius::same(R_MD);
     if active {
-        ui.painter().rect_filled(rect, corner, p.accent_soft);
-        ui.painter().rect_stroke(
+        ui.painter()
+            .add(egui::Shape::Rect(theme::accent_shadow(&p).as_shape(rect, corner)));
+        theme::brand_fill(
+            ui.painter(),
             rect,
-            corner,
-            Stroke::new(1.0_f32, with_alpha(p.accent, 77)),
-            StrokeKind::Inside,
+            f32::from(R_MD),
+            p.accent_fill,
+            p.accent_to,
+            None,
         );
     } else {
         let hover_t = ui.ctx().animate_bool_with_time(
@@ -2727,12 +2768,12 @@ pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Respo
             ui.painter().rect_filled(
                 rect,
                 corner,
-                motion::lerp_color(Color32::TRANSPARENT, p.hover, hover_t),
+                motion::lerp_color(Color32::TRANSPARENT, p.glass_chip, hover_t),
             );
         }
     }
     let icon_color = if active {
-        p.accent
+        p.on_accent
     } else if resp.hovered() {
         p.text_1
     } else {
@@ -2745,7 +2786,7 @@ pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Respo
         icon_color,
         1.6,
     );
-    focus_ring(ui, &resp, R_SM, &p);
+    focus_ring(ui, &resp, R_MD, &p);
     tooltip(ui, &resp, tip);
     resp
 }

@@ -176,6 +176,19 @@ rust-tunnel-mac-audio = { path = "../mac-audio" }
 objc2-core-video = "0.3.2"
 # 辅助功能授权弹窗：`AXIsProcessTrustedWithOptions` 需要一个 CFDictionary 选项。
 objc2-core-foundation = "0.3.2"
+# 会话窗口 v5 浮光玻璃：透明窗口 + NSVisualEffectView 背景模糊（backdrop.rs）。
+# 版本与本仓其它 macOS crate（mac-capture / mac-audio）及 Cargo.lock 一致。
+objc2 = "0.6.4"
+objc2-foundation = "0.3.2"
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSGraphics",
+    "NSResponder",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+] }
 # 登录窗口 LaunchAgent 安装器：`geteuid` 判 root、`chown` 加固文件属主。
 libc = "0.2"
 
