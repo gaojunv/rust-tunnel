@@ -314,12 +314,11 @@ mod macos_impl {
         NSAutoresizingMaskOptions, NSApplication, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
         NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode,
     };
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::ClassType;
     use objc2_foundation::MainThreadMarker;
 
     use super::{cache, SESSION_TITLE_PREFIX};
-
-    /// 挂在内容视图上的 `NSVisualEffectView` 的 tag（识别/替换自己垫的那一层）。
-    const FX_TAG: isize = 0x5254_554E; // "RTUN"
 
     pub(super) fn sync(dark: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -352,9 +351,11 @@ mod macos_impl {
         let Some(content) = window.contentView() else {
             return;
         };
+        // 识别自己垫的那层：NSView 的 `tag` 是只读属性（没有 `setTag:`），改为按类判断。
+        // eframe 的窗口内容视图里不会有其它 NSVisualEffectView，直接摘掉同类子视图即可。
         let subviews = content.subviews();
         for view in subviews.iter() {
-            if view.tag() == FX_TAG {
+            if view.isKindOfClass(NSVisualEffectView::class()) {
                 view.removeFromSuperview();
             }
         }
@@ -373,11 +374,6 @@ mod macos_impl {
         fx.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         fx.setState(NSVisualEffectState::Active);
         fx.setAppearance(Some(&appearance));
-        // SAFETY: `fx` 是有效的 NSVisualEffectView；`setTag:` 是 NSView 的标准方法，
-        // 参数是 NSInteger（isize）。objc2-app-kit 0.3.2 的生成绑定只暴露了 getter `tag()`。
-        unsafe {
-            let _: () = objc2::msg_send![&*fx, setTag: FX_TAG];
-        }
         fx.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -390,8 +386,6 @@ mod macos_impl {
 mod tests {
     use super::{configure_for_renderer, dx12_requested, real_alpha};
 
-    /// 渲染器配置到 `real_alpha` 的映射：macOS 恒真；Windows 只在 wgpu + DX12 时为真；
-    /// 其它平台恒假。
     #[test]
     fn configure_for_renderer_maps_platform_and_backend() {
         configure_for_renderer(true);
