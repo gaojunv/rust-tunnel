@@ -3270,9 +3270,20 @@ fn paint_image(
         } => {
             // 零拷贝直出：解码器 GPU 共享纹理经 DX12 导入后由单纹理着色器采样上屏；
             // 视口/scissor 仍由 egui-wgpu 按回调 `rect` 设定（与 NV12 路径同一布局与缩放）。
+            // 放大增强（FSR1 / CAS）与 NV12 路径同一口径：开关决定传 0 还是滑杆强度，
+            // 算法与物理像素尺寸一并传给回调，由着色器按放大区间决定是否真正锐化。
+            let sharpen = if v.sharpen {
+                crate::remote::nv12_renderer::cas_sharpen_strength(v.sharpen_strength)
+            } else {
+                0.0
+            };
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 rect,
-                ZeroCopyCallback::new(Arc::clone(frame), *target_format),
+                ZeroCopyCallback::new(Arc::clone(frame), *target_format).with_sharpen(
+                    sharpen,
+                    v.upscale_mode == crate::prefs::UpscaleMode::Fsr,
+                    physical_size(rect, ppp),
+                ),
             ));
         }
     }

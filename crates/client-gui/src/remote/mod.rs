@@ -35,6 +35,8 @@ pub mod nv12_renderer;
 pub mod zero_copy;
 // 零拷贝直出帧的 wgpu 着色器上屏（`ZeroCopyCallback`）；与 `nv12_renderer` 同套 egui 管线约定。
 pub mod zero_copy_renderer;
+// 零拷贝直出路径的 FSR1（EASU + RCAS）放大增强：单张 BGRA8 源按 luma 锐化。
+mod zero_copy_fsr;
 // NV12 上屏埋点（解码完成 → wgpu `paint` 回调的 present_ms、合并/跳过帧计数）：全平台编译，
 // 写入点在 `GuiFrameSink` 与 `Nv12Callback::paint`，读取接口/周期日志见模块文档。
 pub mod present_stats;
