@@ -453,3 +453,95 @@ cargo build --release -p rust-tunnel-remote --example loopback_bench --target x8
 | `cargo test -p rust-tunnel-client-gui --bin rust-tunnel-client-gui` | 328 passed / 0 failed / 4 ignored |
 | clippy `-D warnings`（remote lib+tests、win-video lib、client-gui bin、loopback_bench example） | 通过 |
 | `rustfmt --check`（本轮改动文件） | 通过 |
+
+
+---
+
+## 9. 2026-12-26：最大化/最小化浏览器瞬间画面发糊
+
+现场：本机远程 WORK-PC（4K 原生档 `Native` / 60 fps / H.264 / 60 Mbps 上限），在对端最大化/最小化
+浏览器时画面明显发糊，要 1 秒多才恢复清晰。
+
+### 9.1 真机探针（4K60 H.264 NVENC 原生 60 Mbps）
+
+在 `win-video/nvenc/encoder.rs` 用真机测试驱动 3840×2160@60 的 BGRA 输入：静态文本桌面 10 帧 →
+10 帧整屏切换（模拟最大化动画，每帧换内容）→ 新画面静止 90 帧（66 ms 保活），逐帧记录字节、
+驱动 `frameAvgQP` 与 `AdaptiveQp` 当前 QP 上限。
+
+改前（HEAD `da6e3f66`）：
+
+- 切换第 1 帧起自适应 QP 上限 20→26→38→44→46（约 250 ms 拉满）：切换帧以 QP 32–46 编出
+  1.1–3.1 MB，4K 文本在 QP 30 以上已不可读；动画帧与紧随其后的静止参考帧都是糊的。
+- 画面静止后要 4 个安静窗口（≈1 s）才回落 20（干净时的回落），回落瞬间编码器吐一张 4.5 MB
+  整屏补齐帧（QP 20），该帧又计为超预算把上限顶回 26 约 0.8 s；GDR 刷新条纹（78 KB/帧）到
+  t≈4.9 s 才开始。
+- 从切换开始到收到清晰整屏帧 ≈ **1.3 s**。
+
+另外实测：驱动在 `NV_ENC_LOCK_BITSTREAM` 里**不填** `intraMBCount / interMBCount / averageMVX/Y`
+（恒为 0，只填 `frameAvgQP / frameSatd`），所以 `classify_content` 的 `TextUi` / 准静止分支在真机
+上不会命中，非静止窗口一律按 `HighEntropy` 处理——「内容自适应 QP（W2-3）」实际退化为旧的
+「字节/预算」策略。这是后续单独修复的方向（需要换统计来源），不在本次改动内。
+
+### 9.2 改动（`crates/win-video/src/nvenc/encoder.rs`）
+
+| 改动 | 说明 |
+|---|---|
+| `QP_RAISE_HOLD`（300 ms，墙钟） | 超预算必须**持续**这么久才允许把 QP 上限从画质地板抬起来（首个超预算窗口不再立刻 +6）；一次性整屏切换动画仍按 QP 20 编，不再被 QP 38–46 量化。上限已高于地板时不再拦；`set_peak_bps` 砍码率（QoS 降档）直接旁路，收敛不延迟 |
+| `STATIC_QUIET_WINDOWS_TO_RECOVER = 2` | 真正静止（逐像素不变、单帧 ≤16 KiB、均值 ≤4 KiB）的回落门槛 4 窗 → 2 窗，静止后约 0.4 s 收回画质地板并出补齐帧；非静止/切换间隙场景仍用原来的 4 窗门槛防 QP 振荡 |
+| 单测时钟 | `AdaptiveQp` 的「超预算持续多久」用线程局部假时钟（单测每次取时刻 +100 ms），300 ms 门槛可确定演算；窗口时长仍由帧数先到关窗 |
+
+### 9.3 改后真机结果（同场景、真实时钟）
+
+- 切换前 9 帧（≈300 ms）QP 保持 20，仅动画尾帧升到 26 → 32；静止后 0.4 s 回 20、0.5 s 时出新画面：
+  从切换开始到清晰整屏帧 ≈ **0.5 s**（改前 ≈1.3 s），且切换期间的帧不再是糊帧。
+- 代价：画质地板下的整屏切换帧更大（高密度文本探针 6.5 MB/帧，实际桌面小得多）。真实会话里
+  被控端 `EncodeBudget` 令牌桶按链路预算在编码前跳过超额可选帧（不破坏参考链），表现为切换动画
+  少几帧、停在屏幕上的每一帧都是清晰的。
+- 验证：`cargo test -p rust-tunnel-win-video --lib --target x86_64-pc-windows-gnu`
+  **218 passed / 0 failed / 5 ignored**（含新增 `transient_fullscreen_switch_does_not_raise_qp_from_floor`）；
+  `cargo clippy -p rust-tunnel-win-video --lib -- -D warnings` 通过。
+
+
+
+---
+
+## 10. 2026-12-26（补）：被控端是 Intel QSV 时的同款发糊
+
+WORK-PC（被控端）走的是 **Intel® Quick Sync Video H.264 Encoder MFT**（集成显卡采集 + MFT 编码），
+不是 NVENC，所以 §9 的 NVENC AdaptiveQp 改动对它无效；单独用本机 Intel Graphics 做了 MFT 真机探针
+（同款「静态文本桌面 → 8 帧整屏切换 → 新画面静止」序列，解码回 RGBA 算与源图的 MAD）。
+
+### 10.1 根因
+
+1. **`CODECAPI_AVEncVideoMaxQP` 的 `IsSupported` 在 QSV MFT 上是假阴性**：`IsSupported` 返回失败，
+   但 `SetValue(20)` 成功且 `GetValue` 回读 `UI4(20)`；`configure_codec_defaults` 原来按
+   `IsSupported` 跳过 → QSV 停在驱动默认 **`maxQP = 51`**（`AVEncCommonQuality` 在 QSV 上只写不可读，
+   质量下限完全靠它兜不住）。
+2. 结果：整屏切换帧被 QSV 码控量化到高 QP（1080p 探针：切换帧仅 334–475 KB，静止后 MAD **25.4**），
+   靠后续 P 帧残差逐帧补回来 —— 1080p 要 **~40 帧（约 2.5–3 s）** 才回到 MAD < 1。
+3. QSV 的 `CODECAPI_AVEncVideoGradualIntraRefresh` 也是假阳性：`IsSupported` 成功、`SetValue` 返回
+   `S_OK`，但 `GetValue` 回读恒为 0（未生效）→ `intra_refresh_enabled() == false`，没有 GDR 兜底，
+   糊只能等 P 帧残差或 10 s 周期 IDR。
+
+### 10.2 改动（`crates/win-video/src/mft_encoder/mod.rs`）
+
+- `configure_codec_defaults`：**不再用 `IsSupported` 当门槛**，直接 `SetValue(AVEncVideoMaxQP, max_qp)`
+  并用 `GetValue` 回读核对（新增 `variant_u32` 解释 `VT_UI4/VT_I4/VT_UI8/VT_BOOL`）；回读不一致或
+  `SetValue` 被拒才记 debug。NVIDIA MFT（`IsSupported` 正常）行为不变。新增单测
+  `variant_u32_reads_integer_and_bool_variants`。
+
+### 10.3 真机对比（本机 Intel Graphics，H.264，60 Mbps 上限）
+
+| 场景 | 改前（maxQP=51） | 改后（maxQP=20） |
+|---|---|---|
+| 1080p30 整屏切换帧 | 334–475 KB | 1.20 MB（按 QP 上限编，整帧清晰） |
+| 1080p30 切换完成首帧 MAD | 25.4（糊） | **1.84**（与稳态 ~0.9 同一量级，无糊帧） |
+| 1080p30 回到 MAD<1 的耗时 | ~2.5–3 s | 立即（0 帧） |
+| 4K60 整屏切换帧 / MAD | 未测（同机制） | 4.8 MB / **1.84**，之后立即稳态 ~1.38 |
+| `after-init MaxQP` | `51` | `20` |
+
+- 已有质量地板路径（NVENC `MAX_QP=20`）与此一致；QSV 现在同样把整屏切换帧按画质地板编，突发由被控端
+  `EncodeBudget` 令牌桶在编码前跳过超额可选帧来削峰（与 §9 相同取舍）。
+- 验证：`cargo test -p rust-tunnel-win-video --lib --target x86_64-pc-windows-gnu` → **219 passed / 0 failed / 5 ignored**；
+  `cargo clippy -p rust-tunnel-win-video --lib -- -D warnings` 通过。
+

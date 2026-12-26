@@ -552,6 +552,11 @@ struct AdaptiveQp {
     hot: bool,
     /// 超预算之后连续非超预算窗口数（见 [`QUIET_WINDOWS_TO_RECOVER`]）。
     quiet_windows: u32,
+    /// 本轮连续超预算窗口的起点（决定何时允许放宽 QP 上限，见 [`QP_RAISE_HOLD`]）；
+    /// 非超预算窗口清零。
+    over_since: Option<std::time::Instant>,
+    /// 砍码率（[`Self::set_peak_bps`] 下降）后的首个超预算窗口直接允许放宽，不等持续门槛。
+    qp_raise_hold_bypass: bool,
     /// 连续「静止/极小帧」窗口数：只有连续这么多个静止窗口才允许直接回画质地板。
     /// 快速切换时的窗口里往往混着一次整屏变化（字节未超 1.25× 但远大于静止保活），
     /// 不能算静止，否则回地板后下一次切换又出巨帧（QP 46↔20 周期振荡）。
@@ -719,7 +724,27 @@ const TEXT_QP_CAP_ABOVE_FLOOR: u32 = 12;
 /// 地板 20，下一次整屏变化又从 QP 20 编出 0.5–1.2 MB 巨帧，链路预算随即欠账跳帧——
 /// 现场 4K60 每 400 ms 切换一次实测只剩 5 fps。要求连续 4 个安静窗口（约 0.6–1 s）
 /// 才回落，既能扛住切换间隙，也能在真正静止后不到 1 秒恢复清晰。
+/// **真正静止**（逐像素不变、帧极小、无内容切换）走的更短门槛见
+/// [`STATIC_QUIET_WINDOWS_TO_RECOVER`]。
 const QUIET_WINDOWS_TO_RECOVER: u32 = 4;
+
+/// 超预算**持续**多久之后才允许首次放宽 QP 上限（见 [`AdaptiveQp::over_since`]）。
+///
+/// 整屏切换（最大化/最小化窗口、切标签、开应用）会连续几帧超出每帧预算，但这是**一次性**
+/// 场景切换而非持续运动：旧逻辑第一个超预算窗口就 +6，一次窗口切换动画（约 10–20 帧）就能
+/// 把上限推到 46——4K 文本在 QP 30 以上已糊成一团；画面静止后还要约 1 s 才回落、再吐一张
+/// 数 MB 的整屏补齐帧，用户看到的就是「最大化/最小化浏览器瞬间整屏糊掉、过一会儿才清晰」。
+/// 这里要求超预算连续持续这么久（按**墙钟**计，不受编码跳帧影响）才起步放宽：短促的切换
+/// 动画帧仍按画质地板编码；持续运动/视频在 ~0.3 s 后照常按 +6 阶梯收敛到硬上限
+/// （`set_peak_bps` 砍码率时直接旁路，不延迟 QoS 降档后的收敛）。
+const QP_RAISE_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// 真正静止（画面逐像素不变、无内容切换）时回落画质地板所需的连续窗口数。
+///
+/// 比 [`QUIET_WINDOWS_TO_RECOVER`] 短：后者防的是「切换间隙夹一个 66 ms 保活帧」把 QP 打回
+/// 地板导致 QP 46↔20 周期振荡；静止画面不存在这种间隙，早一点回落能把切换后「整屏发虚」的
+/// 尾巴从约 1 s 压到约 0.3 s。
+const STATIC_QUIET_WINDOWS_TO_RECOVER: u32 = 2;
 
 /// 静止窗口里允许出现的最大单帧字节数（16 KiB）。
 ///
@@ -996,6 +1021,31 @@ fn slow_link_wants_relaxed_idr(bitrate_bps: u32, width: u32, height: u32) -> boo
     budget_bits < expected_bits
 }
 
+/// `AdaptiveQp` 的当前时刻：生产＝真实单调时钟；单测＝线程局部假时钟（每次取时刻推进
+/// 100 ms），让 60 ms 快窗 / 300 ms 持续门槛的判定可确定演算，不受机器快慢影响。
+///
+/// 只用于「超预算持续多久」这一个判断；窗口自身的时长（`window_started.elapsed()`）仍走
+/// 真实时钟，单测里照旧由帧数先到关窗。
+fn adaptive_clock_now() -> std::time::Instant {
+    #[cfg(test)]
+    {
+        use std::cell::RefCell;
+        thread_local! {
+            static ADAPTIVE_TEST_CLOCK: RefCell<std::time::Instant> =
+                RefCell::new(std::time::Instant::now());
+        }
+        ADAPTIVE_TEST_CLOCK.with(|clock| {
+            let mut at = clock.borrow_mut();
+            *at += std::time::Duration::from_millis(100);
+            *at
+        })
+    }
+    #[cfg(not(test))]
+    {
+        std::time::Instant::now()
+    }
+}
+
 impl AdaptiveQp {
     fn new(peak_bps: u32, fps: u32, base_qp: u32, hard_cap: u32, initial_qp: u32) -> Self {
         let hard_cap = hard_cap.max(base_qp);
@@ -1011,6 +1061,8 @@ impl AdaptiveQp {
             motion: MotionSummary::default(),
             window_started: std::time::Instant::now(),
             hot: true,
+            over_since: None,
+            qp_raise_hold_bypass: false,
             quiet_windows: 0,
             static_streak: 0,
             max_frame_bytes: 0,
@@ -1057,8 +1109,10 @@ impl AdaptiveQp {
         let decreased = peak_bps.max(1) < self.peak_bps;
         self.peak_bps = peak_bps.max(1);
         if decreased {
-            // QoS 砍码率后要立刻快收敛，不等 250 ms 窗口。
+            // QoS 砍码率后要立刻快收敛，不等 250 ms 窗口；也不受放宽前的持续门槛约束
+            // （链路已经被砍，多等 300 ms 只会继续堆大帧）。
             self.hot = true;
+            self.qp_raise_hold_bypass = true;
         }
         self.reset_window();
     }
@@ -1078,6 +1132,7 @@ impl AdaptiveQp {
     /// 记一帧编码反馈（字节数 + 可选驱动统计，零分配）；窗口满时返回需要应用的
     /// QP 上限（`None` = 不调整）。
     fn on_frame_feedback(&mut self, feedback: FrameFeedback) -> Option<QpUpdate> {
+        let now = adaptive_clock_now();
         self.window = self.window.saturating_add(1);
         self.bytes = self
             .bytes
@@ -1115,11 +1170,24 @@ impl AdaptiveQp {
             quiet = self.quiet_windows,
             "NVENC 自适应 QP 窗口结算"
         );
-        let candidate = if self.content_adapt {
+        let mut candidate = if self.content_adapt {
             next_qp_for_class(class, ratio, self.current_qp, self.base_qp, self.hard_cap)
         } else {
             legacy_next_qp(ratio, self.current_qp, self.base_qp, self.hard_cap)
         };
+        if over {
+            let since = *self.over_since.get_or_insert_with(adaptive_clock_now);
+            // 放宽前的「持续超预算」门槛（[`QP_RAISE_HOLD`]）：一次性整屏切换不跟着把 QP
+            // 拉满；上限一旦已经离开画质地板就不再拦（回落/再升都按既有阶梯走）。
+            let hold_ok =
+                self.qp_raise_hold_bypass || now.saturating_duration_since(since) >= QP_RAISE_HOLD;
+            if !hold_ok && candidate > self.current_qp && self.current_qp <= self.base_qp {
+                candidate = self.current_qp;
+            }
+        } else {
+            self.over_since = None;
+            self.qp_raise_hold_bypass = false;
+        }
         // 超预算后的安静窗口只计数、不让 QP 立刻回落：快速切换/滚动间隙里的保活帧不能把
         // QP 上限推回画质地板（否则下一次整屏变化又出巨帧，见 [`QUIET_WINDOWS_TO_RECOVER`]）。
         let next = if over {
@@ -1142,10 +1210,16 @@ impl AdaptiveQp {
             // 「直接回画质地板」只给真正连续静止的画面：只要中间夹着一个非静止窗口
             // （整屏切换帧/滚动帧——即便它在高 QP 下字节低于预算），就只允许按常规
             // 恢复阶梯（-4）慢慢降，避免 QP 在高位与地板之间来回振荡。
-            let recover_allowed = !self.content_adapt
-                || class != ContentClass::Static
-                || (really_static && self.static_streak >= QUIET_WINDOWS_TO_RECOVER);
-            if recover_allowed && self.quiet_windows >= QUIET_WINDOWS_TO_RECOVER {
+            // 真正静止（逐像素不变）时用更短的窗口数门槛（[`STATIC_QUIET_WINDOWS_TO_RECOVER`]）：
+            // 切换动画一停就把上限收回地板，不让模糊参考帧多留半秒。
+            let recover_allowed =
+                !self.content_adapt || class != ContentClass::Static || really_static;
+            let streak_ok = if really_static {
+                self.static_streak >= STATIC_QUIET_WINDOWS_TO_RECOVER
+            } else {
+                self.quiet_windows >= QUIET_WINDOWS_TO_RECOVER
+            };
+            if recover_allowed && streak_ok {
                 candidate
             } else {
                 self.current_qp
@@ -4110,14 +4184,16 @@ mod tests {
             aqp.on_frame(162_000);
         }
         assert_eq!(aqp.current_qp(), ADAPTIVE_QP_CAP);
-        // 静止画面每帧 2 KB（远低于预算）：超预算后前 4 个安静窗口只计数、不回落
-        // （快窗 3 帧 + 常规窗 15 帧 × 3），第 4 个安静窗口（第 48 帧）直接回画质地板 20。
-        let mut qp = None;
-        for _ in 0..47 {
-            assert_eq!(aqp.on_frame(2_000), None, "冷却窗口内不得回落");
+        // 静止画面每帧 2 KB（远低于预算）：真正静止只用连续 2 个窗口就回画质地板
+        // （快窗 3 帧 + 首个常规窗 15 帧 = 第 18 帧）。
+        for _ in 0..17 {
+            assert_eq!(aqp.on_frame(2_000), None, "静止窗口未满前不得回落");
         }
-        qp = qp.or(aqp.on_frame(2_000));
-        assert_eq!(qp, Some(20), "连续安静窗口后回落到画质地板");
+        assert_eq!(
+            aqp.on_frame(2_000),
+            Some(20),
+            "连续 2 个真正静止窗口后回落到画质地板"
+        );
         assert_eq!(aqp.current_qp(), 20);
         // 已在地板时继续低熵不再产出调整。
         for _ in 0..(2 * 15) {
@@ -4140,14 +4216,14 @@ mod tests {
         assert_eq!(aqp.on_frame(35_000), None);
         assert_eq!(aqp.on_frame(35_000), None);
         assert_eq!(aqp.on_frame(35_000), Some(26), "严重超预算按 60 ms 快窗 +6");
-        // 连续低熵帧：超预算后的前 4 个安静窗口保持 QP（3+15+15+15 帧），第 48 帧回地板。
+        // 连续低熵帧（真正静止）：快窗 3 帧 + 常规窗 15 帧 = 第 18 帧回地板。
         let mut quiet = Vec::new();
-        for _ in 0..47 {
+        for _ in 0..17 {
             quiet.push(aqp.on_frame(10));
         }
         assert!(
             quiet.iter().all(Option::is_none),
-            "冷却窗口不降档：{quiet:?}"
+            "静止窗口未满不降档：{quiet:?}"
         );
         assert_eq!(aqp.on_frame(10), Some(20));
         // 未满一个常规窗口（fps=60 → 15 帧）不调整。
@@ -4447,13 +4523,14 @@ mod tests {
         let start = |enabled: bool| {
             AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 40).with_content_adapt(enabled)
         };
-        // 15 KB/帧 ÷ 35 KB = 0.43×（落在 0.25–0.5× 的「欠预算」带）。
+        // 15 KB/帧 ÷ 35 KB = 0.43×（落在 0.25–0.5× 的「欠预算」带）。返回该段里**最后一次**
+        // 触发过的调整（真正静止时会更早回地板，之后不再产出调整）。
         let feed_quiet = |aqp: &mut AdaptiveQp, bytes: usize, mv: u64| {
             let mut last = None;
             for _ in 0..48 {
-                last = aqp
-                    .on_frame_feedback(stats_feedback(bytes, mv))
-                    .map(|u| u.qp);
+                if let Some(update) = aqp.on_frame_feedback(stats_feedback(bytes, mv)) {
+                    last = Some(update.qp);
+                }
             }
             last
         };
@@ -4488,25 +4565,46 @@ mod tests {
     #[test]
     fn brief_static_gap_between_bursts_does_not_reset_qp_floor() {
         let mut aqp = AdaptiveQp::new(24_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
-        // 一次整屏变化窗口（3 帧快窗，严重超预算 +6）把 QP 从 20 推到 26。
-        for _ in 0..2 {
-            assert_eq!(aqp.on_frame(100_000), None);
+        // 一次整屏变化：首个超预算快窗（3 帧）被「持续超预算」门槛挡住（见 QP_RAISE_HOLD），
+        // 连续第二个快窗（第 6 帧，假时钟已过 300 ms）才 +6 把 QP 从 20 推到 26。
+        for _ in 0..5 {
+            assert_eq!(aqp.on_frame(100_000), None, "首个超预算窗口不放宽 QP");
         }
         assert_eq!(aqp.on_frame(100_000), Some(26));
         assert_eq!(aqp.current_qp(), 26);
-        // 66 ms 静止保活：极小的几帧（可能跨 1–2 个安静窗口）只计数，不回地板。
-        // 3（快窗）+15+15 = 33 帧 = 3 个安静窗口；第 4 个窗口尚未结算，QP 保持 23。
-        for _ in 0..33 {
+        // 66 ms 静止保活（一个快窗的 3 帧极小帧）只计数，不回地板（真正静止的回落门槛是
+        // 连续 2 个窗口 = 3 + 15 帧）。
+        for _ in 0..3 {
             assert_eq!(aqp.on_frame(1_000), None, "切换间隙的保活帧不得重置 QP");
         }
         assert_eq!(aqp.current_qp(), 26);
         // 下一次整屏变化：在已有 QP 26 的基础上继续 +6，而不是从 20 重新开始。
-        // （上一步没有超预算窗口，窗口已回到 15 帧的常规长度。）
         let mut next = None;
         for _ in 0..15 {
             next = aqp.on_frame(100_000).or(next);
         }
         assert_eq!(next, Some(32));
+    }
+
+    /// 最大化/最小化浏览器回归：一次短促的整屏切换（一个快窗内的 3 帧全屏变化）不得把
+    /// QP 上限从画质地板拉起来；随后的静止画面也不产生任何调整。
+    #[test]
+    fn transient_fullscreen_switch_does_not_raise_qp_from_floor() {
+        // 60 Mbps / 60 fps：均值预算 ≈ 87.5 KB/帧；整屏切换帧 800 KB（约 9× 超预算）。
+        let mut aqp = AdaptiveQp::new(60_000_000, 60, 20, ADAPTIVE_QP_CAP, 20);
+        for _ in 0..3 {
+            assert_eq!(
+                aqp.on_frame(800_000),
+                None,
+                "短促整屏切换（未达持续门槛）不得放宽 QP"
+            );
+        }
+        assert_eq!(aqp.current_qp(), 20);
+        // 切换结束、画面静止：极小保活帧不再产生任何调整（一直停在地板）。
+        for _ in 0..30 {
+            assert_eq!(aqp.on_frame(250), None);
+        }
+        assert_eq!(aqp.current_qp(), 20);
     }
 
     /// 快速切换回归：高 QP 下整屏切换帧本身字节低于预算（HighEntropy under），不能把它
