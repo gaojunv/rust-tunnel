@@ -8,19 +8,19 @@
 //! # 窗口 chrome（v5：悬浮玻璃胶囊，取代 v4 的贴边 Edge 标签栏）
 //!
 //! 会话窗口与主窗口同款**无边框**（Windows `decorations(false)`；macOS fullsize content view +
-//! 原生红绿灯，左侧让位 78）。顶部 **68px 顶栏**（`TopBottomPanel::top`，**布局占位**，不遮画面）
+//! 原生红绿灯，左侧让位 78）。顶部 **54px 顶栏**（`TopBottomPanel::top`，**布局占位**，不遮画面）
 //! 是一块透明玻璃架：`backdrop::real_alpha() == true`（macOS 的 NSVisualEffectView、Windows
 //! 的 wgpu DX12 + DirectComposition visual → DWM Acrylic，见 `crate::backdrop`）时顶条不画
 //! 底色、透出系统模糊；为 `false`（Glow / 非 DX12 后端）时由 `theme::paint_glass_backdrop`
 //! 自绘极光玻璃底（与方案 A 效果图一致）：
-//! - **左胶囊**（r16 玻璃、42 高、距左 16；macOS 距左 78 让开红绿灯）：每个连上的远程桌面
+//! - **左胶囊**（r14 玻璃、38 高、距左 16；macOS 距左 78 让开红绿灯）：每个连上的远程桌面
 //!   一个标签（单会话也显示一枚）；激活标签 = 胶囊内浅色 chip（`glass_chip`）+ 顶缘高光，
 //!   未激活 hover 淡底；被控标签禁用；✕ 只断开该会话；放不下先压名称宽（每枚名称下限 36），
 //!   仍放不下才在胶囊内横向滚动（无浮条，激活标签自动滚进可视区）。点未激活标签
 //!   = 激活那条会话的窗口。
-//! - **右胶囊**（同款 r16 玻璃、距右 16）：6 个 32×32 菜单图标（显示屏 / 画质 / 窗口 / 声音 /
+//! - **右胶囊**（同款 r14 玻璃、距右 16）：6 个 30×30 菜单图标（显示屏 / 画质 / 窗口 / 声音 /
 //!   交互 / 工具，激活 = 靛→紫渐变实底 + 光晕 + 白图标；tooltip 恒带当前值摘要）→ 细竖线 →
-//!   全屏开关 →（Windows）细竖线 + caption 3 键（最小化 / 最大化·还原 / 关闭，28×32 r10）。
+//!   全屏开关 →（Windows）细竖线 + caption 3 键（最小化 / 最大化·还原 / 关闭，28×30 r10）。
 //!   菜单按钮像浏览器工具栏一样排在 caption 左边；macOS 不画 caption（原生红绿灯在左）。
 //! - 点菜单向下展开 **382 宽玻璃面板**（r24、`glass_panel`、`shadow_3`、160ms 自 -8px 滑入），
 //!   右缘贴近触发它的菜单按钮；面板互斥、点外 / Esc 关闭；面板开着时键鼠不注入远端。
@@ -94,20 +94,20 @@ fn sid(session_id: &str, tag: &'static str) -> egui::Id {
     egui::Id::new((session_id, tag))
 }
 
-/// 会话窗口顶部浮光玻璃顶栏高度（68 = 上 13 + 胶囊 42 + 下 13；下方紧接画面）。
-const TOP_BAR_HEIGHT: f32 = 68.0;
+/// 会话窗口顶部浮光玻璃顶栏高度（54 = 上 8 + 胶囊 38 + 下 8；下方紧接画面）。
+const TOP_BAR_HEIGHT: f32 = 54.0;
 
-/// 玻璃胶囊高度（42 = 上下各 5 内边距 + 32 控件高）。
-const CAPSULE_H: f32 = 42.0;
+/// 玻璃胶囊高度（38 = 上下各 4 内边距 + 30 控件高）。
+const CAPSULE_H: f32 = 38.0;
 
-/// 胶囊距顶栏上缘（(68 − 42) / 2 = 13）。
-const CAPSULE_TOP: f32 = 13.0;
+/// 胶囊距顶栏上缘（(54 − 38) / 2 = 8）。
+const CAPSULE_TOP: f32 = 8.0;
 
-/// 胶囊圆角（r16，与主窗口卡片同族）。
-const CAPSULE_R: u8 = 16;
+/// 胶囊圆角（r14，与主窗口卡片同族；38 高胶囊两侧各留 5 直边）。
+const CAPSULE_R: u8 = 14;
 
-/// 胶囊内边距（左右；上下正好 5 + 32 + 5 = 42）。
-const CAPSULE_PAD: f32 = 5.0;
+/// 胶囊内边距（左右；上下正好 4 + 30 + 4 = 38）。
+const CAPSULE_PAD: f32 = 4.0;
 
 /// 胶囊距窗口左右缘的边距。
 const CAPSULE_MARGIN: f32 = 16.0;
@@ -115,23 +115,23 @@ const CAPSULE_MARGIN: f32 = 16.0;
 /// 左胶囊与右胶囊之间的最小间距。
 const CAPSULE_GAP: f32 = 10.0;
 
-/// 标签高度（32，正好填满胶囊内高）。
-const TAB_HEIGHT: f32 = 32.0;
+/// 标签高度（30，正好填满胶囊内高）。
+const TAB_HEIGHT: f32 = 30.0;
 
 /// 单个标签自然最大宽度（超出截断名称；放不下先压名称列，见 [`fit_tab_widths`]）。
 const TAB_MAX_W: f32 = 200.0;
 
-/// 顶栏菜单按钮（32×32）与全屏开关的边长。
-const MENU_BTN: f32 = 32.0;
+/// 顶栏菜单按钮（30×30）与全屏开关的边长。
+const MENU_BTN: f32 = 30.0;
 
 /// 胶囊内竖向分隔线：1px 线 + 左右各 5 内缩。
-const BAR_DIVIDER_H: f32 = 18.0;
+const BAR_DIVIDER_H: f32 = 16.0;
 const BAR_DIVIDER_MARGIN: f32 = 5.0;
 
-/// Windows caption 三键宽（28×32 r10）；三键总宽 84。
+/// Windows caption 三键宽（28×30 r10）；三键总宽 84。
 const CAPTION_BTN_W: f32 = 28.0;
 
-/// 下拉面板与顶栏底边的间距（0：面板顶 = 胶囊底 55 + 13 = 68 = 顶栏底）。
+/// 下拉面板与顶栏底边的间距（0：面板顶 = 胶囊底 46 + 8 = 54 = 顶栏底）。
 const PANEL_GAP: f32 = 0.0;
 
 /// 下拉面板顶（浮层锚点 y；不参与布局）。
@@ -155,7 +155,7 @@ const PANEL_ENTER: Duration = Duration::from_millis(160);
 /// 面板入场的位移（像素）。
 const PANEL_SLIDE_PX: f32 = 8.0;
 
-/// 重连条距窗口上缘：顶栏 68 + 12 = 80（浮层）。
+/// 重连条距窗口上缘：顶栏 54 + 12 = 66（浮层）。
 const RECONNECT_TOP: f32 = TOP_BAR_HEIGHT + 12.0;
 
 /// 「测延迟」点击后按钮文字保持「已发送」的时长。
@@ -314,7 +314,7 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
             v.inner_size
         };
 
-        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 68px 浮光玻璃顶栏提供标签/
+        // 会话窗口同样无边框：Windows `decorations(false)`（顶部 54px 浮光玻璃顶栏提供标签/
         // 拖拽/caption）；macOS 用全尺寸内容视图 + 原生红绿灯（标题隐藏、按钮保留，左侧让位 78）。
         // 透明交换链由 `backdrop::real_alpha()` 决定：macOS（Metal）与 Windows（wgpu DX12 +
         // DirectComposition visual，见 `vendor/egui-wgpu` / `vendor/wgpu-hal` 的补丁）为真，
@@ -652,7 +652,7 @@ fn handle_switch_shortcuts(
 ///
 /// # 层次（由下到上）
 ///
-/// 顶栏（布局）→ 右侧栏（真面板）→ 画面 → 下拉面板（顶 68）/ 重连条（y = 80）/
+/// 顶栏（布局）→ 右侧栏（真面板）→ 画面 → 下拉面板（顶 54）/ 重连条（y = 66）/
 /// 统计角标（左下）/ 首次提示（底 12）/ 全屏 HUD（全屏时顶部居中）/ 锁屏确认（Modal）→
 /// 8 向缩放热区（最后创建 → 同层内优先命中）。
 fn render(
@@ -851,9 +851,9 @@ fn side_panel(
         });
 }
 
-// ── 68px 浮光玻璃顶栏（v5） ───────────────────────────────────────────────────
+// ── 54px 浮光玻璃顶栏（v5） ───────────────────────────────────────────────────
 
-/// 右胶囊宽度：左右 pad 5 + 菜单钮 n×32 +（分隔 11 + 全屏 32）+（非 mac：分隔 11 + caption 3×28）。
+/// 右胶囊宽度：左右 pad 4 + 菜单钮 n×30 +（分隔 11 + 全屏 30）+（非 mac：分隔 11 + caption 3×28）。
 fn right_capsule_width(category_count: usize, macos: bool) -> f32 {
     let count = u16::try_from(category_count).map_or(0.0, f32::from);
     let divider_and_fullscreen = 1.0 + BAR_DIVIDER_MARGIN * 2.0 + MENU_BTN;
@@ -865,8 +865,8 @@ fn right_capsule_width(category_count: usize, macos: bool) -> f32 {
     CAPSULE_PAD * 2.0 + count * MENU_BTN + divider_and_fullscreen + captions
 }
 
-/// 会话窗口顶部 68px 玻璃顶栏：**布局 chrome，不消失**；透明底（透出系统模糊）+ 左右两枚
-/// r16 玻璃胶囊。
+/// 会话窗口顶部 54px 玻璃顶栏：**布局 chrome，不消失**；透明底（透出系统模糊）+ 左右两枚
+/// r14 玻璃胶囊（高 38、距顶 8）。
 ///
 /// 结构（左 → 右）：左胶囊 = 会话标签条（macOS 距左 78 让开原生红绿灯）→ 空白拖拽区 →
 /// 右胶囊 = 6 栏菜单 + 分隔 + 全屏 +（Windows）分隔 + caption 3 键。
@@ -941,6 +941,7 @@ fn top_bar(
                     Icon::Fullscreen,
                     false,
                     "切换全屏（F11；全屏时 Esc 退出）",
+                    MENU_BTN,
                 )
                 .clicked()
                 {
@@ -950,8 +951,13 @@ fn top_bar(
                 {
                     bar_divider(&mut right, &p);
                     // caption 3 键（左→右：最小化 / 最大化·还原 / 关闭）。
-                    if widgets::glass_caption_button(&mut right, widgets::CaptionKind::Minimize)
-                        .clicked()
+                    let caption_size = egui::vec2(CAPTION_BTN_W, MENU_BTN);
+                    if widgets::glass_caption_button(
+                        &mut right,
+                        widgets::CaptionKind::Minimize,
+                        caption_size,
+                    )
+                    .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
@@ -961,11 +967,15 @@ fn top_bar(
                     } else {
                         widgets::CaptionKind::Maximize
                     };
-                    if widgets::glass_caption_button(&mut right, max_kind).clicked() {
+                    if widgets::glass_caption_button(&mut right, max_kind, caption_size).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
-                    if widgets::glass_caption_button(&mut right, widgets::CaptionKind::Close)
-                        .clicked()
+                    if widgets::glass_caption_button(
+                        &mut right,
+                        widgets::CaptionKind::Close,
+                        caption_size,
+                    )
+                    .clicked()
                     {
                         hidden = true;
                         hide_window(ctx, v, session);
@@ -1010,16 +1020,20 @@ fn top_bar(
     hidden
 }
 
-/// 标签条：铺在左胶囊内（四周 `CAPSULE_PAD` 内边距、32 高居中）；宽度由 `top_bar` 用
+/// 标签条：铺在左胶囊内（四周 `CAPSULE_PAD` 内边距、30 高居中）；宽度由 `top_bar` 用
 /// [`fit_tab_widths`] 按胶囊可用宽统一预算后传入。
 ///
 /// # 多开（v4.1）
 ///
 /// 放得下时每枚标签取自然宽（名称封顶 `TAB_MAX_W`）；放不下先把各标签的名称列等比压窄
 /// （每枚不少于 `TAB_MIN_NAME_W`）直到恰好铺满胶囊——**不画横向滚动条**：egui 的悬浮滚动条
-/// 在 32px 标签高里正好压在名称上（且多窗口共享滚动偏移时更乱）。真压到最小宽还放不下时
+/// 在 30px 标签高里正好压在名称上（且多窗口共享滚动偏移时更乱）。真压到最小宽还放不下时
 /// 退回横向滚动（滚动条隐藏，滚轮 / 触控板横滑可用），并在窗口获得焦点 / 首次打开时把
 /// 本窗口的激活标签滚进可视区（`RemoteView::tab_scroll_to_own`）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "标签条按「胶囊矩形 / 视图状态 / 会话表 / 预算宽 / 调色板」取参；拆成结构体只会多一层只为凑 lint 的包装"
+)]
 fn tabs_ui(
     ui: &mut Ui,
     capsule: Rect,
@@ -1125,7 +1139,7 @@ fn count_f32(n: usize) -> f32 {
     u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
-/// 单个会话标签（浮光玻璃胶囊内）：高 32、r10；激活 = `glass_chip` 浅色块 + 顶缘内高光；
+/// 单个会话标签（浮光玻璃胶囊内）：高 30、r10；激活 = `glass_chip` 浅色块 + 顶缘内高光；
 /// 未激活 hover 淡底；状态点 7 + 名称 13（截断，最大宽 200）+（被控）`Lock` 10 +
 /// （持焦点）6px `accent` 点 + ✕（视觉 18 / 命中 26；激活或悬停才显示）。
 ///
@@ -1285,7 +1299,7 @@ fn category_hidden(kind: ControlPanelKind, mode: RemoteMode) -> bool {
         )
 }
 
-/// 顶栏菜单的 6 个图标按钮（32×32，从左到右 = `ControlPanelKind::ALL`；仅文件模式隐藏
+/// 顶栏菜单的 6 个图标按钮（30×30，从左到右 = `ControlPanelKind::ALL`；仅文件模式隐藏
 /// 显示屏 / 画质 / 声音）。点同一栏关闭、点其它栏直接切换；打开时记录按钮右缘作为面板锚点。
 ///
 /// 为什么用固定宽子 UI：调用方常处于 `right_to_left` 布局（caption 在右）；这里先按可见栏数
@@ -1381,7 +1395,7 @@ fn category_tip(
     }
 }
 
-/// 单个菜单按钮（玻璃胶囊内）：32×32、r10、图标 18。默认 `text_2`；hover 叠 `glass_chip` +
+/// 单个菜单按钮（玻璃胶囊内）：30×30、r10、图标 18。默认 `text_2`；hover 叠 `glass_chip` +
 /// `text_1`；激活（对应面板开）= 靛→紫渐变实底 + `accent_glow` 光晕 + 白色图标；禁用态
 /// `disabled` + tooltip 说明原因。返回（是否点击，按钮矩形供面板锚定）。
 fn category_button(
@@ -1439,7 +1453,7 @@ fn category_button(
         Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
         icon,
         fg,
-        1.6,
+        1.75,
     );
     if resp.has_focus() {
         widgets::paint_focus_ring(ui.painter(), rect, theme::R_MD, p);
@@ -1725,7 +1739,7 @@ fn fullscreen_hint(
 
 // ── 顶部菜单下拉面板（v5 玻璃浮层） ─────────────────────────────────────────────
 
-/// 顶栏菜单的下拉面板：宽 **382 固定**、顶 = 顶栏底 68、**右缘贴近触发它的菜单按钮**
+/// 顶栏菜单的下拉面板：宽 **382 固定**、顶 = 顶栏底 54、**右缘贴近触发它的菜单按钮**
 /// （`panel_right_inset` 记录按钮右缘到窗口右缘的距离，夹在 [12, W−382−12]）；r24、
 /// `glass_panel` 高不透明玻璃底、1px `glass_stroke`、`shadow_3`、padding 18
 /// （`theme::panel_frame`）；内容 > 420 高滚动（6px 浮条）。
@@ -2088,20 +2102,38 @@ fn quality_card(
     if selected {
         ui.painter()
             .add(egui::Shape::Rect(theme::accent_shadow(p).as_shape(rect, radius)));
-        theme::brand_fill(
-            ui.painter(),
-            rect,
-            f32::from(theme::R_LG),
-            p.accent_fill,
-            p.accent_to,
-            None,
-        );
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, theme::glass_rim(p)),
-            egui::StrokeKind::Inside,
-        );
+        if p.dark {
+            // 深色：方案 A 稿的「半透明」品牌渐变（`rgba(99,102,241,.40) → rgba(167,139,250,.16)`）
+            // 不能直接交给 egui 的 alpha 渐变——线性预乘会把低 alpha 亮蓝放大成实心亮块（实测
+            // 渲染成 #5D7EFF 几乎不透明）。这里用面板块色 `glass_plate` 与强调色**预混成不透明色**，观感等价：
+            // 卡片像透出深色玻璃底的淡靛→淡紫渐变。描边亮靛、勾选圆亮紫，均不透明。
+            let grad_from = theme::mix_color(p.glass_plate, p.accent, 0.40);
+            let grad_to = theme::mix_color(p.glass_plate, p.accent_to, 0.16);
+            theme::brand_fill(
+                ui.painter(),
+                rect,
+                f32::from(theme::R_LG),
+                grad_from,
+                grad_to,
+                None,
+            );
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, theme::lerp_toward_white(p.accent, 0.25)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            // 浅色：不透明品牌渐变（方案 A 稿 `#5A6BF2 → #7B6AF0`），描边透明，只留光晕。
+            theme::brand_fill(
+                ui.painter(),
+                rect,
+                f32::from(theme::R_LG),
+                p.accent_fill,
+                p.accent_to,
+                None,
+            );
+        }
     } else {
         let fill = if resp.hovered() {
             p.glass_plate_hover
@@ -2137,19 +2169,35 @@ fn quality_card(
         sub_color,
     );
     if selected {
-        // 右上 16 玻璃圆 + 白色 Check 10（圆心距右 16、距顶 16）。
-        let center = egui::pos2(rect.right() - 16.0, rect.top() + 16.0);
-        let badge = Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+        // 右上 18 实心勾选圆（方案 A 稿 `.a-check`：距右 10、距顶 10，亮紫蓝实心 + 白勾 +
+        // 品牌投影）。旧版「白 22% 圆 + 白勾」在浅/深两种底上都几乎看不见勾，改成实心。
+        let center = egui::pos2(rect.right() - 19.0, rect.top() + 19.0);
+        let badge = Rect::from_center_size(center, egui::vec2(18.0, 18.0));
+        let badge_shadow = if p.dark {
+            egui::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: p.accent_glow,
+            }
+        } else {
+            egui::Shadow {
+                offset: [0, 2],
+                blur: 6,
+                spread: 0,
+                color: with_fade(p.accent_fill, 0.16),
+            }
+        };
         ui.painter()
-            .circle_filled(center, 8.0, with_fade(Color32::WHITE, 0.22));
+            .add(badge_shadow.as_shape(badge, CornerRadius::same(9)));
         ui.painter()
-            .circle_stroke(center, 8.0, Stroke::new(1.0_f32, with_fade(Color32::WHITE, 0.55)));
+            .circle_filled(center, 9.0, theme::lerp_toward_white(p.accent_to, 0.28));
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(badge.center(), egui::vec2(10.0, 10.0)),
+            Rect::from_center_size(badge.center(), egui::vec2(11.0, 11.0)),
             Icon::Check,
             p.on_accent,
-            1.8,
+            2.0,
         );
     }
     if resp.has_focus() {
@@ -4782,21 +4830,21 @@ mod tests {
     /// （含 78 的 mac 红绿灯让位也不挤掉右键菜单）。
     #[test]
     fn top_bar_menu_cluster_fits_min_window_with_room_for_tabs() {
-        // 右胶囊：pad 5×2 + 菜单 6×32 + (分隔 11 + 全屏 32) + (分隔 11 + caption 3×28) = 340。
+        // 右胶囊：pad 4×2 + 菜单 6×30 + (分隔 11 + 全屏 30) + (分隔 11 + caption 3×28) = 324。
         let cluster = right_capsule_width(6, false);
-        assert!((cluster - 340.0).abs() < 1e-3, "右胶囊宽度应≈340：{cluster}");
+        assert!((cluster - 324.0).abs() < 1e-3, "右胶囊宽度应≈324：{cluster}");
         // 最小窗 640：扣掉右胶囊、左右边距与胶囊间距后，左胶囊仍有 274（容得下两枚短标签）。
         let left_room = MIN_INNER.x - CAPSULE_MARGIN - cluster - CAPSULE_GAP;
         assert!(
             left_room >= 200.0,
             "最小窗 {MIN_INNER:?} 扣掉右胶囊后应至少容得下一枚标签（{left_room}）"
         );
-        // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 32px 按钮，右胶囊更窄。
+        // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 30px 按钮，右胶囊更窄。
         let file_cluster = right_capsule_width(3, false);
         assert!(file_cluster < cluster);
-        // macOS 无 caption（红绿灯在左）：右胶囊只剩 10 + 6×32 + 43 = 245。
+        // macOS 无 caption（红绿灯在左）：右胶囊只剩 8 + 6×30 + 41 = 229。
         let mac_cluster = right_capsule_width(6, true);
-        assert!((mac_cluster - 245.0).abs() < 1e-3, "mac 右胶囊≈245：{mac_cluster}");
+        assert!((mac_cluster - 229.0).abs() < 1e-3, "mac 右胶囊≈229：{mac_cluster}");
         let mac_left_room =
             MIN_INNER.x - theme::MACOS_TRAFFIC_LIGHTS_W - mac_cluster - CAPSULE_GAP;
         assert!(
@@ -4809,7 +4857,7 @@ mod tests {
     /// 名称列而不是叠滚动条 / 越界；实在放不下才退回最小宽 + 横向滚动。
     #[test]
     fn tab_widths_shrink_to_fit_before_scrolling() {
-        // 最小窗 640 扣掉右簇（377-8 间距）与左内边距 8 后标签条可用宽约 263。
+        // 最小窗 640 扣掉右胶囊与左右内边距后标签条可用宽约 263。
         let (w, fits) = fit_tab_widths(&[57.0, 57.0], &[140.0, 140.0], 263.0);
         assert!(fits, "两枚长名应压缩名称后放下，不进入滚动");
         let total: f32 = w.iter().sum::<f32>() + TAB_SPACING;
@@ -4921,13 +4969,13 @@ mod tests {
         });
     }
 
-    /// 布局回归：顶栏（68）是布局 chrome → 画面区必须从 68 开始、全宽铺到底；面板顶 = 68
-    /// （胶囊底 55 + 13）；全屏分支不建顶栏 → 画面从 0 开始（chrome 全隐）。
+    /// 布局回归：顶栏（54）是布局 chrome → 画面区必须从 54 开始、全宽铺到底；面板顶 = 54
+    /// （胶囊底 46 + 8）；全屏分支不建顶栏 → 画面从 0 开始（chrome 全隐）。
     #[test]
     fn top_bar_is_layout_and_scene_starts_below_it() {
-        assert!((TOP_BAR_HEIGHT - 68.0).abs() < 1e-3);
-        assert!((PANEL_TOP - 68.0).abs() < 1e-3);
-        assert!((RECONNECT_TOP - 80.0).abs() < 1e-3);
+        assert!((TOP_BAR_HEIGHT - 54.0).abs() < 1e-3);
+        assert!((PANEL_TOP - 54.0).abs() < 1e-3);
+        assert!((RECONNECT_TOP - 66.0).abs() < 1e-3);
         assert!(
             (CAPSULE_TOP * 2.0 + CAPSULE_H - TOP_BAR_HEIGHT).abs() < 1e-3,
             "胶囊在顶栏内垂直居中"

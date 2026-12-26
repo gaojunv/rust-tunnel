@@ -1066,11 +1066,24 @@ pub fn glass_rim(p: &Palette) -> egui::Color32 {
 
 /// 强调光晕投影（激活菜单钮 / 选中票券）：`accent_glow` 色、向下 4、模糊 14。
 pub fn accent_shadow(p: &Palette) -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
-        spread: 0,
-        color: p.accent_glow,
+    if p.dark {
+        // 深色：紧贴四周的霓虹光晕（选中即发光）。
+        egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: p.accent_glow,
+        }
+    } else {
+        // 浅色：白底上饱和蓝「四周光晕」读起来像一圈脏蓝晕染（尤其卡片下方渗到下一张卡），
+        // 按方案 A 稿的浅色口径（`0 10px 24px rgba(90,107,242,.32)`）改成**向下投影**：
+        // 下移 8、扩散更大、颜色更淡。
+        egui::Shadow {
+            offset: [0, 8],
+            blur: 22,
+            spread: 0,
+            color: with_alpha(p.accent_fill, 44),
+        }
     }
 }
 
@@ -1145,8 +1158,8 @@ pub fn brand_fill(
         }
         let (top0, bottom0) = edge(x0);
         let (top1, bottom1) = edge(x1);
-        let c0 = lerp_color(from, to, t0);
-        let c1 = lerp_color(from, to, t1);
+        let c0 = lerp_rgba(from, to, t0);
+        let c1 = lerp_rgba(from, to, t1);
         let Ok(base) = u32::try_from(mesh.vertices.len()) else {
             break;
         };
@@ -1175,6 +1188,58 @@ pub fn brand_fill(
 }
 
 /// 两色之间线性插值（`t` 越界会被夹到 0..=1）。
+/// 不透明两色线性混合：`from` 占 `1 - t`、`to` 占 `t`（RGB 通道，alpha 恒 255）。
+///
+/// 透明叠加在 egui 0.31 的线性预乘下会被放大（α0.4 的亮蓝几乎渲染成实心），需要
+/// 「叠在深色面板上」的观感时，直接用本函数把底色调进去得到预混不透明色。
+#[must_use]
+pub fn mix_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
+    rgb(mix(
+        [from.r(), from.g(), from.b()],
+        [to.r(), to.g(), to.b()],
+        t,
+    ))
+}
+
+/// 把颜色朝白色提亮 `t`（0..1，保持原 alpha）：选中票券的勾选圆底用（比卡片渐变亮一档，
+/// 白勾才读得清）。
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "颜色通道是 0..=255 的定点数，四舍五入后落在 u8 范围内"
+)]
+pub fn lerp_toward_white(color: egui::Color32, t: f32) -> egui::Color32 {
+    let c = color.to_srgba_unmultiplied();
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8| -> u8 { (f32::from(x) + (255.0 - f32::from(x)) * t).round() as u8 };
+    egui::Color32::from_rgba_unmultiplied(ch(c[0]), ch(c[1]), ch(c[2]), c[3])
+}
+
+/// 带透明度的两端插值（`brand_fill` 渐变用）：按**非预乘** sRGBA 插值后再重新预乘。
+///
+/// 不能复用 [`lerp_color`]（它只插 RGB、丢掉 alpha）也不好在预乘色上直接插值（中段会偏暗）；
+/// 深色选中票券的半透明品牌渐变靠它保住两头各自的 alpha。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "颜色通道是 0..=255 的定点数，四舍五入后落在 u8 范围内"
+)]
+fn lerp_rgba(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
+    let a = from.to_srgba_unmultiplied();
+    let b = to.to_srgba_unmultiplied();
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| -> u8 {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8
+    };
+    egui::Color32::from_rgba_unmultiplied(
+        ch(a[0], b[0]),
+        ch(a[1], b[1]),
+        ch(a[2], b[2]),
+        ch(a[3], b[3]),
+    )
+}
+
 fn lerp_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     rgb(mix(
         [from.r(), from.g(), from.b()],

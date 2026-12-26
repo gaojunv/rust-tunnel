@@ -1,4 +1,6 @@
-//! 内置矢量图标：Fluent 风的 1.6px 描边线性图标。
+//! 内置矢量图标：24×24 网格的描边线性图标（顶栏菜单用 1.75 圆头圆角，方案 A，v6 改版）。
+//! 顶栏菜单 / 全屏 / caption 那几枚直接用 [Lucide](https://lucide.dev)（ISC 许可）的原始
+//! SVG path 数据，其余图标仍是手绘坐标；两种都由同一套 [`paint`] 描边。
 //!
 //! **为什么不用图标字体**：本 crate 只需要二十来个图标，引入字体库会多一个依赖、把二进制
 //! 再撑大几 MB，而且字形风格未必贴合 Win11。这里用 `Painter` 在 24×24 的设计网格上手绘，
@@ -87,19 +89,19 @@ pub enum Icon {
         )
     )]
     Switch,
-    /// 控制中心「显示屏」：两台错位的显示器。
+    /// 控制中心「显示屏」：Lucide `monitor`（v6 起直接用 Lucide path 数据）。
     ///
     /// 下列图标属于 v2 §9.5 的既定清单（`every_icon_is_listed` 已锁 55 项）。3A 只用得到
     /// 外壳/控件库需要的那些；其余暂无调用点，按项用 `cfg_attr(not(test), expect(dead_code))`
     /// 豁免——测试构建里 `every_icon_is_listed` 会构造全部变体，那时 `expect` 会变成未触发。
     Displays,
-    /// 控制中心「画质」：四角星。
+    /// 控制中心「画质」：Lucide `sparkle`（单颗曲边四角星）。
     Sparkle,
-    /// 控制中心「窗口」：带顶栏的应用窗口。
+    /// 控制中心「窗口」：Lucide `app-window-mac`（窗口 + 三枚标题点）。
     Window,
-    /// 控制中心「交互」：鼠标。
+    /// 控制中心「交互」：Lucide `mouse`（竖药丸 + 滚轮短线）。
     Mouse,
-    /// 控制中心「工具」：扳手。
+    /// 控制中心「工具」：Lucide `wrench`（开口扳手）。
     Wrench,
     /// 全屏。
     Fullscreen,
@@ -183,6 +185,369 @@ pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
     resp
 }
 
+// ── Lucide 图标原始 path 数据（v6：顶栏图标直接采用 Lucide，不再手工近似） ──────────────
+//
+// 存官方 `d` 串而不是手写坐标：形状以 lucide.dev 为准，视觉才能和设计稿一致；换图标时只改
+// 下面几行字符串。SVG 里的 `<rect rx>` / `<line>` 元素已按等价改写成 `d`（圆角矩形 → 弧，
+// 直线 → `h`/`v`）。Lucide 采用 ISC 许可（https://lucide.dev/license）。
+
+/// Lucide `monitor`：`<rect x=2 y=3 w=20 h=14 rx=2>` + 两条 `<line>`（支架）。
+const LUCIDE_MONITOR: &[&str] = &[
+    "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+    "M8 21h8",
+    "M12 17v4",
+];
+
+/// Lucide `sparkle`：单颗曲边四角星。
+const LUCIDE_SPARKLE: &[&str] = &["M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"];
+
+/// Lucide `app-window-mac`：`<rect x=2 y=4 w=20 h=16 rx=2>` + 三枚标题点（`h.01` 圆点）。
+const LUCIDE_APP_WINDOW_MAC: &[&str] = &[
+    "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+    "M6 8h.01",
+    "M10 8h.01",
+    "M14 8h.01",
+];
+
+/// Lucide `volume-2`：喇叭 + 两道声波。
+const LUCIDE_VOLUME_2: &[&str] = &[
+    "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
+    "M16 9a5 5 0 0 1 0 6",
+    "M19.364 18.364a9 9 0 0 0 0-12.728",
+];
+
+/// Lucide `volume-x`：喇叭 + 叉号（静音）。
+const LUCIDE_VOLUME_X: &[&str] = &[
+    "M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z",
+    "m16.5 14.5 5-5",
+    "m16.5 9.5 5 5",
+];
+
+/// Lucide `mouse`：`<rect x=5 y=2 w=14 h=20 rx=7>` + 滚轮短线。
+const LUCIDE_MOUSE: &[&str] = &[
+    "M12 2a7 7 0 0 0-7 7v6a7 7 0 0 0 14 0V9a7 7 0 0 0-7-7z",
+    "M12 6v4",
+];
+
+/// Lucide `maximize`：四角圆角括号（全屏）。
+const LUCIDE_MAXIMIZE: &[&str] = &[
+    "M8 3H5a2 2 0 0 0-2 2v3",
+    "M21 8V5a2 2 0 0 0-2-2h-3",
+    "M3 16v3a2 2 0 0 0 2 2h3",
+    "M16 21h3a2 2 0 0 0 2-2v-3",
+];
+
+/// Lucide `minus`：最小化短杠。
+const LUCIDE_MINUS: &[&str] = &["M5 12h14"];
+
+/// Lucide `square`：最大化方框（`<rect x=3 y=3 w=18 h=18 rx=2>`）。
+const LUCIDE_SQUARE: &[&str] = &["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"];
+
+/// Lucide `copy`：还原（前框 + 后框露出的上/左边）。
+const LUCIDE_COPY: &[&str] = &[
+    "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z",
+    "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2",
+];
+
+/// Lucide `x`：关闭斜叉。
+const LUCIDE_X: &[&str] = &["M18 6 6 18", "m6 6 12 12"];
+
+/// Lucide `wrench`：开口扳手。
+const LUCIDE_WRENCH: &[&str] = &["M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"];
+
+/// 用 `pen` 描边一枚 Lucide 图标（`paths` 是各 SVG 元素对应的 `d` 串）。
+fn stroke_lucide(pen: &Pen<'_>, paths: &[&str]) {
+    for d in paths {
+        stroke_d(pen, d);
+    }
+}
+
+/// 描一条 SVG `d`：支持 `M/m L/l H/h V/v C/c A/a Z/z` 与隐式重复（`M18 6 6 18` 的第二组坐标
+/// 按 `L` 处理）、`-.5` / `.705.705` / `5-5` 这类紧排数字。
+///
+/// 曲线固定 10 段、圆弧按 0.08 网格单位的步长采样成折线；每个子路径一次描边（分段画会在
+/// 接缝露楔口）。开放子路径两端补圆点当圆头端帽，对齐 Lucide 的 `stroke-linecap="round"`。
+fn stroke_d(pen: &Pen<'_>, d: &str) {
+    let mut it = SvgPath {
+        src: d.as_bytes(),
+        pos: 0,
+    };
+    let mut cur = (0.0_f32, 0.0_f32);
+    let mut start = cur;
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut cmd = 0_u8;
+    loop {
+        if let Some(c) = it.next_cmd() {
+            cmd = c;
+        } else if cmd == 0 || !it.has_number() {
+            break;
+        }
+        let rel = cmd.is_ascii_lowercase();
+        match cmd.to_ascii_uppercase() {
+            b'M' => {
+                let Some(pair) = it.pair() else { break };
+                let to = add(rel, cur, pair);
+                flush_subpath(pen, &mut pts, false);
+                cur = to;
+                start = to;
+                pts.push(to);
+                // 后续坐标对按 lineto（相对 m 用相对 l）。
+                cmd = if rel { b'l' } else { b'L' };
+            }
+            b'L' => {
+                let Some(pair) = it.pair() else { break };
+                cur = add(rel, cur, pair);
+                pts.push(cur);
+            }
+            b'H' => {
+                let Some(x) = it.number() else { break };
+                cur.0 = if rel { cur.0 + x } else { x };
+                pts.push(cur);
+            }
+            b'V' => {
+                let Some(y) = it.number() else { break };
+                cur.1 = if rel { cur.1 + y } else { y };
+                pts.push(cur);
+            }
+            b'C' => {
+                let (Some(b1), Some(b2), Some(end)) = (it.pair(), it.pair(), it.pair()) else {
+                    break;
+                };
+                let end = add(rel, cur, end);
+                cubic_push(&mut pts, cur, add(rel, cur, b1), add(rel, cur, b2), end, 10);
+                cur = end;
+            }
+            b'A' => {
+                let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep)) =
+                    (it.number(), it.number(), it.number(), it.flag(), it.flag())
+                else {
+                    break;
+                };
+                let Some(pair) = it.pair() else { break };
+                let end = add(rel, cur, pair);
+                arc_push(&mut pts, cur, end, (rx, ry), rot, (large, sweep));
+                cur = end;
+            }
+            b'Z' => {
+                flush_subpath(pen, &mut pts, true);
+                cur = start;
+            }
+            _ => break,
+        }
+    }
+    flush_subpath(pen, &mut pts, false);
+}
+
+/// 相对坐标累加：`rel` 为真时把 `off` 加到 `base` 上。
+fn add(rel: bool, base: (f32, f32), off: (f32, f32)) -> (f32, f32) {
+    if rel {
+        (base.0 + off.0, base.1 + off.1)
+    } else {
+        off
+    }
+}
+
+/// 三次贝塞尔采样：把 `t ∈ (0, 1]` 的采样点追加进 `pts`（首点调用方已有）。
+fn cubic_push(
+    pts: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    segments: u8,
+) {
+    for i in 1..=segments {
+        let t = f32::from(i) / f32::from(segments);
+        let u = 1.0 - t;
+        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        pts.push((
+            w[0] * p0.0 + w[1] * p1.0 + w[2] * p2.0 + w[3] * p3.0,
+            w[0] * p0.1 + w[1] * p1.1 + w[2] * p2.1 + w[3] * p3.1,
+        ));
+    }
+}
+
+/// 椭圆弧采样（SVG 端点参数 → 圆心参数，规范 F.6.5）：`radii` 为 `(rx, ry)`，`rot_deg` 是 x 轴
+/// 旋转角，`flags` 为 `(large_arc, sweep)`；采样点（末点除外）追加进 `pts`。
+fn arc_push(
+    pts: &mut Vec<(f32, f32)>,
+    from: (f32, f32),
+    to: (f32, f32),
+    radii: (f32, f32),
+    rot_deg: f32,
+    flags: (bool, bool),
+) {
+    let (mut rx, mut ry) = (radii.0.abs(), radii.1.abs());
+    let (large, sweep) = flags;
+    if (to.0 - from.0).abs() < 1e-4 && (to.1 - from.1).abs() < 1e-4 {
+        return;
+    }
+    if rx < 1e-4 || ry < 1e-4 {
+        pts.push(to);
+        return;
+    }
+    let (sin_p, cos_p) = rot_deg.to_radians().sin_cos();
+    let dx = (from.0 - to.0) / 2.0;
+    let dy = (from.1 - to.1) / 2.0;
+    let x1 = cos_p * dx + sin_p * dy;
+    let y1 = -sin_p * dx + cos_p * dy;
+    let lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+    if lam > 1.0 {
+        let scale = lam.sqrt();
+        rx *= scale;
+        ry *= scale;
+    }
+    let (rx2, ry2) = (rx * rx, ry * ry);
+    let num = (rx2 * ry2 - rx2 * y1 * y1 - ry2 * x1 * x1).max(0.0);
+    let den = rx2 * y1 * y1 + ry2 * x1 * x1;
+    let mut coef = if den > 0.0 { (num / den).sqrt() } else { 0.0 };
+    if large == sweep {
+        coef = -coef;
+    }
+    let cxp = coef * rx * y1 / ry;
+    let cyp = -coef * ry * x1 / rx;
+    let cx = cos_p * cxp - sin_p * cyp + from.0.midpoint(to.0);
+    let cy = sin_p * cxp + cos_p * cyp + from.1.midpoint(to.1);
+    let a0 = ((y1 - cyp) / ry).atan2((x1 - cxp) / rx);
+    let ux = (x1 - cxp) / rx;
+    let uy = (y1 - cyp) / ry;
+    let vx = (-x1 - cxp) / rx;
+    let vy = (-y1 - cyp) / ry;
+    let mut da = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    if sweep && da < 0.0 {
+        da += std::f32::consts::TAU;
+    } else if !sweep && da > 0.0 {
+        da -= std::f32::consts::TAU;
+    }
+    // 步数按最大半径的弧长估（每步 ≈ 0.08 网格单位），2..=24。
+    let steps = ((da.abs() * rx.max(ry) / 0.08).ceil() as usize).clamp(2, 24);
+    for i in 1..=steps {
+        let a = a0 + da * (i as f32) / (steps as f32);
+        let (sin_a, cos_a) = a.sin_cos();
+        let ex = rx * cos_a;
+        let ey = ry * sin_a;
+        pts.push((cx + cos_p * ex - sin_p * ey, cy + sin_p * ex + cos_p * ey));
+    }
+}
+
+/// 描边一条已采样的子路径：所有点几乎重合 = Lucide 的「点」（如 `M6 8h.01`，圆头端帽把它画成
+/// 直径 = 线宽的圆点）；否则描折线，开放子路径两端补圆点（等价 round linecap）。
+fn flush_subpath(pen: &Pen<'_>, pts: &mut Vec<(f32, f32)>, closed: bool) {
+    let Some(&first) = pts.first() else { return };
+    if pts.len() < 2 {
+        pts.clear();
+        return;
+    }
+    let scattered = pts
+        .iter()
+        .any(|p| (p.0 - first.0).abs() > 0.05 || (p.1 - first.1).abs() > 0.05);
+    if scattered {
+        if closed {
+            pen.closed_line(pts);
+        } else {
+            pen.line(pts);
+            let last = pts.last().copied().unwrap_or(first);
+            pen.dot(first.0, first.1, pen.width * 0.5);
+            pen.dot(last.0, last.1, pen.width * 0.5);
+        }
+    } else {
+        pen.dot(first.0, first.1, pen.width * 0.5);
+    }
+    pts.clear();
+}
+
+/// SVG `d` 串的字节级扫描游标（Lucide 路径全是 ASCII）。
+struct SvgPath<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl SvgPath<'_> {
+    /// 跳过空白与逗号分隔符。
+    fn skip_sep(&mut self) {
+        while let Some(&c) = self.src.get(self.pos) {
+            if matches!(c, b' ' | b',' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 读下一个指令字母（跳过分隔符；不是字母就保持游标不动返回 `None`）。
+    fn next_cmd(&mut self) -> Option<u8> {
+        self.skip_sep();
+        match self.src.get(self.pos) {
+            Some(&c) if c.is_ascii_alphabetic() => {
+                self.pos += 1;
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    /// 下一个非分隔字符是否还能组成数字（决定隐式重复是否继续）。
+    fn has_number(&mut self) -> bool {
+        self.skip_sep();
+        matches!(
+            self.src.get(self.pos),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.')
+        )
+    }
+
+    /// 读一个数字（容忍 `-.5`、`.705.705`、`5-5` 这种紧排写法）。
+    fn number(&mut self) -> Option<f32> {
+        self.skip_sep();
+        let start = self.pos;
+        let (mut dot, mut digit, mut exp) = (false, false, false);
+        while let Some(&c) = self.src.get(self.pos) {
+            match c {
+                b'0'..=b'9' => {
+                    digit = true;
+                    self.pos += 1;
+                }
+                b'.' if !dot && !exp => {
+                    dot = true;
+                    self.pos += 1;
+                }
+                b'-' | b'+' if self.pos == start || exp => self.pos += 1,
+                b'e' | b'E' if digit && !exp => {
+                    exp = true;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        if !digit {
+            self.pos = start;
+            return None;
+        }
+        let text = std::str::from_utf8(self.src.get(start..self.pos)?).ok()?;
+        text.parse::<f32>().ok()
+    }
+
+    /// 读一对坐标（`x y`）。
+    fn pair(&mut self) -> Option<(f32, f32)> {
+        Some((self.number()?, self.number()?))
+    }
+
+    /// 读一个圆弧标志位（`0` / `1`，允许和相邻数字紧排）。
+    fn flag(&mut self) -> Option<bool> {
+        self.skip_sep();
+        match self.src.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                Some(false)
+            }
+            Some(b'1') => {
+                self.pos += 1;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 在 `rect` 内绘制图标（按短边等比缩放，居中）。
 #[expect(
     clippy::too_many_lines,
@@ -217,11 +582,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.cubic((10.5, 12.0), (14.0, 12.0), (13.0, 5.5), (17.2, 5.5));
             pen.cubic((10.5, 12.0), (14.0, 12.0), (13.0, 18.5), (17.2, 18.5));
         }
-        Icon::Monitor => {
-            pen.rounded_rect(2.5, 4.0, 21.5, 16.0, 2.0);
-            pen.line(&[(12.0, 16.0), (12.0, 20.0)]);
-            pen.line(&[(8.0, 20.0), (16.0, 20.0)]);
-        }
+        Icon::Monitor | Icon::Displays => stroke_lucide(&pen, LUCIDE_MONITOR),
         Icon::Settings => {
             pen.circle(12.0, 12.0, 3.1);
             for i in 0..8 {
@@ -274,10 +635,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.dot(12.0, 17.0, 1.1);
         }
         Icon::Check => pen.line(&[(4.8, 12.6), (9.8, 17.4), (19.2, 6.8)]),
-        Icon::Close => {
-            pen.line(&[(6.0, 6.0), (18.0, 18.0)]);
-            pen.line(&[(18.0, 6.0), (6.0, 18.0)]);
-        }
+        Icon::Close => stroke_lucide(&pen, LUCIDE_X),
         Icon::Play => {
             pen.painter.add(egui::Shape::convex_polygon(
                 vec![pen.p(8.0, 4.8), pen.p(19.5, 12.0), pen.p(8.0, 19.2)],
@@ -347,35 +705,8 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.line(&[(12.0, 15.0), (16.8, 8.8)]);
             pen.dot(12.0, 15.0, 1.2);
         }
-        Icon::Speaker => {
-            // 喇叭主体（闭合折线）。
-            pen.line(&[
-                (3.5, 9.5),
-                (7.0, 9.5),
-                (11.5, 5.5),
-                (11.5, 18.5),
-                (7.0, 14.5),
-                (3.5, 14.5),
-                (3.5, 9.5),
-            ]);
-            // 两道声波。
-            pen.cubic((14.0, 9.0), (16.0, 10.0), (16.0, 14.0), (14.0, 15.0));
-            pen.cubic((16.5, 6.5), (20.0, 8.5), (20.0, 15.5), (16.5, 17.5));
-        }
-        Icon::SpeakerMuted => {
-            pen.line(&[
-                (3.5, 9.5),
-                (7.0, 9.5),
-                (11.5, 5.5),
-                (11.5, 18.5),
-                (7.0, 14.5),
-                (3.5, 14.5),
-                (3.5, 9.5),
-            ]);
-            // 叉号代替声波。
-            pen.line(&[(15.0, 9.0), (20.5, 15.0)]);
-            pen.line(&[(20.5, 9.0), (15.0, 15.0)]);
-        }
+        Icon::Speaker => stroke_lucide(&pen, LUCIDE_VOLUME_2),
+        Icon::SpeakerMuted => stroke_lucide(&pen, LUCIDE_VOLUME_X),
         Icon::Star => {
             // 五角星：外顶点半径 8.6、内凹点半径 3.8，从正上方开始交替。
             let mut points = Vec::with_capacity(10);
@@ -393,53 +724,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.line(&[(20.0, 15.4), (4.0, 15.4)]);
             pen.line(&[(7.6, 11.8), (4.0, 15.4), (7.6, 19.0)]);
         }
-        Icon::Displays => {
-            // 两台错位的显示器：后框在左上，前框在右下（前框内一条底边标出屏幕下沿）。
-            pen.rounded_rect(2.5, 5.0, 16.5, 15.0, 1.8);
-            pen.rounded_rect(7.5, 9.0, 21.5, 19.0, 1.8);
-            pen.line(&[(11.5, 15.6), (17.5, 15.6)]);
-        }
-        Icon::Sparkle => {
-            // 四角星（8 尖，外 9.2 / 内 3.1）+ 右上角一枚小星。
-            let mut points = Vec::with_capacity(8);
-            for i in 0..8 {
-                let radius = if i % 2 == 0 { 9.2 } else { 3.1 };
-                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32) / 8.0;
-                points.push((10.0 + angle.cos() * radius, 13.5 + angle.sin() * radius));
-            }
-            pen.closed_line(&points);
-            let mut small = Vec::with_capacity(8);
-            for i in 0..8 {
-                let radius = if i % 2 == 0 { 2.5 } else { 0.9 };
-                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32) / 8.0;
-                small.push((19.4 + angle.cos() * radius, 4.8 + angle.sin() * radius));
-            }
-            pen.closed_line(&small);
-        }
-        Icon::Window => {
-            // 应用窗口：外框 + 顶栏横线 + 左上一个圆点（够读，不堆三个点）。
-            pen.rounded_rect(3.0, 4.5, 21.0, 19.5, 2.0);
-            pen.line(&[(3.0, 9.0), (21.0, 9.0)]);
-            pen.dot(6.4, 6.8, 0.8);
-        }
-        Icon::Mouse => {
-            // 鼠标：竖向圆角矩形 + 中线（键区分界）+ 左键分线。
-            pen.rounded_rect(8.0, 3.0, 16.0, 21.0, 4.0);
-            pen.line(&[(8.0, 10.5), (16.0, 10.5)]);
-            pen.line(&[(12.0, 3.4), (12.0, 10.5)]);
-        }
-        Icon::Wrench => {
-            // 45° 扳手：斜杆 + 端部开口圆弧（缺口朝右上，远离手柄）。
-            pen.line(&[(6.5, 17.5), (14.6, 9.4)]);
-            pen.arc(16.6, 7.4, 3.3, 0.4, 4.2);
-        }
-        Icon::Fullscreen => {
-            // 四个角折线（L 形），外框 3.5 → 20.5。
-            pen.line(&[(3.5, 9.0), (3.5, 3.5), (9.0, 3.5)]);
-            pen.line(&[(15.0, 3.5), (20.5, 3.5), (20.5, 9.0)]);
-            pen.line(&[(3.5, 15.0), (3.5, 20.5), (9.0, 20.5)]);
-            pen.line(&[(15.0, 20.5), (20.5, 20.5), (20.5, 15.0)]);
-        }
+        Icon::Sparkle => stroke_lucide(&pen, LUCIDE_SPARKLE),
+        Icon::Window => stroke_lucide(&pen, LUCIDE_APP_WINDOW_MAC),
+        Icon::Mouse => stroke_lucide(&pen, LUCIDE_MOUSE),
+        Icon::Wrench => stroke_lucide(&pen, LUCIDE_WRENCH),
+        Icon::Fullscreen => stroke_lucide(&pen, LUCIDE_MAXIMIZE),
         Icon::Logout => {
             // 门框（左侧开口）+ 右向箭头：退出远控是「离开这扇门」。
             pen.line(&[(11.0, 4.0), (4.0, 4.0), (4.0, 20.0), (11.0, 20.0)]);
@@ -491,16 +780,9 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
                 (3.0, 19.0),
             ]);
         }
-        Icon::Minimize => pen.line(&[(5.5, 12.0), (18.5, 12.0)]),
-        Icon::Maximize => pen.rounded_rect(5.5, 5.5, 18.5, 18.5, 2.0),
-        Icon::Restore => {
-            // 后框（偏左上）：只画露出来的上边与左边，右边/下边被前框盖住。
-            pen.line(&[(9.25, 4.5), (7.5, 4.5)]);
-            pen.cubic((7.5, 4.5), (5.9, 4.5), (4.5, 5.9), (4.5, 7.5));
-            pen.line(&[(4.5, 7.5), (4.5, 12.25)]);
-            // 前框（偏右下，完整）。
-            pen.rounded_rect(9.5, 9.5, 19.5, 19.5, 2.0);
-        }
+        Icon::Minimize => stroke_lucide(&pen, LUCIDE_MINUS),
+        Icon::Maximize => stroke_lucide(&pen, LUCIDE_SQUARE),
+        Icon::Restore => stroke_lucide(&pen, LUCIDE_COPY),
         Icon::Eye => {
             // 上弧 (4,12)–(12,~7)–(20,12) + 下弧对称 + 瞳孔。
             pen.cubic((4.0, 12.0), (7.0, 5.5), (17.0, 5.5), (20.0, 12.0));

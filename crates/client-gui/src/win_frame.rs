@@ -8,7 +8,7 @@
 //! 于是最大化后**外框**比工作区大一圈：200% DPI 实测 `(-13,-13)-(3853,2077)` vs 工作区
 //! `(0,0)-(3840,2064)`——上下左右各溢出 13px，盖到任务栏 / 屏幕边缘（主窗口与会话窗口都中招）。
 //!
-//! # 做法（四件事，缺一不可）
+//! # 做法（缺一不可）
 //!
 //! 1. **`WM_GETMINMAXINFO`**：先让 winit 处理（它只改 `ptMinTrackSize / ptMaxTrackSize`），再把
 //!    `ptMaxPosition / ptMaxSize` 设成当前监视器的**工作区**（`rcWork`）。
@@ -17,14 +17,27 @@
 //!    （`WS_CAPTION / WS_BORDER / WS_SIZEBOX` 的 13px @200%）把外框撑大——所以要在 winit 处理
 //!    **之后**把这三个样式位临时摘掉：外框 = 客户区 = `rcWork`（实测 `(0,0)-(3840,2064)`）。
 //! 4. **还原补样式 / 拖拽还原**：
-//!    - `WM_SIZE` 里若发现未最大化却少了那几个样式位，补回并 `SWP_FRAMECHANGED`（`Win+↓`、
-//!      任务栏还原等系统途径不经过 winit 的 `set_window_flags`，不会自己重设）；
+//!    - `WM_SIZE` 里若发现未最大化却少了那几个样式位，**延后**（`PostMessage` 自定消息
+//!      `WM_APP_RESTORE_FRAME`）补回并 `SWP_FRAMECHANGED`（`Win+↓`、任务栏还原等系统途径不
+//!      经过 winit 的 `set_window_flags`，不会自己重设）。延后是为了不在 `WM_SIZE` 里重入
+//!      `SetWindowPos`（会嵌套一轮 WM_SIZE / WM_NCCALCSIZE）。
+//!      配套：最大化 → 还原的过渡途中把 `WS_CAPTION` 补回时，DWM 的非客户区渲染会把一条
+//!      Windows 原生标题栏画进透明顶栏后面并长期残留（直到隐藏重显窗口）。`backdrop` 给会话
+//!      窗口设了 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`（关掉 DWM 的原生标题栏绘制），
+//!      从根上抑制该现象；本模块负责把窗口样式位本身补全（缩放边框 / Aero Snap 仍可用）。
 //!    - 最大化时摘过样式后系统的「拖出最大化自动还原」不再触发，因此 `WM_NCLBUTTONDOWN /
 //!      HTCAPTION`（winit `drag_window` 的入口）在最大化时由本模块先 `SW_RESTORE` 并按光标在
 //!      工作区里的相对比例摆好窗口，再让原窗口过程启动系统模态移动循环——拖动照常还原并移动。
+//! 5. **无边框全屏**（`F11` / 顶栏全屏按钮 → winit `set_fullscreen(Borderless)`）：winit 把
+//!    `WS_OVERLAPPEDWINDOW` 整组摘掉（含 `WS_SYSMENU / WS_MINIMIZEBOX / WS_MAXIMIZEBOX`，
+//!    见 `FULLSCREEN_MARKER_BITS`）并把窗口摆到整块监视器。这种窗口**不能**被当成「最大化」：
+//!    - 不能补回 `FRAME_STYLE_BITS`（补了就变回带 `WS_CAPTION` 的普通窗口，shell 不再把它当
+//!      全屏窗口，任务栏会留在最上层 / 盖在底部）；
+//!    - 不能钳到工作区：从**最大化**直接进全屏时窗口仍带 `WS_MAXIMIZE`（`IsZoomed == true`），
+//!      若照旧把 `WINDOWPOS` 改写成 `rcWork`，全屏窗口只铺到工作区，底部任务栏原样露在外面。
 //!
 //! 之后 `GetWindowRect == rcWork` 且客户区 == 整窗 == `rcWork`：既没有 13px 溢出（不盖
-//! 任务栏 / 屏幕边缘），也不会在最大化时留缝。
+//! 任务栏 / 屏幕边缘），也不会在最大化时留缝；全屏时窗口 = 整块监视器（盖住任务栏）。
 //!
 //! 用 `SetWindowSubclass`（comctl32，随系统常驻，不需要手动卸载 DLL）挂到本线程的顶层窗口上：
 //! - 会话窗口在事件循环里动态创建 / 销毁：`GuiApp::update` 每帧枚举本线程的 winit 窗口类
@@ -60,15 +73,24 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumThreadWindows, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect, IsZoomed,
-        SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, HTCAPTION, MINMAXINFO,
+        PostMessageW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, HTCAPTION, MINMAXINFO,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-        SW_RESTORE, WINDOWPOS, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
-        WM_SIZE, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_SIZEBOX,
+        SW_RESTORE, WINDOWPOS, WM_APP, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+        WM_NCLBUTTONDOWN, WM_SIZE, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_MAXIMIZE,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX, WS_SYSMENU,
     };
 
     /// 无边框窗口保留的「边框样式位」：系统按它们算不可见边框（最大化溢出 13px 的根源）。
     /// 最大化期间临时摘掉，还原时补回（拖动缩放 / Aero Snap 需要它们）。
     const FRAME_STYLE_BITS: u32 = WS_CAPTION | WS_BORDER | WS_SIZEBOX;
+
+    /// 区分「无边框全屏」与「普通 / 最大化」：winit 进全屏时把 `WS_OVERLAPPEDWINDOW` 整组
+    /// 摘掉（`WS_SYSMENU / WS_MINIMIZEBOX / WS_MAXIMIZEBOX` 都没了）；最大化期间本模块只摘
+    /// `FRAME_STYLE_BITS`，这三位仍在。全屏窗口不能被补回边框样式、也不能被最大化钳制改写。
+    const FULLSCREEN_MARKER_BITS: u32 = WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+
+    /// 自定的「延后补回边框样式」消息（`WM_APP + n`）。见模块文档第 4 条。
+    const WM_APP_RESTORE_FRAME: u32 = WM_APP + 0x5254;
 
     /// 子类化 ID（本模块只做一件事；任意非零常量，只用于区分同一窗口上的其它子类）。
     const SUBCLASS_ID: usize = 0x5254_0001;
@@ -145,7 +167,10 @@ mod imp {
             unsafe { strip_frame_styles(hwnd) };
             return result;
         }
-        if msg == WM_NCLBUTTONDOWN && wparam == HTCAPTION as usize && unsafe { IsZoomed(hwnd) } != 0
+        if msg == WM_NCLBUTTONDOWN
+            && wparam == HTCAPTION as usize
+            && unsafe { IsZoomed(hwnd) } != 0
+            && !is_borderless_fullscreen(hwnd)
         {
             // 最大化时从标题栏开始拖拽（winit 的 `drag_window` 会 Post 一条 `WM_NCLBUTTONDOWN /
             // HTCAPTION`）：最大化期间我们摘掉了 `FRAME_STYLE_BITS`，系统的「拖出最大化自动还原」
@@ -162,6 +187,10 @@ mod imp {
             // SAFETY: 系统在 WM_GETMINMAXINFO 里传的 lparam 就是 `*mut MINMAXINFO`，可写。
             unsafe { apply_work_area_bounds(hwnd, lparam as *mut MINMAXINFO) };
         } else if msg == WM_WINDOWPOSCHANGING && lparam != 0 && wparam == 0 {
+            // SAFETY: lparam 是 `*mut WINDOWPOS`（WM_WINDOWPOSCHANGING 的约定）。
+            // 从最大化直接进全屏：这次摆到整块显示器的请求里摘掉残留的 WS_MAXIMIZE
+            // （见 `clear_fullscreen_maximize`）。
+            unsafe { clear_fullscreen_maximize(hwnd, lparam as *mut WINDOWPOS) };
             // 最大化期间的「位置/大小」请求改写成工作区：系统会按不可见边框把外框撑大 13px，
             // 这里直接把它钉回 `rcWork`（否则外框溢出任务栏/屏幕边缘）。`wparam == 0` 表示这次
             // 不是由 `SetWindowPos` 内部调用触发的（避免与其它内部窗口位置调整打架）。
@@ -171,7 +200,14 @@ mod imp {
             // 还原后把边框样式补回去（最大化时在 `WM_NCCALCSIZE` 临时摘掉，避免外框被撑大）。
             // 外部途径还原（Win+↓ / 任务栏还原 / 拖标题栏）不经过 winit 的 set_window_flags，
             // 不会自动重设样式，所以这里兜底补回（幂等：已有这些位就不动）。
-            // SAFETY: hwnd 是本线程窗口；只读 IsZoomed + 必要时改样式并重算外框。
+            // 延后到本次 WM_SIZE 处理完之后（PostMessage）：不在 WM_SIZE 里同步 SetWindowLong +
+            // SetWindowPos(SWP_FRAMECHANGED) 重入刷新外框（会多一轮嵌套 WM_SIZE / NCCALCSIZE）。
+            if needs_frame_restore(hwnd) {
+                // SAFETY: hwnd 是本线程窗口；消息投给本窗口，由子类过程在下一轮消息循环处理。
+                unsafe { PostMessageW(hwnd, WM_APP_RESTORE_FRAME, 0, 0) };
+            }
+        } else if msg == WM_APP_RESTORE_FRAME {
+            // SAFETY: hwnd 是本线程窗口；`restore_frame_styles` 内部重新检查状态（幂等）。
             unsafe { restore_frame_styles(hwnd) };
         } else if msg == WM_NCDESTROY {
             // 窗口正在销毁：从已挂集合里移除，并卸掉子类化条目（之后不再用这个 hwnd）。
@@ -185,39 +221,94 @@ mod imp {
         result
     }
 
+    /// 读窗口样式（`GWL_STYLE`，u32 位掩码）。
+    fn style_of(hwnd: HWND) -> u32 {
+        // SAFETY: hwnd 是本线程窗口；只读样式位。
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned() }
+    }
+
+    /// 当前是否处于 winit 的无边框全屏（见 `FULLSCREEN_MARKER_BITS`）。
+    fn is_borderless_fullscreen(hwnd: HWND) -> bool {
+        style_of(hwnd) & FULLSCREEN_MARKER_BITS == 0
+    }
+
+    /// 从最大化直接进全屏（F11 / 全屏按钮）：在窗口即将被摆到**整块显示器**的这次
+    /// `WM_WINDOWPOSCHANGING` 里摘掉残留的 `WS_MAXIMIZE`。
+    ///
+    /// winit 的 `set_fullscreen` 只摘 `WS_OVERLAPPEDWINDOW` 那组样式（见
+    /// `FULLSCREEN_MARKER_BITS`），`WS_MAXIMIZE` 仍挂着；窗口带着它进全屏时，winit 的
+    /// `WM_NCCALCSIZE` 见 `is_maximized` 为真把客户区设成 `rcWork`（实测 2088 高）而不是整块
+    /// 显示器（2160），底部 72px（任务栏高度）画不上去、露出桌面。摘掉后全屏走普通尺寸计算。
+    ///
+    /// 时机很重要：只能在「目标矩形 = 整块显示器」的这次 SetWindowPos 里摘——winit 进全屏会
+    /// 先做一次 `SWP_FRAMECHANGED | NOMOVE | NOSIZE` 的样式刷新，紧接着才 `GetWindowPlacement`
+    /// 保存「普通位置」。若在样式刷新时就摘了，保存下来的普通位置会变成最大化矩形，退出全屏
+    /// 后 SW_RESTORE 只能回到那个假「普通」大小。这里按目标矩形过滤，保存的位置仍是原尺寸。
+    unsafe fn clear_fullscreen_maximize(hwnd: HWND, pos: *mut WINDOWPOS) {
+        if !is_borderless_fullscreen(hwnd) {
+            return;
+        }
+        let style = style_of(hwnd);
+        if style & WS_MAXIMIZE == 0 {
+            return;
+        }
+        // SAFETY: pos 来自 WM_WINDOWPOSCHANGING 的 lparam（调用方保证非空）。
+        let wp = unsafe { &*pos };
+        if wp.flags & (SWP_NOMOVE | SWP_NOSIZE) != 0 {
+            return;
+        }
+        let Some((monitor, _)) = (unsafe { monitor_and_work(hwnd) }) else {
+            return;
+        };
+        let covers_monitor = wp.x <= monitor.left
+            && wp.y <= monitor.top
+            && wp.x.saturating_add(wp.cx) >= monitor.right
+            && wp.y.saturating_add(wp.cy) >= monitor.bottom;
+        if !covers_monitor {
+            return;
+        }
+        // SAFETY: hwnd 是本线程窗口；只改样式位（只摘 WS_MAXIMIZE）。
+        unsafe { SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_MAXIMIZE).cast_signed()) };
+    }
+
+    /// 是否需要在（未最大化、非全屏的）窗口上补回 `FRAME_STYLE_BITS`。
+    fn needs_frame_restore(hwnd: HWND) -> bool {
+        // SAFETY: 只读窗口状态（IsZoomed / 样式位）。
+        (unsafe { IsZoomed(hwnd) == 0 })
+            && !is_borderless_fullscreen(hwnd)
+            && (style_of(hwnd) & FRAME_STYLE_BITS) != FRAME_STYLE_BITS
+    }
+
     /// 最大化期间临时摘掉 `FRAME_STYLE_BITS`（系统算外框时按它们加不可见边框）。
     ///
     /// 只改样式位、不 `SetWindowPos(SWP_FRAMECHANGED)`：在 `WM_NCCALCSIZE` 里再触发一次重算
     /// 会递归回 `WM_NCCALCSIZE`。
     unsafe fn strip_frame_styles(hwnd: HWND) {
-        // SAFETY: hwnd 是本线程窗口且处于最大化；只读写样式位。
-        unsafe {
-            if IsZoomed(hwnd) == 0 {
-                return;
-            }
-            let style = GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned();
-            let stripped = style & !FRAME_STYLE_BITS;
-            if stripped != style {
-                SetWindowLongW(hwnd, GWL_STYLE, stripped.cast_signed());
-            }
+        if unsafe { IsZoomed(hwnd) } == 0 {
+            return;
+        }
+        let style = style_of(hwnd);
+        let stripped = style & !FRAME_STYLE_BITS;
+        if stripped != style {
+            // SAFETY: hwnd 是本线程窗口且处于最大化；只改样式位。
+            unsafe { SetWindowLongW(hwnd, GWL_STYLE, stripped.cast_signed()) };
         }
     }
 
-    /// 未最大化时把 `FRAME_STYLE_BITS` 补回（并让系统重算一次外框）。幂等：已有这些位就不动。
+    /// 未最大化且非全屏时把 `FRAME_STYLE_BITS` 补回（并让系统重算一次外框）。幂等：已有就不动。
     ///
     /// 为什么需要：最大化时在 `WM_NCCALCSIZE` 摘掉的样式，只有 winit 走 `set_window_flags`
     /// 才会自己重设；`Win+↓` / 任务栏还原 / 拖标题栏这些系统途径都不经过它。
+    /// 无边框全屏（见 [`is_borderless_fullscreen`]）**不补**：补回 `WS_CAPTION` 会让全屏窗口
+    /// 退回带框普通窗口（任务栏留在外面）。
     unsafe fn restore_frame_styles(hwnd: HWND) {
-        // SAFETY: hwnd 是本线程窗口；只读 IsZoomed，必要时改样式并 `SetWindowPos` 重算外框。
+        if !needs_frame_restore(hwnd) {
+            return;
+        }
+        let restored = style_of(hwnd) | FRAME_STYLE_BITS;
+        // SAFETY: hwnd 是本线程窗口；改样式位后 `SetWindowPos(SWP_FRAMECHANGED)` 让系统重算外框
+        // （此时不在 WM_SIZE 里，是顶层调用，不会重入）。
         unsafe {
-            if IsZoomed(hwnd) != 0 {
-                return;
-            }
-            let style = GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned();
-            let restored = style | FRAME_STYLE_BITS;
-            if restored == style {
-                return;
-            }
             SetWindowLongW(hwnd, GWL_STYLE, restored.cast_signed());
             SetWindowPos(
                 hwnd,
@@ -271,7 +362,11 @@ mod imp {
     ///
     /// `ptMaxPosition` 是相对监视器左上角的偏移（顶部/左侧任务栏时非 0）；`ptMaxSize` 是工作区
     /// 尺寸。只靠这一步还不够：系统会把外框再外扩一圈不可见边框（见 [`clamp_maximized_window_pos`]）。
+    /// 无边框全屏（可能仍带 `WS_MAXIMIZE`：从最大化直接 F11）不碰：钳到工作区会露出任务栏。
     unsafe fn apply_work_area_bounds(hwnd: HWND, info: *mut MINMAXINFO) {
+        if is_borderless_fullscreen(hwnd) {
+            return;
+        }
         let Some((monitor, work)) = (unsafe { monitor_and_work(hwnd) }) else {
             return;
         };
@@ -297,7 +392,8 @@ mod imp {
         if unsafe { GetCursorPos(&raw mut cursor) } == 0 {
             return;
         }
-        // 还原（随后 `WM_SIZE` 会把最大化期间摘掉的边框样式补回，见 [`restore_frame_styles`]）。
+        // 还原（随后 `WM_SIZE` 会投递 `WM_APP_RESTORE_FRAME`，把最大化期间摘掉的边框样式补回，
+        // 见 [`restore_frame_styles`]）。
         // SAFETY: hwnd 是本线程窗口。
         unsafe { ShowWindow(hwnd, SW_RESTORE) };
         let mut rect = RECT {
@@ -339,11 +435,18 @@ mod imp {
     /// 系统按「客户区 + 不可见边框」算外框，200% DPI 下会得到 `(-13,-13)-(3853,2077)`——比工作区
     /// 大 26px，盖住任务栏 / 屏幕边缘。这里把这次 `WINDOWPOS` 改写成工作区原点与尺寸即可。
     /// 非最大化（`IsZoomed == 0`）一律不碰：正常拖动 / 缩放 / 还原保持系统语义。
+    /// 无边框全屏也不碰（从最大化进全屏时 `IsZoomed` 仍为真）：见模块文档第 5 条。
     unsafe fn clamp_maximized_window_pos(hwnd: HWND, pos: *mut WINDOWPOS) {
         // SAFETY: 只读窗口状态。
-        if unsafe { IsZoomed(hwnd) } == 0 {
+        if unsafe { IsZoomed(hwnd) } == 0 || is_borderless_fullscreen(hwnd) {
             return;
         }
+        // 先摘边框样式再改写 WINDOWPOS：系统随后按「客户区（winit 在 WM_NCCALCSIZE 里设成
+        // rcWork）+ 当前样式的不可见边框」算外框，若样式还带着 `WS_THICKFRAME`（150% DPI 实测
+        // 每边 11px），外框仍会被撑到 (-11,-11)-(3851,2099)；只改 WINDOWPOS 拦不住这一步。
+        // 样式位会在还原时由 WM_APP_RESTORE_FRAME 补回（见 `needs_frame_restore`）。
+        // SAFETY: hwnd 是本线程窗口且处于最大化；只改样式位。
+        unsafe { strip_frame_styles(hwnd) };
         let Some((_, work)) = (unsafe { monitor_and_work(hwnd) }) else {
             return;
         };

@@ -448,11 +448,12 @@ pub fn caption_button_sized(ui: &mut Ui, kind: CaptionKind, height: f32) -> Resp
     resp
 }
 
-/// 玻璃胶囊里的 caption 按钮（会话窗口 v5）：28×32、r10；图标 12（线宽 1.7）。
-/// 悬停：普通键叠 `glass_chip`，关闭键 `win_close` 红底 + 白图标（胶囊里唯一用红处）。
-pub fn glass_caption_button(ui: &mut Ui, kind: CaptionKind) -> Response {
+/// 玻璃胶囊里的 caption 按钮（会话窗口 v5）：尺寸由调用方给定（顶栏胶囊内 28×30）、r10；
+/// 图标 12（线宽 1.7）。悬停：普通键叠 `glass_chip`，关闭键 `win_close` 红底 + 白图标
+/// （胶囊里唯一用红处）。
+pub fn glass_caption_button(ui: &mut Ui, kind: CaptionKind, size: Vec2) -> Response {
     let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let is_close = matches!(kind, CaptionKind::Close);
     let t = hover_amount(ui, resp.id.with("bg"), resp.hovered(), motion::dur::FAST);
     if t > 0.001 {
@@ -1722,8 +1723,11 @@ fn select_trigger<T: Copy + PartialEq>(
     focus_ring(ui, &resp, R_MD, &p);
 
     if !open {
-        ui.ctx()
-            .data_mut(|d| d.remove::<Rect>(select_popup_rect_id(ui.ctx())));
+        // Id 必须在 `data_mut` **之前**算好：`data_mut` 持有 egui `Context` 的写锁，而
+        // `select_popup_rect_id` 里的 `ctx.viewport_id()` 要拿同一把锁的读锁——在闭包里算就是
+        // 自锁死（parking_lot RwLock 不可重入），任何带下拉的面板一打开整个 UI 就卡死。
+        let popup_rect_id = select_popup_rect_id(ui.ctx());
+        ui.ctx().data_mut(|d| d.remove::<Rect>(popup_rect_id));
         return (resp, None);
     }
     let popup_w = width.max(168.0);
@@ -1797,8 +1801,10 @@ fn select_trigger<T: Copy + PartialEq>(
         });
     // 记录弹层实测矩形：外层（控制中心面板）用它判断「点面板外关闭」——点下拉选项的弹层
     // 在面板矩形之外，不登记的话选中一项会被当成点外面，整块面板还没生效就关掉了。
+    // Id 在 `data_mut` 之前算（见上方注释：闭包内取 `view_id()` 会自锁死）。
+    let popup_rect_id = select_popup_rect_id(ui.ctx());
     ui.ctx()
-        .data_mut(|d| d.insert_temp(select_popup_rect_id(ui.ctx()), area.response.rect));
+        .data_mut(|d| d.insert_temp(popup_rect_id, area.response.rect));
     let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
     let pressed = ui.ctx().input(|i| i.pointer.any_pressed());
     if pressed {
@@ -1812,9 +1818,9 @@ fn select_trigger<T: Copy + PartialEq>(
         closed = true;
     }
     if closed {
+        let popup_rect_id = select_popup_rect_id(ui.ctx());
         ui.data_mut(|d| d.insert_temp(open_id, false));
-        ui.ctx()
-            .data_mut(|d| d.remove::<Rect>(select_popup_rect_id(ui.ctx())));
+        ui.ctx().data_mut(|d| d.remove::<Rect>(popup_rect_id));
     }
     (resp, picked)
 }
@@ -1831,7 +1837,9 @@ fn select_popup_rect_id(ctx: &egui::Context) -> Id {
 /// 当前打开的自绘下拉弹层矩形（没有弹层时为 `None`）。
 #[must_use]
 pub(crate) fn open_select_popup_rect(ctx: &egui::Context) -> Option<Rect> {
-    ctx.data_mut(|d| d.get_temp::<Rect>(select_popup_rect_id(ctx)))
+    // 同上：`select_popup_rect_id` 会取 `Context` 读锁，必须在 `data_mut`（写锁）之外先算好。
+    let popup_rect_id = select_popup_rect_id(ctx);
+    ctx.data_mut(|d| d.get_temp::<Rect>(popup_rect_id))
 }
 
 // ── 滑块（v2 §6.7） ───────────────────────────────────────────────────────────
@@ -2745,13 +2753,13 @@ fn icon_button_sized_impl(
     }
 }
 
-/// 工具条开关（会话窗口 v5 玻璃胶囊用）：32×32、r10。
+/// 工具条开关（会话窗口 v5 玻璃胶囊用）：边长由调用方给定（顶栏 30×30）、r10。
 ///
 /// 激活 = 靛→紫渐变实底 + `accent_glow` 光晕 + 白色图标（方案 A「选中即发光」）；未激活
 /// hover 叠 `glass_chip`。与普通图标按钮的区别只在激活态。
-pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Response {
+pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str, size: f32) -> Response {
     let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let corner = CornerRadius::same(R_MD);
     if active {
         ui.painter()
@@ -2790,7 +2798,7 @@ pub fn toolbar_toggle(ui: &mut Ui, icon: Icon, active: bool, tip: &str) -> Respo
         Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
         icon,
         icon_color,
-        1.6,
+        1.75,
     );
     focus_ring(ui, &resp, R_MD, &p);
     tooltip(ui, &resp, tip);
@@ -3853,7 +3861,7 @@ pub fn nav_theme_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> Resp
 
 #[cfg(test)]
 mod tests {
-    use egui::{pos2, vec2, Rect};
+    use egui::{pos2, vec2, Pos2, Rect, Vec2};
 
     use super::{resize_hit, ResizeDir};
 
@@ -4195,5 +4203,72 @@ mod tests {
             after < before - 10.0,
             "drag scrollbar should scroll: before={before} after={after}"
         );
+    }
+
+    /// 回归（v0.39：会话窗口菜单一点就卡死）：`select_trigger` 在 `data_mut`（`Context` 写锁）
+    /// 闭包里调 `select_popup_rect_id` → `ctx.viewport_id()` 要再取同一把 `RwLock` 的读锁，
+    /// 自锁死；任何带下拉的面板（窗口 / 显示 / 声音等）一打开整个 UI 就无响应。
+    /// 修复：Id 在 `data_mut` 之外先算好。这里在独立线程跑两轮（无弹层 + 打开弹层再点外关闭），
+    /// 5 秒不回即视为死锁回归——直接在主测试线程跑会挂死测试进程。
+    #[test]
+    fn select_trigger_and_popup_rect_helpers_do_not_reenter_context_lock() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                ..Default::default()
+            };
+            let options = [(0_u8, "自适应"), (1_u8, "1280×720")];
+            let click = |pos: Pos2| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]
+            };
+            let mut state = 0_u8;
+            let mut opened = None;
+            for round in 0..5 {
+                let mut input = raw.clone();
+                match round {
+                    // 1：点触发器 → open = true（下一帧起画弹层）。
+                    1 => input.events = click(Pos2::new(320.0, 25.0)),
+                    // 3：点面板外 → 关闭弹层（`data_mut` 里移除弹层矩形）。
+                    3 => input.events = click(Pos2::new(20.0, 400.0)),
+                    _ => {}
+                }
+                let _ = ctx.run(input, |ctx| {
+                    // 面板外层每帧都会查弹层矩形（`control_panel` 的同一调用）。
+                    opened = super::open_select_popup_rect(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(picked) =
+                            super::select_trigger(ui, "尺寸", state, &options).1
+                        {
+                            state = picked;
+                        }
+                    });
+                });
+                if round == 2 {
+                    assert!(opened.is_some(), "弹层打开的那一帧应能查到弹层矩形");
+                }
+            }
+            let _ = tx.send((state, opened.is_some()));
+        });
+        let (state, still_open) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("select_trigger / open_select_popup_rect 在 Context 锁闭包内重入读锁会自锁死");
+        assert_eq!(state, 0, "未点选项不应改值");
+        assert!(!still_open, "点面板外后弹层应关闭（弹层矩形已移除）");
     }
 }

@@ -3,7 +3,7 @@
 //! # 为什么需要它
 //!
 //! 会话窗口 v5「浮光玻璃」顶栏（见 [`crate::ui::session_window`]）把顶栏底做成透明玻璃架：
-//! 画面区之上留 68px，左右两枚半透明胶囊浮在上面。透明像素本身只是「没有像素」，要让它
+//! 画面区之上留 54px，左右两枚半透明胶囊浮在上面。透明像素本身只是「没有像素」，要让它
 //! 看起来像磨砂玻璃，必须由系统在窗口背后做真模糊：
 //!
 //! - **Windows 11（22H2+）**：`DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`（Acrylic）；
@@ -128,8 +128,9 @@ mod windows_impl {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_NCRENDERING_POLICY,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -140,6 +141,13 @@ mod windows_impl {
 
     /// `DwmSetWindowAttribute` 的 `pvAttribute` 只认 4 字节整数缓冲区。
     const ATTR_SIZE: u32 = 4;
+
+    /// `DWMNCRP_DISABLED`（`DWMNCRENDERINGPOLICY`）：关掉 DWM 对非客户区的渲染。
+    ///
+    /// 不引用 `windows_sys::...::Dwm::DWMNCRP_DISABLED`：windows-sys 0.61 把它标成 `1`，
+    /// 与 `DWMNCRP_ENABLED` 对调了；SDK 实际枚举是 `USEWINDOWSTYLE=0, ENABLED=1, DISABLED=2`。
+    /// 实测只有 `2` 能抑制「最大化 → 还原后透明顶栏后面出现原生标题栏」（v0.39）。
+    const DWMNCRP_DISABLED: i32 = 2;
 
     /// `SetWindowCompositionAttribute`（user32 未公开导出，Win10 1803+ Acrylic 回退用）。
     ///
@@ -246,6 +254,16 @@ mod windows_impl {
                 hwnd,
                 u32::try_from(DWMWA_WINDOW_CORNER_PREFERENCE).unwrap_or(33),
                 ptr::from_ref(&corner).cast(),
+                ATTR_SIZE,
+            );
+            // 关掉 DWM 对非客户区的渲染：我们这个无边框窗口在最大化 → 还原时会把 `WS_CAPTION`
+            // 样式位补回（缩放的不可见边框 / Aero Snap 需要），DWM 借机把一条 Windows 原生标题栏
+            // 画进透明顶栏后面并长期残留（直到窗口隐藏重显）。关掉后透出 Acrylic 的顶部不再
+            // 出现原生标题栏；Acrylic 底、`DWMWCP_ROUND` 圆角与逐像素透明都不受影响（实测）。
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                u32::try_from(DWMWA_NCRENDERING_POLICY).unwrap_or(2),
+                ptr::from_ref(&DWMNCRP_DISABLED).cast(),
                 ATTR_SIZE,
             );
             let _ = DwmSetWindowAttribute(
