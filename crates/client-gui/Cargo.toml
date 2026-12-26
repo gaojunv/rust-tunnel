@@ -86,7 +86,12 @@ name = "rust-tunnel-client-gui"
 #          （一会话一标签 + 右上角菜单，去掉胶囊控制中心）与全屏顶部细拉手 HUD；修复无边框
 #          窗口最大化外溢工作区（win_frame 子类）；通知与 UAC 改用自有来源标识/版本信息。
 #          数据面仍 v16，与 0.37.x 可互控。
-version = "0.38.0"
+# 0.39.0 = 会话窗口 v5「浮光玻璃」：68px 透明顶栏 + 左右 r16 玻璃胶囊（左标签 / 右 6 菜单 +
+#          全屏 + caption）、382 宽 r24 玻璃面板、r16 画质票券、左下玻璃统计胶囊（延迟折线 +
+#          帧率 + 码率）；Windows 真 DWM Acrylic（vendor wgpu-hal / egui-wgpu 补丁：DirectComposition
+#          视觉树 + 预乘 alpha 交换链）、macOS NSVisualEffectView；多开会话窗口状态隔离与标签栏
+#          压窄预算。数据面仍 v16，与 0.38.x 可互控。
+version = "0.39.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

@@ -56,7 +56,10 @@ name = "rust-tunnel-client"
 # 0.37.4 = 与 client-gui 同版本列车：修复主窗口隐藏到托盘后 eframe 事件循环空转（vendor 补丁）。
 # 0.38.0 = 与 client-gui 同版本列车：界面 v2 重做 + 托盘 v3 + 会话窗口 Edge 式标签顶栏 /
 #          全屏 HUD + 无边框最大化边界与通知来源修复；数据面仍 v16，与 0.37.x 可互控。
-version = "0.38.0"
+# 0.39.0 = 与 client-gui 同版本列车：会话窗口 v5 浮光玻璃 + Windows 真 Acrylic（DirectComposition
+#          透明交换链）/ macOS NSVisualEffectView + 多开会话窗口状态隔离；数据面仍 v16，
+#          与 0.38.x 可互控。
+version = "0.39.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"
