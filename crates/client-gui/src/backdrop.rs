@@ -40,7 +40,7 @@
 //! 顶栏透明区退化为窗口清屏色，胶囊本身仍是不透明深底可读）。
 
 /// 会话窗口标题前缀：`session_window_title()` 恒以「远程控制」开头（主窗口叫「Rust Tunnel」）。
-const SESSION_TITLE_PREFIX: &str = "远程控制";
+pub(crate) const SESSION_TITLE_PREFIX: &str = "远程控制";
 
 /// 透明交换链是否真的能把 alpha 交给系统合成（= 顶栏透明区能透出系统模糊）。
 ///

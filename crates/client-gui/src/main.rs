@@ -28,6 +28,7 @@ mod tray_worker;
 mod ui;
 mod update;
 mod win_frame;
+mod window_policy;
 
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
@@ -768,6 +769,9 @@ impl eframe::App for GuiApp {
         reason = "每帧编排：托盘、远程会话、自更新、弹窗与重绘节奏都在这里收敛，拆分只会把共享状态再传一遍"
     )]
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // macOS：有可见窗口（主窗口 / 会话窗口）时临时切 Regular 激活策略，让原生全屏、
+        // 绿色按钮与 Dock 图标按系统标准工作；全部隐藏回托盘后切回 Accessory（见模块文档）。
+        window_policy::sync();
         // v6 F3：托盘卡片的 viewport 也会触发 `update`；那一趟只维护卡片视口，不跑主窗口 UI
         //（主窗口面板按 `ctx.screen_rect()` 排版，在 332×389 的卡片屏里会被压成负高度）。
         if ctx.viewport_id() != egui::ViewportId::ROOT {

@@ -541,7 +541,7 @@ impl GlowWinitRunning<'_> {
             let Some(window) = viewport.window.as_ref() else {
                 return Ok(EventResult::Wait);
             };
-            crate::native::macos_fullscreen::update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
+            egui_winit::update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
 
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
@@ -1035,7 +1035,7 @@ impl GlutinWindowContext {
         if let Some(window) = &window {
             viewport_from_window.insert(window.id(), ViewportId::ROOT);
             window_from_viewport.insert(ViewportId::ROOT, window.id());
-            crate::native::macos_fullscreen::update_viewport_info(&mut info, egui_ctx, window, true);
+            egui_winit::update_viewport_info(&mut info, egui_ctx, window, true);
         }
 
         let mut viewports = ViewportIdMap::default();
@@ -1129,7 +1129,7 @@ impl GlutinWindowContext {
                 &viewport.builder,
             );
 
-            crate::native::macos_fullscreen::update_viewport_info(&mut viewport.info, &self.egui_ctx, &window, true);
+            egui_winit::update_viewport_info(&mut viewport.info, &self.egui_ctx, &window, true);
             viewport.window.insert(Arc::new(window))
         };
 
@@ -1310,17 +1310,11 @@ impl GlutinWindowContext {
                 let old_inner_size = window.inner_size();
 
                 viewport.deferred_commands.append(&mut commands);
-                let mut deferred_commands = std::mem::take(&mut viewport.deferred_commands);
-                crate::native::macos_fullscreen::filter_commands(
-                    &mut deferred_commands,
-                    &mut viewport.info,
-                    window,
-                );
 
                 egui_winit::process_viewport_commands(
                     egui_ctx,
                     &mut viewport.info,
-                    deferred_commands,
+                    std::mem::take(&mut viewport.deferred_commands),
                     window,
                     &mut viewport.actions_requested,
                 );
@@ -1455,7 +1449,7 @@ fn render_immediate_viewport(
         let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
             return;
         };
-        crate::native::macos_fullscreen::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
         let mut raw_input = egui_winit.take_egui_input(window);
         raw_input.viewports = glutin
