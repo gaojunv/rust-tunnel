@@ -134,6 +134,7 @@ const TAB_MAX_W: f32 = 200.0;
 const MENU_BTN: f32 = 30.0;
 
 /// 胶囊内竖向分隔线：1px 线 + 左右各 5 内缩。
+#[cfg(not(target_os = "macos"))]
 const BAR_DIVIDER_H: f32 = 16.0;
 const BAR_DIVIDER_MARGIN: f32 = 5.0;
 
@@ -889,13 +890,18 @@ fn side_panel(
 /// 右胶囊宽度：左右 pad 4 + 菜单钮 n×30 +（分隔 11 + 全屏 30）+（非 mac：分隔 11 + caption 3×28）。
 fn right_capsule_width(category_count: usize, macos: bool) -> f32 {
     let count = u16::try_from(category_count).map_or(0.0, f32::from);
-    let divider_and_fullscreen = 1.0 + BAR_DIVIDER_MARGIN * 2.0 + MENU_BTN;
+    // macOS 全屏走左上角绿色按钮（原生全屏），顶栏不再放全屏按钮与分隔线。
+    let fullscreen = if macos {
+        0.0
+    } else {
+        1.0 + BAR_DIVIDER_MARGIN * 2.0 + MENU_BTN
+    };
     let captions = if macos {
         0.0
     } else {
         1.0 + BAR_DIVIDER_MARGIN * 2.0 + CAPTION_BTN_W * 3.0
     };
-    CAPSULE_PAD * 2.0 + count * MENU_BTN + divider_and_fullscreen + captions
+    CAPSULE_PAD * 2.0 + count * MENU_BTN + fullscreen + captions
 }
 
 /// 会话窗口顶部 54px 玻璃顶栏：**布局 chrome，不消失**；透明底（透出系统模糊）+ 左右两枚
@@ -918,7 +924,11 @@ fn top_bar(
     active: &ActiveSessionInfo,
 ) -> bool {
     let p = theme::palette(ctx.style().as_ref());
+    // macOS 顶栏没有 caption ✕（红绿灯在左上角），`hidden` 不会被改写。
+    #[cfg(not(target_os = "macos"))]
     let mut hidden = false;
+    #[cfg(target_os = "macos")]
+    let hidden = false;
     let panel = egui::TopBottomPanel::top(sid(session.id(), "session_top_bar"))
         .resizable(false)
         .show_separator_line(false)
@@ -968,20 +978,20 @@ fn top_bar(
                 );
                 right.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 category_buttons(&mut right, v, active, &p);
-                bar_divider(&mut right, &p);
-                if widgets::toolbar_toggle(
-                    &mut right,
-                    Icon::Fullscreen,
-                    false,
-                    "切换全屏（F11；全屏时 Esc 退出）",
-                    MENU_BTN,
-                )
-                .clicked()
-                {
-                    enter_fullscreen(ctx, v);
-                }
                 #[cfg(not(target_os = "macos"))]
                 {
+                    bar_divider(&mut right, &p);
+                    if widgets::toolbar_toggle(
+                        &mut right,
+                        Icon::Fullscreen,
+                        false,
+                        "切换全屏（F11；全屏时 Esc 退出）",
+                        MENU_BTN,
+                    )
+                    .clicked()
+                    {
+                        enter_fullscreen(ctx, v);
+                    }
                     bar_divider(&mut right, &p);
                     // caption 3 键（左→右：最小化 / 最大化·还原 / 关闭）。
                     let caption_size = egui::vec2(CAPTION_BTN_W, MENU_BTN);
@@ -1496,6 +1506,8 @@ fn category_button(
 }
 
 /// 胶囊内 1px 竖分隔线：左右各 5 内缩、线长 18；颜色用玻璃描边（`glass_stroke`）。
+/// macOS 顶栏没有分隔线（只有菜单按钮），故仅在非 macOS 编译。
+#[cfg(not(target_os = "macos"))]
 fn bar_divider(ui: &mut Ui, p: &theme::Palette) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(BAR_DIVIDER_MARGIN * 2.0 + 1.0, MENU_BTN), Sense::hover());
@@ -1508,6 +1520,8 @@ fn bar_divider(ui: &mut Ui, p: &theme::Palette) {
 }
 
 /// 进入全屏：关掉下拉面板（全屏没有菜单入口）并请求视口全屏。退出走 HUD / Esc / F11。
+/// 仅 Windows 顶栏有全屏按钮；macOS 走窗口绿色按钮 / F11 / 面板开关，不在编译面内。
+#[cfg(not(target_os = "macos"))]
 fn enter_fullscreen(ctx: &egui::Context, v: &mut RemoteView) {
     v.panel = None;
     v.panel_anim = None;
@@ -2332,7 +2346,7 @@ fn panel_window(
         v.sharpen_strength = strength;
     }
     panel_divider(ui);
-    // 全屏：与顶栏全屏按钮等价；全屏时 chrome 隐藏、顶部倒梯形 HUD 点一下退出。
+    // 全屏：与顶栏全屏按钮（Windows）/ 窗口绿色按钮（macOS）等价；全屏时 chrome 隐藏、顶部倒梯形 HUD 点一下退出。
     let mut fullscreen = v.fullscreen;
     if widgets::panel_switch_row(
         ui,
@@ -4891,9 +4905,9 @@ mod tests {
         // 仅文件模式隐藏 显示屏 / 画质 / 声音：少 3 个 30px 按钮，右胶囊更窄。
         let file_cluster = right_capsule_width(3, false);
         assert!(file_cluster < cluster);
-        // macOS 无 caption（红绿灯在左）：右胶囊只剩 8 + 6×30 + 41 = 229。
+        // macOS 无 caption（红绿灯在左）、无顶栏全屏按钮（走绿色按钮原生全屏）：右胶囊只剩 8 + 6×30 = 188。
         let mac_cluster = right_capsule_width(6, true);
-        assert!((mac_cluster - 229.0).abs() < 1e-3, "mac 右胶囊≈229：{mac_cluster}");
+        assert!((mac_cluster - 188.0).abs() < 1e-3, "mac 右胶囊≈188：{mac_cluster}");
         let mac_left_room =
             MIN_INNER.x - theme::MACOS_TRAFFIC_LIGHTS_W - mac_cluster - CAPSULE_GAP;
         assert!(
