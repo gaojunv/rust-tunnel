@@ -9,6 +9,8 @@ pub mod file_storage;
 
 pub(crate) mod winit_integration;
 
+mod macos_fullscreen;
+
 #[cfg(feature = "glow")]
 mod glow_integration;
 

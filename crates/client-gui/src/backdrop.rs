@@ -383,12 +383,11 @@ mod macos_impl {
         NSAutoresizingMaskOptions, NSApplication, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
         NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode,
     };
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::ClassType;
     use objc2_foundation::MainThreadMarker;
 
     use super::{cache, SESSION_TITLE_PREFIX};
-
-    /// 挂在内容视图上的 `NSVisualEffectView` 的 tag（识别/替换自己垫的那一层）。
-    const FX_TAG: isize = 0x5254_554E; // "RTUN"
 
     pub(super) fn sync(dark: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -402,28 +401,44 @@ mod macos_impl {
             if !window.title().to_string().starts_with(SESSION_TITLE_PREFIX) {
                 continue;
             }
-            let key = std::ptr::from_ref(window).expose_provenance();
+            let key = std::ptr::from_ref(&*window).expose_provenance();
             alive.push(key);
             if applied.get(&key) == Some(&dark) {
                 continue;
             }
-            install(window, dark, mtm);
+            install(&window, dark, mtm);
             applied.insert(key, dark);
         }
         applied.retain(|key, _| alive.contains(key));
     }
 
-    /// 在内容视图最底层垫一扇 `NSVisualEffectView`（`BehindWindow` = 模糊窗口背后的桌面）。
+    /// 在内容视图**下方**垫一扇 `NSVisualEffectView`（`BehindWindow` = 模糊窗口背后的桌面）。
+    ///
+    /// 挂载位置很关键：wgpu 在 macOS 上把 `CAMetalLayer` 挂到内容视图的图层树上，而 Core
+    /// Animation 里**子视图的图层永远盖在父视图自身图层之上**——早先把它加为内容视图的子视图，
+    /// 等于整窗盖了一层磨砂板，远程窗口看起来一片空白。因此这里挂到内容视图的 `superview`
+    ///（`NSThemeFrame`）上，并以 `NSWindowOrderingMode::Below` 排在内容视图之下：模糊层是
+    /// 同级兄弟图层、位于透明交换链后方，egui 画的不透明区域照常盖住它，只有顶栏透明区透出模糊。
     ///
     /// 先摘掉旧的（主题切换会重建：深色 `HUDWindow` / 浅色 `UnderWindowBackground` 的
-    /// 材质与 Appearance 都要换），再挂新的；`NSWindowBelow` 保证它在透明渲染层之下。
+    /// 材质与 Appearance 都要换），再挂新的。
     fn install(window: &NSWindow, dark: bool, mtm: MainThreadMarker) {
         let Some(content) = window.contentView() else {
             return;
         };
-        let subviews = content.subviews();
-        for view in subviews.iter() {
-            if view.tag() == FX_TAG {
+        // SAFETY: `mtm` 保证当前在主线程；`content` 是窗口当前有效的内容视图。
+        let Some(superview) = (unsafe { content.superview() }) else {
+            return;
+        };
+        // 清理旧层：既查 superview（正常路径），也清一遍 content 的子视图（防御同进程内
+        // 旧实现挂进去的残留）。
+        for view in superview.subviews().iter() {
+            if view.isKindOfClass(NSVisualEffectView::class()) {
+                view.removeFromSuperview();
+            }
+        }
+        for view in content.subviews().iter() {
+            if view.isKindOfClass(NSVisualEffectView::class()) {
                 view.removeFromSuperview();
             }
         }
@@ -437,17 +452,18 @@ mod macos_impl {
             return;
         };
         let fx = NSVisualEffectView::new(mtm);
-        fx.setFrame(content.bounds());
+        // 与内容视图同框（都在 superview 坐标系），随窗口尺寸联动。
+        fx.setFrame(content.frame());
         fx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         fx.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         fx.setState(NSVisualEffectState::Active);
         fx.setAppearance(Some(&appearance));
-        fx.setTag(FX_TAG);
         fx.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        content.addSubview_positioned_relativeTo(&fx, NSWindowOrderingMode::Below, None);
+        // Below + 相对 content：插在内容视图正下方，绝不遮挡 Metal 渲染层。
+        superview.addSubview_positioned_relativeTo(&fx, NSWindowOrderingMode::Below, Some(&content));
     }
 }
 
@@ -455,8 +471,6 @@ mod macos_impl {
 mod tests {
     use super::{configure_for_renderer, dx12_requested, real_alpha};
 
-    /// 渲染器配置到 `real_alpha` 的映射：macOS 恒真；Windows 只在 wgpu + DX12 时为真；
-    /// 其它平台恒假。
     #[test]
     fn configure_for_renderer_maps_platform_and_backend() {
         configure_for_renderer(true);
