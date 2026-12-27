@@ -158,6 +158,8 @@ const PANEL_EDGE_MARGIN: f32 = 12.0;
 
 /// 面板内容滚动上限（内容 > 420 高时滚动）。
 const PANEL_MAX_BODY_HEIGHT: f32 = 420.0;
+/// `theme::panel_frame` 的上下内边距合计（`Margin::symmetric(18, 18)`）。
+const PANEL_VMARGIN: f32 = 36.0;
 
 /// 面板入场时长（160ms 自 -8px 上移 + fade）。
 const PANEL_ENTER: Duration = Duration::from_millis(160);
@@ -1829,11 +1831,20 @@ fn control_panel(
         .clamp(PANEL_EDGE_MARGIN, max_inset);
     let area = egui::Area::new(sid(session.id(), "session_control_panel"))
         .order(egui::Order::Foreground)
+        .movable(false)
         .anchor(
             egui::Align2::RIGHT_TOP,
             egui::vec2(-right_inset, PANEL_TOP + dy),
         )
         .show(ctx, |ui| {
+            // egui 的 Area 自动尺寸会把**上一帧的内容尺寸**当作本帧 `Ui::max_rect` 的可用
+            // 空间：面板首次出现用默认 600×400，切到内容矮的栏后下一栏的可用高度又被
+            // 锁在上一栏的高度，ScrollArea 只能截断/滚动（同一栏一会儿 400 高、一会儿
+            // 只剩标题+一行，切换栏目看起来像「点了没反应」）。所以每帧把宽高重置为确定
+            // 值：宽 = 面板宽，高上限 = 正文最大高 + panel_frame 上下 margin，实际高度
+            // 再按本栏内容自然收缩（≤ 上限，超出才滚动）。
+            ui.set_width(PANEL_WIDTH);
+            ui.set_max_height(body_max + PANEL_VMARGIN);
             // 入场 fade（0 → 1）；不给 0 是为了首帧仍参与命中与布局。
             ui.multiply_opacity(eased.max(0.001));
             theme::panel_frame(ui.style()).show(ui, |ui| {
