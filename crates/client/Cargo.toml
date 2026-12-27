@@ -62,7 +62,9 @@ name = "rust-tunnel-client"
 # 0.40.0 = 与 client-gui 同版本列车：零拷贝直出 FSR1/CAS 放大锐化 + 单会话窗口标签页 + 会话
 #          窗口交互修复；被控端修复最大化/最小化画面发糊（NVENC 自适应 QP、QSV MaxQP 假阴性）。
 #          数据面仍 v16，与 0.39.x 可互控。
-version = "0.40.0"
+# 0.41.0 = 与 client-gui 同版本列车：Bento 玻璃卡片工作台主界面 + 自绘托盘卡片菜单（替换 muda）；
+#          macOS 会话窗口浮光玻璃崩溃/空白/全屏修复。数据面仍 v16，与 0.40.x 可互控。
+version = "0.41.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

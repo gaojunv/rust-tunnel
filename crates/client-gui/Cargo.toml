@@ -97,7 +97,12 @@ name = "rust-tunnel-client-gui"
 #          顶栏 68→54）与 Lucide 图标；修复远程最大化/最小化浏览器画面发糊（NVENC 自适应
 #          QP 持续门槛 + 快速回落、Intel QSV MFT AVEncVideoMaxQP 假阴性改 SetValue+回读）。
 #          数据面仍 v16，与 0.39.x 可互控。
-version = "0.40.0"
+# 0.41.0 = 主界面改 Bento 玻璃卡片工作台（54px 玻璃胶囊顶栏、悬浮玻璃侧栏、状态页 hero +
+#          延迟卡 + Ctrl K 快捷操作浮层，统一网格极光底）；托盘图标改自绘玻璃卡片菜单
+#          （右键/左键弹出，替换 muda 原生菜单，Win/macOS 共用）；macOS 修复会话窗口浮光
+#          玻璃崩溃（NSView 没有 setTag:）/ 模糊层盖住 Metal 渲染层导致空白 / 全屏不覆盖
+#          屏幕与托盘应用无法全屏（NSApplication activationPolicy）。数据面仍 v16，与 0.40.x 可互控。
+version = "0.41.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
