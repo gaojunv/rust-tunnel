@@ -91,6 +91,19 @@ pub fn real_alpha() -> bool {
     REAL_ALPHA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 按标题前缀原生显隐本线程的窗口（托盘卡片用；非 Windows 为空操作）。
+#[cfg(target_os = "windows")]
+pub(crate) fn show_titled_window(title_prefix: &str, show: bool) -> bool {
+    windows_impl::show_titled(title_prefix, show);
+    true
+}
+
+/// 非 Windows：没有 Win32 可用。
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn show_titled_window(_title_prefix: &str, _show: bool) -> bool {
+    false
+}
+
 /// 给当前进程里所有远程会话窗口套上系统模糊背景；`dark` = 当前主题是否深色（底色调随主题）。
 ///
 /// 幂等：已套用且主题没变的窗口跳过；句柄已消失的窗口从缓存里剔除。每帧调用开销可忽略
@@ -237,6 +250,62 @@ mod windows_impl {
             }
             apply(*hwnd, dark);
             applied.insert(*hwnd, dark);
+        }
+    }
+
+    /// 按标题前缀找到本线程的窗口并原生显隐（托盘卡片用：隐藏的主窗口没有帧循环，
+    /// egui 的 `Visible(true)` 命令发不出去，只能像 `TrayBridge::show` 那样走 Win32）。
+    pub(super) fn show_titled(title_prefix: &str, show: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+        };
+        #[derive(Clone)]
+        struct Find {
+            prefix: String,
+            found: Vec<usize>,
+        }
+        unsafe extern "system" fn pick(hwnd: HWND, lparam: LPARAM) -> i32 {
+            // SAFETY: 同 `collect`：回调在本次枚举内、同线程运行，指针有效且独占。
+            let Some(find) = (unsafe { (lparam as *mut Find).as_mut() }) else {
+                return 1;
+            };
+            // SAFETY: hwnd 由系统在枚举中给出。
+            let len = unsafe { GetWindowTextLengthW(hwnd) };
+            if len > 0 {
+                let capacity = usize::try_from(len).unwrap_or(0).saturating_add(1);
+                let mut buf = vec![0_u16; capacity];
+                // SAFETY: buf 可写、长度与 capacity 一致。
+                let copied = unsafe {
+                    GetWindowTextW(hwnd, buf.as_mut_ptr(), i32::try_from(buf.len()).unwrap_or(0))
+                };
+                if copied > 0 {
+                    buf.truncate(usize::try_from(copied).unwrap_or(0));
+                    let title = OsString::from_wide(&buf).to_string_lossy().into_owned();
+                    if title.starts_with(&find.prefix) {
+                        find.found.push(hwnd.expose_provenance());
+                    }
+                }
+            }
+            1
+        }
+        let mut find = Find {
+            prefix: title_prefix.to_owned(),
+            found: Vec::new(),
+        };
+        let lparam = isize::try_from(ptr::from_mut(&mut find).expose_provenance()).unwrap_or(0);
+        // SAFETY: 回调只在本次同步调用内运行，find 活到返回。
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(pick), lparam);
+        }
+        for hwnd_key in find.found {
+            let hwnd = ptr::with_exposed_provenance_mut::<c_void>(hwnd_key);
+            // SAFETY: hwnd 来自本次枚举、属于本线程；只做显隐与置前。
+            unsafe {
+                ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE });
+                if show {
+                    SetForegroundWindow(hwnd);
+                }
+            }
         }
     }
 

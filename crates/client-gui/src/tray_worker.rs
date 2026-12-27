@@ -136,6 +136,11 @@ impl TrayBridge {
         self.allow_remote.load(Ordering::SeqCst)
     }
 
+    /// egui 上下文（`attach` 之后才有；托盘卡片打开时需要它发 viewport 命令）。
+    pub fn ctx(&self) -> Option<&egui::Context> {
+        self.ctx.get()
+    }
+
     /// 更新镜像（UI 改动与托盘改动两个方向都走这里）。
     pub fn set_allow_remote(&self, on: bool) {
         self.allow_remote.store(on, Ordering::SeqCst);
@@ -188,7 +193,7 @@ fn run(bridge: &TrayBridge, app_state: &AppState) {
     let mut last_update: Option<String> = None;
     loop {
         for action in tray::poll_tray_actions() {
-            handle(bridge, app_state, action);
+            handle_action(bridge, app_state, action);
         }
         poll_pending_approval(bridge, app_state, &mut last_pending);
         poll_update_available(bridge, app_state, &mut last_update);
@@ -240,7 +245,8 @@ fn poll_pending_approval(
     *last_pending = pending;
 }
 
-fn handle(bridge: &TrayBridge, app_state: &AppState, action: TrayAction) {
+/// 执行一条托盘动作（托盘线程与主窗口 `update`（托盘卡片点选）共用同一入口）。
+pub(crate) fn handle_action(bridge: &TrayBridge, app_state: &AppState, action: TrayAction) {
     match action {
         // 左键还原与菜单「打开主界面…」现在同落地：都只把窗口叫回来、**保持当前页**
         // （菜单里已经有三个明确的跳转项，这个入口再偷偷跳页会让人丢掉正在看的上下文，02 §7.1）。
@@ -267,6 +273,14 @@ fn handle(bridge: &TrayBridge, app_state: &AppState, action: TrayAction) {
         }
         TrayAction::ToggleAllowRemote => toggle_allow_remote(bridge, app_state),
         TrayAction::Quit => quit(bridge, app_state),
+        // v6 F3 自绘托盘卡片：登记图标矩形并叫醒卡片窗口（Windows 走原生 ShowWindow，
+        // 其它平台发 Visible(true)/Focus + request_repaint）。
+        TrayAction::OpenCard { x, y, w, h } => {
+            crate::tray_menu::request_open([x, y, w, h]);
+            if let Some(ctx) = bridge.ctx() {
+                crate::tray_menu::wake(ctx);
+            }
+        }
     }
 }
 

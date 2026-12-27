@@ -9,7 +9,14 @@
 //! 重连行随状态动态改文案与启用态；tooltip 只在 Windows 有（mac 由菜单自身兜住），
 //! 所有分支都压在 128 UTF-16 单元（含结尾 NUL）以内，不出现未替换的 `{}`。
 
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+// v6 F3 托盘菜单改自绘「托盘卡片」（见 `tray_menu`）：原生的菜单文案函数（status/server/
+// reconnect/allow_remote/quit…）与 `ids` 现在只被单测和 tooltip 用到，非测试构建里允许闲置。
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "托盘改自绘卡片后，原生菜单文案函数保留给单测与 tooltip")
+)]
+
+use muda::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::service_watch::IdentityOwner;
@@ -88,6 +95,7 @@ pub mod ids {
 ///
 /// **刻意不进 [`ids`]**：它是个禁用的展示项，永远不会产生 `MenuEvent`，故不该出现在
 /// [`TrayAction::from_menu_id`] 的映射表里（那张表只收「点了要有反应」的项）。
+#[cfg_attr(not(test), expect(dead_code, reason = "托盘改自绘卡片后只读服务行不再进菜单；常量保留给单测"))]
 const SERVICE_STATE_ID: &str = "service-state";
 
 pub(crate) fn load_icon_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
@@ -102,111 +110,34 @@ fn offline_icon_bytes() -> &'static [u8] {
     include_bytes!("../icons/tray-icon@2x.png")
 }
 
-/// 托盘句柄：`TrayIcon` 生存期 + 可动态改写的菜单项。
-///
-/// `muda::MenuItem` 是引用计数句柄，`clone` 后可通过原句柄 `set_text` 更新菜单文案。
+/// 托盘句柄：`TrayIcon` 生存期（v6 F3 起菜单改为自绘「托盘卡片」，不再持有 muda 菜单项）。
 pub struct TrayHandle {
     /// 托盘图标（调用方/持有方需保持其生命周期）。
     pub icon: TrayIcon,
-    /// 菜单首行的只读状态项。
-    pub status_item: MenuItem,
-    /// 菜单第二行的只读服务器项。
-    pub server_item: MenuItem,
-    /// 只读的服务状态项（文案由 [`crate::service_ui::service_menu_text`] 生成）。
-    ///
-    /// 与 `status_item`/`server_item` 同类：**只读**，用户点不了。装/卸这类破坏性操作
-    /// 刻意**不**放进托盘菜单——那是一个用户为「看一眼状态」随手点开的菜单，误点一下
-    /// 就能卸掉服务、而且还要弹 UAC；按钮属于「设置」Tab 里的服务那一节。
-    pub service_item: MenuItem,
-    /// 「允许被远程控制」勾选项。
-    ///
-    /// 勾选态由 muda 自己翻转，调用方在收到 [`TrayAction::ToggleAllowRemote`] 后
-    /// 用 [`CheckMenuItem::is_checked`] 读**新**状态，不要另存一份镜像——镜像会与
-    /// 用户从系统菜单触发的点击脱节。
-    pub allow_remote_item: CheckMenuItem,
-    /// 「重连」动作项（文案与启用态随状态动态变化，见 [`reconnect_menu_text`]）。
-    ///
-    /// 必须持有句柄才能改文案 / 置灰；旧实现把它当 `build_tray` 的局部量，点了「重连」在
-    /// 已连接态只会静默置旗标（无消费者）——看起来就是「点了没反应」（04 §1.1 #8）。
-    pub reconnect_item: MenuItem,
 }
 
-/// 构造托盘图标与菜单，返回可持久持有的句柄（调用方需持有其生命周期）。
+/// 构造托盘图标（v6 F3：不再创建 muda 原生菜单——右键 / 菜单栏点击改弹自绘「托盘卡片」，
+/// 见 `tray_menu` 模块）。返回的句柄只保活图标；文案 / 勾选态 / 服务状态都从每帧的
+/// `TrayCardModel` 快照读。
 ///
-/// 图标四态可通过 `handle.icon.set_icon(...)` 切换；此处先以离线态创建。
-/// `allow_remote` 为「允许被远程控制」的初始勾选态（取自持久化偏好）；`auto_accept` 决定
-/// 勾选项标签括号里写「自动接受」还是「需要确认」（与 `ApprovalPolicy` 同名，04 §4.3）。
-///
-/// 菜单顺序（04 §2.1，**结构与 id 一字未改**）：三行只读状态 →「打开主界面… / 远程控制… /
-/// 允许被远程控制（…）/ 重连…」→「设置… / 无人值守服务…」→「退出」。首帧由
-/// `main.rs::refresh_tray` 按真实状态改写，这里的初始文案只是占位。
-pub fn build_tray(allow_remote: bool, auto_accept: bool) -> anyhow::Result<TrayHandle> {
-    let status_item = MenuItem::with_id("status", "状态：离线", false, None);
-    let server_item = MenuItem::with_id("server", "服务器：未配置", false, None);
-    let service_item = MenuItem::with_id(SERVICE_STATE_ID, "无人值守：未知", false, None);
-    let show_item = MenuItem::with_id(ids::SHOW, "打开主界面…", true, None);
-    let remote_item = MenuItem::with_id(ids::REMOTE, "远程控制…", true, None);
-    let settings_item = MenuItem::with_id(ids::SETTINGS, "设置…", true, None);
-    let service_settings_item = MenuItem::with_id(ids::SERVICE, "无人值守设置…", true, None);
-    let (reconnect_label, reconnect_enabled) = reconnect_menu_text(TrayState::Offline, false);
-    let reconnect_item =
-        MenuItem::with_id(ids::RECONNECT, reconnect_label, reconnect_enabled, None);
-    let allow_remote_item = CheckMenuItem::with_id(
-        ids::ALLOW_REMOTE,
-        allow_remote_menu_text(IdentityOwner::Gui, auto_accept),
-        true,
-        allow_remote,
-        None,
-    );
-    let quit_item = MenuItem::with_id(
-        ids::QUIT,
-        quit_menu_text(cfg!(target_os = "macos")),
-        true,
-        None,
-    );
-
-    let menu = Menu::with_items(&[
-        &status_item,
-        &server_item,
-        &service_item,
-        &PredefinedMenuItem::separator(),
-        &show_item,
-        &remote_item,
-        &allow_remote_item,
-        &reconnect_item,
-        &PredefinedMenuItem::separator(),
-        &settings_item,
-        &service_settings_item,
-        &PredefinedMenuItem::separator(),
-        &quit_item,
-    ])?;
-
+/// `_allow_remote` / `_auto_accept` 保留在签名里：调用方（`run_app`）原本用它们决定
+/// 勾选项的初始态，如今这份初值由 `GuiPrefs` 直接进模型，留着参数少改一处接线。
+pub fn build_tray(_allow_remote: bool, _auto_accept: bool) -> anyhow::Result<TrayHandle> {
     let icon = initial_icon()?;
-
     let tray = TrayIconBuilder::new()
         .with_tooltip("rust-tunnel — 离线")
         .with_icon(icon)
         // 模板图只在 macOS 有意义（系统按菜单栏深浅自动反相）；Windows 上是彩色图。
         .with_icon_as_template(cfg!(target_os = "macos"))
-        .with_menu(Box::new(menu))
-        // Windows：左键直接还原主窗口、右键才弹菜单——托盘常驻应用最自然的操作预期。
-        // macOS：左键点菜单栏图标就是「打开菜单」，此时再 Restore 会一次点击做两件事
-        // （见 `from_tray_event` 的 `menu_on_left_click`）。
-        .with_menu_on_left_click(cfg!(target_os = "macos"))
+        // 不设 `with_menu` / `with_menu_on_left_click`：左右键点击都只发 TrayIconEvent，
+        // 由托盘线程决定（Windows 左键还原窗口、右键弹卡片；macOS 左/右键都弹卡片）。
         .build()?;
 
-    // 消费未处理的菜单事件（避免堆积）；点击/菜单事件由 tray-icon + muda 的全局
-    // 通道分发，实际抽干者是 `tray_worker` 的独立线程。
+    // 消费未处理的菜单事件（避免堆积）；点击事件由 tray-icon 的全局通道分发，
+    // 实际抽干者是 `tray_worker` 的独立线程。
     let _ = MenuEvent::receiver();
 
-    Ok(TrayHandle {
-        icon: tray,
-        status_item,
-        server_item,
-        service_item,
-        allow_remote_item,
-        reconnect_item,
-    })
+    Ok(TrayHandle { icon: tray })
 }
 
 /// 初始托盘图标（离线态）。
@@ -531,6 +462,18 @@ pub enum TrayAction {
     ToggleAllowRemote,
     /// 退出进程。
     Quit,
+    /// 打开自绘托盘卡片（Windows 右键 / macOS 左键或右键）；携带托盘图标物理矩形
+    /// `[x, y, w, h]`，供 `tray_menu` 定位。
+    OpenCard {
+        /// 托盘图标左上角 x（物理像素）。
+        x: i32,
+        /// 托盘图标左上角 y（物理像素）。
+        y: i32,
+        /// 托盘图标宽（物理像素）。
+        w: i32,
+        /// 托盘图标高（物理像素）。
+        h: i32,
+    },
 }
 
 impl TrayAction {
@@ -547,26 +490,45 @@ impl TrayAction {
         }
     }
 
-    /// 托盘图标点击 → 动作：左键单击/双击 = 还原主窗口（右键由 muda 弹菜单）。
+    /// 托盘图标点击 → 动作（v6 F3 自绘托盘卡片）：
+    ///
+    /// - **Windows**：左键抬起 / 双击 = 还原主窗口；右键抬起 = 弹托盘卡片（带图标矩形）；
+    /// - **macOS**：左键或右键抬起 = 弹托盘卡片（菜单栏图标左键本来就是开菜单，不再还原窗口）。
     ///
     /// 只认 `Up`：Windows 会同时发按下与抬起两个事件，认 `Down` 会让一次点击触发两遍。
-    ///
-    /// `menu_on_left_click` 为真（macOS）时左键本身就是「打开菜单」，**不能再还原窗口**，
-    /// 否则一次点击会同时弹菜单并把主窗口拉到前台。Windows 上为假，行为与旧版一致。
-    fn from_tray_event(event: &TrayIconEvent, menu_on_left_click: bool) -> Option<Self> {
-        if menu_on_left_click {
-            return None;
-        }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "托盘图标矩形是屏幕物理像素（0..约 10000），f64 四舍五入后转 i32 不会越界"
+    )]
+    fn from_tray_event(event: &TrayIconEvent) -> Option<Self> {
+        let open_card = |rect: &tray_icon::Rect| {
+            let x = rect.position.x.round() as i32;
+            let y = rect.position.y.round() as i32;
+            let w = i32::try_from(rect.size.width).unwrap_or(0);
+            let h = i32::try_from(rect.size.height).unwrap_or(0);
+            Self::OpenCard { x, y, w, h }
+        };
         match event {
             TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
-            }
-            | TrayIconEvent::DoubleClick {
+            } => match button {
+                MouseButton::Left => {
+                    if cfg!(target_os = "macos") {
+                        Some(open_card(rect))
+                    } else {
+                        Some(Self::Restore)
+                    }
+                }
+                MouseButton::Right => Some(open_card(rect)),
+                MouseButton::Middle => None,
+            },
+            TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } => Some(Self::Restore),
+            } if !cfg!(target_os = "macos") => Some(Self::Restore),
             _ => None,
         }
     }
@@ -587,8 +549,7 @@ pub fn poll_tray_actions() -> Vec<TrayAction> {
         }
     }
     while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-        // macOS 的菜单由左键触发（`with_menu_on_left_click(true)`），左键事件不该再还原窗口。
-        if let Some(a) = TrayAction::from_tray_event(&ev, cfg!(target_os = "macos")) {
+        if let Some(a) = TrayAction::from_tray_event(&ev) {
             out.push(a);
         }
     }
@@ -933,69 +894,47 @@ mod tests {
         }
     }
 
-    /// 左键抬起/双击 = 还原窗口；按下事件必须**忽略**（否则一次点击触发两遍），
-    /// 右键不能抢走菜单。
+    /// v6 F3 托盘卡片：右键抬起 → OpenCard（带图标矩形）；按下事件忽略；
+    /// Windows 左键抬起/双击 = 还原窗口。
     #[test]
-    fn left_click_restores_and_right_click_does_not() {
+    fn tray_clicks_map_to_restore_or_card() {
+        let right = click(MouseButton::Right, MouseButtonState::Up);
+        match TrayAction::from_tray_event(&right) {
+            Some(TrayAction::OpenCard { .. }) => {}
+            other => panic!("右键抬起应弹托盘卡片：{other:?}"),
+        }
         assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up), false),
-            Some(TrayAction::Restore)
-        );
-        assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down), false),
+            TrayAction::from_tray_event(&click(MouseButton::Right, MouseButtonState::Down)),
             None
         );
         assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Right, MouseButtonState::Up), false),
+            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down)),
             None
         );
-        assert_eq!(
-            TrayAction::from_tray_event(
-                &TrayIconEvent::DoubleClick {
-                    id: tray_icon::TrayIconId::new("test"),
-                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-                    rect: tray_icon::Rect::default(),
-                    button: MouseButton::Left,
-                },
-                false
-            ),
-            Some(TrayAction::Restore)
-        );
+        let left_up = TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up));
+        if cfg!(target_os = "macos") {
+            assert!(matches!(left_up, Some(TrayAction::OpenCard { .. })), "macOS 左键弹卡片");
+        } else {
+            assert_eq!(left_up, Some(TrayAction::Restore));
+        }
+        let dbl = TrayAction::from_tray_event(&TrayIconEvent::DoubleClick {
+            id: tray_icon::TrayIconId::new("test"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+        });
+        if cfg!(target_os = "macos") {
+            assert_eq!(dbl, None);
+        } else {
+            assert_eq!(dbl, Some(TrayAction::Restore));
+        }
         // 鼠标进出/移动不能触发窗口操作。
         assert_eq!(
-            TrayAction::from_tray_event(
-                &TrayIconEvent::Enter {
-                    id: tray_icon::TrayIconId::new("test"),
-                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-                    rect: tray_icon::Rect::default(),
-                },
-                false
-            ),
-            None
-        );
-    }
-
-    /// macOS：菜单由左键触发，左键事件**一律**不能还原窗口（否则一次点击做两件事）。
-    #[test]
-    fn menu_on_left_click_ignores_left_clicks() {
-        assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Up), true),
-            None
-        );
-        assert_eq!(
-            TrayAction::from_tray_event(&click(MouseButton::Left, MouseButtonState::Down), true),
-            None
-        );
-        assert_eq!(
-            TrayAction::from_tray_event(
-                &TrayIconEvent::DoubleClick {
-                    id: tray_icon::TrayIconId::new("test"),
-                    position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
-                    rect: tray_icon::Rect::default(),
-                    button: MouseButton::Left,
-                },
-                true
-            ),
+            TrayAction::from_tray_event(&TrayIconEvent::Enter {
+                id: tray_icon::TrayIconId::new("test"),
+                position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+                rect: tray_icon::Rect::default(),
+            }),
             None
         );
     }

@@ -327,7 +327,7 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
     let sessions_cb = Arc::clone(sessions);
     let manager_cb = Arc::clone(manager);
     ctx.show_viewport_deferred(window_viewport_id(), builder, move |ctx, class| {
-        window_ui(ctx, class, &sessions_cb, &manager_cb)
+        window_ui(ctx, class, &sessions_cb, &manager_cb);
     });
 }
 
@@ -4653,7 +4653,7 @@ mod tests {
             "全屏后热区不生效"
         );
         let (height, macos_pad) = widgets::caption_metrics();
-        assert_eq!(height, 44.0);
+        assert_eq!(height, 54.0);
         if cfg!(target_os = "macos") {
             assert_eq!(macos_pad, 78.0);
         } else {

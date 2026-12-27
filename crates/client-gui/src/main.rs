@@ -23,6 +23,7 @@ mod service_ui;
 mod service_watch;
 mod tray;
 mod tray_icon;
+mod tray_menu;
 mod tray_worker;
 mod ui;
 mod update;
@@ -97,28 +98,6 @@ fn initial_remote_page() -> ui::remote::RemotePage {
     }
 }
 
-/// 上次已写入托盘的文案集合（逐字段比较，只写变化字段，见 `refresh_tray`）。
-///
-/// 为什么是一整个结构而不是各自 `Option`：托盘菜单的 5 行文字 + tooltip + 重连项启用态
-/// 都来自同一份 `ClientStatus` / 归属 / 策略快照，一起算、一起比；字段各自比较后在同一个
-/// 分支里只写变化的那些（菜单开着时写未变化的项会让它闪烁/掉高亮，04 §8）。
-#[derive(PartialEq, Eq)]
-struct TrayTexts {
-    /// 首行只读状态（含「 · 待确认接入」后缀）。
-    status: String,
-    /// 服务器行。
-    server: String,
-    /// 服务行（`service_ui::service_menu_text`）。
-    service: String,
-    /// 重连动作行文案（随状态动态变化）。
-    reconnect: String,
-    /// 「允许被远程控制」勾选项标签（策略进括号）。
-    allow_remote: String,
-    /// tooltip（pending 时是单行覆盖文案）。
-    tooltip: String,
-    /// 重连项是否启用（已连接 / 未配置时置灰）。
-    reconnect_enabled: bool,
-}
 
 struct GuiApp {
     app_state: Arc<app::AppState>,
@@ -129,15 +108,21 @@ struct GuiApp {
     /// 托盘事件线程与 GUI 之间的桥：托盘线程负责窗口级操作，这里每帧取走它留给
     /// UI 的结果（切 Tab、设置分类、被控开关镜像）。
     tray_bridge: Arc<tray_worker::TrayBridge>,
-    /// 上次已写入托盘的文案签名（逐字段比较避免每帧写托盘）。
-    last_tray_texts: Option<TrayTexts>,
+    /// 上次写入托盘的 tooltip（变化才写，避免每帧 IPC）。
+    last_tray_tooltip: Option<String>,
+    /// v6 F3 托盘卡片：是否打开 + 打开时的托盘图标物理矩形 `[x, y, w, h]`。
+    tray_card_open: bool,
+    tray_card_anchor: [i32; 4],
+    /// 演示/截图（`RUST_TUNNEL_GUI_DEMO_TRAY=1`）：到点自动弹一次卡片。
+    tray_demo_at: Option<Instant>,
+    tray_demo_opened: bool,
+    /// 最近一帧的托盘卡片模型（卡片 viewport 自己触发 `update` 时沿用这份渲染）。
+    tray_card_model: Option<tray_menu::TrayCardModel>,
     /// 上次已写入托盘的图标状态 `(连接态, 待确认)`。
     ///
     /// 与文案签名分开判：`set_icon` 走 IPC，每帧调一次会让 Windows 托盘闪烁，而且图标的
     /// 变化与文案并不总是同步（比如 pending 只改红点、状态文案可能恰好没变）。
     last_tray_icon: Option<(tray::TrayState, bool)>,
-    /// 上次写入托盘的「允许被远程控制」启用态（服务接管时置灰，见 `refresh_tray`）。
-    last_tray_allow_enabled: Option<bool>,
     /// GUI 偏好（主题等），切换时落盘 gui.toml。
     prefs: prefs::GuiPrefs,
     /// 多会话视图容器：每个控制端会话一份 `RemoteView`（各自的纹理 / 输入门控 / 展示态）与帧通道工厂。
@@ -203,9 +188,13 @@ impl GuiApp {
             selected_tab: initial_tab(),
             tray,
             tray_bridge,
-            last_tray_texts: None,
+            last_tray_tooltip: None,
+            tray_card_open: false,
+            tray_card_anchor: [0; 4],
+            tray_demo_at: None,
+            tray_demo_opened: false,
+            tray_card_model: None,
             last_tray_icon: None,
-            last_tray_allow_enabled: None,
             prefs,
             sessions,
             approval_remember: false,
@@ -233,9 +222,6 @@ impl GuiApp {
             manager.set_enabled(on);
         }
         self.tray_bridge.set_allow_remote(on);
-        if let Some(handle) = self.tray.as_ref() {
-            handle.allow_remote_item.set_checked(on);
-        }
         if let Err(e) = prefs::save(&self.prefs) {
             tracing::warn!("被控开关保存失败：{e}");
         }
@@ -461,36 +447,17 @@ impl GuiApp {
         }
     }
 
-    /// 把托盘勾选态（**唯一事实来源**，见 [`tray::TrayHandle`]）回写到内存偏好与桥镜像。
-    ///
-    /// 托盘线程在窗口隐藏时会自己翻转镜像并落盘，这里每帧用真实勾选态校正内存副本，
-    /// 否则之后 `sync_display_prefs` 落盘时会拿旧值把 `gui.toml` 覆盖回去。
+    /// 把托盘侧的被控开关镜像（托盘线程翻转 / 托盘卡片开关都写这里）回写到内存偏好。
     fn sync_allow_remote_from_tray(&mut self) {
-        let Some(handle) = self.tray.as_ref() else {
-            return;
-        };
-        let on = handle.allow_remote_item.is_checked();
-        self.tray_bridge.set_allow_remote(on);
-        self.prefs.allow_remote = on;
+        self.prefs.allow_remote = self.tray_bridge.allow_remote();
     }
 
-    /// 托盘状态菜单/Tooltip/图标随连接态刷新（逐字段比较，仅写入变化字段）。
+    /// 托盘图标与 tooltip 随连接态刷新（逐字段比较，仅写入变化字段）。
     ///
-    /// `pending_approval` 为真时覆盖 tooltip：此时窗口可能已隐藏到托盘，tooltip 是用户
-    /// 唯一能看到的线索，提示有接入请求待确认。
-    ///
-    /// 三件事各自独立判变化，互不干扰：
-    /// - **图标**：只在 `(连接态, 待确认)` 变化时 `set_icon`（每帧写会闪烁 + 走 IPC，01 §4.5.1）；
-    /// - **文案**（[`TrayTexts`]）：首行含待确认后缀（[`tray::status_menu_text_with_pending`]）、
-    ///   重连行动态文案与启用态（[`tray::reconnect_menu_text`]）、勾选项标签的策略后缀
-    ///   （[`tray::allow_remote_menu_text`]，只在策略/归属变化时改，**不随勾选翻转**）；
-    /// - **勾选项启用态**：服务接管时「允许被远程控制」必须置灰（本窗口不承载被控身份）。
+    /// v6 F3 起托盘菜单改为自绘「托盘卡片」（`tray_menu`），状态 / 开关 / 服务行都在卡片
+    /// 模型里每帧现算，这里只负责托盘图标（四态 + 待确认角标）与 tooltip。
     fn refresh_tray(&mut self, ctx: &egui::Context, status: &ClientStatus, pending_approval: bool) {
-        // 服务接管身份时托盘不能再说「已连接/离线」——本窗口根本没注册，那两句话都是假的。
-        // 归属直接从 `AppState` 读（由 `service_watch` 的轮询任务持续刷新）。
         let owner = self.app_state.service_owner();
-
-        // ── ① 图标：状态用形状 + 颜色表达，只在变化那一帧写一次 ──
         let state = tray::TrayState::from_status_with_service(status, owner);
         if self.last_tray_icon != Some((state, pending_approval)) {
             if let Some(handle) = self.tray.as_ref() {
@@ -506,66 +473,18 @@ impl GuiApp {
             }
             self.last_tray_icon = Some((state, pending_approval));
         }
-
-        // ── ② 文案 + 重连项启用态：整组算好，按字段比较后只写变化的那些 ──
-        // 托盘线程在窗口隐藏时仍要工作（那边另有 `set_icon` 之外的入口），这里每帧把
-        // 「当前应该是什么」算全：状态行/服务器行/服务行/重连行/勾选项标签/tooltip 与重连启用态。
-        let configured = !status.server.trim().is_empty();
-        let (reconnect_label, reconnect_enabled) = tray::reconnect_menu_text(state, configured);
-        // 策略只读自持久化偏好：勾选项翻转不改标签（04 §4.3：标签不随勾选态变化）。
-        let auto_accept = self.prefs.remote_approval == ApprovalPolicy::Auto;
-        let texts = TrayTexts {
-            status: tray::status_menu_text_with_pending(status, owner, pending_approval),
-            server: tray::server_menu_text(status),
-            // 服务状态行（只读项）：装/没装、跑/没跑由它给出（1 秒缓存，见 `service_ui::ServiceOps`）。
-            service: service_ui::service_menu_text(self.service_ui.presence()),
-            reconnect: reconnect_label.to_owned(),
-            allow_remote: tray::allow_remote_menu_text(owner, auto_accept).to_owned(),
-            tooltip: if pending_approval {
-                "rust-tunnel — 有远程接入请求待确认".to_owned()
-            } else {
-                tray::tooltip_text_with_service(status, owner)
-            },
-            reconnect_enabled,
+        let tooltip = if pending_approval {
+            "rust-tunnel — 有远程接入请求待确认".to_owned()
+        } else {
+            tray::tooltip_text_with_service(status, owner)
         };
-        if self.last_tray_texts.as_ref() != Some(&texts) {
+        if self.last_tray_tooltip.as_deref() != Some(tooltip.as_str()) {
             if let Some(handle) = self.tray.as_ref() {
-                let prev = self.last_tray_texts.as_ref();
-                if prev.map(|p| &p.status) != Some(&texts.status) {
-                    handle.status_item.set_text(&texts.status);
-                }
-                if prev.map(|p| &p.server) != Some(&texts.server) {
-                    handle.server_item.set_text(&texts.server);
-                }
-                if prev.map(|p| &p.service) != Some(&texts.service) {
-                    handle.service_item.set_text(&texts.service);
-                }
-                if prev.map(|p| &p.reconnect) != Some(&texts.reconnect) {
-                    handle.reconnect_item.set_text(&texts.reconnect);
-                }
-                if prev.map(|p| p.reconnect_enabled) != Some(texts.reconnect_enabled) {
-                    handle.reconnect_item.set_enabled(texts.reconnect_enabled);
-                }
-                // 勾选项只改标签（策略/归属变化时）；勾选态由 muda 自己管，不在这里写。
-                if prev.map(|p| &p.allow_remote) != Some(&texts.allow_remote) {
-                    handle.allow_remote_item.set_text(&texts.allow_remote);
-                }
-                if prev.map(|p| &p.tooltip) != Some(&texts.tooltip) {
-                    if let Err(e) = handle.icon.set_tooltip(Some(texts.tooltip.clone())) {
-                        tracing::warn!("托盘 tooltip 更新失败：{e}");
-                    }
+                if let Err(e) = handle.icon.set_tooltip(Some(tooltip.clone())) {
+                    tracing::warn!("托盘 tooltip 更新失败：{e}");
                 }
             }
-            self.last_tray_texts = Some(texts);
-        }
-
-        // ── ③ 服务接管时「允许被远程控制」不可拨：本窗口不承载被控身份，拨它没有效果 ──
-        let allow_enabled = !owner.is_service();
-        if self.last_tray_allow_enabled != Some(allow_enabled) {
-            if let Some(handle) = self.tray.as_ref() {
-                handle.allow_remote_item.set_enabled(allow_enabled);
-            }
-            self.last_tray_allow_enabled = Some(allow_enabled);
+            self.last_tray_tooltip = Some(tooltip);
         }
     }
 
@@ -589,15 +508,40 @@ impl GuiApp {
         };
         let tip = format!("主题：{}（当前生效：{effective}）· 点击切换", cur.label());
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        // v6 F3：顶栏透明，左胶囊里的「当前页 chip」跟随 `selected_tab`。
+        let pages = [
+            (ui::icons::Icon::Pulse, "状态"),
+            (ui::icons::Icon::Route, "映射"),
+            (ui::icons::Icon::Monitor, "远程"),
+            (ui::icons::Icon::Settings, "设置"),
+            (ui::icons::Icon::List, "日志"),
+        ];
+        let (page_icon, page_label) = pages
+            .get(self.selected_tab)
+            .copied()
+            .unwrap_or((ui::icons::Icon::Pulse, "状态"));
         let mut action = ui::widgets::TitleBarAction::None;
         egui::TopBottomPanel::top("app_title_bar")
             .exact_height(ui::theme::TITLE_BAR_H)
-            .frame(egui::Frame::new().fill(ui::theme::palette(ctx.style().as_ref()).nav))
+            .frame(egui::Frame::new())
             .show(ctx, |ui| {
+                // v6 F3 极光背景：每个面板各自用同一个整屏矩形画一遍（各自被面板层裁到
+                // 自己的区域），拼起来就是无缝的整窗背景——比独立 Background 层靠谱
+                // （面板本身就在 Background 层，独立层可能盖住面板）。
+                let bg_p = ui::theme::palette(ui.style());
+                ui::theme::paint_main_backdrop(ui.painter(), ctx.screen_rect(), &bg_p);
                 action = if cfg!(target_os = "macos") {
-                    ui::widgets::title_bar_macos(ui, ctx, icon, &tip)
+                    ui::widgets::title_bar_macos(ui, ctx, icon, &tip, page_icon, page_label)
                 } else {
-                    ui::widgets::title_bar_windows(ui, ctx, maximized, icon, &tip)
+                    ui::widgets::title_bar_windows(
+                        ui,
+                        ctx,
+                        maximized,
+                        icon,
+                        &tip,
+                        page_icon,
+                        page_label,
+                    )
                 };
             });
         match action {
@@ -622,14 +566,11 @@ impl GuiApp {
         }
     }
 
-    /// 左侧导航栏（v2 §5.5）：宽 236、`nav` 底，分组标签 + 五个导航项 + 底部连接状态迷你卡。
+    /// 悬浮玻璃活动栏（v6 F3）：左 16、顶 62、宽 208、r24 的玻璃栏（自绘 `Area`，不再用
+    /// `SidePanel`），内含分组标签 + 5 个导航项（项高 40、左 28×28 图标砖）+ 底部状态迷你卡。
     ///
-    /// 品牌区与主题按钮已移到 44px 自绘标题栏（v2 §5.2），这里不再重复；`selected_tab`
-    /// 的 0..=4 语义保持不变（托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
-    /// 返回侧栏右缘 x（主流程用它画纸面与 chrome 之间的 1px 发丝线）。
-    ///
-    /// 状态快照由调用方传进来（`show_nav` 不自己去 borrow watch 的 `Ref`——那个守卫不能跨
-    /// 帧持有）。
+    /// `selected_tab` 的 0..=4 语义保持不变（托盘菜单与 `apply_pending_tray_tab` 都依赖它）。
+    /// 返回活动栏右缘 x（保留给调用方 / 测试；主流程不再画发丝线）。
     fn show_nav(
         &mut self,
         ctx: &egui::Context,
@@ -648,14 +589,41 @@ impl GuiApp {
         let groups: [(&str, &[usize]); 3] =
             [("概览", &[0, 1]), ("远程会话", &[2]), ("系统", &[3, 4])];
         let state = tray::TrayState::from_status_with_service(status, owner);
-        let panel = egui::SidePanel::left("app_nav")
-            .resizable(false)
-            .exact_width(ui::theme::SIDEBAR_W)
-            .frame(ui::theme::nav_frame(ctx.style().as_ref()))
+        let p = ui::theme::palette(ctx.style().as_ref());
+        let screen = ctx.screen_rect();
+        let rail_rect = egui::Rect::from_min_max(
+            egui::pos2(
+                screen.left() + ui::theme::RAIL_LEFT,
+                screen.top() + ui::theme::RAIL_TOP,
+            ),
+            egui::pos2(
+                screen.left() + ui::theme::RAIL_LEFT + ui::theme::RAIL_W,
+                screen.bottom() - ui::theme::RAIL_BOTTOM,
+            ),
+        );
+        let mut selected = self.selected_tab;
+        egui::Area::new(egui::Id::new("app_nav_rail"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rail_rect.min)
             .show(ctx, |ui| {
-                // 列表区先占「面板高 − 底部迷你卡」，卡永远贴底：窗口压到最小高度（540）时
-                // 列表自己滚动，而不是把状态卡挤出可视区。
-                let bottom_h = 76.0 + 8.0;
+                let (rect, _) = ui.allocate_exact_size(rail_rect.size(), egui::Sense::hover());
+                // 玻璃栏：投影 + 半透明玻璃填充 + 1px 边 + 顶缘高光（与顶栏胶囊同族）。
+                ui::theme::paint_glass_capsule(
+                    ui.painter(),
+                    rect,
+                    ui::theme::RAIL_R,
+                    p.glass_chrome,
+                    &p,
+                );
+                let inner = rect.shrink2(egui::vec2(10.0, 10.0));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let ui = &mut child;
+                // 列表区先占「面板高 − 底部迷你卡」，卡永远贴底；窗口压到最小高度时列表自己滚动。
+                let bottom_h = 72.0 + 8.0;
                 let list_h = (ui.available_height() - bottom_h).max(0.0);
                 egui::ScrollArea::vertical()
                     .id_salt("app_nav_list")
@@ -666,16 +634,14 @@ impl GuiApp {
                             ui::widgets::nav_group_label(ui, label, group_idx == 0);
                             for &idx in *indices {
                                 let (icon, text) = items[idx];
-                                if ui::widgets::nav_item(ui, icon, text, self.selected_tab == idx)
-                                    .clicked()
+                                if ui::widgets::nav_item(ui, icon, text, selected == idx).clicked()
                                 {
-                                    self.selected_tab = idx;
+                                    selected = idx;
                                 }
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                             }
                         }
                     });
-                let p = ui::theme::palette(ui.style());
                 let dot = match state {
                     tray::TrayState::Connected => p.ok,
                     tray::TrayState::Reconnecting => p.warn,
@@ -697,13 +663,13 @@ impl GuiApp {
                 )]
                 let rtt = status.rtt_ms.map(|ms| ms.round() as u32);
                 // 整卡可点 → 状态页（唯一的「现在怎样」总览）。
-                if ui::widgets::nav_status_card(ui, dot, label, rtt, &status.server, &detail)
-                    .clicked()
+                if ui::widgets::nav_status_card(ui, dot, label, rtt, &status.server, &detail).clicked()
                 {
-                    self.selected_tab = 0;
+                    selected = 0;
                 }
             });
-        panel.response.rect.right()
+        self.selected_tab = selected;
+        rail_rect.right()
     }
 
     /// 把会话菜单面板里改过的展示档位（缩放 / 窗口尺寸 / 角标简洁或详细 / 剪贴板同步 /
@@ -802,6 +768,15 @@ impl eframe::App for GuiApp {
         reason = "每帧编排：托盘、远程会话、自更新、弹窗与重绘节奏都在这里收敛，拆分只会把共享状态再传一遍"
     )]
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // v6 F3：托盘卡片的 viewport 也会触发 `update`；那一趟只维护卡片视口，不跑主窗口 UI
+        //（主窗口面板按 `ctx.screen_rect()` 排版，在 332×389 的卡片屏里会被压成负高度）。
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            if let Some(model) = self.tray_card_model.as_ref() {
+                let monitor = ctx.input(|i| i.viewport().monitor_size);
+                tray_menu::show_viewport(ctx, model, self.tray_card_anchor, monitor);
+            }
+            return;
+        }
         // 无边框窗口（主窗 + 动态创建/销毁的会话窗）每帧补挂最大化边界子类：幂等，已挂过的
         // 窗口只做一次 `GetWindowSubclass` 判重。否则最大化外框会比工作区大一圈（溢出 13px@200%）。
         win_frame::ensure_maximize_bounds();
@@ -881,11 +856,83 @@ impl eframe::App for GuiApp {
             .as_ref()
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
         self.refresh_tray(ctx, &status, pending_id.is_some());
-        // 顶部 44px 自绘标题栏（v2 §5.2/§5.3）+ 无边框窗口的 8 向缩放热区（v2 §5.4）。
+
+        // ── v6 F3 托盘卡片：① 收上一帧卡片事件（动作 / 失焦关闭）→ ② 消费打开请求 →
+        //    ③ 喂模型渲染（关着时也调一次，保持隐藏的卡片 viewport 存活）。
+        if let Some((_close, action)) = tray_menu::take_event_from(ctx) {
+            self.tray_card_open = false;
+            if let Some(action) = action {
+                tray_worker::handle_action(&self.tray_bridge, &self.app_state, action);
+            }
+        }
+        if let Some(rect) = tray_menu::take_open_request() {
+            if self.tray_card_open {
+                self.tray_card_open = false;
+                tray_menu::hide(ctx);
+            } else {
+                self.tray_card_anchor = rect;
+                self.tray_card_open = true;
+                tray_menu::wake(ctx);
+            }
+        }
+        // 演示 / 截图：到点自动弹一次卡片（锚点取屏幕右下角任务栏位置）。
+        if crate::preview::demo_tray() {
+            let at = *self
+                .tray_demo_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(1200));
+            if Instant::now() >= at && !self.tray_demo_opened && !self.tray_card_open {
+                self.tray_demo_opened = true;
+                let ppp = ctx.pixels_per_point();
+                // 显示器尺寸是逻辑点；模拟托盘图标在右下角（任务栏高度约 40 点）。
+                let mon = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .unwrap_or(egui::vec2(1920.0, 1080.0));
+                let x = (mon.x - 96.0) * ppp;
+                let y = (mon.y - 36.0) * ppp;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "演示锚点是屏幕内正数（0..约 8000），转 i32 不越界"
+                )]
+                let anchor = [
+                    x as i32,
+                    y as i32,
+                    (24.0 * ppp) as i32,
+                    (24.0 * ppp) as i32,
+                ];
+                self.tray_card_anchor = anchor;
+                self.tray_card_open = true;
+                tray_menu::wake(ctx);
+            }
+        }
+        {
+            let owner_card = self.app_state.service_owner();
+            let card_model = tray_menu::TrayCardModel {
+                open: self.tray_card_open,
+                state: tray::TrayState::from_status_with_service(&status, owner_card),
+                server: if status.server.is_empty() {
+                    "未配置服务器".to_owned()
+                } else {
+                    status.server.clone()
+                },
+                client_name: status.client_name.clone(),
+                active_tunnels: status.active_tunnels,
+                rtt_ms: status.rtt_ms,
+                allow_remote: self.tray_bridge.allow_remote(),
+                allow_enabled: !owner_card.is_service(),
+                service_text: service_ui::service_menu_text(self.service_ui.presence()),
+                configured: !status.server.trim().is_empty(),
+                pending_approval: pending_id.is_some(),
+            };
+            let monitor = ctx.input(|i| i.viewport().monitor_size);
+            tray_menu::show_viewport(ctx, &card_model, self.tray_card_anchor, monitor);
+            self.tray_card_model = Some(card_model);
+        }
+
+        // 顶部 54px 自绘玻璃胶囊顶栏（v6 F3）+ 无边框窗口的 8 向缩放热区。
         self.show_title_bar(ctx);
         ui::widgets::window_resize_handles(ctx);
-        // 导航底部迷你卡要读连接态与服务归属（先 clone 成局部值，不跨帧持 watch 守卫）。
-        let sidebar_right = self.show_nav(ctx, &status, self.app_state.service_owner());
+        // 悬浮玻璃活动栏（v6 F3；底部迷你卡要读连接态与服务归属）。
+        self.show_nav(ctx, &status, self.app_state.service_owner());
 
         // 待确认请求首次出现：窗口可能已隐藏到托盘（见 `intercept_close`），安全提示绝不能
         // 静默超时，故强制显示并聚焦。仅在 None→Some 跳变时做，避免每帧与用户抢焦点。
@@ -980,6 +1027,7 @@ impl eframe::App for GuiApp {
         }
 
         let mut remote_actions = ui::remote::RemoteTabActions::default();
+        let mut status_quick: Option<ui::status::QuickAction> = None;
         let mut local_control = ui::remote::LocalControlActions::default();
         let mut update_action: Option<ui::update::UpdateAction> = None;
         let mut settings_nav: Option<ui::settings::SettingsNav> = None;
@@ -996,13 +1044,36 @@ impl eframe::App for GuiApp {
         egui::CentralPanel::default()
             .frame(ui::theme::page_frame(ctx.style().as_ref()))
             .show(ctx, |ui| {
+                // v6 F3 极光背景（与标题栏同一函数同一整屏矩形；被本面板层裁剪）。
+                let bg_p = ui::theme::palette(ui.style());
+                ui::theme::paint_main_backdrop(ui.painter(), ctx.screen_rect(), &bg_p);
+                // v6 F3：内容区从活动栏右侧起（左 240 / 右 16 / 底 16 / 顶 8）。
+                let panel = ui.max_rect();
+                let inner = egui::Rect::from_min_max(
+                    egui::pos2(
+                        panel.left() + ui::theme::CONTENT_LEFT,
+                        panel.top() + ui::theme::CONTENT_TOP_GAP,
+                    ),
+                    egui::pos2(
+                        panel.right() - ui::theme::CONTENT_RIGHT,
+                        panel.bottom() - ui::theme::CONTENT_BOTTOM,
+                    ),
+                );
+                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                let ui = &mut content;
                 if fade_t < 1.0 {
                     ui.set_opacity(ui::motion::lerp(0.6, 1.0, fade_t));
                 }
                 // 被控横幅常驻所有 Tab 顶部：无论用户切到哪个页都能看到并随时中断。
                 ui::remote::controlled_banner(ui, remote_manager.as_ref());
                 match self.selected_tab {
-                    0 => ui::status::show(ui, &status, app_state.service_owner(), status_history),
+                    0 => ui::status::show(
+                        ui,
+                        &status,
+                        app_state.service_owner(),
+                        status_history,
+                        &mut status_quick,
+                    ),
                     1 => ui::mappings::show(ui, &status, map_state),
                     2 => {
                         remote_actions = ui::remote::show(
@@ -1045,26 +1116,18 @@ impl eframe::App for GuiApp {
                     _ => {}
                 }
             });
-        // chrome 与纸面之间的 1px 发丝线（v2 §5.1）：侧栏右缘 + 标题栏下缘，直角 L 形连续到底
-        // （纸面四角直角，不再给左上切角留断口）。
-        {
-            let p = ui::theme::palette(ctx.style().as_ref());
-            let screen = ctx.screen_rect();
-            let title_bottom = screen.top() + ui::theme::TITLE_BAR_H;
-            let chrome = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("chrome_hairlines"),
-            ));
-            chrome.vline(
-                sidebar_right - 0.5,
-                title_bottom..=screen.bottom(),
-                egui::Stroke::new(1.0_f32, p.divider),
-            );
-            chrome.hline(
-                sidebar_right..=screen.right(),
-                title_bottom - 0.5,
-                egui::Stroke::new(1.0_f32, p.divider),
-            );
+        // 快捷操作（状态页页头玻璃药丸）带回的动作。
+        if let Some(action) = status_quick {
+            match action {
+                ui::status::QuickAction::Reconnect => {
+                    self.app_state
+                        .reconnect_requested
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                ui::status::QuickAction::Remote => self.selected_tab = 2,
+                ui::status::QuickAction::Settings => self.selected_tab = 3,
+                ui::status::QuickAction::Logs => self.selected_tab = 4,
+            }
         }
         // 「远程」页页头的「被控设置」入口：跳 设置 › 远程（本机被控卡片所在页）。
         if remote_actions.open_local_settings {
