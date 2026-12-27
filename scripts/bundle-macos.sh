@@ -28,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>com.rust-tunnel.client</string>
-  <key>CFBundleName</key><string>RustTunnel</string>
+  <key>CFBundleName</key><string>Rust Tunnel</string>
   <key>CFBundleDisplayName</key><string>Rust Tunnel</string>
   <key>CFBundleVersion</key><string>${VERSION#v}</string>
   <key>CFBundleShortVersionString</key><string>${VERSION#v}</string>

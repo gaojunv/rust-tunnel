@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod app_menu;
 mod autostart;
 mod backdrop;
 mod config_store;
@@ -769,6 +770,19 @@ impl eframe::App for GuiApp {
         reason = "每帧编排：托盘、远程会话、自更新、弹窗与重绘节奏都在这里收敛，拆分只会把共享状态再传一遍"
     )]
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // macOS：首帧把 winit 的极简英文默认菜单换成中文完整菜单栏（幂等），并处理菜单动作
+        //（「设置…」复用托盘入口；编辑动作注入 egui 事件给焦点输入框）。其它平台空操作。
+        app_menu::install_once();
+        for action in app_menu::take_actions() {
+            match action {
+                app_menu::MenuAction::Settings => tray_worker::handle_action(
+                    &self.tray_bridge,
+                    &self.app_state,
+                    tray::TrayAction::Settings,
+                ),
+                app_menu::MenuAction::Edit(edit) => app_menu::apply_edit(ctx, edit),
+            }
+        }
         // macOS：有可见窗口（主窗口 / 会话窗口）时临时切 Regular 激活策略，让原生全屏、
         // 绿色按钮与 Dock 图标按系统标准工作；全部隐藏回托盘后切回 Accessory（见模块文档）。
         window_policy::sync();
