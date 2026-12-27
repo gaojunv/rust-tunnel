@@ -1629,6 +1629,26 @@ fn codec_flag_from_variant(variant: &VARIANT) -> Option<bool> {
     }
 }
 
+/// 把 `GetValue` 回来的整数类 `VARIANT` 解释为 `u32`（`VT_UI4` / `VT_I4` / `VT_UI8` /
+/// `VT_BOOL`）；其他类型返回 `None`。
+///
+/// 用于 QP 上限这类 ULONG 属性的回读核对（QSV 的 `GetValue(AVEncVideoMaxQP)` 返回 `VT_UI4`）。
+fn variant_u32(variant: &VARIANT) -> Option<u32> {
+    // SAFETY: 先读 vt，仅在类型匹配时读取对应 union 成员。
+    unsafe {
+        let vt = (*variant.Anonymous.Anonymous).vt;
+        match vt {
+            VT_UI4 => Some((*variant.Anonymous.Anonymous).Anonymous.ulVal),
+            VT_I4 => Some(u32::try_from((*variant.Anonymous.Anonymous).Anonymous.lVal).ok()?),
+            VT_UI8 => u32::try_from((*variant.Anonymous.Anonymous).Anonymous.ullVal).ok(),
+            VT_BOOL => Some(u32::from(
+                (*variant.Anonymous.Anonymous).Anonymous.boolVal.0 != 0,
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// 尝试把 `CODECAPI_AVEncVideoGradualIntraRefresh` 写成开启，并用 `GetValue` 回读校验。
 ///
 /// 依次尝试 `VT_BOOL(VARIANT_TRUE)` → `VT_UI4(1)`。**只有 `SetValue` 返回成功且紧接着的
@@ -1817,16 +1837,33 @@ fn configure_codec_defaults(
     // **QP 上限（画质地板）**：与 NVENC 路径同一套思路——按质量下限编码，码率当预算。
     // 只给「最多多少 Mbps」时，码率控制会把预算摊到整幅画面，文字被平均掉；设 QP 上限
     // 后编码器必须为文字掏更多比特（仍受 `AVEncCommonBufferSize` 的单帧上限约束）。
-    // 硬件 MFT 的 QP 属性支持度不一：`IsSupported` 不通过时静默跳过，质量下限退化为
-    // `AVEncCommonQuality` 的通用提示。
+    //
+    // **不能拿 `IsSupported` 当门槛**：Intel QSV H.264 MFT 实测对 `CODECAPI_AVEncVideoMaxQP`
+    // 的 `IsSupported` 返回失败，但 `SetValue(20)` 成功且 `GetValue` 回读 20（真机生效）——
+    // 按 `IsSupported` 跳过会让 QSV 停在驱动默认 `maxQP = 51`，整屏切换帧被码控量化到
+    // QP 40+，文字糊 2–3 秒才靠 P 帧残差慢慢补回来（本机 1080p 探针实测）。故改为**总是
+    // 尝试 SetValue + GetValue 回读核对**：回读得到且不等于目标才算未生效，只记 debug。
     let max_qp = crate::max_qp();
-    // SAFETY: `codec` 有效；`IsSupported` 只查询能力。
-    if unsafe { codec.IsSupported(&CODECAPI_AVEncVideoMaxQP) }.is_ok() {
-        if let Err(err) = set_codec_u32(codec, &CODECAPI_AVEncVideoMaxQP, max_qp) {
-            tracing::debug!(%err, max_qp, "编码器拒绝 QP 上限，按 MFT 默认值继续");
+    match set_codec_u32(codec, &CODECAPI_AVEncVideoMaxQP, max_qp) {
+        Ok(()) => {
+            let applied = unsafe { codec.GetValue(&CODECAPI_AVEncVideoMaxQP) }
+                .ok()
+                .and_then(|variant| variant_u32(&variant));
+            if applied.is_some_and(|value| value != max_qp) {
+                tracing::debug!(
+                    max_qp,
+                    applied = ?applied,
+                    "编码器接受了 AVEncVideoMaxQP 但回读不一致，画质下限可能未生效"
+                );
+            }
         }
-    } else {
-        tracing::debug!("编码器不支持 AVEncVideoMaxQP，画质下限仅靠 AVEncCommonQuality");
+        Err(err) => {
+            tracing::debug!(
+                %err,
+                max_qp,
+                "编码器拒绝 QP 上限，画质下限仅靠 AVEncCommonQuality"
+            );
+        }
     }
 }
 
@@ -2340,6 +2377,42 @@ mod tests {
             (*ui8.Anonymous.Anonymous).Anonymous.ullVal = 0;
         }
         assert_eq!(codec_flag_from_variant(&ui8), Some(false), "VT_UI8 零为关");
+    }
+
+    /// `variant_u32`：QP 上限回读的 `VARIANT` 解释（`VT_UI4` / `VT_I4` / `VT_UI8` / `VT_BOOL`），
+    /// 负数/溢出/未知类型返回 `None`。
+    #[test]
+    fn variant_u32_reads_integer_and_bool_variants() {
+        let mut ui4 = VARIANT::default();
+        // SAFETY: VARIANT 已零初始化；写 vt 与 VT_UI4 成员。
+        unsafe {
+            (*ui4.Anonymous.Anonymous).vt = VT_UI4;
+            (*ui4.Anonymous.Anonymous).Anonymous.ulVal = 20;
+        }
+        assert_eq!(variant_u32(&ui4), Some(20), "QSV 回读 maxQP 是 VT_UI4");
+        let mut i4 = VARIANT::default();
+        // SAFETY: 同上，写 VT_I4。
+        unsafe {
+            (*i4.Anonymous.Anonymous).vt = VT_I4;
+            (*i4.Anonymous.Anonymous).Anonymous.lVal = -1;
+        }
+        assert_eq!(variant_u32(&i4), None, "负值不转成 u32");
+        let mut ui8 = VARIANT::default();
+        // SAFETY: 同上，写 VT_UI8。
+        unsafe {
+            (*ui8.Anonymous.Anonymous).vt = VT_UI8;
+            (*ui8.Anonymous.Anonymous).Anonymous.ullVal = 51;
+        }
+        assert_eq!(variant_u32(&ui8), Some(51));
+        let mut boolean = VARIANT::default();
+        // SAFETY: 同上，写 VT_BOOL。
+        unsafe {
+            (*boolean.Anonymous.Anonymous).vt = VT_BOOL;
+            (*boolean.Anonymous.Anonymous).Anonymous.boolVal =
+                windows::Win32::Foundation::VARIANT_BOOL(-1);
+        }
+        assert_eq!(variant_u32(&boolean), Some(1));
+        assert_eq!(variant_u32(&VARIANT::default()), None, "VT_EMPTY 未知类型");
     }
 
     /// 真实 MFT 的 intra-refresh 能力探测：只打印实测结论（不依赖具体厂商支持），

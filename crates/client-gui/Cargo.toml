@@ -91,7 +91,13 @@ name = "rust-tunnel-client-gui"
 #          帧率 + 码率）；Windows 真 DWM Acrylic（vendor wgpu-hal / egui-wgpu 补丁：DirectComposition
 #          视觉树 + 预乘 alpha 交换链）、macOS NSVisualEffectView；多开会话窗口状态隔离与标签栏
 #          压窄预算。数据面仍 v16，与 0.38.x 可互控。
-version = "0.39.0"
+# 0.40.0 = 零拷贝直出路径接入 FSR1/CAS 放大锐化（BGRA8：EASU→离屏 R8 luma→RCAS / 单 pass CAS，
+#          只对 Rec.709 luma、1.01×–4× 放大生效）；远程多开改单会话窗口 + 标签内切换 + 会话
+#          窗口 4 个交互 BUG 修复（还原后露原生标题栏 / 点顶栏菜单死锁 / 全屏未盖任务栏 /
+#          顶栏 68→54）与 Lucide 图标；修复远程最大化/最小化浏览器画面发糊（NVENC 自适应
+#          QP 持续门槛 + 快速回落、Intel QSV MFT AVEncVideoMaxQP 假阴性改 SetValue+回读）。
+#          数据面仍 v16，与 0.39.x 可互控。
+version = "0.40.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

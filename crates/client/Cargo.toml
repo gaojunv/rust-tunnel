@@ -59,7 +59,10 @@ name = "rust-tunnel-client"
 # 0.39.0 = 与 client-gui 同版本列车：会话窗口 v5 浮光玻璃 + Windows 真 Acrylic（DirectComposition
 #          透明交换链）/ macOS NSVisualEffectView + 多开会话窗口状态隔离；数据面仍 v16，
 #          与 0.38.x 可互控。
-version = "0.39.0"
+# 0.40.0 = 与 client-gui 同版本列车：零拷贝直出 FSR1/CAS 放大锐化 + 单会话窗口标签页 + 会话
+#          窗口交互修复；被控端修复最大化/最小化画面发糊（NVENC 自适应 QP、QSV MaxQP 假阴性）。
+#          数据面仍 v16，与 0.39.x 可互控。
+version = "0.40.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"
