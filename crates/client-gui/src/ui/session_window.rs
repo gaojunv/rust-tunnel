@@ -319,6 +319,10 @@ pub fn show(ctx: &egui::Context, sessions: &Arc<SessionViews>, manager: &Arc<Rem
     {
         builder = builder
             .with_fullsize_content_view(true)
+            // 透明标题栏（NSWindow.titlebarAppearsTransparent）：不透明标题栏时 AppKit 的
+            // NSTitlebarContainerView 会盖在内容视图上方（顶 32pt），吞掉顶栏胶囊/菜单按钮的
+            // 全部点击（只露出按钮底部几像素）；透明后非红绿灯区域的命中会穿透到内容视图。
+            .with_titlebar_shown(false)
             .with_title_shown(false)
             .with_titlebar_buttons_shown(true)
             .with_transparent(crate::backdrop::real_alpha());

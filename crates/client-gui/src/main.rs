@@ -2595,6 +2595,9 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             // 透明交换链（会话窗口顶栏的 NSVisualEffectView 要透过它显出来，见 `backdrop`）。
             vp = vp
                 .with_fullsize_content_view(true)
+                // 透明标题栏：否则 NSTitlebarContainerView 盖住顶部 32pt，主窗口顶栏
+                // 胶囊/按钮点击会被原生标题栏吞掉（见 session_window 同款注释）。
+                .with_titlebar_shown(false)
                 .with_title_shown(false)
                 .with_titlebar_buttons_shown(true)
                 .with_transparent(alpha);
