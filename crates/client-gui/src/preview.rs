@@ -114,6 +114,13 @@ pub fn demo_stats() -> bool {
         )
 }
 
+/// 演示模式下自动弹出托盘卡片（`RUST_TUNNEL_GUI_DEMO_TRAY=1`），供截图评审：
+/// 正常启动恒为 `false`。
+#[must_use]
+pub fn demo_tray() -> bool {
+    enabled() && std::env::var("RUST_TUNNEL_GUI_DEMO_TRAY").as_deref() == Ok("1")
+}
+
 /// 演示模式下的「全屏画面 + 顶部 HUD」截图开关（`RUST_TUNNEL_GUI_DEMO_SESSION=fullscreen`）。
 ///
 /// 不改真实窗口状态、只让 `session_window` 按全屏分支渲染：自动化截图没法稳定把窗口切到真

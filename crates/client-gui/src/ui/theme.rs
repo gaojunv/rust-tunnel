@@ -50,18 +50,44 @@ pub const FONT_NUM: f32 = 13.0;
 /// 预设卡副行（等宽）。
 pub const FONT_NUM_S: f32 = 12.0;
 
-/// 标题栏高度（v2 §5.2/§5.3：两平台一致，便于同一套代码算偏移）。
-pub const TITLE_BAR_H: f32 = 44.0;
+/// 标题栏高度（v6 F3：两平台一致；透明玻璃胶囊顶栏，54 = 上 8 + 胶囊 38 + 下 8）。
+pub const TITLE_BAR_H: f32 = 54.0;
+/// 标题栏玻璃胶囊高度（38）。
+pub const TITLE_CAPSULE_H: f32 = 38.0;
+/// 标题栏胶囊距顶（8）。
+pub const TITLE_CAPSULE_TOP: f32 = 8.0;
+/// 标题栏胶囊圆角（r14）。
+pub const TITLE_CAPSULE_R: u8 = 14;
+/// 标题栏胶囊距窗口左右缘（16）。
+pub const TITLE_CAPSULE_MARGIN: f32 = 16.0;
+/// 胶囊内小按钮边长（30×30、r10）。
+pub const TITLE_CAPSULE_BTN: f32 = 30.0;
+
+/// 悬浮玻璃活动栏：距左 16、距顶 62（标题栏 54 + 8）、宽 208、距底 16、圆角 r24。
+pub const RAIL_LEFT: f32 = 16.0;
+/// 活动栏距顶（标题栏底 + 8）。
+pub const RAIL_TOP: f32 = 62.0;
+/// 活动栏宽。
+pub const RAIL_W: f32 = 208.0;
+/// 活动栏距底。
+pub const RAIL_BOTTOM: f32 = 16.0;
+/// 活动栏圆角。
+pub const RAIL_R: u8 = 24;
+/// 导航项高度（40）与图标砖边长（28）。
+pub const NAV_ITEM_H: f32 = 40.0;
+/// 导航项图标砖边长。
+pub const NAV_TILE: f32 = 28.0;
+
+/// 内容区左缘（= 活动栏 16 + 208 + 16）、距右 / 距底 / 距顶（标题栏底 + 8）。
+pub const CONTENT_LEFT: f32 = 240.0;
+/// 内容区距右。
+pub const CONTENT_RIGHT: f32 = 16.0;
+/// 内容区距底。
+pub const CONTENT_BOTTOM: f32 = 16.0;
+/// 内容区距顶（相对标题栏下缘）。
+pub const CONTENT_TOP_GAP: f32 = 8.0;
 /// macOS 红绿灯让位宽度（v2 §5.3：比原生按钮组 68 多 10 的余量）。
 pub const MACOS_TRAFFIC_LIGHTS_W: f32 = 78.0;
-/// 侧栏宽度（v2 §5.5）。
-pub const SIDEBAR_W: f32 = 236.0;
-/// 内容区左右 padding（v2 §4.2）。
-pub const PAGE_PAD_X: i8 = 32;
-/// 内容区上 padding。
-pub const PAGE_PAD_TOP: i8 = 28;
-/// 内容区下 padding。
-pub const PAGE_PAD_BOTTOM: i8 = 32;
 
 /// 悬浮滚动条宽：静止 8px、hover / 拖动 12px（6/8 太细，拖不稳）。
 pub const SCROLL_BAR_W: f32 = 8.0;
@@ -75,7 +101,8 @@ pub const SCROLL_CONTENT_GUTTER: f32 = 14.0;
 pub struct Palette {
     /// 内容区纸面（canvas）。
     pub bg: egui::Color32,
-    /// 标题栏 + 侧栏（chrome）。
+    /// 标题栏 + 侧栏（chrome）；v6 F3 顶栏/活动栏已改玻璃令牌，字段保留给单测与回退。
+    #[cfg_attr(not(test), expect(dead_code, reason = "主窗口 chrome 改玻璃后不再读取，单测仍可能比对"))]
     pub nav: egui::Color32,
     /// 卡片。
     pub card: egui::Color32,
@@ -422,7 +449,7 @@ pub fn palette(style: &egui::Style) -> Palette {
         Palette {
             bg: rgb([0x0C, 0x0D, 0x10]),
             nav: rgb([0x10, 0x11, 0x14]),
-            card: rgb([0x15, 0x16, 0x1A]),
+            card: egui::Color32::from_rgba_unmultiplied(15, 18, 31, 205),
             surface_2: rgb([0x1D, 0x1F, 0x26]),
             sunken: rgb([0x0F, 0x10, 0x14]),
             border: rgb([0x24, 0x26, 0x2E]),
@@ -559,6 +586,7 @@ pub fn font_display() -> egui::FontId {
 
 /// Hero 数字（40 Semibold）。
 #[must_use]
+#[cfg_attr(not(test), expect(dead_code, reason = "v6 F3 状态页不再用 body 字体的大号数字（延迟卡走 heading_font 40）"))]
 pub fn font_hero() -> egui::FontId {
     super::icons::heading_font(FONT_HERO)
 }
@@ -851,12 +879,13 @@ pub fn scoped_session_style(ctx: &egui::Context) -> StyleGuard {
 /// L1 普通卡：`card` + 1px `border` + r16 + padding 20 +（浅色 shadow_1 / 深色无）。
 pub fn card_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
+    // v6 F3 卡片工作台：r26 玻璃面板（glass_panel + 1px glass_stroke + shadow_2）。
     egui::Frame::new()
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(R_LG))
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(26))
         .inner_margin(egui::Margin::symmetric(20, 20))
-        .shadow(shadow_1(&p))
+        .shadow(shadow_2(&p))
 }
 
 /// 设置分组卡 / 列表容器卡：与 [`card_frame`] 同底同边同圆角，但**内边距为 0**——行自带 20 的
@@ -864,45 +893,22 @@ pub fn card_frame(style: &egui::Style) -> egui::Frame {
 pub fn group_frame(style: &egui::Style) -> egui::Frame {
     let p = palette(style);
     egui::Frame::new()
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(R_LG))
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(26))
         .inner_margin(egui::Margin::symmetric(0, 0))
-        .shadow(shadow_1(&p))
-}
-
-/// Hero 卡：r20 + padding 24 + 同底无边色（**不染描边**）+ 浅色 shadow_1。
-pub fn hero_frame(style: &egui::Style) -> egui::Frame {
-    let p = palette(style);
-    egui::Frame::new()
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(R_XL))
-        .inner_margin(egui::Margin::symmetric(24, 24))
-        .shadow(shadow_1(&p))
-}
-
-/// 标题栏 + 侧栏的 chrome 底板：`nav` 底色、无描边（分界线由外部画一条 `divider`）。
-pub fn nav_frame(style: &egui::Style) -> egui::Frame {
-    let p = palette(style);
-    egui::Frame::new()
-        .fill(p.nav)
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(shadow_2(&p))
 }
 
 /// 页面主体：纸面底色 + v2 统一内边距（左右 32 / 上 28 / 下 32）。
 ///
 /// 四角直角：纸面与标题栏/侧栏之间只用 1px 发丝线分开，不做左上切角——浅色下那一道
 /// r16 圆弧会在菜单右上像「缺了一块」，和发丝线的直角 L 形也对不上。
-pub fn page_frame(style: &egui::Style) -> egui::Frame {
+pub fn page_frame(_style: &egui::Style) -> egui::Frame {
+    // v6 F3：主窗口纸面让位给极光背景（update 里整窗绘制 `paint_main_backdrop`），
+    // CentralPanel 自身不再填色，内容区偏移由 `main.rs` 的 `new_child` 按
+    // CONTENT_LEFT / CONTENT_TOP_GAP 等常量算（i8 的 Margin 装不下 240）。
     egui::Frame::new()
-        .fill(palette(style).bg)
-        .inner_margin(egui::Margin {
-            left: PAGE_PAD_X,
-            right: PAGE_PAD_X,
-            top: PAGE_PAD_TOP,
-            bottom: PAGE_PAD_BOTTOM,
-        })
 }
 
 /// L2 浮层 · 页面工具条 / 会话重连浮条：`glass_fill` + `glass_stroke` + shadow_2。
@@ -1062,6 +1068,104 @@ pub fn glass_rim(p: &Palette) -> egui::Color32 {
     } else {
         egui::Color32::WHITE
     }
+}
+
+/// 主窗口 v6（F3 卡片工作台）的极光背景：铺满整窗的网格渐变 + 三团光晕。
+///
+/// 深色：深蓝底 `#0A0D18 → #070A14` + 左上靛蓝、右上紫、下中青三团柔光；
+/// 浅色：淡蓝紫底 `#EEF1FA → #E8ECF6` + 蓝/紫/青三团柔光（与方案稿一致）。
+/// 用 28×18 网格 mesh 逐顶点着色（epaint 无径向渐变，网格插值最平滑）。
+#[expect(
+    clippy::type_complexity,
+    reason = "(基色起止 + 三团光晕(u,v)/颜色/强度) 的元组表就地可读，抽 type 反而要多跳一次"
+)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "网格采样的 u/v 坐标与 i/j 下标是数学惯例，改成 col/row 反而读不出公式"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "网格下标最多 29×19，转 f32 采样精度足够"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "网格边长固定 28×18，转 u32 不会截断"
+)]
+pub fn paint_main_backdrop(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    const COLS: usize = 28;
+    const ROWS: usize = 18;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let (base0, base1, blobs): ([u8; 3], [u8; 3], [([f32; 2], [u8; 3], f32); 3]) = if p.dark {
+        (
+            [0x0A, 0x0D, 0x18],
+            [0x07, 0x0A, 0x14],
+            [
+                ([0.10, 0.02], [0x3D, 0x5C, 0xE6], 0.52),
+                ([0.90, 0.08], [0x8B, 0x5C, 0xF6], 0.40),
+                ([0.62, 1.02], [0x0E, 0x74, 0x90], 0.36),
+            ],
+        )
+    } else {
+        (
+            [0xEE, 0xF1, 0xFA],
+            [0xE8, 0xEC, 0xF6],
+            [
+                ([0.10, -0.02], [0xB9, 0xC6, 0xFF], 0.75),
+                ([0.90, 0.06], [0xE6, 0xD5, 0xFF], 0.75),
+                ([0.58, 1.02], [0xC9, 0xF0, 0xF5], 0.70),
+            ],
+        )
+    };
+    let sample = |u: f32, v: f32| -> egui::Color32 {
+        let mut c = mix(base0, base1, (u * 0.35 + v * 0.65).clamp(0.0, 1.0));
+        for ([cu, cv], color, strength) in blobs {
+            let dx = (u - cu) * 1.25;
+            let dy = (v - cv) * 0.9;
+            let w = (-(dx * dx + dy * dy) / 0.16).exp() * strength;
+            c = mix(c, color, w.min(0.92));
+        }
+        rgb(c)
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    for j in 0..=ROWS {
+        for i in 0..=COLS {
+            let u = i as f32 / COLS as f32;
+            let v = j as f32 / ROWS as f32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(rect.left() + rect.width() * u, rect.top() + rect.height() * v),
+                uv: egui::epaint::WHITE_UV,
+                color: sample(u, v),
+            });
+        }
+    }
+    let stride = (COLS + 1) as u32;
+    for j in 0..ROWS as u32 {
+        for i in 0..COLS as u32 {
+            let a = j * stride + i;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 渐变图标砖（活动栏选中项 / 快捷入口）：`accent_shadow` 光晕 + 靛→紫 `brand_fill` +
+/// 1px 玻璃高光描边（不画图标，调用方自己居中画）。
+pub fn paint_accent_tile(painter: &egui::Painter, rect: egui::Rect, radius: u8, p: &Palette) {
+    let corner = egui::CornerRadius::same(radius);
+    painter.add(egui::Shape::Rect(accent_shadow(p).as_shape(rect, corner)));
+    brand_fill(painter, rect, f32::from(radius), p.accent_fill, p.accent_to, None);
+    painter.rect_stroke(
+        rect,
+        corner,
+        egui::Stroke::new(1.0_f32, glass_rim(p)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// 强调光晕投影（激活菜单钮 / 选中票券）：`accent_glow` 色、向下 4、模糊 14。
@@ -1549,7 +1653,7 @@ mod tests {
     #[test]
     fn caption_buttons_are_painted_only_on_windows() {
         let (height, inset_left) = super::super::widgets::caption_metrics();
-        assert_eq!(height, 44.0, "两平台标题栏高度一致");
+        assert_eq!(height, 54.0, "两平台标题栏高度一致（v6 F3：54）");
         if cfg!(target_os = "macos") {
             assert!(
                 inset_left >= 76.0,

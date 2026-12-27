@@ -159,7 +159,6 @@ pub enum Icon {
     #[cfg_attr(not(test), expect(dead_code, reason = "日志页过滤在 3B 接入"))]
     Filter,
     /// 命令面板（P1，本轮不落地）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "命令面板是 P1，本轮不实现"))]
     Command,
     /// 命令面板「执行」。
     #[cfg_attr(not(test), expect(dead_code, reason = "命令面板是 P1，本轮不实现"))]

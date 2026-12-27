@@ -20,15 +20,15 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Ui, Vec2};
 use rust_tunnel_client::ClientStatus;
 
 use crate::service_watch::{passive_notice, IdentityOwner};
 use crate::tray::TrayState;
 
 use super::icons::{self, Icon};
-use super::theme::{self, hero_frame, palette, Palette};
-use super::widgets::{self, badge, info_bar, page_header, stat_tile, Tone};
+use super::theme::{self, palette, Palette};
+use super::widgets::{self, info_bar, stat_tile, Tone};
 
 /// 趋势线容量：与页面上「近 60 秒」的文案一致（约 1 Hz × 60）。
 const HISTORY_CAPACITY: usize = 60;
@@ -139,15 +139,37 @@ fn live_values(status: &ClientStatus) -> (Option<f32>, Option<f32>) {
     )
 }
 
-/// 状态页入口（v2 §8.1 蓝图）。
+/// 状态页页头「快捷操作」菜单里的动作（由 `main.rs` 统一执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAction {
+    /// 立即重连（置 `reconnect_requested`）。
+    Reconnect,
+    /// 切到「远程」页。
+    Remote,
+    /// 切到「设置」页。
+    Settings,
+    /// 切到「日志」页。
+    Logs,
+}
+
+/// 快捷操作弹层的开关状态键（`ctx.data` 临时值）。
+const QUICK_OPEN_KEY: &str = "v6_status_quick_open";
+
+/// 状态页入口（v6 F3 卡片工作台）。
 ///
-/// 结构固定为：页头 →（服务接管 / 最近错误提示条）→ hero 卡（状态 + 服务器 + 身份标签 /
-/// 40px 延迟 + 60 秒趋势线）→ 三块统计卡（活跃隧道 / 等待拨号 / 在线时长）→ 「最近隧道」
-/// 区块标题 + 列表卡。**统计卡里不再放趋势线**（v2 §6.24：趋势线全页只出现一次）。
-pub fn show(ui: &mut Ui, status: &ClientStatus, owner: IdentityOwner, history: &StatusHistory) {
+/// 结构：页头（右侧「⚡ 快捷操作 Ctrl K」玻璃药丸 + 弹层）→（服务接管 / 最近错误提示条）→
+/// Bento 栅格：极光 hero 卡（2/3）+ 延迟折线卡（1/3）→ 三枚统计瓦片 → 最近隧道玻璃卡。
+/// 内容区窄于 700 时退化为单列堆叠。
+pub fn show(
+    ui: &mut Ui,
+    status: &ClientStatus,
+    owner: IdentityOwner,
+    history: &StatusHistory,
+    quick: &mut Option<QuickAction>,
+) {
     let state = TrayState::from_status_with_service(status, owner);
     widgets::scroll_area(ui, "status_page", |ui| {
-        page_header(ui, "状态", "连接与隧道概览", |_ui| {});
+        status_header(ui, quick);
         if owner.is_service() {
             info_bar(ui, Tone::Warn, None, passive_notice());
             ui.add_space(8.0);
@@ -156,12 +178,203 @@ pub fn show(ui: &mut Ui, status: &ClientStatus, owner: IdentityOwner, history: &
             info_bar(ui, Tone::Err, Some("最近错误"), error);
             ui.add_space(8.0);
         }
-        hero_card(ui, status, state, history);
-        ui.add_space(16.0);
-        stat_row(ui, status);
-        ui.add_space(28.0);
-        tunnels_section(ui, status);
+        bento(ui, status, state, history);
     });
+}
+
+/// 页头 + 右侧「⚡ 快捷操作 Ctrl K」玻璃药丸（点开玻璃弹层：立即重连 / 远程控制 /
+/// 设置 / 日志）。
+fn status_header(ui: &mut Ui, quick: &mut Option<QuickAction>) {
+    let p = palette(ui.style());
+    let open_id = ui.id().with(QUICK_OPEN_KEY);
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut pill_resp: Option<egui::Response> = None;
+    widgets::page_header(ui, "状态", "连接与隧道概览", |ui| {
+        pill_resp = Some(quick_pill(ui, &p));
+    });
+    let Some(pill) = pill_resp else { return };
+    if pill.clicked() {
+        open = !open;
+    }
+    let mut popup_rect: Option<Rect> = None;
+    if open {
+        let anchor = pill.rect.left_bottom() + Vec2::new(0.0, 6.0);
+        let mut picked: Option<QuickAction> = None;
+        let area = egui::Area::new(ui.id().with("status_quick_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ui.ctx(), |ui| {
+                theme::panel_frame(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(224.0);
+                        if quick_row(ui, Icon::Refresh, "立即重连", "Ctrl R", &p).clicked() {
+                            picked = Some(QuickAction::Reconnect);
+                        }
+                        if quick_row(ui, Icon::Monitor, "远程控制", "", &p).clicked() {
+                            picked = Some(QuickAction::Remote);
+                        }
+                        if quick_row(ui, Icon::Settings, "设置", "", &p).clicked() {
+                            picked = Some(QuickAction::Settings);
+                        }
+                        if quick_row(ui, Icon::List, "日志", "", &p).clicked() {
+                            picked = Some(QuickAction::Logs);
+                        }
+                    });
+            });
+        popup_rect = Some(area.response.rect);
+        if let Some(action) = picked {
+            *quick = Some(action);
+            open = false;
+        }
+    }
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let clicked_outside = ui.input(|i| i.pointer.any_pressed())
+        && !pill.hovered()
+        && popup_rect.is_some_and(|rect| !ui.ctx().pointer_latest_pos().is_some_and(|pos| rect.contains(pos)));
+    if esc || clicked_outside {
+        open = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+}
+
+/// 页头右侧的「⚡ 快捷操作  Ctrl K」玻璃药丸（高 34、r11、`glass_plate` 底 + 细描边）。
+fn quick_pill(ui: &mut Ui, p: &Palette) -> egui::Response {
+    let label_font = theme::font_label();
+    let icon_w = 15.0;
+    let label_w = ui
+        .painter()
+        .layout_no_wrap("快捷操作".to_owned(), label_font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let kbd_w = 44.0;
+    let width = 12.0 + icon_w + 8.0 + label_w + 8.0 + kbd_w + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hv"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(11), p.glass_plate);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(11),
+        egui::Stroke::new(1.0_f32, p.glass_plate_line),
+        egui::StrokeKind::Inside,
+    );
+    if hover_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(11),
+            theme::mix_color(Color32::TRANSPARENT, p.glass_plate_hover, hover_t),
+        );
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 7.5), Vec2::splat(15.0)),
+        Icon::Command,
+        p.accent,
+        1.7,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0 + icon_w + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "快捷操作",
+        label_font,
+        p.text_1,
+    );
+    let kbd_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 8.0 - kbd_w, rect.center().y - 10.0),
+        Vec2::new(kbd_w, 20.0),
+    );
+    ui.painter()
+        .rect_filled(kbd_rect, egui::CornerRadius::same(6), p.glass_chip);
+    ui.painter().text(
+        kbd_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Ctrl K",
+        theme::font_num_s(),
+        p.text_2,
+    );
+    resp
+}
+
+/// 快捷操作弹层里的一行：图标 + 标签 + 右侧 kbd；hover `glass_chip` 圆角底。
+fn quick_row(ui: &mut Ui, icon: Icon, label: &str, kbd: &str, p: &Palette) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), p.glass_chip);
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_min_size(Pos2::new(rect.left() + 9.0, rect.center().y - 7.5), Vec2::splat(15.0)),
+        icon,
+        p.text_2,
+        1.7,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 9.0 + 15.0 + 9.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        theme::font_label(),
+        if resp.hovered() { p.text_1 } else { p.text_2 },
+    );
+    if !kbd.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            kbd,
+            theme::font_num_s(),
+            p.text_3,
+        );
+    }
+    if resp.hovered() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Bento 栅格：宽内容区（≥ 700）两列（hero 2/3 + 延迟 1/3）→ 统计瓦片 → 隧道卡；
+/// 窄内容区退化为单列堆叠。
+fn bento(ui: &mut Ui, status: &ClientStatus, state: TrayState, history: &StatusHistory) {
+    let gap = 12.0;
+    let avail = ui.available_width();
+    if avail >= 700.0 {
+        let right_w = ((avail - gap) / 3.0).max(200.0);
+        let left_w = (avail - gap - right_w).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 204.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    hero_bento(ui, status, state);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 204.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    latency_card(ui, status, history);
+                },
+            );
+        });
+        ui.add_space(gap);
+        stat_row(ui, status);
+        ui.add_space(gap);
+        tunnels_card(ui, status);
+    } else {
+        hero_bento(ui, status, state);
+        ui.add_space(gap);
+        latency_card(ui, status, history);
+        ui.add_space(gap);
+        stat_row(ui, status);
+        ui.add_space(gap);
+        tunnels_card(ui, status);
+    }
 }
 
 /// 托盘态 → 状态文案（与托盘首行保持同一套说法）。
@@ -174,160 +387,182 @@ const fn state_label(state: TrayState) -> &'static str {
     }
 }
 
-/// 托盘态 → 状态圆点颜色。
-fn state_color(p: &Palette, state: TrayState) -> Color32 {
+/// 托盘态 → 极光卡里的小标签文案。
+const fn state_pill(state: TrayState) -> &'static str {
     match state {
-        TrayState::Connected => p.ok,
-        TrayState::Reconnecting => p.warn,
-        TrayState::ServiceOwned => p.teal,
-        TrayState::Offline => p.disabled,
+        TrayState::Connected => "控制通道在线",
+        TrayState::Reconnecting => "正在重连",
+        TrayState::Offline => "未连接",
+        TrayState::ServiceOwned => "服务接管中",
     }
 }
 
-/// hero 卡（r20 / padding 24）：左侧状态 + 服务器 + 身份标签，右侧 40px 延迟 + 趋势线。
-fn hero_card(ui: &mut Ui, status: &ClientStatus, state: TrayState, history: &StatusHistory) {
+/// Bento 主卡（极光渐变卡，两主题都保持深靛底）：r26、高 204、padding 24/26；
+/// 左上：状态点 10 + 状态 22 Semibold 白字 + 状态小标签；其下服务器 mono 行；底部身份标签。
+fn hero_bento(ui: &mut Ui, status: &ClientStatus, state: TrayState) {
     let p = palette(ui.style());
-    hero_frame(ui.style()).show(ui, |ui| {
-        let avail = ui.available_width();
-        let spacing = 24.0;
-        // 窄内容区（最小窗口 720 时内容宽约 420）：上下堆叠，避免读数列把文字挤没。
-        if avail < 360.0 {
-            hero_identity(ui, status, state, &p, avail);
-            ui.add_space(16.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, 84.0), Sense::hover());
-            paint_latency(ui.painter(), rect, status, history, &p);
-            return;
-        }
-        let right_w = (avail * 0.34).clamp(120.0, 160.0);
-        let left_w = (avail - right_w - spacing).max(120.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            hero_identity(ui, status, state, &p, left_w);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(right_w, 108.0), Sense::hover());
-            paint_latency(ui.painter(), rect, status, history, &p);
-        });
-    });
-}
-
-/// hero 左侧身份区：状态大字 28 Semibold + 服务器地址（Num 13）+ 身份标签（Tag）。
-fn hero_identity(ui: &mut Ui, status: &ClientStatus, state: TrayState, p: &Palette, width: f32) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 108.0),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_width(width);
-            hero_status(ui, state, p);
-            ui.add_space(12.0);
-            hero_server(ui, status, p);
-            ui.add_space(12.0);
-            hero_meta_tags(ui, status, p);
-        },
-    );
-}
-
-/// 第一行：10px 状态圆点 + 28px 状态文字。
-fn hero_status(ui: &mut Ui, state: TrayState, p: &Palette) {
-    let color = state_color(p, state);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-        ui.painter().circle_filled(rect.center(), 5.0, color);
-        ui.label(
-            RichText::new(state_label(state))
-                .font(icons::heading_font(28.0))
-                .color(p.text_1),
+    let frame = egui::Frame::new()
+        .fill(Color32::from_rgb(0x1D, 0x21, 0x52))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+        ))
+        .corner_radius(egui::CornerRadius::same(26))
+        .inner_margin(egui::Margin::symmetric(26, 22))
+        .shadow(theme::shadow_2(&p));
+    frame.show(ui, |ui| {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 160.0), Sense::hover());
+        let painter = ui.painter();
+        // 极光主卡装饰：一枚细环（右下、整圆在内容矩形内）——低 alpha 浅色在 egui 线性
+        // 预乘下会被放大成实心亮块，这里用与卡底预混的不透明色描边，只有层层微光感。
+        // 整圆必须落在内容矩形内（painter 不裁剪，越界会画到卡外）。
+        let ring_c = Pos2::new(rect.right() - 96.0, rect.top() + 80.0);
+        let base_c = Color32::from_rgb(0x1D, 0x21, 0x52);
+        painter.circle_stroke(
+            ring_c,
+            70.0,
+            egui::Stroke::new(1.0_f32, theme::mix_color(base_c, Color32::from_rgb(0xA7, 0x8B, 0xFA), 0.34)),
         );
-    });
-}
-
-/// 第二行：服务器地址（等宽 13 `text_2`）。
-fn hero_server(ui: &mut Ui, status: &ClientStatus, p: &Palette) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        icons::icon(ui, Icon::Server, 14.0, p.text_3);
+        painter.circle_stroke(
+            ring_c,
+            46.0,
+            egui::Stroke::new(1.0_f32, theme::mix_color(base_c, Color32::from_rgb(0xA7, 0x8B, 0xFA), 0.22)),
+        );
+        // ① 状态行
+        let dot_color = match state {
+            TrayState::Connected => Color32::from_rgb(0x3D, 0xDC, 0x97),
+            TrayState::Reconnecting => Color32::from_rgb(0xF5, 0xB5, 0x44),
+            TrayState::ServiceOwned => Color32::from_rgb(0x2E, 0xD0, 0xD4),
+            TrayState::Offline => Color32::from_rgb(0x8A, 0x91, 0xA6),
+        };
+        let cy = rect.top() + 16.0;
+        painter.circle_filled(Pos2::new(rect.left() + 5.0, cy), 5.0, dot_color);
+        let title_galley = painter.layout_no_wrap(
+            state_label(state).to_owned(),
+            icons::heading_font(22.0),
+            Color32::from_rgb(0xF2, 0xF4, 0xFA),
+        );
+        let title_w = title_galley.size().x;
+        painter.galley(Pos2::new(rect.left() + 20.0, cy - title_galley.size().y / 2.0), title_galley, Color32::WHITE);
+        // 状态小标签
+        let pill_text = state_pill(state);
+        let pill_font = theme::font_caption();
+        let pill_galley = painter.layout_no_wrap(pill_text.to_owned(), pill_font, Color32::from_rgb(0x5C, 0xE3, 0xAC));
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 20.0 + title_w + 12.0, cy - 11.0),
+            Vec2::new(pill_galley.size().x + 16.0, 22.0),
+        );
+        painter.rect_filled(pill_rect, egui::CornerRadius::same(7), Color32::from_rgba_unmultiplied(0x3D, 0xDC, 0x97, 28));
+        painter.galley(
+            Pos2::new(pill_rect.left() + 8.0, pill_rect.center().y - pill_galley.size().y / 2.0),
+            pill_galley,
+            Color32::WHITE,
+        );
+        // ② 服务器行
+        let srv_y = rect.top() + 62.0;
+        icons::paint(
+            painter,
+            Rect::from_min_size(Pos2::new(rect.left(), srv_y - 7.0), Vec2::splat(14.0)),
+            Icon::Server,
+            Color32::from_rgb(0xB6, 0xBD, 0xD8),
+            1.6,
+        );
         let server = if status.server.is_empty() {
             "未配置服务器"
         } else {
             status.server.as_str()
         };
-        ui.label(
-            RichText::new(server)
-                .font(super::theme::font_num())
-                .color(p.text_2),
+        painter.text(
+            Pos2::new(rect.left() + 22.0, srv_y),
+            egui::Align2::LEFT_CENTER,
+            server,
+            theme::font_num(),
+            Color32::from_rgb(0xB6, 0xBD, 0xD8),
         );
-    });
-}
-
-/// 第三行：客户端名 / 版本 / 映射规则条数，各自一枚中性 Tag（拿不到的部分省略）。
-fn hero_meta_tags(ui: &mut Ui, status: &ClientStatus, p: &Palette) {
-    let _ = p;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        // ③ 身份标签
+        let mut tag_x = rect.left();
+        let tag_y = rect.bottom() - 30.0;
+        let mut draw_tag = |text: String| {
+            let galley = painter.layout_no_wrap(text, theme::font_caption(), Color32::from_rgb(0xC7, 0xCD, 0xE6));
+            let rect_tag = Rect::from_min_size(Pos2::new(tag_x, tag_y), Vec2::new(galley.size().x + 16.0, 24.0));
+            painter.rect_filled(rect_tag, egui::CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 255, 255, 26));
+            painter.galley(
+                Pos2::new(rect_tag.left() + 8.0, rect_tag.center().y - galley.size().y / 2.0),
+                galley,
+                Color32::WHITE,
+            );
+            tag_x = rect_tag.right() + 8.0;
+        };
         if !status.client_name.is_empty() {
-            widgets::tag(ui, &status.client_name);
+            draw_tag(status.client_name.clone());
         }
         if !status.version.is_empty() {
-            let version = status.version.trim_start_matches('v');
-            widgets::tag(ui, &format!("v{version}"));
+            draw_tag(format!("v{}", status.version.trim_start_matches('v')));
         }
         if let Some(summary) = status.mapping_summary.as_ref() {
-            widgets::tag(ui, &format!("规则 {} 条", summary.rules.len()));
+            draw_tag(format!("规则 {} 条", summary.rules.len()));
         }
     });
 }
 
-/// hero 右侧：小标签 + 40px 延迟数字（单位贴右下）+ 120×36 趋势线；未知时显示「—」。
-fn paint_latency(
-    painter: &egui::Painter,
-    rect: Rect,
-    status: &ClientStatus,
-    history: &StatusHistory,
-    p: &Palette,
-) {
-    icons::paint(
-        painter,
-        Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 1.5), Vec2::splat(13.0)),
-        Icon::Gauge,
-        p.text_3,
-        1.4,
-    );
-    let label = painter.layout_no_wrap(
-        "延迟 · 近 60 秒".to_owned(),
-        super::theme::font_caption(),
-        p.text_3,
-    );
-    painter.galley(Pos2::new(rect.left() + 20.0, rect.top()), label, p.text_3);
-
-    let (text, color) = match status.rtt_ms {
-        Some(ms) => (format!("{ms:.0}"), p.text_1),
-        None => ("—".to_owned(), p.disabled),
-    };
-    let number = painter.layout_no_wrap(text, super::theme::font_hero(), color);
-    let number_pos = Pos2::new(rect.left(), rect.top() + 20.0);
-    let number_bottom = number_pos.y + number.size().y;
-    let number_width = number.size().x;
-    painter.galley(number_pos, number, color);
-    if status.rtt_ms.is_some() {
-        let unit = painter.layout_no_wrap("ms".to_owned(), super::theme::font_body_s(), p.text_2);
-        let unit_pos = Pos2::new(
-            number_pos.x + number_width + 5.0,
-            number_bottom - unit.size().y - 4.0,
+/// 延迟折线卡（r26、高 204、`glass_panel`）：上排标签「延迟 · 近 60 秒」+ 大号数字，
+/// 下方通栏趋势线。
+fn latency_card(ui: &mut Ui, status: &ClientStatus, history: &StatusHistory) {
+    let p = palette(ui.style());
+    let frame = egui::Frame::new()
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(26))
+        .inner_margin(egui::Margin::symmetric(20, 18))
+        .shadow(theme::shadow_2(&p));
+    frame.show(ui, |ui| {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
+        let painter = ui.painter();
+        icons::paint(
+            painter,
+            Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 1.0), Vec2::splat(13.0)),
+            Icon::Gauge,
+            p.text_2,
+            1.5,
         );
-        painter.galley(unit_pos, unit, p.text_2);
-    }
-
-    // 趋势线固定在右下 120×36（无数据时 `paint_sparkline` 自己什么都不画）。
-    let spark_w = rect.width().min(120.0);
-    let spark_rect = Rect::from_min_max(
-        Pos2::new(rect.right() - spark_w, rect.bottom() - 36.0),
-        Pos2::new(rect.right(), rect.bottom()),
-    );
-    widgets::paint_sparkline(painter, spark_rect, history.rtt(), p.accent);
+        painter.text(
+            Pos2::new(rect.left() + 19.0, rect.top() + 7.0),
+            egui::Align2::LEFT_CENTER,
+            "延迟 · 近 60 秒",
+            theme::font_caption(),
+            p.text_2,
+        );
+        let (text, color) = match status.rtt_ms {
+            Some(ms) => (format!("{ms:.0}"), p.text_1),
+            None => ("—".to_owned(), p.disabled),
+        };
+        let number = painter.layout_no_wrap(text, icons::heading_font(40.0), color);
+        let num_pos = Pos2::new(rect.left(), rect.top() + 26.0);
+        let num_bottom = num_pos.y + number.size().y;
+        let num_w = number.size().x;
+        painter.galley(num_pos, number, color);
+        if status.rtt_ms.is_some() {
+            painter.text(
+                Pos2::new(rect.left() + num_w + 6.0, num_bottom - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                "ms",
+                theme::font_caption(),
+                p.text_2,
+            );
+        }
+        let spark_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - 46.0),
+            Pos2::new(rect.right(), rect.bottom()),
+        );
+        widgets::paint_sparkline(painter, spark_rect, history.rtt(), Color32::from_rgb(0xA7, 0x8B, 0xFA));
+    });
 }
 
-/// 统计卡行：活跃隧道 / 等待拨号 / 在线时长（gap 16 等分；窄内容区退化 2 列）。
+/// 统计卡行：活跃隧道 / 等待拨号 / 在线时长（gap 12 等分；窄内容区退化 2 列）。
 fn stat_row(ui: &mut Ui, status: &ClientStatus) {
-    let gap = 16.0;
+    let gap = 12.0;
     let avail = ui.available_width();
     let uptime = status
         .connected_at
@@ -340,43 +575,15 @@ fn stat_row(ui: &mut Ui, status: &ClientStatus) {
         if avail >= 390.0 {
             let width = ((avail - gap * 2.0) / 3.0).max(0.0);
             ui.columns(3, |columns| {
-                stat_tile(
-                    &mut columns[0],
-                    width,
-                    Icon::Route,
-                    "活跃隧道",
-                    &active,
-                    "条",
-                );
-                stat_tile(
-                    &mut columns[1],
-                    width,
-                    Icon::Refresh,
-                    "等待拨号",
-                    &pending,
-                    "条",
-                );
+                stat_tile(&mut columns[0], width, Icon::Route, "活跃隧道", &active, "条");
+                stat_tile(&mut columns[1], width, Icon::Pulse, "等待拨号", &pending, "条");
                 stat_tile(&mut columns[2], width, Icon::Clock, "在线时长", &uptime, "");
             });
         } else {
             let width = ((avail - gap) / 2.0).max(0.0);
             ui.columns(2, |columns| {
-                stat_tile(
-                    &mut columns[0],
-                    width,
-                    Icon::Route,
-                    "活跃隧道",
-                    &active,
-                    "条",
-                );
-                stat_tile(
-                    &mut columns[1],
-                    width,
-                    Icon::Refresh,
-                    "等待拨号",
-                    &pending,
-                    "条",
-                );
+                stat_tile(&mut columns[0], width, Icon::Route, "活跃隧道", &active, "条");
+                stat_tile(&mut columns[1], width, Icon::Pulse, "等待拨号", &pending, "条");
             });
             ui.add_space(gap);
             ui.columns(2, |columns| {
@@ -403,31 +610,53 @@ fn format_uptime(duration: Duration) -> String {
     format!("{}d {}h", hours / 24, hours % 24)
 }
 
-/// 「最近隧道」区块：18px 区块标题（右侧条数徽标）+ 列表卡（r16 / padding 0，行高 44）。
-fn tunnels_section(ui: &mut Ui, status: &ClientStatus) {
-    widgets::section_title_with(ui, "最近隧道", |ui| {
-        badge(
-            ui,
-            &format!("{} 条", status.recent_tunnels.len()),
-            Tone::Neutral,
-            None,
+/// 最近隧道玻璃卡（r26）：卡内顶行「最近隧道」14 Semibold + 右侧「N 条」chip，
+/// 下方行高 43 + 内缩分隔线；空状态在卡内显示。
+fn tunnels_card(ui: &mut Ui, status: &ClientStatus) {
+    let p = palette(ui.style());
+    let frame = egui::Frame::new()
+        .fill(p.glass_panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.glass_stroke))
+        .corner_radius(egui::CornerRadius::same(26))
+        .inner_margin(egui::Margin::symmetric(22, 14))
+        .shadow(theme::shadow_2(&p));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let width = ui.available_width();
+        let (head_rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(head_rect.left(), head_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "最近隧道",
+            icons::heading_font(14.0),
+            p.text_1,
         );
-    });
-    if status.recent_tunnels.is_empty() {
-        theme::card_frame(ui.style()).show(ui, |ui| {
+        let count_text = format!("{} 条", status.recent_tunnels.len());
+        let chip_galley = ui
+            .painter()
+            .layout_no_wrap(count_text, theme::font_caption(), p.text_2);
+        let chip_rect = Rect::from_min_size(
+            Pos2::new(head_rect.right() - chip_galley.size().x - 16.0, head_rect.center().y - 10.0),
+            Vec2::new(chip_galley.size().x + 16.0, 20.0),
+        );
+        ui.painter()
+            .rect_filled(chip_rect, egui::CornerRadius::same(7), p.glass_chip);
+        ui.painter().galley(
+            Pos2::new(chip_rect.left() + 8.0, chip_rect.center().y - chip_galley.size().y / 2.0),
+            chip_galley,
+            p.text_2,
+        );
+        ui.add_space(4.0);
+        if status.recent_tunnels.is_empty() {
             widgets::empty_state(
                 ui,
                 Icon::Route,
                 "暂无隧道活动",
                 "客户端发起或接受隧道后会显示在这里",
             );
-        });
-        return;
-    }
-    theme::group_frame(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        // 只给视口 8 行高；更多的历史记录在卡片内滚动。行高 44。
-        let max_height = 44.0 * RECENT_TUNNEL_ROWS as f32;
+            return;
+        }
+        let max_height = 43.0 * RECENT_TUNNEL_ROWS as f32;
         widgets::scroll_area_with(
             ui,
             "status_recent_tunnels",
@@ -442,7 +671,7 @@ fn tunnels_section(ui: &mut Ui, status: &ClientStatus) {
                 for (index, (id, addr, at)) in status.recent_tunnels.iter().enumerate() {
                     tunnel_row(ui, *id, addr, relative_time(*at));
                     if index + 1 < total {
-                        widgets::divider_inset(ui, 20.0);
+                        widgets::divider_inset(ui, 0.0);
                     }
                 }
             },
@@ -451,14 +680,14 @@ fn tunnels_section(ui: &mut Ui, status: &ClientStatus) {
 }
 
 /// 一条隧道记录：`#id`（Num 12 `text_3`）+ 目标地址（Num 13 `text_1`）+ 右侧相对时间
-/// （12 `text_3`）；行高 44、左右内 20、hover 叠加。
+/// （12 `text_2`）；行高 43、hover 叠加。
 fn tunnel_row(ui: &mut Ui, id: u64, addr: &str, when: String) {
     let p = palette(ui.style());
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 43.0), Sense::hover());
     if resp.hovered() {
         ui.painter().rect_filled(
-            rect.shrink2(Vec2::new(8.0, 4.0)),
+            rect.shrink2(Vec2::new(8.0, 3.0)),
             egui::CornerRadius::same(8),
             p.hover,
         );
@@ -471,25 +700,25 @@ fn tunnel_row(ui: &mut Ui, id: u64, addr: &str, when: String) {
         .size()
         .x;
     ui.painter().text(
-        Pos2::new(rect.left() + 20.0, rect.center().y),
+        Pos2::new(rect.left(), rect.center().y),
         egui::Align2::LEFT_CENTER,
         id_text,
         id_font,
         p.text_3,
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 20.0 + id_w + 12.0, rect.center().y),
+        Pos2::new(rect.left() + id_w + 12.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         addr,
         theme::font_num(),
         p.text_1,
     );
     ui.painter().text(
-        Pos2::new(rect.right() - 20.0, rect.center().y),
+        Pos2::new(rect.right(), rect.center().y),
         egui::Align2::RIGHT_CENTER,
         when,
         theme::font_caption(),
-        p.text_3,
+        p.text_2,
     );
 }
 

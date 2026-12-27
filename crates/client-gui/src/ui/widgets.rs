@@ -403,51 +403,6 @@ pub fn caption_metrics() -> (f32, f32) {
     }
 }
 
-/// 窗口控制按钮：44×44 命中区，内部 36×32 圆角块（r8）在 hover 时显示底色，
-/// 图标 12（线宽 1.7）；关闭按钮 hover 是 `win_close` 红底 + 白图标（唯一用红处）。
-pub fn caption_button(ui: &mut Ui, kind: CaptionKind) -> Response {
-    caption_button_sized(ui, kind, TITLE_BAR_H)
-}
-
-/// 同 [`caption_button`]，可指定命中行高（主窗口 44 / 会话窗口 40；hover 块恒为 36×32 r8）。
-pub fn caption_button_sized(ui: &mut Ui, kind: CaptionKind, height: f32) -> Response {
-    let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, height), Sense::click());
-    let is_close = matches!(kind, CaptionKind::Close);
-    let t = hover_amount(ui, resp.id.with("bg"), resp.hovered(), motion::dur::FAST);
-    if t > 0.001 {
-        let block = Rect::from_center_size(rect.center(), Vec2::new(36.0, 32.0));
-        let base = if is_close { p.win_close } else { p.hover };
-        ui.painter().rect_filled(
-            block,
-            CornerRadius::same(R_SM),
-            motion::lerp_color(Color32::TRANSPARENT, base, t),
-        );
-    }
-    let icon = match kind {
-        CaptionKind::Minimize => Icon::Minimize,
-        CaptionKind::Maximize => Icon::Maximize,
-        CaptionKind::Restore => Icon::Restore,
-        CaptionKind::Close => Icon::Close,
-    };
-    let icon_color = if is_close && resp.hovered() {
-        Color32::WHITE
-    } else if resp.hovered() {
-        p.text_1
-    } else {
-        p.text_2
-    };
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
-        icon,
-        icon_color,
-        1.7,
-    );
-    focus_ring(ui, &resp, R_SM, &p);
-    resp
-}
-
 /// 玻璃胶囊里的 caption 按钮（会话窗口 v5）：尺寸由调用方给定（顶栏胶囊内 28×30）、r10；
 /// 图标 12（线宽 1.7）。悬停：普通键叠 `glass_chip`，关闭键 `win_close` 红底 + 白图标
 /// （胶囊里唯一用红处）。
@@ -485,55 +440,100 @@ pub fn glass_caption_button(ui: &mut Ui, kind: CaptionKind, size: Vec2) -> Respo
     resp
 }
 
-/// 标题栏右侧的主题按钮：32×32、r8、hover 叠加 `hover`，图标 16。
-fn title_theme_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+/// 标题栏内文字的宽度（不换行量一次）。
+fn bar_text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+/// 标题栏胶囊内的小图标按钮：30×30、r10；hover 叠 `glass_chip`（关闭键 `win_close` 红底 +
+/// 白图标）；图标 15、线宽 1.75。
+fn capsule_icon_button(ui: &mut Ui, icon: Icon, is_close: bool, tip: &str) -> Response {
     let p = palette(ui.style());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(theme::TITLE_CAPSULE_BTN), Sense::click());
+    let radius = CornerRadius::same(10);
     let t = hover_amount(ui, resp.id.with("bg"), resp.hovered(), motion::dur::FAST);
     if t > 0.001 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(R_SM),
-            motion::lerp_color(Color32::TRANSPARENT, p.hover, t),
-        );
+        let base = if is_close { p.win_close } else { p.glass_chip };
+        ui.painter()
+            .rect_filled(rect, radius, motion::lerp_color(Color32::TRANSPARENT, base, t));
     }
-    let color = if resp.hovered() { p.text_1 } else { p.text_2 };
+    let color = if is_close && resp.hovered() {
+        Color32::WHITE
+    } else if resp.hovered() {
+        p.text_1
+    } else {
+        p.text_2
+    };
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
         icon,
         color,
-        1.6,
+        1.75,
     );
-    focus_ring(ui, &resp, R_SM, &p);
+    focus_ring(ui, &resp, 10, &p);
     tooltip(ui, &resp, tip);
     resp
 }
 
-/// Windows 自绘标题栏（44 高、`nav` 底）：左品牌区（mark 24 + 名称 15 Semibold）、
-/// 中拖拽区（StartDrag / 双击最大化）、右主题按钮 + 三个窗口控制按钮。
+/// 标题栏胶囊内的竖分隔线块（宽 13、线高 16、居中）。
+fn capsule_separator(ui: &mut Ui) -> Response {
+    let p = palette(ui.style());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(13.0, 16.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        (rect.center().y - 8.0)..=(rect.center().y + 8.0),
+        Stroke::new(1.0_f32, p.glass_plate_line),
+    );
+    resp
+}
+
+/// Windows 自绘标题栏（v6 F3：54 高、透明底 + 左右两枚 r14 玻璃胶囊）。
 ///
-/// 调用方在 `TopBottomPanel::top` 里调用（面板本身高度由 [`TITLE_BAR_H`] 给定）。
+/// - 左胶囊：品牌 mark 24 + 「rust-tunnel」13.5 Semibold + 1px 竖线 + 当前页 chip
+///   （icon 14 + 页名 12.5，`glass_chip` 底 r9）；
+/// - 右胶囊：主题按钮 30 + 竖线 + 最小化 / 最大化或还原 / 关闭（各 30×30 r10，关闭 hover 红）；
+/// - 整条 54 仍是拖拽区（按钮之后注册，命中优先落按钮）。
 pub fn title_bar_windows(
     ui: &mut Ui,
     ctx: &egui::Context,
     maximized: bool,
     theme_icon: Icon,
     theme_tip: &str,
+    page_icon: Icon,
+    page_label: &str,
 ) -> TitleBarAction {
-    title_bar_impl(ui, ctx, false, maximized, theme_icon, theme_tip)
+    title_bar_impl(
+        ui, ctx, false, maximized, theme_icon, theme_tip, page_icon, page_label,
+    )
 }
 
-/// macOS 自绘标题栏：左侧给系统红绿灯让位 78（不画任何东西），无窗口控制按钮。
+/// macOS 自绘标题栏（v6 F3）：左侧给系统红绿灯让位（78 + 6），其余同 Windows；
+/// 右侧只有主题按钮（无自绘窗口按钮）。
 pub fn title_bar_macos(
     ui: &mut Ui,
     ctx: &egui::Context,
     theme_icon: Icon,
     theme_tip: &str,
+    page_icon: Icon,
+    page_label: &str,
 ) -> TitleBarAction {
-    title_bar_impl(ui, ctx, true, false, theme_icon, theme_tip)
+    title_bar_impl(
+        ui, ctx, true, false, theme_icon, theme_tip, page_icon, page_label,
+    )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "顶栏按「左胶囊（品牌+页签）→ 右胶囊（主题+三键）」顺序自绘，拆开只会把几何常量再传一遍"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "参数一一对应标题栏输入：平台 / 最大化态 / 主题图标与提示 / 当前页图标与页名"
+)]
 fn title_bar_impl(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -541,13 +541,14 @@ fn title_bar_impl(
     maximized: bool,
     theme_icon: Icon,
     theme_tip: &str,
+    page_icon: Icon,
+    page_label: &str,
 ) -> TitleBarAction {
     let p = palette(ui.style());
     let bar = Rect::from_min_size(
         ui.max_rect().min,
         Vec2::new(ui.max_rect().width(), TITLE_BAR_H),
     );
-    ui.painter().rect_filled(bar, CornerRadius::ZERO, p.nav);
     let mut action = TitleBarAction::None;
 
     // 拖拽区先注册（整条标题栏）；按钮在它之后注册，命中测试优先落到按钮上。
@@ -559,55 +560,112 @@ fn title_bar_impl(
         action = TitleBarAction::ToggleMaximize;
     }
 
-    // 左品牌区：macOS 让位 78（红绿灯），Windows 左内 12。
-    let left = if macos { MACOS_TRAFFIC_LIGHTS_W } else { 12.0 };
-    let brand_rect = Rect::from_min_size(
-        Pos2::new(bar.left() + left, bar.top()),
-        Vec2::new(220.0, bar.height()),
+    let cap_top = bar.top() + theme::TITLE_CAPSULE_TOP;
+    let cy = bar.center().y;
+
+    // ── 左胶囊：品牌 + 当前页 chip ──────────────────────────────────────────
+    let left_x = if macos {
+        MACOS_TRAFFIC_LIGHTS_W + 6.0
+    } else {
+        theme::TITLE_CAPSULE_MARGIN
+    };
+    let app_w = bar_text_width(ui, "rust-tunnel", icons::heading_font(13.5));
+    let label_font = FontId::new(12.5, egui::FontFamily::Proportional);
+    let chip_w = 10.0 + 14.0 + 6.0 + bar_text_width(ui, page_label, label_font.clone()) + 10.0;
+    let left_w = 7.0 + 24.0 + 9.0 + app_w + 9.0 + 1.0 + 9.0 + chip_w + 12.0;
+    let left_rect = Rect::from_min_size(
+        Pos2::new(left_x, cap_top),
+        Vec2::new(left_w, theme::TITLE_CAPSULE_H),
     );
-    let mut brand_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(brand_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    brand_ui.spacing_mut().item_spacing.x = 8.0;
-    icons::app_mark(&mut brand_ui, 24.0);
-    brand_ui.label(
-        RichText::new("rust-tunnel")
-            .font(icons::heading_font(15.0))
-            .color(p.text_1),
+    theme::paint_glass_capsule(
+        ui.painter(),
+        left_rect,
+        theme::TITLE_CAPSULE_R,
+        p.glass_chrome,
+        &p,
     );
 
-    // 右侧控件：从右往左排列（先加的在最右）。
+    let mark_rect = Rect::from_min_size(Pos2::new(left_rect.left() + 7.0, cy - 12.0), Vec2::splat(24.0));
+    let mut mark_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(mark_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    icons::app_mark(&mut mark_ui, 24.0);
+
+    let app_x = left_rect.left() + 7.0 + 24.0 + 9.0;
+    ui.painter().text(
+        Pos2::new(app_x, cy),
+        egui::Align2::LEFT_CENTER,
+        "rust-tunnel",
+        icons::heading_font(13.5),
+        p.text_1,
+    );
+    let sep_x = app_x + app_w + 9.0;
+    ui.painter().vline(
+        sep_x + 0.5,
+        (cy - 8.0)..=(cy + 8.0),
+        Stroke::new(1.0_f32, p.glass_plate_line),
+    );
+    let chip_rect = Rect::from_min_size(
+        Pos2::new(sep_x + 1.0 + 9.0, cy - 14.0),
+        Vec2::new(chip_w, 28.0),
+    );
+    ui.painter()
+        .rect_filled(chip_rect, CornerRadius::same(9), p.glass_chip);
+    let mut chip_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(chip_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    chip_ui.spacing_mut().item_spacing.x = 6.0;
+    chip_ui.add_space(10.0);
+    icons::icon(&mut chip_ui, page_icon, 14.0, p.text_1);
+    chip_ui.label(RichText::new(page_label).font(label_font).color(p.text_1));
+
+    // ── 右胶囊：主题 + 窗口三键 ────────────────────────────────────────────
+    let right_btns = if macos { 0.0 } else { 30.0 * 3.0 + 4.0 };
+    let right_w = 5.0 + theme::TITLE_CAPSULE_BTN + if macos { 0.0 } else { 13.0 + 1.0 + right_btns } + 5.0;
+    let right_rect = Rect::from_min_size(
+        Pos2::new(bar.right() - theme::TITLE_CAPSULE_MARGIN - right_w, cap_top),
+        Vec2::new(right_w, theme::TITLE_CAPSULE_H),
+    );
+    theme::paint_glass_capsule(
+        ui.painter(),
+        right_rect,
+        theme::TITLE_CAPSULE_R,
+        p.glass_chrome,
+        &p,
+    );
+    let inner_right = Rect::from_min_size(
+        Pos2::new(right_rect.left() + 5.0, cy - theme::TITLE_CAPSULE_BTN / 2.0),
+        Vec2::new(right_w - 10.0, theme::TITLE_CAPSULE_BTN),
+    );
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bar)
-            .layout(Layout::right_to_left(Align::Center)),
+            .max_rect(inner_right)
+            .layout(Layout::left_to_right(Align::Center)),
     );
-    right_ui.spacing_mut().item_spacing.x = 0.0;
-    if macos {
-        // macOS 没有自绘窗口按钮：主题按钮右侧留 12。
-        right_ui.add_space(12.0);
-    } else {
-        // 右→左：关闭 / 最大化或还原 / 最小化（各 44 命中）。
-        if caption_button(&mut right_ui, CaptionKind::Close).clicked() {
-            action = TitleBarAction::Close;
-        }
-        let max_kind = if maximized {
-            CaptionKind::Restore
-        } else {
-            CaptionKind::Maximize
-        };
-        if caption_button(&mut right_ui, max_kind).clicked() {
-            action = TitleBarAction::ToggleMaximize;
-        }
-        if caption_button(&mut right_ui, CaptionKind::Minimize).clicked() {
+    right_ui.spacing_mut().item_spacing.x = 1.0;
+    if capsule_icon_button(&mut right_ui, theme_icon, false, theme_tip).clicked() {
+        action = TitleBarAction::ToggleTheme;
+    }
+    if !macos {
+        capsule_separator(&mut right_ui);
+        if capsule_icon_button(&mut right_ui, Icon::Minimize, false, "最小化").clicked() {
             action = TitleBarAction::Minimize;
         }
-        right_ui.add_space(8.0);
-    }
-    if title_theme_button(&mut right_ui, theme_icon, theme_tip).clicked() {
-        action = TitleBarAction::ToggleTheme;
+        let (max_icon, max_tip) = if maximized {
+            (Icon::Restore, "还原")
+        } else {
+            (Icon::Maximize, "最大化")
+        };
+        if capsule_icon_button(&mut right_ui, max_icon, false, max_tip).clicked() {
+            action = TitleBarAction::ToggleMaximize;
+        }
+        if capsule_icon_button(&mut right_ui, Icon::Close, true, "关闭").clicked() {
+            action = TitleBarAction::Close;
+        }
     }
     action
 }
@@ -2839,23 +2897,6 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, icon: Option<Icon>) -> Respons
     resp
 }
 
-/// 中性标签：高 22、r6、padding x 8、`surface_2` 底、文字 12 `text_2`。
-pub fn tag(ui: &mut Ui, text: &str) -> Response {
-    let p = palette(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), theme::font_caption(), p.text_2);
-    let width = galley.size().x + 16.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(R_XS), p.surface_2);
-    ui.painter().galley(
-        Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        p.text_2,
-    );
-    resp
-}
 
 /// 数字胶囊：高 24、r12、padding x 8、`surface_2` 底、`Num` 12 `text_2`。
 ///
@@ -3076,11 +3117,11 @@ pub fn modal_scaffold<R>(
 
 // ── 侧栏导航（v2 §5.5） ───────────────────────────────────────────────────────
 
-/// 侧栏分组标签：12 Caption、字距 +0.4、左内 12；浅色 `text_2`（`text_3` 在 bg 上不达标）、
-/// 深色 `text_3`；首组上 18 / 其余 8，下 6。
+/// 侧栏分组标签（v6 F3）：11 Caption、字距 +0.4、左内 8；深色 `text_3`、浅色 `text_2`；
+/// 首组上 6 / 其余 10，下 6。
 pub fn nav_group_label(ui: &mut Ui, text: &str, first: bool) {
     let p = palette(ui.style());
-    ui.add_space(if first { 18.0 } else { 8.0 });
+    ui.add_space(if first { 6.0 } else { 10.0 });
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
     let color = if p.dark { p.text_3 } else { p.text_2 };
@@ -3097,58 +3138,84 @@ pub fn nav_group_label(ui: &mut Ui, text: &str, first: bool) {
     );
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
-        Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+        Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
         galley,
         color,
     );
     ui.add_space(6.0);
 }
 
-/// 侧栏导航项：36 高、r10；选中 = `surface_2` 底 + 左内 6 的 2×18 `accent` 竖条 +
-/// `accent` 图标 + `text_1` 文字（字重不变）；悬停 = `hover` 叠加。
+/// 侧栏导航项（v6 F3 活动栏）：40 高、r12；左 28×28 图标砖（r9）+ 10 间距 + 标签 13。
+///
+/// 选中：整项 `glass_chip` 底 + 图标砖改靛紫渐变（`paint_accent_tile` 光晕）+ 白图标 +
+/// 白色 Semibold 文字；未选中：图标砖 `glass_plate` + 1px `glass_plate_line` + `text_2`；
+/// hover：`hover` 叠加 + `text_1`。
 pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
     let p = palette(ui.style());
     let width = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
-    let corner = CornerRadius::same(R_MD);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, theme::NAV_ITEM_H), Sense::click());
+    let corner = CornerRadius::same(12);
     if selected {
-        ui.painter().rect_filled(rect, corner, p.surface_2);
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 6.0, rect.center().y - 9.0),
-            Vec2::new(2.0, 18.0),
+        ui.painter().rect_filled(rect, corner, p.glass_chip);
+        let edge = if p.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 24, 50, 16)
+        };
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(1.0_f32, edge),
+            StrokeKind::Inside,
         );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(1), p.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, corner, p.hover);
     }
-    let icon_color = if selected {
-        p.accent
-    } else if resp.hovered() {
-        p.text_1
-    } else {
-        p.text_2
-    };
-    icons::paint(
-        ui.painter(),
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y - 9.0),
-            Vec2::splat(18.0),
-        ),
-        icon,
-        icon_color,
-        1.6,
+    let tile = Rect::from_center_size(
+        Pos2::new(rect.left() + 8.0 + theme::NAV_TILE / 2.0, rect.center().y),
+        Vec2::splat(theme::NAV_TILE),
     );
+    if selected {
+        theme::paint_accent_tile(ui.painter(), tile, 9, &p);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(tile.center(), Vec2::splat(16.0)),
+            icon,
+            p.on_accent,
+            1.75,
+        );
+    } else {
+        ui.painter().rect_filled(tile, CornerRadius::same(9), p.glass_plate);
+        ui.painter().rect_stroke(
+            tile,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, p.glass_plate_line),
+            StrokeKind::Inside,
+        );
+        let icon_color = if resp.hovered() { p.text_1 } else { p.text_2 };
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(tile.center(), Vec2::splat(16.0)),
+            icon,
+            icon_color,
+            1.75,
+        );
+    }
     let text_color = if selected || resp.hovered() {
         p.text_1
     } else {
         p.text_2
     };
+    let font = if selected {
+        icons::heading_font(theme::FONT_BODY_S)
+    } else {
+        theme::font_label()
+    };
     ui.painter().text(
-        Pos2::new(rect.left() + 46.0, rect.center().y),
+        Pos2::new(tile.right() + 10.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        theme::font_label(),
+        font,
         text_color,
     );
     focus_ring(ui, &resp, R_MD, &p);
@@ -3159,11 +3226,11 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Respons
     }
 }
 
-/// 侧栏底部连接状态迷你卡（212×76、r12、深 `surface_2` / 浅 `card` + 1px `border`）；
+/// 侧栏底部连接状态迷你卡（v6 F3：高 72、r16、`glass_plate` 底 + 1px `glass_plate_line`）；
 /// 整卡可点 → 状态页。
 ///
-/// 三行：状态点 8 + 状态文案 13 Semibold / 服务器地址（Num 12，截断）+ 延迟（右对齐）/
-/// 活跃数等细节 12 `text_3`。
+/// 三行：状态点 8 + 状态文案 12.5 Semibold / 服务器地址（Num 12，截断）+ 延迟（右对齐）/
+/// 活跃数等细节 11.5 `text_3`。
 pub fn nav_status_card(
     ui: &mut Ui,
     dot: Color32,
@@ -3174,33 +3241,32 @@ pub fn nav_status_card(
 ) -> Response {
     let p = palette(ui.style());
     let width = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
-    let corner = CornerRadius::same(12);
-    let fill = if p.dark { p.surface_2 } else { p.card };
-    ui.painter().rect_filled(rect, corner, fill);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::click());
+    let corner = CornerRadius::same(16);
+    ui.painter().rect_filled(rect, corner, p.glass_plate);
     ui.painter().rect_stroke(
         rect,
         corner,
         Stroke::new(
             1.0_f32,
             if resp.hovered() {
-                p.border_strong
+                p.accent
             } else {
-                p.border
+                p.glass_plate_line
             },
         ),
         StrokeKind::Inside,
     );
-    let x = rect.left() + 12.0;
+    let x = rect.left() + 11.0;
     let top = rect.top();
-    // ① 状态点 8 + 状态文案 13 Semibold
+    // ① 状态点 8 + 状态文案 12.5 Semibold
     ui.painter()
         .circle_filled(Pos2::new(x + 4.0, top + 16.0), 4.0, dot);
     ui.painter().text(
         Pos2::new(x + 16.0, top + 16.0),
         egui::Align2::LEFT_CENTER,
         label,
-        icons::heading_font(13.0),
+        icons::heading_font(12.5),
         p.text_1,
     );
     // ② 服务器地址（Num 12，按剩余宽度截断）+ 延迟右对齐
@@ -3219,32 +3285,31 @@ pub fn nav_status_card(
         ui.painter(),
         server,
         &server_font,
-        (width - 24.0 - rtt_w - 8.0).max(20.0),
+        (width - 22.0 - rtt_w - 8.0).max(20.0),
     );
     ui.painter().text(
-        Pos2::new(x, top + 38.0),
+        Pos2::new(x, top + 37.0),
         egui::Align2::LEFT_CENTER,
         server_text,
         server_font,
         p.text_2,
     );
     ui.painter().text(
-        Pos2::new(rect.right() - 12.0, top + 38.0),
+        Pos2::new(rect.right() - 11.0, top + 37.0),
         egui::Align2::RIGHT_CENTER,
         rtt_text,
         rtt_font,
         p.text_2,
     );
-    // ③ 细节（如「2 活跃」）
+    // ③ 细节行
     ui.painter().text(
-        Pos2::new(x, top + 58.0),
+        Pos2::new(x, top + 56.0),
         egui::Align2::LEFT_CENTER,
         detail,
         theme::font_caption(),
         p.text_3,
     );
-    focus_ring(ui, &resp, 12, &p);
-    tooltip(ui, &resp, "查看连接状态");
+    focus_ring(ui, &resp, R_MD, &p);
     if resp.hovered() {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -3254,52 +3319,49 @@ pub fn nav_status_card(
 
 // ── 状态页专用：统计块 / 趋势线（v2 §6.24） ───────────────────────────────────
 
-/// 统计块：r16、`card`、padding 16/14、高 92；label 12 `text_3`（前可带 16 图标）+ 值
-/// 26 Semibold `text_1` + 单位 12 `text_3` 跟在数字后（基线对齐）。**无横线、无进度条、
-/// 无趋势线**（趋势线只在状态页 hero 卡里出现一次）。
+/// 统计块（v6 F3）：高 102、r20、`glass_plate` 底 + 1px `glass_plate_line`（无投影）；
+/// 上排 = 15 图标 + 12 `text_2` 标签，下排 = 22 Semibold 值 + 12 `text_2` 单位。
 pub fn stat_tile(ui: &mut Ui, width: f32, icon: Icon, label: &str, value: &str, unit: &str) {
     let p = palette(ui.style());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::hover());
-    let radius = CornerRadius::same(R_LG);
-    ui.painter()
-        .add(egui::Shape::Rect(shadow_1(&p).as_shape(rect, radius)));
-    ui.painter().rect_filled(rect, radius, p.card);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 102.0), Sense::hover());
+    let radius = CornerRadius::same(20);
+    ui.painter().rect_filled(rect, radius, p.glass_plate);
     ui.painter().rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0_f32, p.border),
+        Stroke::new(1.0_f32, p.glass_plate_line),
         StrokeKind::Inside,
     );
-    let x = rect.left() + 16.0;
-    let top = rect.top() + 14.0;
+    let x = rect.left() + 18.0;
+    let top = rect.top() + 16.0;
     icons::paint(
         ui.painter(),
-        Rect::from_min_size(Pos2::new(x, top + 1.0), Vec2::splat(16.0)),
+        Rect::from_min_size(Pos2::new(x, top), Vec2::splat(15.0)),
         icon,
-        p.text_3,
-        1.5,
+        p.text_2,
+        1.6,
     );
     ui.painter().text(
-        Pos2::new(x + 16.0 + 6.0, top + 9.0),
+        Pos2::new(x + 15.0 + 8.0, top + 7.5),
         egui::Align2::LEFT_CENTER,
         label,
         theme::font_caption(),
-        p.text_3,
+        p.text_2,
     );
     let galley = ui
         .painter()
-        .layout_no_wrap(value.to_owned(), icons::heading_font(26.0), p.text_1);
-    let val_pos = Pos2::new(x, top + 26.0);
+        .layout_no_wrap(value.to_owned(), icons::heading_font(23.0), p.text_1);
+    let val_pos = Pos2::new(x, rect.bottom() - 15.0 - galley.size().y);
     let val_w = galley.size().x;
     let val_bottom = val_pos.y + galley.size().y;
     ui.painter().galley(val_pos, galley, p.text_1);
     if !unit.is_empty() {
         ui.painter().text(
-            Pos2::new(x + val_w + 5.0, val_bottom - 5.0),
+            Pos2::new(x + val_w + 5.0, val_bottom - 4.0),
             egui::Align2::LEFT_BOTTOM,
             unit,
             theme::font_caption(),
-            p.text_3,
+            p.text_2,
         );
     }
 }
@@ -3346,8 +3408,11 @@ pub fn paint_sparkline(
     };
     let top_color = with_alpha(color, 36);
     let bottom_color = with_alpha(color, 0);
+    // 全程平直（如只有 2 个相同采样）时不画面积渐变：从折线到矩形底的填充会变成一整条色带。
+    let flat = spread.abs() < 1e-3;
     let mut mesh = egui::epaint::Mesh::default();
-    for i in 0..values.len() - 1 {
+    if !flat {
+        for i in 0..values.len() - 1 {
         let (Some(a), Some(b)) = (values[i], values[i + 1]) else {
             continue;
         };
@@ -3370,6 +3435,7 @@ pub fn paint_sparkline(
         }
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base, base + 2, base + 3);
+        }
     }
     if !mesh.vertices.is_empty() {
         painter.add(egui::Shape::mesh(mesh));
@@ -4016,6 +4082,8 @@ mod tests {
                             false,
                             super::super::icons::Icon::Sun,
                             "tip",
+                            super::super::icons::Icon::Pulse,
+                            "状态",
                         );
                     });
                 window_resize_handles(ctx);
@@ -4042,7 +4110,8 @@ mod tests {
         assert_eq!(ctx.layer_id_at(pos2(1192.0, 772.0)), Some(resize_layer(7)));
 
         // 标题栏关闭按钮仍可点：点击后必须返回 Close。
-        let close_pos = pos2(1200.0 - 22.0, 22.0);
+        // v6 F3：关闭键在右胶囊内（距右 16 + 胶囊内边 5 + 半键 15 = 36，中心高 27）。
+        let close_pos = pos2(1200.0 - 36.0, 27.0);
         let press = egui::RawInput {
             screen_rect: Some(screen),
             events: vec![
@@ -4062,7 +4131,7 @@ mod tests {
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| {
                     action =
-                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip", super::super::icons::Icon::Pulse, "状态");
                 });
             window_resize_handles(ctx);
         });
@@ -4082,7 +4151,7 @@ mod tests {
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| {
                     action =
-                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip", super::super::icons::Icon::Pulse, "状态");
                 });
             window_resize_handles(ctx);
         });
@@ -4096,7 +4165,7 @@ mod tests {
                 .frame(egui::Frame::new())
                 .show(ctx, |ui| {
                     *action =
-                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip");
+                        title_bar_windows(ui, ctx, false, super::super::icons::Icon::Sun, "tip", super::super::icons::Icon::Pulse, "状态");
                 });
             window_resize_handles(ctx);
         };
