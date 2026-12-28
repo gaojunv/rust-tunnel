@@ -102,7 +102,12 @@ name = "rust-tunnel-client-gui"
 #          （右键/左键弹出，替换 muda 原生菜单，Win/macOS 共用）；macOS 修复会话窗口浮光
 #          玻璃崩溃（NSView 没有 setTag:）/ 模糊层盖住 Metal 渲染层导致空白 / 全屏不覆盖
 #          屏幕与托盘应用无法全屏（NSApplication activationPolicy）。数据面仍 v16，与 0.40.x 可互控。
-version = "0.41.0"
+# 0.42.0 = 启动/空闲内存大幅下降：macOS 系统字体（PingFang/STHeiti 等）改只读 mmap + 单份加载、
+#          粗体复用 PingFang SC Semibold（启动 footprint 459→169 MB）；主窗口改事件驱动重绘
+#          （去掉 300/600 ms 固定节拍，新增后台状态唤醒泵 + 日志 revision + 菜单/托盘唤醒 +
+#          仅曾连接过才弹「已断开」通知），空闲 footprint ~96 MB；macOS 顶部中文原生菜单栏、
+#          顶栏按钮点击与会话窗口下拉面板高度修复。数据面仍 v16，与 0.41.x 可互控。
+version = "0.42.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"

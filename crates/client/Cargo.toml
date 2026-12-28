@@ -64,7 +64,9 @@ name = "rust-tunnel-client"
 #          数据面仍 v16，与 0.39.x 可互控。
 # 0.41.0 = 与 client-gui 同版本列车：Bento 玻璃卡片工作台主界面 + 自绘托盘卡片菜单（替换 muda）；
 #          macOS 会话窗口浮光玻璃崩溃/空白/全屏修复。数据面仍 v16，与 0.40.x 可互控。
-version = "0.41.0"
+# 0.42.0 = 与 client-gui 同版本列车：客户端启动/空闲内存优化（字体 mmap 单份加载 + 事件驱动
+#          重绘 + 日志缓冲 revision 唤醒）。数据面仍 v16，与 0.41.x 可互控。
+version = "0.42.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"
