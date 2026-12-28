@@ -1,4 +1,4 @@
-use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock};
 
 use tokio::sync::watch;
 
@@ -29,6 +29,10 @@ pub struct AppState {
     /// 用 `Mutex<Option<..>>` 而非 `OnceLock`：引擎构造依赖运行时才拿到的客户端配置
     /// （服务端地址/客户端名），且需在控制通道启动前完成。
     remote: Mutex<Option<Arc<RemoteManager>>>,
+    /// 主窗口的 egui 上下文：后台状态变化（状态广播 / 日志 / 远程引擎 / 更新桥接）据此
+    /// 唤醒重绘。主窗口**不做固定节拍重绘**——macOS 上持续呈现会让 Metal 呈现池常驻约
+    /// 90 MB 脏内存，故改为事件驱动（见 `main.rs` 的 `spawn_ui_wake_pump`）。
+    repaint_ctx: OnceLock<egui::Context>,
 }
 
 impl AppState {
@@ -48,6 +52,20 @@ impl AppState {
             service_owner_rx: owner_rx,
             service_owner_tx: Arc::new(owner_tx),
             remote: Mutex::new(None),
+            repaint_ctx: OnceLock::new(),
+        }
+    }
+
+    /// 绑定主窗口的 egui 上下文（eframe 创建窗口后调用一次）；之后 [`Self::request_repaint`]
+    /// 才能从任意后台线程叫醒 UI。
+    pub fn attach_ctx(&self, ctx: egui::Context) {
+        let _ = self.repaint_ctx.set(ctx);
+    }
+
+    /// 叫醒主窗口重绘一帧（任意线程可调；未绑定 ctx 时为无操作）。
+    pub fn request_repaint(&self) {
+        if let Some(ctx) = self.repaint_ctx.get() {
+            ctx.request_repaint();
         }
     }
 

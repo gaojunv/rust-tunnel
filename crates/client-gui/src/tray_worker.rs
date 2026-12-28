@@ -282,6 +282,11 @@ pub(crate) fn handle_action(bridge: &TrayBridge, app_state: &AppState, action: T
             }
         }
     }
+    // 主窗口改成事件驱动重绘：托盘动作可能只改了可见状态（重连标志 / 被控开关镜像），
+    // 没有调用 `bridge.show()` 时也要叫醒一帧，否则要等下一次输入才刷新。
+    if let Some(ctx) = bridge.ctx() {
+        ctx.request_repaint();
+    }
 }
 
 /// 托盘里的「允许被远程控制」：muda 已翻转勾选态，这里按同一方向翻转镜像并立即生效。

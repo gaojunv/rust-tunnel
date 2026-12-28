@@ -772,7 +772,7 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // macOS：首帧把 winit 的极简英文默认菜单换成中文完整菜单栏（幂等），并处理菜单动作
         //（「设置…」复用托盘入口；编辑动作注入 egui 事件给焦点输入框）。其它平台空操作。
-        app_menu::install_once();
+        app_menu::install_once(ctx);
         for action in app_menu::take_actions() {
             match action {
                 app_menu::MenuAction::Settings => tray_worker::handle_action(
@@ -1217,21 +1217,23 @@ impl eframe::App for GuiApp {
 
         self.sync_display_prefs();
 
-        // 服务操作在途时也要勤刷：结果要靠 `poll` 才被看到（在途期间按钮已禁用）。
-        let service_busy = self.service_ui.in_flight().is_some();
+        // 主窗口**不做固定节拍重绘**（macOS 上持续呈现会把 Metal 呈现池钉在 ~90 MB 脏内存）。
+        // 后台状态变化由 `ui-wake` 线程调 `ctx.request_repaint()` 叫醒（见 `spawn_ui_wake_pump`），
+        // 交互/动画由 egui 自身请求重绘；这里只在**有界在途操作**期间做短周期轮询。
         let update_snapshot = self.app_state.update.snapshot();
-        let update_active = update_snapshot.download.is_some();
-        let needs_repaint = !status.connected
-            || status.last_error.is_some()
-            || service_busy
-            || update_active
-            || update_snapshot.available.is_some();
-        if update_active {
+        if update_snapshot.download.is_some() {
+            // 下载进度要连续刷新（有界：下载结束即停）。
             ctx.request_repaint_after(Duration::from_millis(120));
-        } else if needs_repaint {
-            ctx.request_repaint_after(Duration::from_millis(300));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(600));
+            // 自动更新检查是 6 小时级的慢定时：只排**下一次到期**的单次唤醒（一帧，不构成
+            // 周期轮询），到点 `maybe_check` 才会发检查请求；空闲期间不产生持续帧。
+            if self.prefs.update_auto_check && update_snapshot.supported {
+                ctx.request_repaint_after(update::UPDATE_CHECK_INTERVAL);
+            }
+            if self.service_ui.in_flight().is_some() {
+                // 服务操作（--install 等）在途：结果要靠 `poll` 才被看到（有界：操作结束即停）。
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
         }
     }
 }
@@ -1603,6 +1605,77 @@ fn spawn_runtime(
     });
 }
 
+/// 主窗口重绘唤醒泵：后台状态变化 → `ctx.request_repaint()`（事件驱动，替代固定节拍重绘）。
+///
+/// # 为什么必须事件驱动
+///
+/// macOS 上只要主窗口按固定节拍持续呈现（哪怕 1 秒才一帧），Metal 呈现池就会常驻约
+/// 90 MB 脏内存（`Owned physical footprint (unmapped) (graphics)`）——最小 eframe 空窗口
+/// 实测：不重绘 82 MB、每秒重绘 176 MB。主窗口因此**不再定时轮询**，改由本线程在状态
+/// 真正变化时叫醒：状态广播 / 身份归属 / 日志环 / 远程引擎快照 / 更新桥接。
+///
+/// 后台以 150 ms 粒度做廉价检查（watch `has_changed`、原子版本号、小快照比较），
+/// 只有确有变化才请求重绘；空闲时窗口不出帧，系统会回收呈现池。
+fn spawn_ui_wake_pump(app_state: &Arc<app::AppState>) {
+    let state = Arc::clone(app_state);
+    let spawned = std::thread::Builder::new()
+        .name("ui-wake".to_owned())
+        .spawn(move || {
+            let mut status_rx = state.status_rx.clone();
+            let mut owner_rx = state.service_owner_rx.clone();
+            // 初始值视为「已看过」：启动首帧由 eframe 自己绘制。
+            let _ = status_rx.borrow_and_update();
+            let _ = owner_rx.borrow_and_update();
+            let mut remote_rx: Option<tokio::sync::watch::Receiver<RemoteUiState>> = None;
+            let mut last_logs = state.log_buffer.revision();
+            let mut last_update = state.update.snapshot();
+            loop {
+                std::thread::sleep(Duration::from_millis(150));
+                let mut dirty = false;
+                if status_rx.has_changed().unwrap_or(false) {
+                    let _ = status_rx.borrow_and_update();
+                    dirty = true;
+                }
+                if owner_rx.has_changed().unwrap_or(false) {
+                    let _ = owner_rx.borrow_and_update();
+                    dirty = true;
+                }
+                if remote_rx.is_none() {
+                    let attached = state.remote().map(|manager| manager.status());
+                    if let Some(mut rx) = attached {
+                        // 订阅起点记为已读；引擎就绪本身也是 UI 要看的（能力/被控开关/
+                        // 信任名单首帧回显），因此立刻叫醒一次。
+                        let _ = rx.borrow_and_update();
+                        remote_rx = Some(rx);
+                        dirty = true;
+                    }
+                }
+                if let Some(rx) = remote_rx.as_mut() {
+                    if rx.has_changed().unwrap_or(false) {
+                        let _ = rx.borrow_and_update();
+                        dirty = true;
+                    }
+                }
+                let logs = state.log_buffer.revision();
+                if logs != last_logs {
+                    last_logs = logs;
+                    dirty = true;
+                }
+                let update = state.update.snapshot();
+                if update != last_update {
+                    last_update = update;
+                    dirty = true;
+                }
+                if dirty {
+                    state.request_repaint();
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("UI 唤醒线程启动失败（状态变化可能不会立即刷新）：{e}");
+    }
+}
+
 /// 控制通道循环的退出原因（见 [`run_client_loop`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopExit {
@@ -1686,7 +1759,22 @@ pub(crate) async fn run_client_loop(
 ) -> LoopExit {
     let gui = status_tx.is_some();
     let mut policy = ReconnectPolicy::new();
-    let mut first_success = true;
+    // 是否成功连上过：决定失败时要不要弹「已断开」系统通知。启动即连不上时不弹——
+    // 否则既骚扰用户（本来就没连上，何来「断开」），又会触发 macOS XProtect 扫通知脚本
+    // 常驻十几 MB 的规则缓存。由独立任务盯 `status_tx.connected` 置位（连接期间本循环在
+    // `await`，自己看不到状态翻转）。
+    let ever_connected = Arc::new(AtomicBool::new(false));
+    if let Some(tx) = &status_tx {
+        let mut rx = tx.subscribe();
+        let flag = Arc::clone(&ever_connected);
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                if rx.borrow_and_update().connected {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+    }
     // 普通模式等「服务接管」就立刻让出；仅控制端模式等「服务停止」交还身份。
     let wait_service = mode == LoopMode::Client;
 
@@ -1774,13 +1862,12 @@ pub(crate) async fn run_client_loop(
                     s.last_error = Some(e.to_string());
                     let _ = tx.send(s);
                 }
-                if first_success && gui {
+                if ever_connected.swap(false, std::sync::atomic::Ordering::SeqCst) && gui {
                     notify::send("rust-tunnel", &format!("已断开：{e}"));
                 }
             }
         }
 
-        first_success = false;
         let backoff = policy.next_backoff();
         tracing::info!("{backoff}s 后重连…");
 
@@ -2653,6 +2740,9 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
         "Rust Tunnel",
         options,
         Box::new(move |cc| {
+            // 绑定上下文并起后台唤醒泵：事件驱动重绘（固定节拍重绘会常驻 ~90 MB GPU 内存）。
+            app_state.attach_ctx(cc.egui_ctx.clone());
+            spawn_ui_wake_pump(&app_state);
             fonts::setup_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx, prefs.theme, prefs.accent_source);
             // Windows 11：无边框窗口向 DWM 要回 8px 圆角（Win10 忽略该属性，无副作用）。

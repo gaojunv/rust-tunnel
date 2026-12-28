@@ -10,8 +10,22 @@
 //! `egui` 没有字重概念，`RichText::strong()` 只改颜色。为了真正做出 Fluent 的标题层次，
 //! 这里额外注册一个 `heading` 字体家族（半粗拉丁 + 粗体中文 + 正文兜底），由
 //! [`heading_family`] 返回；找不到半粗字体时回退正文家族。
+//!
+//! # 内存约束（macOS 启动占用）
+//!
+//! 中文字体集合（`PingFang.ttc` ~76 MB）本身就是几十 MB 的大文件，注册方式会直接影响
+//! 启动内存，两条硬约束：
+//!
+//! - **每份字体文件只保留一份字节，且尽量不进匿名内存**：`FontData` 以 `Cow::Borrowed` 借用
+//!   进程级缓存的 `&'static [u8]`（见 [`font_bytes`]）。若用 `FontData::from_owned`，epaint
+//!   建 `ab_glyph::FontVec` 时会 `bytes.clone()` 再复制一整份，等于每份字体常驻两份。
+//!   macOS 上进一步用只读 `mmap` 取得字节（见 [`mmap_readonly`]）：页是 file-backed clean
+//!   页，只有实际用到的字形表页才缺页进来，系统内存吃紧时可直接回收，不占脏内存/压缩。
+//! - **同一集合的字面共享字节**：粗体直接用已加载中文字体集合里的粗字面（macOS 上
+//!   PingFang SC Semibold，index 11），不再额外加载第二份 50 MB 级的 `STHeiti Medium.ttc`。
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{Context, FontData, FontDefinitions, FontFamily};
 
@@ -118,30 +132,118 @@ fn append_default(fonts: &mut FontDefinitions, family: FontFamily, front: Vec<St
     fonts.families.insert(family, list);
 }
 
-/// 按候选顺序读取第一个能解析的字体。
+/// 读取并缓存字体文件字节，进程内同一路径只读一次、只留一份。
+///
+/// 返回值是 `&'static [u8]`：字体字节与进程同生命周期（注册进 egui 后一直挂到退出），
+/// 让 `FontData` 用 `Cow::Borrowed` 借用它——epaint 的 `ab_glyph_font_from_font_data`
+/// 对借用数据用 `FontRef` 直接引用，不再复制；对 owned 数据会 `bytes.clone()` 再复制
+/// 一整份（macOS 的 PingFang.ttc 一份就 76 MB）。
+///
+/// 缓存也避免同一文件被多个候选字面重复读入（例如 latin 与 semibold 都指向 `SFNS.ttf`，
+/// 中文正体与粗体共用同一份 TTC）。读不到 / 太小 / 魔数不对时缓存 `None`，下次直接跳过。
+fn font_bytes(path: &str) -> Option<&'static [u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static [u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.entry(path.to_owned()).or_insert_with(|| {
+        let bytes = map_font_file(path)?;
+        if bytes.len() < 1024 || !validate_font_magic(bytes) {
+            return None;
+        }
+        Some(bytes)
+    })
+}
+
+/// 取得字体文件字节：macOS 走只读 `mmap`，其余平台（或映射失败时）`fs::read` 后 `Box::leak`。
+fn map_font_file(path: &str) -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    if let Some(bytes) = mmap_readonly(path) {
+        return Some(bytes);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Box::leak(bytes.into_boxed_slice()))
+}
+
+/// 以只读私有映射打开字体文件，返回与进程同生命周期的切片（不解除映射）。
+///
+/// 字体只读不写；`MAP_PRIVATE | PROT_READ` 的页是文件页缓存里的 clean 页：按需缺页，
+/// 物理内存只落在真正被 ab_glyph 访问的字形表上，内存吃紧时内核可直接丢弃、无需压缩或
+/// swap。fd 在映射建立后立刻关闭（映射不依赖 fd）；映射本身与进程同生命周期，故不需要
+/// `munmap`，可直接给出 `&'static [u8]`。
+#[cfg(target_os = "macos")]
+fn mmap_readonly(path: &str) -> Option<&'static [u8]> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = std::ffi::CString::new(std::ffi::OsStr::new(path).as_bytes()).ok()?;
+    // SAFETY: `c_path` 是以 NUL 结尾的有效 C 字符串；`open` 只读打开已有文件，不创建/不写。
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` 是上面成功打开的有效描述符；`fstat` 只写栈上出参 `st`。
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    let stat_ok = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0;
+    // SAFETY: `fstat` 返回 0 时 `st` 已被完整写入；失败时只取不到的大小编码值走下面的早退。
+    let size = if stat_ok {
+        unsafe { st.assume_init() }.st_size
+    } else {
+        -1
+    };
+    let len = usize::try_from(size).ok().filter(|len| *len > 0);
+    let Some(len) = len else {
+        // SAFETY: `fd` 有效且在本函数内只关闭一次。
+        unsafe { libc::close(fd) };
+        return None;
+    };
+    // SAFETY: `fd` 有效、`len` 等于文件大小；只读私有映射，不落盘、不改文件。
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd,
+            0,
+        )
+    };
+    // SAFETY: `fd` 有效且尚未关闭；映射建立后不再需要 fd（POSIX: mmap 后 close 映射仍有效）。
+    unsafe { libc::close(fd) };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    // SAFETY: `ptr` 是刚建立的 `len` 字节有效只读映射；有意不解除映射（与进程同生命周期），
+    // 期间该地址空间不会被其他映射复用，故按 `'static` 借用是安全的。
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+}
+
+/// 按候选顺序取第一个可用的 `(路径, 字面下标)`。
 fn load_first(candidates: Vec<(String, u32)>) -> Option<(String, FontData)> {
     for (path, index) in candidates {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() < 1024 {
-                continue;
-            }
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
-            let safe = path.replace(['/', '\\', ':', '.'], "_");
-            let name = format!("sys_{index}_{safe}");
-            if validate_font_bytes(&data) {
-                return Some((name, data));
-            }
+        let Some(bytes) = font_bytes(&path) else {
+            continue;
+        };
+        // 越界的 TTC 字面下标会让 epaint 在建字体时 panic；提前跳过、继续试下一个候选。
+        if ttc_face_count(bytes).is_some_and(|count| index >= count) {
+            continue;
         }
+        let mut data = FontData::from_static(bytes);
+        data.index = index;
+        let safe = path.replace(['/', '\\', ':', '.'], "_");
+        let name = format!("sys_{index}_{safe}");
+        return Some((name, data));
     }
     None
 }
 
-fn validate_font_bytes(data: &FontData) -> bool {
-    let bytes: &[u8] = match &data.font {
-        std::borrow::Cow::Borrowed(b) => b,
-        std::borrow::Cow::Owned(b) => b,
-    };
+/// TTC 集合的字面数量；非集合文件返回 `None`。
+fn ttc_face_count(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 12 || &bytes[0..4] != b"ttcf" {
+        return None;
+    }
+    Some(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
+}
+
+fn validate_font_magic(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
     }
@@ -230,6 +332,8 @@ fn cjk_candidates() -> Vec<(String, u32)> {
     let mut v: Vec<(String, u32)> = Vec::new();
     #[cfg(target_os = "macos")]
     {
+        // PingFang.ttc 字面表：0–3 为 HK/MO/TC/SC Regular，4–7 Medium，8–11 Semibold。
+        // 只用 SC 两个字面：正体取 index 3，粗体（见 `cjk_bold_candidates`）取 index 11。
         if let Some(p) = find_pingfang() {
             v.push((p, 3));
         }
@@ -276,6 +380,14 @@ fn cjk_bold_candidates() -> Vec<(String, u32)> {
     }
     #[cfg(target_os = "macos")]
     {
+        // 优先复用正体已加载的 PingFang.ttc 里的 SC Semibold（index 11，字面表见
+        // `cjk_candidates` 的 PingFang 项）：同一文件已被 `font_bytes` 缓存，粗体不再
+        // 额外加载一份 53 MB 的 STHeiti Medium.ttc。PingFang 不存在时退回同集合的
+        // Hiragino W6（index 2），再不行才用 STHeiti Medium。
+        if let Some(p) = find_pingfang() {
+            v.push((p, 11));
+        }
+        v.push(("/System/Library/Fonts/Hiragino Sans GB.ttc".to_string(), 2));
         v.push(("/System/Library/Fonts/STHeiti Medium.ttc".to_string(), 1));
     }
     #[cfg(target_os = "linux")]
@@ -306,7 +418,7 @@ fn find_pingfang() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{heading_family, FontData};
+    use super::{heading_family, ttc_face_count, validate_font_magic};
 
     #[test]
     fn heading_family_is_named_or_proportional() {
@@ -320,8 +432,14 @@ mod tests {
     #[test]
     fn accepts_common_font_magics() {
         for magic in [*b"ttcf", *b"OTTO", *b"true", [0, 1, 0, 0]] {
-            let data = FontData::from_owned(magic.to_vec());
-            assert!(super::validate_font_bytes(&data));
+            assert!(super::validate_font_magic(&magic));
         }
+    }
+
+    #[test]
+    fn ttc_face_count_reads_header_and_ignores_non_collections() {
+        assert_eq!(ttc_face_count(b"ttcf\x00\x01\x00\x00\x00\x00\x00\x18"), Some(24));
+        assert_eq!(ttc_face_count(b"\x00\x01\x00\x00"), None);
+        assert_eq!(ttc_face_count(b"ttcf"), None);
     }
 }

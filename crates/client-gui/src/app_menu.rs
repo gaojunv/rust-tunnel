@@ -47,18 +47,29 @@ pub(crate) enum EditAction {
 #[cfg(target_os = "macos")]
 static PENDING: Mutex<Vec<MenuAction>> = Mutex::new(Vec::new());
 
-/// 菜单 target 的回调（主线程）把动作放进队列。
+/// 主窗口 egui 上下文：菜单点击回调里据此叫醒一次重绘（主窗口为事件驱动，不自动刷新）。
+#[cfg(target_os = "macos")]
+static MENU_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+/// 菜单 target 的回调（主线程）把动作放进队列，并唤醒主窗口来处理。
 #[cfg(target_os = "macos")]
 fn push(action: MenuAction) {
     if let Ok(mut queue) = PENDING.lock() {
         queue.push(action);
     }
+    if let Ok(ctx) = MENU_CTX.lock() {
+        if let Some(ctx) = ctx.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// 安装原生菜单（幂等；必须在 winit 初始化事件循环之后调用——放在首帧 `update` 开头）。
-pub(crate) fn install_once() {
+pub(crate) fn install_once(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
-    macos::install_once();
+    macos::install_once(ctx);
+    #[cfg(not(target_os = "macos"))]
+    let _ = ctx;
 }
 
 /// 取走菜单触发的动作（`update` 每帧调用；取走即清）。
@@ -209,7 +220,12 @@ mod macos {
         unsafe impl NSObjectProtocol for MenuTarget {}
     );
 
-    pub(super) fn install_once() {
+    pub(super) fn install_once(ctx: &egui::Context) {
+        if let Ok(mut slot) = super::MENU_CTX.lock() {
+            if slot.is_none() {
+                *slot = Some(ctx.clone());
+            }
+        }
         static INSTALLED: AtomicBool = AtomicBool::new(false);
         if INSTALLED.load(Ordering::Relaxed) {
             return;
