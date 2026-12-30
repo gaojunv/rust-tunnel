@@ -794,7 +794,12 @@ impl MfVideoDecoder {
         ensure_com_initialized()?;
         ensure_mf_started()?;
 
-        let mut last = None;
+        // 批内可能产出多帧（一次 ProcessOutput 循环吐多帧 / 拼接多个包），只保留最后
+        // 一个**原始样本**，循环结束后统一转换一次。中间样本若逐帧转换，在 GPU 共享
+        // 输出下会占住 slot 环却永远到不了消费方（释放栅栏永不 Signal），后续复用该
+        // slot 的 GPU Wait 会把 VideoProcessorBlt 堵死。
+        let mut last_sample: Option<IMFSample> = None;
+        let mut last_sample_has_idr = false;
         let mut offset = 0usize;
         while offset < data.len() {
             let header = data.get(offset..offset.saturating_add(4)).ok_or_else(|| {
@@ -821,9 +826,10 @@ impl MfVideoDecoder {
                 ))
             })?;
             let submit_started = Instant::now();
-            // 关键帧判定必须在送包之前完成：`submit` 在 `MF_E_NOTACCEPTING` 时会顺手
-            // 排空输出，那一次 `convert_sample` 也要看到这个标志。
-            self.current_access_unit_has_idr = access_unit_has_idr(payload, self.kind);
+            // 关键帧判定必须在送包之前完成：`convert_sample` 的回读策略要看到本访问
+            // 单元的 IDR 标志（转换推迟到批末，用最后一个产出帧所属包的标志恢复）。
+            let packet_has_idr = access_unit_has_idr(payload, self.kind);
+            self.current_access_unit_has_idr = packet_has_idr;
             let submitted = self.submit(payload);
             // 失败也要记：读数的语义是「本次已经发生的耗时」，错误路径同样要看得出卡在哪。
             self.last_timings.submit_us = self
@@ -831,13 +837,20 @@ impl MfVideoDecoder {
                 .submit_us
                 .saturating_add(elapsed_us(submit_started));
             submitted?;
-            if let Some(frame) = self.drain_output()? {
-                last = Some(frame);
+            if let Some(sample) = self.drain_output()? {
+                last_sample = Some(sample);
+                last_sample_has_idr = packet_has_idr;
             }
             self.current_access_unit_has_idr = false;
             offset = end;
         }
-        Ok(last)
+        match last_sample {
+            Some(sample) => {
+                self.current_access_unit_has_idr = last_sample_has_idr;
+                self.convert_sample(&sample)
+            }
+            None => Ok(None),
+        }
     }
 
     /// 把一个访问单元送进 MFT。
@@ -888,7 +901,8 @@ impl MfVideoDecoder {
         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             Ok(()) => Ok(()),
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
-                // MFT 的内部输入队列满了：先排空输出，再重试一次。
+                // MFT 的内部输入队列满了：先排空输出再重试。排出的样本是原始样本，
+                // 未转换、不占 GPU 共享 slot，直接丢弃即可（保活只到本作用域结束）。
                 let _ = self.drain_output()?;
                 // SAFETY: 同上次调用；`sample` 仍在本栈帧内。
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
@@ -898,35 +912,29 @@ impl MfVideoDecoder {
         }
     }
 
-    /// 循环取走 MFT 已产生的全部输出帧，返回最后一帧。
+    /// 循环取走 MFT 已产生的全部输出样本，返回最后一个**原始样本**（尚未转换）。
     ///
-    /// 同时累计出帧（`output_us`）读数：总耗时减去本函数内测到的回读/转换，
-    /// 剩下的就是 `ProcessOutput` 及其等待。`submit` 在 `MF_E_NOTACCEPTING`
-    /// 时的重试也走这里，所以那段排空同样计入。
-    fn drain_output(&mut self) -> Result<Option<DecodedH264Frame>, WinVideoError> {
+    /// 转换（GPU 共享 Blt / DXVA 回读 / 色彩转换）不在这里做：本函数一次可能吐出多帧
+    /// （B 帧重排 / IDR 冲刷 / `MF_E_NOTACCEPTING` 重试前的排空），只有最后一帧会被
+    /// 调用方交给消费端。若逐帧转换，在 `GpuShared` 模式下中间的帧会占住 slot 环却
+    /// 永远到不了消费方（释放栅栏永不 Signal），后续复用该 slot 的 GPU Wait 会把
+    /// `VideoProcessorBlt` 堵死——现场表现就是画面动一下后整个会话定格。
+    ///
+    /// 同时累计出帧（`output_us`）读数：即 `ProcessOutput` 及其等待。`submit` 在
+    /// `MF_E_NOTACCEPTING` 时的重试也走这里，所以那段排空同样计入。
+    fn drain_output(&mut self) -> Result<Option<IMFSample>, WinVideoError> {
         let started = Instant::now();
-        let readback_before = self.last_timings.readback_us;
-        let color_before = self.last_timings.color_us;
-        let gpu_before = self.last_gpu_us;
         let result = self.drain_output_inner();
-        let total_us = elapsed_us(started);
-        let measured_us = self
-            .last_timings
-            .readback_us
-            .saturating_sub(readback_before)
-            .saturating_add(self.last_timings.color_us.saturating_sub(color_before))
-            .saturating_add(self.last_gpu_us.saturating_sub(gpu_before));
-        // 饱和减法：时钟粒度较粗时子段之和可能略超总耗时，宁可记 0 也不回绕。
         self.last_timings.output_us = self
             .last_timings
             .output_us
-            .saturating_add(total_us.saturating_sub(measured_us));
+            .saturating_add(elapsed_us(started));
         result
     }
 
     /// [`MfVideoDecoder::drain_output`] 的本体（计量在调用方）。
-    fn drain_output_inner(&mut self) -> Result<Option<DecodedH264Frame>, WinVideoError> {
-        let mut last = None;
+    fn drain_output_inner(&mut self) -> Result<Option<IMFSample>, WinVideoError> {
+        let mut last_sample: Option<IMFSample> = None;
         loop {
             let mut output = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -956,12 +964,9 @@ impl MfVideoDecoder {
                     let sample = produced.ok_or_else(|| {
                         WinVideoError::Decode("ProcessOutput 成功但未返回样本".to_owned())
                     })?;
-                    // `None` = 回读超预算、这一帧被放弃（不是错误，也不影响参考链）。
-                    if let Some(frame) = self.convert_sample(&sample)? {
-                        last = Some(frame);
-                    }
+                    last_sample = Some(sample);
                 }
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(last),
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // 码流参数（分辨率/色度）变了：重新协商输出类型再继续取。
                     self.negotiate_after_stream_change()?;
@@ -969,6 +974,7 @@ impl MfVideoDecoder {
                 Err(err) => return Err(decode_err("ProcessOutput", &err)),
             }
         }
+        Ok(last_sample)
     }
 
     /// 创建一个符合当前输出流要求的样本。
