@@ -107,7 +107,10 @@ name = "rust-tunnel-client-gui"
 #          （去掉 300/600 ms 固定节拍，新增后台状态唤醒泵 + 日志 revision + 菜单/托盘唤醒 +
 #          仅曾连接过才弹「已断开」通知），空闲 footprint ~96 MB；macOS 顶部中文原生菜单栏、
 #          顶栏按钮点击与会话窗口下拉面板高度修复。数据面仍 v16，与 0.41.x 可互控。
-version = "0.42.0"
+# 0.42.1 = 修复 Windows 控制端连接 macOS/其他被控端时「画面动一下后卡住」：GPU 共享解码
+#          单批吐出多帧时只保留最后一帧，中间样本不再逐帧占用共享 slot（避免释放栅栏永不
+#          Signal、GPU Wait 堵死 VideoProcessorBlt）。数据面仍 v16，与 0.42.0 可互控。
+version = "0.42.1"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
