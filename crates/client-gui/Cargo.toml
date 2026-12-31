@@ -110,7 +110,10 @@ name = "rust-tunnel-client-gui"
 # 0.42.1 = 修复 Windows 控制端连接 macOS/其他被控端时「画面动一下后卡住」：GPU 共享解码
 #          单批吐出多帧时只保留最后一帧，中间样本不再逐帧占用共享 slot（避免释放栅栏永不
 #          Signal、GPU Wait 堵死 VideoProcessorBlt）。数据面仍 v16，与 0.42.0 可互控。
-version = "0.42.1"
+# 0.42.2 = MFT/QSV 被控端缺省 QP 上限 20→30（RUST_TUNNEL_MAX_QP 可覆盖）：修复远程到
+#          QSV 被控端最大化/最小化浏览器时整屏重绘帧过大被出码令牌桶跳过导致的画面卡顿。
+#          数据面仍 v16，与 0.42.x 可互控。
+version = "0.42.2"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
