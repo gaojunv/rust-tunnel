@@ -91,16 +91,27 @@ pub fn real_alpha() -> bool {
     REAL_ALPHA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 按标题前缀原生显隐本线程的窗口（托盘卡片用；非 Windows 为空操作）。
+/// 按标题前缀原生显隐本进程的顶层窗口（托盘卡片用；非 Windows 为空操作）。
+///
+/// 可在任意线程调用（托盘事件线程就是这么用的）：枚举按**进程**过滤而不是按线程——
+/// 卡片窗口属于 UI 线程，`EnumThreadWindows(GetCurrentThreadId())` 在托盘线程里只会
+/// 枚举出托盘线程自己的窗口（一个都没有），于是 `ShowWindow` 静默落空。
+///
+/// `place` 为 `Some([x, y])`（物理像素）时先 `SetWindowPos` 把窗口挪到落点再显示，
+/// 避免在旧位置闪一帧；`show = true` 时还会尽量把窗口置前拿到焦点（失焦自动收起依赖它）。
 #[cfg(target_os = "windows")]
-pub(crate) fn show_titled_window(title_prefix: &str, show: bool) -> bool {
-    windows_impl::show_titled(title_prefix, show);
+pub(crate) fn show_titled_window(title_prefix: &str, show: bool, place: Option<[i32; 2]>) -> bool {
+    windows_impl::show_titled(title_prefix, show, place);
     true
 }
 
 /// 非 Windows：没有 Win32 可用。
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn show_titled_window(_title_prefix: &str, _show: bool) -> bool {
+pub(crate) fn show_titled_window(
+    _title_prefix: &str,
+    _show: bool,
+    _place: Option<[i32; 2]>,
+) -> bool {
     false
 }
 
@@ -147,7 +158,7 @@ mod windows_impl {
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetWindowTextLengthW, GetWindowTextW,
+        EnumThreadWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     };
 
     use super::{cache, SESSION_TITLE_PREFIX};
@@ -253,11 +264,15 @@ mod windows_impl {
         }
     }
 
-    /// 按标题前缀找到本线程的窗口并原生显隐（托盘卡片用：隐藏的主窗口没有帧循环，
+    /// 按标题前缀找到本进程的顶层窗口并原生显隐（托盘卡片用：隐藏的主窗口没有帧循环，
     /// egui 的 `Visible(true)` 命令发不出去，只能像 `TrayBridge::show` 那样走 Win32）。
-    pub(super) fn show_titled(title_prefix: &str, show: bool) {
+    ///
+    /// 调用方可能是托盘事件线程（卡片由托盘右键唤起），而窗口属于 UI 线程，所以必须用
+    /// `EnumWindows` + 进程号过滤，不能用 `EnumThreadWindows(GetCurrentThreadId())`。
+    pub(super) fn show_titled(title_prefix: &str, show: bool, place: Option<[i32; 2]>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+            EnumWindows, SetWindowPos, ShowWindow, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SW_HIDE, SW_SHOW,
         };
         #[derive(Clone)]
         struct Find {
@@ -265,10 +280,19 @@ mod windows_impl {
             found: Vec<usize>,
         }
         unsafe extern "system" fn pick(hwnd: HWND, lparam: LPARAM) -> i32 {
-            // SAFETY: 同 `collect`：回调在本次枚举内、同线程运行，指针有效且独占。
+            // SAFETY: 同 `collect`：回调在本次枚举内运行，指针有效且独占。
             let Some(find) = (unsafe { (lparam as *mut Find).as_mut() }) else {
                 return 1;
             };
+            // 只收本进程的窗口（EnumWindows 是整桌面的顶层窗口）。
+            let mut pid: u32 = 0;
+            // SAFETY: hwnd 由系统在枚举中给出；pid 是本地可写变量。
+            unsafe {
+                GetWindowThreadProcessId(hwnd, ptr::from_mut(&mut pid));
+            }
+            if pid != std::process::id() {
+                return 1;
+            }
             // SAFETY: hwnd 由系统在枚举中给出。
             let len = unsafe { GetWindowTextLengthW(hwnd) };
             if len > 0 {
@@ -295,15 +319,54 @@ mod windows_impl {
         let lparam = isize::try_from(ptr::from_mut(&mut find).expose_provenance()).unwrap_or(0);
         // SAFETY: 回调只在本次同步调用内运行，find 活到返回。
         unsafe {
-            EnumThreadWindows(GetCurrentThreadId(), Some(pick), lparam);
+            EnumWindows(Some(pick), lparam);
         }
         for hwnd_key in find.found {
             let hwnd = ptr::with_exposed_provenance_mut::<c_void>(hwnd_key);
-            // SAFETY: hwnd 来自本次枚举、属于本线程；只做显隐与置前。
+            // SAFETY: hwnd 来自本次枚举、属于本进程存活的顶层窗口；只做显隐、摆位与置前。
             unsafe {
-                ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE });
                 if show {
+                    if let Some([x, y]) = place {
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                        );
+                    }
+                    ShowWindow(hwnd, SW_SHOW);
+                    focus_window(hwnd);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// 尽量把窗口带到前台（跨线程调用时直接 `SetForegroundWindow` 常被前台锁拒绝：
+    /// 临时附加到当前前台线程的输入队列再试一次，与 `tray_worker::native::show` 同一招）。
+    unsafe fn focus_window(hwnd: HWND) {
+        use windows_sys::Win32::System::Threading::AttachThreadInput;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+        // SAFETY: hwnd 是本进程存活的顶层窗口；其余都是查询类调用。
+        unsafe {
+            if SetForegroundWindow(hwnd) != 0 {
+                return;
+            }
+            let foreground = GetForegroundWindow();
+            if !foreground.is_null() {
+                let foreground_thread = GetWindowThreadProcessId(foreground, ptr::null_mut());
+                let self_thread = GetCurrentThreadId();
+                if foreground_thread != 0 && foreground_thread != self_thread {
+                    AttachThreadInput(self_thread, foreground_thread, 1);
                     SetForegroundWindow(hwnd);
+                    BringWindowToTop(hwnd);
+                    AttachThreadInput(self_thread, foreground_thread, 0);
                 }
             }
         }

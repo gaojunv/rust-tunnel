@@ -195,6 +195,11 @@ fn run(bridge: &TrayBridge, app_state: &AppState) {
         for action in tray::poll_tray_actions() {
             handle_action(bridge, app_state, action);
         }
+        // 托盘卡片里点中的动作由卡片自己的 `card_ui` 入队（主窗口藏在托盘时 `App::update`
+        // 不会跑，没人替它转交）；与托盘图标点击走同一条落地路径。
+        for action in crate::tray_menu::take_actions() {
+            handle_action(bridge, app_state, action);
+        }
         poll_pending_approval(bridge, app_state, &mut last_pending);
         poll_update_available(bridge, app_state, &mut last_update);
         std::thread::sleep(POLL_INTERVAL);
@@ -273,13 +278,10 @@ pub(crate) fn handle_action(bridge: &TrayBridge, app_state: &AppState, action: T
         }
         TrayAction::ToggleAllowRemote => toggle_allow_remote(bridge, app_state),
         TrayAction::Quit => quit(bridge, app_state),
-        // v6 F3 自绘托盘卡片：登记图标矩形并叫醒卡片窗口（Windows 走原生 ShowWindow，
-        // 其它平台发 Visible(true)/Focus + request_repaint）。
+        // v6 F3 自绘托盘卡片：按图标矩形开 / 收起卡片（Windows 由 `tray_menu` 原生
+        // ShowWindow 叫醒隐藏的卡片窗口并置前；其它平台发视口命令）。
         TrayAction::OpenCard { x, y, w, h } => {
             crate::tray_menu::request_open([x, y, w, h]);
-            if let Some(ctx) = bridge.ctx() {
-                crate::tray_menu::wake(ctx);
-            }
         }
     }
     // 主窗口改成事件驱动重绘：托盘动作可能只改了可见状态（重连标志 / 被控开关镜像），

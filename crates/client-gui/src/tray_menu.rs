@@ -10,20 +10,22 @@
 //!
 //! # 生命周期（关键：主窗口隐藏时也要能弹出来）
 //!
-//! 1. 第一个 `update` 帧就以 `open = false` 调用 [`show_viewport`]，创建出一个**隐藏**的
-//!    顶层窗口（标题 = [`TRAY_CARD_TITLE`]，`backdrop` 按这个前缀给它上 DWM Acrylic /
-//!    圆角 / 深浅色）；
-//! 2. 托盘线程收到点击 → [`request_open`] 记下托盘图标矩形并在 Windows 上原生
-//!    `ShowWindow` 把这块隐藏窗口叫醒（隐藏的主窗口没有帧循环，只能走 Win32，和
-//!    `TrayBridge::show` 是同一招）；窗口一可见就有 WM_PAINT，eframe 的 `update` 随之恢复；
-//! 3. `update` 消费打开请求 → 把模型写进 `ctx.data`、发 `Visible(true)` / `Focus` /
-//!    `OuterPosition`，随后每帧 [`show_viewport`] 渲染卡片；
-//! 4. 卡片里点了动作 / Esc / 失焦 → 回调写 [`CardEvent`] 并 `Visible(false)`，下一帧
-//!    `update` 取走事件交给 `tray_worker::handle_action` 执行。
+//! 1. 主窗口第一个 `update` 帧调用 [`show_viewport`]，创建出一个**隐藏**的顶层窗口
+//!    （标题 = [`TRAY_CARD_TITLE`]）并登记 egui `Context`；
+//! 2. 托盘线程收到右键 → [`request_open`] 在全局状态里翻转 `open` / 记下托盘图标矩形，
+//!    Windows 上按**进程**枚举找到卡片窗口（`backdrop::show_titled_window`，不能按线程——
+//!    窗口属于 UI 线程，托盘线程里 `EnumThreadWindows` 找不到它）、先摆位再原生
+//!    `ShowWindow`；窗口一可见就有 WM_PAINT → eframe 对卡片视口调用 [`card_ui`]；
+//! 3. **卡片自己不依赖主窗口的 `update`**：主窗口藏在托盘时根视口没有帧循环，App::update
+//!    根本不会跑（eframe 对子视口只调它的 viewport 回调）。所以打开态、模型、卡片事件都
+//!    放在本模块的全局状态里：`card_ui` 直接读状态、按帧摆位并渲染，点中的动作入事件
+//!    队列，由 `tray_worker` 的独立线程取走交给 `tray_worker::handle_action` 执行；
+//! 4. 卡片里点了动作 / Esc / 失焦 → 状态置 `open = false`、入队动作、`Visible(false)` 收起。
 //!
-//! 模型与事件都走 `ctx.data` 的临时槽（回调要求 `'static + Send + Sync`，不能捕获局部量）。
+//! 模型由 `GuiApp::update` 每帧经 [`show_viewport`] 推进全局状态（它只在主窗口可见时跑，
+//! 隐藏期间卡片沿用最后一次快照；操作后主窗口被叫回来时下一帧即刷新）。
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -55,8 +57,6 @@ pub fn viewport_id() -> egui::ViewportId {
     reason = "字段一一对应卡片上要显示的三个布尔状态（开关值 / 可拨 / 已配置），合并只会增加换算"
 )]
 pub struct TrayCardModel {
-    /// 卡片是否处于打开状态（关着时回调只画透明空帧，保持 viewport 存活）。
-    pub open: bool,
     /// 连接态（已连接 / 重连中 / 离线 / 服务接管）。
     pub state: TrayState,
     /// 服务器地址（已按空值兜底成「未配置服务器」）。
@@ -79,64 +79,125 @@ pub struct TrayCardModel {
     pub pending_approval: bool,
 }
 
-/// 卡片回调交给 `update` 的事件（下一帧取走）。
-#[derive(Clone, Copy, Default)]
-struct CardEvent {
-    /// 点中的动作（`None` = 只是关闭）。
-    action: Option<TrayAction>,
-    /// 需要关闭卡片。
-    close: bool,
+/// 卡片与托盘线程 / UI 线程共享的状态（不依赖 egui `ctx.data`，主窗口隐藏时同样可读写）。
+#[derive(Clone)]
+struct CardState {
+    /// 卡片是否打开。
+    open: bool,
+    /// 打开时托盘图标的物理像素矩形 `[x, y, w, h]`（用于把卡片摆到图标上方）。
+    anchor: [i32; 4],
+    /// 主窗口最近一帧报告的显示器逻辑尺寸（卡片摆位时夹在屏幕内用）。
+    monitor: Option<Vec2>,
+    /// 最近一帧由 `GuiApp::update` 推送的模型快照；卡片隐藏期间沿用最后一次。
+    model: Option<TrayCardModel>,
+    /// 上一次发给卡片视口的落点（逻辑点）。`card_ui` 只在落点变化时才重发 `OuterPosition`：
+    /// 每帧重发会让 `SetWindowPos` → `Moved` 事件把卡片拖进无意义的重绘循环。
+    placed: Option<[f32; 2]>,
 }
 
-/// 待消费的打开请求：`[x, y, w, h]`（托盘图标的物理像素矩形）。
-static OPEN_REQUEST: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+static STATE: Mutex<CardState> = Mutex::new(CardState {
+    open: false,
+    anchor: [0; 4],
+    monitor: None,
+    model: None,
+    placed: None,
+});
 
-fn model_key() -> egui::Id {
-    egui::Id::new("rust_tunnel_tray_card_model")
+/// 卡片里点中的动作（`card_ui` 入队，`tray_worker` 线程取走执行）。
+static ACTIONS: Mutex<Vec<TrayAction>> = Mutex::new(Vec::new());
+
+/// egui 上下文（主窗口首帧 `show_viewport` 时登记；托盘线程靠它发视口命令 / 清焦点标记）。
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// 取全局状态锁（中毒时取回内部值：一次异常不该让卡片永久失灵）。
+fn state() -> MutexGuard<'static, CardState> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
-fn event_key() -> egui::Id {
-    egui::Id::new("rust_tunnel_tray_card_event")
+
+fn actions() -> MutexGuard<'static, Vec<TrayAction>> {
+    ACTIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 fn focused_key() -> egui::Id {
     egui::Id::new("rust_tunnel_tray_card_focused")
 }
 
-/// 托盘线程调用：登记一次打开请求（托盘图标矩形 `[x, y, w, h]`，物理像素）。
+/// 卡片当前是否打开。
+#[must_use]
+pub fn is_open() -> bool {
+    state().open
+}
+
+/// 托盘线程调用：右键托盘图标 → 打开 / 收起卡片（再点一次收起）。
 ///
-/// Windows 上额外原生 `ShowWindow` 叫醒隐藏的卡片窗口（主窗口藏在托盘时没有帧循环，
-/// egui 的 `Visible(true)` 命令发不出去）；其他平台由 `update` 或 `wake` 处理。
+/// `rect` 为托盘图标矩形 `[x, y, w, h]`（物理像素）。Windows 上这里直接原生
+/// `ShowWindow` 把隐藏的卡片窗口叫醒（主窗口藏在托盘时根视口没有帧循环，egui 的
+/// `Visible(true)` 命令发不出去）；其它平台靠发给卡片视口的视口命令。
 pub fn request_open(rect: [i32; 4]) {
-    if let Ok(mut slot) = OPEN_REQUEST.lock() {
-        *slot = Some(rect);
+    let opened = {
+        let mut st = state();
+        if st.open {
+            st.open = false;
+            false
+        } else {
+            st.open = true;
+            st.anchor = rect;
+            // 每次打开都重新下发一次落点（系统可能换了分辨率/DPI）。
+            st.placed = None;
+            true
+        }
+    };
+    if opened {
+        present(rect);
+    } else {
+        dismiss();
     }
-    backdrop::show_titled_window(TRAY_CARD_TITLE, true);
 }
 
-/// `update` 每帧取走打开请求（取走即清）。
+/// 把卡片摆到落点并显示（Windows 原生先摆位再 ShowWindow，避免在旧位置闪一帧）。
+fn present(anchor: [i32; 4]) {
+    let ctx = CTX.get();
+    let ppp = ctx.map_or(1.0, egui::Context::pixels_per_point);
+    let monitor = state().monitor;
+    let pos = card_position(anchor, ppp, monitor);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "落点是屏幕内物理像素（0..约 10000），四舍五入后转 i32 不越界"
+    )]
+    let place = [
+        (pos[0] * ppp).round() as i32,
+        (pos[1] * ppp).round() as i32,
+    ];
+    state().placed = Some(pos);
+    // 叫醒隐藏的卡片窗口：窗口一可见就有 WM_PAINT → eframe 对卡片视口调用 card_ui。
+    backdrop::show_titled_window(TRAY_CARD_TITLE, true, Some(place));
+    if let Some(ctx) = ctx {
+        // 上一次打开若没走过「失焦 / Esc」路径（托盘再次点击收起），焦点标记可能还留着 true；
+        // 不清掉会在下一帧被误判成「刚失焦」而立刻关掉。
+        ctx.data_mut(|d| d.insert_temp(focused_key(), false));
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(
+            viewport_id(),
+            egui::ViewportCommand::OuterPosition(egui::pos2(pos[0], pos[1])),
+        );
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(viewport_id());
+    }
+}
+
+/// 收起卡片（托盘再次点击时由托盘线程调用；卡片自关走 `card_ui` 里的同一套状态）。
+fn dismiss() {
+    backdrop::show_titled_window(TRAY_CARD_TITLE, false, None);
+    if let Some(ctx) = CTX.get() {
+        ctx.data_mut(|d| d.insert_temp(focused_key(), false));
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
+    }
+}
+
+/// 取走卡片里点中的动作（由 `tray_worker` 线程轮询，交给 `handle_action` 执行）。
 #[must_use]
-pub fn take_open_request() -> Option<[i32; 4]> {
-    OPEN_REQUEST.lock().ok().and_then(|mut slot| slot.take())
-}
-
-/// 托盘线程叫醒 egui（先发 `Visible(true)` / `Focus` + request_repaint；Windows 上主要
-/// 靠 [`request_open`] 里的原生 ShowWindow，macOS 上这几条命令让卡片窗口浮出来）。
-pub fn wake(ctx: &egui::Context) {
-    ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
-    ctx.request_repaint();
-}
-
-/// 隐藏卡片（`update` 判定关闭后调用）。
-pub fn hide(ctx: &egui::Context) {
-    ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
-    ctx.data_mut(|d| d.insert_temp(focused_key(), false));
-}
-
-/// 从给定 `ctx` 取走卡片事件（`close`, `action`）。
-#[must_use]
-pub fn take_event_from(ctx: &egui::Context) -> Option<(bool, Option<TrayAction>)> {
-    let ev: Option<CardEvent> = ctx.data_mut(|d| d.remove_temp::<CardEvent>(event_key()));
-    ev.map(|e| (e.close, e.action))
+pub fn take_actions() -> Vec<TrayAction> {
+    std::mem::take(&mut *actions())
 }
 
 /// 按托盘图标矩形与 DPI 算卡片左上角（**逻辑点**，egui 的 `OuterPosition` 用的单位）。
@@ -173,18 +234,38 @@ fn card_position(anchor: [i32; 4], ppp: f32, monitor: Option<Vec2>) -> [f32; 2] 
     [x, y]
 }
 
-/// 每帧调用：维护卡片 viewport（常驻，开着时渲染卡片、关着时只画透明空帧）。
+/// 主窗口 `update` 每帧调用：推进模型快照并维护卡片 viewport（常驻；卡片开着时由
+/// `card_ui` 渲染、关着时只画透明空帧）。
 ///
-/// `monitor` 为卡片所在显示器的物理尺寸（`ctx.input(|i| i.viewport().monitor_size)` 拿不到
-/// 别的视口时用屏幕矩形兜底，`None` 就不夹）。
-pub fn show_viewport(
-    ctx: &egui::Context,
-    model: &TrayCardModel,
-    anchor: [i32; 4],
-    monitor: Option<Vec2>,
-) {
-    ctx.data_mut(|d| d.insert_temp(model_key(), model.clone()));
+/// `monitor` 为主窗口所在显示器的逻辑尺寸（卡片摆位时把落点夹在屏幕内用，`None` 就不夹）。
+/// 注意本函数只在主窗口**可见**时被调用；卡片本身的显隐 / 摆位 / 交互不依赖它（见模块文档）。
+pub fn show_viewport(ctx: &egui::Context, model: &TrayCardModel, monitor: Option<Vec2>) {
+    // 登记 egui 上下文：托盘线程靠它发视口命令、清焦点标记。
+    let _ = CTX.set(ctx.clone());
+    {
+        let mut st = state();
+        st.model = Some(model.clone());
+        if monitor.is_some() {
+            st.monitor = monitor;
+        }
+    }
+    declare_viewport(ctx);
+}
 
+/// 主窗口收进托盘的那一帧调用：不换模型，只把卡片视口重新声明一次。
+///
+/// egui 每个根视口 pass 都会回收「这一趟没声明过」的子视口——回收即销毁隐藏的卡片窗口，
+/// 之后主窗口藏在托盘（根视口没有帧循环）时右键托盘就再也弹不出卡片了。
+pub fn keep_alive(ctx: &egui::Context, monitor: Option<Vec2>) {
+    let _ = CTX.set(ctx.clone());
+    if monitor.is_some() {
+        state().monitor = monitor;
+    }
+    declare_viewport(ctx);
+}
+
+/// 声明（或续期）隐藏的卡片视口。
+fn declare_viewport(ctx: &egui::Context) {
     let builder = egui::ViewportBuilder::default()
         .with_title(TRAY_CARD_TITLE)
         .with_decorations(false)
@@ -195,28 +276,47 @@ pub fn show_viewport(
         .with_inner_size([CARD_W + SHADOW_PAD * 2.0, CARD_H + SHADOW_PAD * 2.0])
         .with_visible(false);
 
-    if model.open {
-        let ppp = ctx.pixels_per_point();
-        let pos = card_position(anchor, ppp, monitor);
+    ctx.show_viewport_deferred(viewport_id(), builder, move |ctx, _class| {
+        card_ui(ctx);
+    });
+}
+
+/// 卡片 viewport 的每帧回调（由卡片窗口自己的重绘驱动，主窗口隐藏时同样会跑）。
+///
+/// 打开态 / 锚点 / 模型都从全局状态读——不能读 `ctx.data` 里由 `App::update` 写入的快照：
+/// 主窗口藏在托盘时根视口没有帧循环，`App::update` 不会跑（eframe 对子视口只调本回调）。
+fn card_ui(ctx: &egui::Context) {
+    let (open, anchor, monitor, model) = {
+        let st = state();
+        (st.open, st.anchor, st.monitor, st.model.clone())
+    };
+    if !open {
+        return;
+    }
+    let Some(model) = model else {
+        return;
+    };
+
+    // 随锚点摆放：落点变了才重发 `OuterPosition`（锚点换了 / DPI 或显示器变了能自动纠正；
+    // 每帧重发会因 `Moved` 事件把卡片拖进重绘循环）。
+    let ppp = ctx.pixels_per_point();
+    let monitor = monitor.or_else(|| ctx.input(|i| i.viewport().monitor_size));
+    let pos = card_position(anchor, ppp, monitor);
+    let moved = {
+        let mut st = state();
+        let moved = st.placed != Some(pos);
+        if moved {
+            st.placed = Some(pos);
+        }
+        moved
+    };
+    if moved {
         ctx.send_viewport_cmd_to(
             viewport_id(),
             egui::ViewportCommand::OuterPosition(egui::pos2(pos[0], pos[1])),
         );
     }
 
-    ctx.show_viewport_deferred(viewport_id(), builder, move |ctx, _class| {
-        card_ui(ctx);
-    });
-}
-
-/// 卡片 viewport 的每帧回调（在 `Context::run` 的 deferred 阶段执行）。
-fn card_ui(ctx: &egui::Context) {
-    let Some(model) = ctx
-        .data(|d| d.get_temp::<TrayCardModel>(model_key()))
-        .filter(|m| m.open)
-    else {
-        return;
-    };
     let mut close = false;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -239,15 +339,10 @@ fn card_ui(ctx: &egui::Context) {
         });
 
     if action.is_some() || close {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                event_key(),
-                CardEvent {
-                    action,
-                    close: true,
-                },
-            );
-        });
+        if let Some(a) = action {
+            actions().push(a);
+        }
+        state().open = false;
         ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
         ctx.data_mut(|d| d.insert_temp(focused_key(), false));
     }
@@ -657,11 +752,28 @@ mod tests {
         }
     }
 
-    /// 打开请求可登记、可取走（取走即清）。
+    /// 右键托盘图标：第一次打开（记账锚点）、再点一次收起；卡片动作入队后可被托盘线程取走。
     #[test]
-    fn open_request_is_taken_once() {
+    fn open_request_toggles_and_actions_are_drained_once() {
+        // 复位全局状态（唯一碰 STATE / ACTIONS 的测试，串行无竞争）。
+        {
+            let mut st = state();
+            st.open = false;
+            st.anchor = [0; 4];
+            let _ = take_actions();
+        }
+        assert!(!is_open());
+
         request_open([1, 2, 3, 4]);
-        assert_eq!(take_open_request(), Some([1, 2, 3, 4]));
-        assert_eq!(take_open_request(), None);
+        assert!(is_open(), "第一次右键应打开卡片");
+        assert_eq!(state().anchor, [1, 2, 3, 4]);
+
+        request_open([5, 6, 7, 8]);
+        assert!(!is_open(), "再次右键应收起卡片");
+
+        actions().push(TrayAction::Quit);
+        actions().push(TrayAction::Show);
+        assert_eq!(take_actions(), vec![TrayAction::Quit, TrayAction::Show]);
+        assert!(take_actions().is_empty(), "取走后必须清空");
     }
 }

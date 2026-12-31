@@ -112,14 +112,9 @@ struct GuiApp {
     tray_bridge: Arc<tray_worker::TrayBridge>,
     /// 上次写入托盘的 tooltip（变化才写，避免每帧 IPC）。
     last_tray_tooltip: Option<String>,
-    /// v6 F3 托盘卡片：是否打开 + 打开时的托盘图标物理矩形 `[x, y, w, h]`。
-    tray_card_open: bool,
-    tray_card_anchor: [i32; 4],
     /// 演示/截图（`RUST_TUNNEL_GUI_DEMO_TRAY=1`）：到点自动弹一次卡片。
     tray_demo_at: Option<Instant>,
     tray_demo_opened: bool,
-    /// 最近一帧的托盘卡片模型（卡片 viewport 自己触发 `update` 时沿用这份渲染）。
-    tray_card_model: Option<tray_menu::TrayCardModel>,
     /// 上次已写入托盘的图标状态 `(连接态, 待确认)`。
     ///
     /// 与文案签名分开判：`set_icon` 走 IPC，每帧调一次会让 Windows 托盘闪烁，而且图标的
@@ -191,11 +186,8 @@ impl GuiApp {
             tray,
             tray_bridge,
             last_tray_tooltip: None,
-            tray_card_open: false,
-            tray_card_anchor: [0; 4],
             tray_demo_at: None,
             tray_demo_opened: false,
-            tray_card_model: None,
             last_tray_icon: None,
             prefs,
             sessions,
@@ -786,19 +778,20 @@ impl eframe::App for GuiApp {
         // macOS：有可见窗口（主窗口 / 会话窗口）时临时切 Regular 激活策略，让原生全屏、
         // 绿色按钮与 Dock 图标按系统标准工作；全部隐藏回托盘后切回 Accessory（见模块文档）。
         window_policy::sync();
-        // v6 F3：托盘卡片的 viewport 也会触发 `update`；那一趟只维护卡片视口，不跑主窗口 UI
-        //（主窗口面板按 `ctx.screen_rect()` 排版，在 332×389 的卡片屏里会被压成负高度）。
+        // v6 F3：托盘卡片是独立 viewport，由 `tray_menu::card_ui` 自己驱动（不经过本函数，
+        // 主窗口隐藏时也照常弹出）。这里只兜一道：非根视口不跑主窗口 UI（面板按
+        // `ctx.screen_rect()` 排版，在 332×389 的卡片屏里会被压成负高度）。
         if ctx.viewport_id() != egui::ViewportId::ROOT {
-            if let Some(model) = self.tray_card_model.as_ref() {
-                let monitor = ctx.input(|i| i.viewport().monitor_size);
-                tray_menu::show_viewport(ctx, model, self.tray_card_anchor, monitor);
-            }
             return;
         }
         // 无边框窗口（主窗 + 动态创建/销毁的会话窗）每帧补挂最大化边界子类：幂等，已挂过的
         // 窗口只做一次 `GetWindowSubclass` 判重。否则最大化外框会比工作区大一圈（溢出 13px@200%）。
         win_frame::ensure_maximize_bounds();
         if self.intercept_close(ctx) {
+            // 关窗收进托盘这一帧也必须重新声明一次卡片视口：本函数提前返回就轮不到下面的
+            // `show_viewport`，而 egui 会回收「本趟没声明过」的子视口并销毁它的隐藏窗口——
+            // 主窗口一隐藏，卡片窗口就没了，右键托盘再也弹不出东西（只剩先开主界面重建它）。
+            tray_menu::keep_alive(ctx, ctx.input(|i| i.viewport().monitor_size));
             return;
         }
         self.apply_pending_tray_tab();
@@ -875,30 +868,15 @@ impl eframe::App for GuiApp {
             .and_then(|s| s.pending_approval.as_ref().map(|p| p.session_id.clone()));
         self.refresh_tray(ctx, &status, pending_id.is_some());
 
-        // ── v6 F3 托盘卡片：① 收上一帧卡片事件（动作 / 失焦关闭）→ ② 消费打开请求 →
-        //    ③ 喂模型渲染（关着时也调一次，保持隐藏的卡片 viewport 存活）。
-        if let Some((_close, action)) = tray_menu::take_event_from(ctx) {
-            self.tray_card_open = false;
-            if let Some(action) = action {
-                tray_worker::handle_action(&self.tray_bridge, &self.app_state, action);
-            }
-        }
-        if let Some(rect) = tray_menu::take_open_request() {
-            if self.tray_card_open {
-                self.tray_card_open = false;
-                tray_menu::hide(ctx);
-            } else {
-                self.tray_card_anchor = rect;
-                self.tray_card_open = true;
-                tray_menu::wake(ctx);
-            }
-        }
+        // ── v6 F3 托盘卡片：打开态 / 交互 / 动作入队都在 `tray_menu` 里自管（卡片由托盘
+        //    线程直接唤起、由自己的视口回调渲染与入队，不靠本函数转交）；这里只负责把每帧的
+        //    模型快照喂给它并保持隐藏的卡片 viewport 存活。
         // 演示 / 截图：到点自动弹一次卡片（锚点取屏幕右下角任务栏位置）。
         if crate::preview::demo_tray() {
             let at = *self
                 .tray_demo_at
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(1200));
-            if Instant::now() >= at && !self.tray_demo_opened && !self.tray_card_open {
+            if Instant::now() >= at && !self.tray_demo_opened && !tray_menu::is_open() {
                 self.tray_demo_opened = true;
                 let ppp = ctx.pixels_per_point();
                 // 显示器尺寸是逻辑点；模拟托盘图标在右下角（任务栏高度约 40 点）。
@@ -917,15 +895,12 @@ impl eframe::App for GuiApp {
                     (24.0 * ppp) as i32,
                     (24.0 * ppp) as i32,
                 ];
-                self.tray_card_anchor = anchor;
-                self.tray_card_open = true;
-                tray_menu::wake(ctx);
+                tray_menu::request_open(anchor);
             }
         }
         {
             let owner_card = self.app_state.service_owner();
             let card_model = tray_menu::TrayCardModel {
-                open: self.tray_card_open,
                 state: tray::TrayState::from_status_with_service(&status, owner_card),
                 server: if status.server.is_empty() {
                     "未配置服务器".to_owned()
@@ -942,8 +917,7 @@ impl eframe::App for GuiApp {
                 pending_approval: pending_id.is_some(),
             };
             let monitor = ctx.input(|i| i.viewport().monitor_size);
-            tray_menu::show_viewport(ctx, &card_model, self.tray_card_anchor, monitor);
-            self.tray_card_model = Some(card_model);
+            tray_menu::show_viewport(ctx, &card_model, monitor);
         }
 
         // 顶部 54px 自绘玻璃胶囊顶栏（v6 F3）+ 无边框窗口的 8 向缩放热区。
