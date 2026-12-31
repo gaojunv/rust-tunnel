@@ -33,6 +33,12 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # 仅改 `src/winit.rs` + `Cargo.toml`（加 windows 0.58 / raw-window-handle 依赖），见其中的
 # `PATCH(rust-tunnel)`。失败时自动退回原 HWND 交换链（不透明）。
 egui-wgpu = { path = "vendor/egui-wgpu" }
+# egui-winit 0.31.1：Ctrl/Cmd+V 命中剪贴板快捷键时，上游只在**本机剪贴板有非空文本**时
+# 才产出 `Event::Paste`、否则直接吞掉按键。远程会话靠 `Event::Paste` 反推往远端合成
+# Ctrl+V，「远端里复制 → 远端里粘贴」因此在本机剪贴板无文本（空 / 图片 / 文件列表）时
+# 整条失效。vendor 仅改 `src/lib.rs` 的 `is_paste_command` 分支：无条件产出 `Paste`
+# （无文本给空串，对本地 TextEdit 是 no-op）。见 `vendor/egui-winit/PATCHES.md`。
+egui-winit = { path = "vendor/egui-winit" }
 
 [workspace.lints.clippy]
 # 企业级 lint 基线：pedantic 组已在批次 9/10 全仓清零，转 deny 硬门禁。
