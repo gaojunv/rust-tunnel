@@ -1836,14 +1836,21 @@ fn configure_codec_defaults(
     }
     // **QP 上限（画质地板）**：与 NVENC 路径同一套思路——按质量下限编码，码率当预算。
     // 只给「最多多少 Mbps」时，码率控制会把预算摊到整幅画面，文字被平均掉；设 QP 上限
-    // 后编码器必须为文字掏更多比特（仍受 `AVEncCommonBufferSize` 的单帧上限约束）。
+    // 后编码器必须为文字掏更多比特。注意 QSV 上 QP 地板优先于 VBV：`AVEncCommonBufferSize`
+    // 的单帧上限压不住它，所以上限值本身必须兼顾整屏重绘的帧大小（见下）。
     //
     // **不能拿 `IsSupported` 当门槛**：Intel QSV H.264 MFT 实测对 `CODECAPI_AVEncVideoMaxQP`
     // 的 `IsSupported` 返回失败，但 `SetValue(20)` 成功且 `GetValue` 回读 20（真机生效）——
     // 按 `IsSupported` 跳过会让 QSV 停在驱动默认 `maxQP = 51`，整屏切换帧被码控量化到
     // QP 40+，文字糊 2–3 秒才靠 P 帧残差慢慢补回来（本机 1080p 探针实测）。故改为**总是
     // 尝试 SetValue + GetValue 回读核对**：回读得到且不等于目标才算未生效，只记 debug。
-    let max_qp = crate::max_qp();
+    //
+    // **缺省值不是 NVENC 的 20，而是 [`crate::mft_max_qp`]（30）**：QSV 的
+    // `AVEncVideoMaxQP` 运行期 SetValue 不生效（回读仍 20），不能像 NVENC 那样在整屏切换时
+    // 临时放宽；而在 20 下 QSV 会为守住 QP 地板顶穿 VBV——整屏重绘每帧 0.9 MB（1080p）/
+    // 3.7 MB（4K），被控端 `EncodeBudget` 令牌桶随即深欠账、编码前跳过后续帧，画面冻结。
+    // 30 下同类帧缩到 0.1–0.2 MB 量级（1080p 文本页探针），静止清晰度损失与切换后恢复均 <1 s。
+    let max_qp = crate::mft_max_qp();
     match set_codec_u32(codec, &CODECAPI_AVEncVideoMaxQP, max_qp) {
         Ok(()) => {
             let applied = unsafe { codec.GetValue(&CODECAPI_AVEncVideoMaxQP) }

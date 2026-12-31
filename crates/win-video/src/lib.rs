@@ -89,8 +89,8 @@ pub(crate) fn worker_count(pixels: usize, rows: usize) -> usize {
 ///
 /// 20 ≈ H.264 的「视觉近无损」区间：文字笔画、1 像素表格线都能保住；22 已能看出边缘
 /// 略软，26 在 4K 文本上明显发虚，30 以上出现成块的量化痕迹。**这是画质的下限**——
-/// 编码器可以为了守住它临时超出目标码率（单帧上限仍由 VBV 约束），这正是 RDP
-/// RemoteFX/Parsec 一类实现的做法：按 QP 保证质量，码率只当预算。
+/// 编码器可以为了守住它临时超出目标码率（NVENC 的单帧上限仍由 VBV 约束——但 Intel QSV
+/// 实测会为守住 QP 地板**顶穿 VBV**，故 MFT 不走这个缺省值，见 [`MFT_MAX_QP`]）。
 pub(crate) const MAX_QP: u32 = 20;
 
 /// QP 上限的环境变量覆盖名（真机 A/B 用，改完重启 GUI 即可，不需要重新编译）。
@@ -101,11 +101,37 @@ pub(crate) fn max_qp() -> u32 {
     parse_max_qp(std::env::var(MAX_QP_ENV).ok().as_deref())
 }
 
+/// **MFT（QSV）专用**的 QP 上限默认值，比 [`MAX_QP`]（NVENC，20）宽松。
+///
+/// 为什么不能沿用 20：Intel QSV MFT 会为守住 QP 地板而**顶穿 VBV 单帧上限**（实测 1080p30 /
+/// 6 Mbps、VBV 262 KB 时整屏重绘帧仍输出 ≈0.94 MB；4K60 ≈3.7–3.9 MB），而 QSV 的
+/// `AVEncVideoMaxQP` **运行期 SetValue 静默无效**（回读仍是 20），无法像 NVENC 的
+/// `AdaptiveQp` 那样在整屏切换时临时放宽。于是整屏最大化/最小化时每帧都超过被控端
+/// `EncodeBudget` 令牌桶容量（0.5 s × 预算），令牌打成深欠账，后续可选 P 帧在编码前被
+/// 跳过 → 画面冻结数百 ms 到数秒。实测把上限设到 30：整屏切换帧缩到 ≈0.1–0.2 MB（1080p
+/// 文本页探针），静止/切换后的清晰度（解码 MAD）与 20 的差值在 1 s 内收敛回基线。
+///
+/// 同上，可用 [`MAX_QP_ENV`]（`RUST_TUNNEL_MAX_QP`）覆盖（真机 A/B 用，含回退 20）。
+pub(crate) const MFT_MAX_QP: u32 = 30;
+
+/// 本次进程 MFT 编码器使用的 QP 上限：环境变量给了合法值就听它的，否则 [`MFT_MAX_QP`]。
+pub(crate) fn mft_max_qp() -> u32 {
+    parse_mft_max_qp(std::env::var(MAX_QP_ENV).ok().as_deref())
+}
+
+/// 解析 MFT 的 QP 上限：缺省/非法/越界（`1..=51` 之外）回落到 [`MFT_MAX_QP`]。
+pub(crate) fn parse_mft_max_qp(raw: Option<&str>) -> u32 {
+    raw.and_then(parse_qp_value).unwrap_or(MFT_MAX_QP)
+}
+
 /// 解析 QP 上限：缺省/非法/越界（`1..=51` 之外）一律回落到 [`MAX_QP`]。
 pub(crate) fn parse_max_qp(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|qp| (1..=51).contains(qp))
-        .unwrap_or(MAX_QP)
+    raw.and_then(parse_qp_value).unwrap_or(MAX_QP)
+}
+
+/// 把字符串解析成合法 H.264 QP（`1..=51`）；非法/越界返回 `None`。
+fn parse_qp_value(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|qp| (1..=51).contains(qp))
 }
 
 /// NVENC 两遍编码（四分之一分辨率）开关的环境变量名：设 `0`/`off` 强制关闭，设 `1`/`on`
@@ -184,7 +210,10 @@ pub enum WinVideoError {
 
 #[cfg(all(windows, test))]
 mod tests {
-    use super::{multipass_by_budget, parse_max_qp, parse_multipass_override, MAX_QP};
+    use super::{
+        multipass_by_budget, parse_max_qp, parse_mft_max_qp, parse_multipass_override, MAX_QP,
+        MFT_MAX_QP,
+    };
 
     /// 两遍编码的默认预算：1080p30 及以下开，1080p60 / 4K 各档关；高帧率一律关。
     #[test]
@@ -225,5 +254,18 @@ mod tests {
         assert_eq!(parse_max_qp(Some("52")), MAX_QP, "H.264 QP 上限是 51");
         assert_eq!(parse_max_qp(Some(" 20 ")), 20);
         assert_eq!(parse_max_qp(Some("51")), 51);
+    }
+
+    /// MFT 的 QP 上限：缺省/非法回落到 [`MFT_MAX_QP`]（30），合法环境变量优先（可回退 20）。
+    #[test]
+    fn mft_max_qp_defaults_to_30_and_honours_env() {
+        assert_eq!(parse_mft_max_qp(None), MFT_MAX_QP);
+        assert_eq!(parse_mft_max_qp(Some("")), MFT_MAX_QP);
+        assert_eq!(parse_mft_max_qp(Some("abc")), MFT_MAX_QP);
+        assert_eq!(parse_mft_max_qp(Some("0")), MFT_MAX_QP);
+        assert_eq!(parse_mft_max_qp(Some("52")), MFT_MAX_QP);
+        assert_eq!(parse_mft_max_qp(Some(" 20 ")), 20, "真机可强制回退到 20");
+        assert_eq!(parse_mft_max_qp(Some("34")), 34);
+        assert_ne!(MFT_MAX_QP, MAX_QP, "MFT 不能用 NVENC 的 20：QSV 运行期改不了");
     }
 }
