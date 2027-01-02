@@ -71,7 +71,9 @@ name = "rust-tunnel-client"
 #          数据面仍 v16，与 0.42.0 可互控。
 # 0.42.2 = 与 client-gui 同版本列车：MFT/QSV 缺省 QP 上限 20→30，修复整屏切换帧过大被
 #          出码令牌桶跳过导致的画面卡顿。数据面仍 v16，与 0.42.x 可互控。
-version = "0.42.2"
+# 0.43.0 = 与 client-gui 同版本列车：Windows 主窗口默认 Glow + 会话窗口拆分独立子进程 +
+#          启动/空闲内存优化与多会话零拷贝/后台重连改动。数据面仍 v16，与 0.42.x 可互控。
+version = "0.43.0"
 edition = "2021"
 description = "rust-tunnel client (zero-config intranet penetration)"
 license = "MIT OR Apache-2.0"

@@ -294,7 +294,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
   `RemoteSessionIncoming` 阶段只放行 `ViewOnly`，平台层再装空注入器与无剪贴板实现。
   安装/验证/限制见 `docs/macos/MACOS-LOGIN-AGENT.md`。
 - **发布**：功能完成时把 `client`/`client-gui`/`win-platform`/`win-service` 同步抬到
-  **0.42.2**（`v0.42.2` 与 `gui-v0.42.2` / `gui-win-v0.42.2` / `gui-mac-v0.42.2` 同一版本）；服务端门控无需改动。
+  **0.43.0**（`v0.43.0` 与 `gui-v0.43.0` / `gui-win-v0.43.0` / `gui-mac-v0.43.0` 同一版本）；服务端门控无需改动。
   数据面仍 v16（与 0.36.0 可互控）；0.37.0 起无人值守并入单 exe（GUI/服务主机/无头实例同一程序），
   设置页只留一个开关，实例自更新后就地换入并自动拉起新版本。
   0.37.1 修复 v2 外壳缩放热区透明层覆盖半窗；0.37.2 设置页铺满宽、滚动条加宽并改 Inset 贴合；
@@ -303,6 +303,7 @@ cargo clean                         # 全量清空（磁盘告警时；重建约
   0.38.0 桌面客户端界面 v2 彻底重做（无边框外壳 / 石墨色板 / 自绘控件库 / 设置与远程页重排）+ 托盘菜单栏 v3（图标加大加粗、在线离线形状区分、菜单状态文案）+ 会话窗口 Edge 式标签顶栏与全屏顶部细拉手 HUD + 无边框窗口最大化边界修复；通知与 UAC 改用自有来源标识/版本信息；
   0.39.0 会话窗口 v5「浮光玻璃」（68px 透明顶栏 + 左右 r16 玻璃胶囊、r24 玻璃面板、r16 画质票券、玻璃统计胶囊含延迟折线/帧率/码率）+ Windows 真 DWM Acrylic（`vendor/wgpu-hal` 与 `vendor/egui-wgpu` 补丁：DirectComposition 视觉树 + 预乘 alpha 交换链）/ macOS `NSVisualEffectView` + 多开会话窗口状态隔离与标签栏压窄预算。
   0.40.0 零拷贝直出上屏接入 FSR1/CAS 放大锐化（BGRA8：EASU→R8 luma→RCAS / 单 pass CAS）+ 远程多开改单会话窗口与标签内切换 + 会话窗口 4 个交互 BUG 修复（还原露原生标题栏 / 顶栏菜单死锁 / 全屏未盖任务栏 / 顶栏 68→54）与 Lucide 图标；被控端修复最大化/最小化浏览器画面发糊（NVENC 自适应 QP 超预算持续 300 ms 才抬上限 + 真正静止 2 窗回地板；Intel QSV MFT 的 `AVEncVideoMaxQP` `IsSupported` 假阴性改 `SetValue`+回读，画质地板 20 真正生效）。
+  0.43.0 Windows 启动/空闲内存大幅下降 + 会话窗口独立进程：主窗口默认改 Glow（Windows 不再启动即加载 wgpu/DX12 驱动栈，实测空闲工作集 306→97 MB、私有提交 639→127 MB），叠加 Windows 字体只读 `mmap`、移除 wgpu 全后端枚举、解码器探测延迟到首次控制器会话、自更新下载流式落盘 + 增量 SHA-256、tokio worker 固定 4；会话窗口拆为独立子进程（`--session-window`：共享内存三缓冲帧桥 + 回环 IPC，子进程 wgpu 随窗生灭，远端光标/剪贴板经 IPC 转发；`RUST_TUNNEL_SESSION_RENDERER=glow` 可把开窗合计工作集再降 318→227 MB / 私有 672→233 MB；`RUST_TUNNEL_SESSION_WINDOW=inline` 回退单进程）；多会话零拷贝收件箱按解码器隔离、后台重连不抢焦点；数据面仍 v16，与 0.42.x 可互控。
   0.42.2 修复远程到 Intel QSV 被控端时最大化/最小化浏览器画面卡顿：QSV 的 `AVEncVideoMaxQP` 运行期 SetValue 静默无效，`maxQP=20` 下 QP 地板顶穿 VBV（整屏重绘帧 1080p≈0.9 MB / 4K≈3.7–3.9 MB）被出码令牌桶深欠账后编码前跳过；MFT 缺省 QP 上限改为 30（`RUST_TUNNEL_MAX_QP` 可覆盖，回退 20），整屏切换帧缩到 0.1–0.8 MB；数据面仍 v16，与 0.42.x 可互控。
   0.42.1 修复 Windows 控制端连接 macOS 等被控端时「画面动一下后卡住」：H.264/H.265 MFT 解码器单批吐出多帧（B 帧重排 / IDR 冲刷 / `MF_E_NOTACCEPTING` 排空）时只保留最后一帧原始样本、批末统一转换，中间样本不再逐帧占用 GPU 共享 slot（此前占槽后永不到达消费方、release 栅栏永不 Signal，后续复用该 slot 的 GPU `Wait` 堵死 `VideoProcessorBlt`，零拷贝直出画面定格）；数据面仍 v16，与 0.42.0 可互控。
   0.42.0 客户端启动/空闲内存优化：macOS 系统字体改只读 `mmap` 单份加载、粗体复用 PingFang SC Semibold（启动 footprint 459→169 MB），主窗口改事件驱动重绘（去掉 300/600 ms 固定节拍，新增后台状态唤醒泵、`LogBuffer::revision`、菜单/托盘动作唤醒、仅曾连接过才弹「已断开」通知；空闲 footprint ~96 MB，离线运行时 98–99 MB）；macOS 顶部中文原生菜单栏（设置…/编辑/视图/窗口/帮助）、顶栏按钮点击与会话窗口下拉面板高度修复。
