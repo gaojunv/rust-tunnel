@@ -232,7 +232,7 @@ pub fn trusted_rtt(sent: Instant, now: Instant) -> Option<Duration> {
 ///
 /// 放在本模块（而非 `manager`）是因为 `controller` / `controlled` 两个循环都要**返回**它；
 /// 若定义在 `manager` 就成了「循环依赖管理器、管理器依赖循环」的互相引用。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEnd {
     /// 面向用户的中文原因描述。
     pub reason: String,

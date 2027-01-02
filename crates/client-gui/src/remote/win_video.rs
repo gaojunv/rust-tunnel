@@ -3200,7 +3200,7 @@ impl MfDecoderAdapter {
         // 旧解码器的共享句柄/栅栏随它一起关闭：先清掉收件箱遗留帧与消费端按句柄的缓存。
         zero_copy::release_inbox_for_decoder(self.zero_copy_id);
         self.decoder = None;
-        zero_copy::invalidate_consumer_cache();
+        zero_copy::invalidate_consumer_cache_for(self.zero_copy_id);
         let rebuilt = MfVideoDecoder::new_with_codec_preference_and_output(
             width,
             height,
@@ -3229,7 +3229,7 @@ impl Drop for MfDecoderAdapter {
         // 补发 release（best effort）；随后清掉消费端按句柄缓存的对象——下一个解码器的句柄
         // 数值可能复用，不能命中旧对象。
         zero_copy::release_inbox_for_decoder(self.zero_copy_id);
-        zero_copy::invalidate_consumer_cache();
+        zero_copy::invalidate_consumer_cache_for(self.zero_copy_id);
     }
 }
 
@@ -3391,7 +3391,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
                 self.configured = Some((width, height));
                 self.preference = preference;
                 // 新解码器的共享句柄/栅栏与旧实例无关；清掉消费端按句柄缓存的对象。
-                zero_copy::invalidate_consumer_cache();
+                zero_copy::invalidate_consumer_cache_for(self.zero_copy_id);
                 Ok(())
             }
             Err(err) => {
@@ -3407,7 +3407,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
                 self.decoder = None;
                 self.configured = None;
                 // 旧解码器随上面 `self.decoder = None` 已销毁（共享句柄关闭）：缓存作废。
-                zero_copy::invalidate_consumer_cache();
+                zero_copy::invalidate_consumer_cache_for(self.zero_copy_id);
                 Err(RemoteError::Encode(format!(
                     "{} 解码器初始化失败: {err}",
                     codec.label()
@@ -3492,6 +3492,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
                     release_fence_handle: gpu.release_fence_handle,
                     release_value: gpu.release_value,
                     slot: gpu.slot,
+                    decoder: self.zero_copy_id,
                 },
                 decoder: self.zero_copy_id,
                 adapter_luid: decoder_luid,
@@ -3501,6 +3502,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
                 height: frame.height,
                 rgba: Vec::new(),
                 nv12: None,
+                surface_id: self.zero_copy_id,
             }));
         }
         // 正常路径是 `nv12: Some(..)`、`rgba` 为空；奇数可见区域会被解码器回退成
@@ -3515,6 +3517,7 @@ impl VideoDecoderApi for MfDecoderAdapter {
             height: frame.height,
             rgba: frame.rgba,
             nv12,
+            surface_id: 0,
         }))
     }
 
@@ -3615,20 +3618,44 @@ pub fn factories(probe_decoders: bool) -> super::HardwareFactories {
     // 实例模式（`probe_decoders == false`）必须**连探测一起**跳过：`H264DecoderFactory::new`
     // / `H265DecoderFactory::new` 会真实创建 MFT 解码器做能力判断，Intel 驱动下这份
     // 内存**丢弃实例后也不回收**，事后再把工厂置 `None` 没有任何效果。
+    //
+    // GUI 也走 `probe_decoders == false`：解码器改为**惰性**探测（见 [`decoder_factories`] 与
+    // `RemoteManagerConfig::lazy_decoder_factories`），第一次真正发起控制会话时才付这份钱。
     if probe_decoders {
-        out.h264_decoder = H264DecoderFactory::new()
-            .map(|factory| -> Arc<dyn VideoDecoderFactory> { Arc::new(factory) });
-        // `RUST_TUNNEL_DISABLE_H265` 是**整机**的 H.265 kill switch：解码侧也必须一起关掉，
-        // 否则它在控制器上会照常声明 `CodecOffer.h265`，用户在设置页重新打开偏好后又能协商
-        // 到 H.265——那就不是「强制关闭」了。
-        if !super::h265_disabled_by_env() {
-            out.h265_decoder = H265DecoderFactory::new()
-                .map(|factory| -> Arc<dyn VideoDecoderFactory> { Arc::new(factory) });
-        }
+        let (h264, h265) = decoder_factories();
+        out.h264_decoder = h264;
+        out.h265_decoder = h265;
     } else {
-        info!("跳过解码器探测（无人值守实例不发起控制）");
+        info!("跳过解码器探测（改为首次控制会话时惰性探测）");
     }
     out
+}
+
+/// 只探测控制器侧解码器（H.264 / H.265），返回 `(h264, h265)` 工厂对。
+///
+/// 与 [`factories`] 里的解码器分支是同一套实现，供惰性探测回调单独调用：
+/// - `RUST_TUNNEL_DISABLE_HWCODEC` 置位时整体跳过（与工厂入口同一把排障开关）；
+/// - `RUST_TUNNEL_DISABLE_H265` 是**整机**的 H.265 kill switch：解码侧也必须一起关掉，
+///   否则控制器会照常声明 `CodecOffer.h265`，用户在设置页重新打开偏好后又能协商到 H.265
+///   ——那就不是「强制关闭」了。
+///
+/// 注意每次调用都会真实创建 `MSH264DecoderMFT`（64×64）/ `MSH265DecoderMFT`（1280×720）再
+/// 丢弃，Intel 驱动下这份内存不回收；调用方（引擎的 `OnceLock`）保证整个进程只调一次。
+#[must_use]
+pub fn decoder_factories() -> super::DecoderFactoryPair {
+    if std::env::var_os("RUST_TUNNEL_DISABLE_HWCODEC").is_some() {
+        info!("RUST_TUNNEL_DISABLE_HWCODEC 已设置，跳过解码器探测");
+        return (None, None);
+    }
+    let h264 = H264DecoderFactory::new()
+        .map(|factory| -> Arc<dyn VideoDecoderFactory> { Arc::new(factory) });
+    let h265 = if super::h265_disabled_by_env() {
+        None
+    } else {
+        H265DecoderFactory::new()
+            .map(|factory| -> Arc<dyn VideoDecoderFactory> { Arc::new(factory) })
+    };
+    (h264, h265)
 }
 
 /// 让进程在 eframe/winit 创建窗口**之前**切到「每显示器 DPI 感知 v2」。

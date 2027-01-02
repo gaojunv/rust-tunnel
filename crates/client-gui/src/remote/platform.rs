@@ -289,6 +289,28 @@ pub fn hardware_factories_with_decoders(probe_decoders: bool) -> HardwareFactori
     }
 }
 
+/// 只探测控制器侧解码器（H.264 / H.265），返回 `(h264, h265)` 工厂对。
+///
+/// 与 [`hardware_factories_with_decoders`] 的解码器分支同一套实现。GUI 启动时不再调用它：
+/// 引擎在**第一次构造控制器会话配置**时才经惰性探测回调调用一次（见
+/// `RemoteManagerConfig::lazy_decoder_factories`），被控端与无人值守实例永远不调。
+/// 非 Windows/macOS 平台没有硬件解码器工厂，恒返回 `(None, None)`。
+#[must_use]
+pub fn decoder_factories() -> super::DecoderFactoryPair {
+    #[cfg(target_os = "windows")]
+    {
+        super::win_video::decoder_factories()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        super::mac_video::decoder_factories()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        (None, None)
+    }
+}
+
 /// H.265/HEVC 是否被环境变量强制关闭（`RUST_TUNNEL_DISABLE_H265` 任意非空值）。
 ///
 /// 这是现场排障开关：设成 `1` 后即使双方硬件都支持、偏好也打开，也**不会**协商 H.265，

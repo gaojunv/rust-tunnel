@@ -860,6 +860,7 @@ mod tests {
                 release_fence_handle: 1,
                 release_value: 1,
                 slot: 0,
+                decoder: 1,
             },
             decoder: 1,
             adapter_luid: None,

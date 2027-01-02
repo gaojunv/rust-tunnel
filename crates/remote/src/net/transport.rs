@@ -37,7 +37,7 @@ pub type BoxDuplex = Box<dyn Duplex>;
 /// 三条路径的往返延迟通常相差一个数量级（中继 > 打洞 > 同内网直连），UI 要据实展示；是否走了
 /// 打洞/直连也是用户判断「为什么慢」的关键线索，因此建立方必须如实回报，**不得**把回退中继
 /// 谎报成打洞或直连。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransportPath {
     /// 同内网 TCP 直连：signal_server 判定双方同内网后回目标端的内网监听地址，控制器 `TcpStream::connect`。
     Direct,

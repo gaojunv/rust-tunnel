@@ -2258,6 +2258,7 @@ mod bench {
                 height: frame.height,
                 rgba: frame.rgba,
                 nv12,
+                surface_id: 0,
             }))
         }
 

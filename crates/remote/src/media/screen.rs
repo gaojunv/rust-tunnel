@@ -330,6 +330,11 @@ pub struct DecodedFrame {
     /// 控制器 UI 绘制时用 `rust_tunnel_remote::clock::elapsed_ms(now_us(), offset, 它)` 算
     /// 「采集 → 上屏」的端到端延迟（A9/D2）。引擎自己不解码这一刻的时钟。
     pub capture_ts_us: u64,
+    /// 零拷贝占位帧的产出解码器编号（`0` = 非零拷贝占位帧）。
+    ///
+    /// 多会话并流时同一进程里多个解码器共用零拷贝收件箱，消费端据此取回本会话自己的
+    /// 那一帧（见 `client-gui` 的 `GuiFrameSink::on_frame`）。
+    pub surface_id: u64,
 }
 
 impl DecodedFrame {

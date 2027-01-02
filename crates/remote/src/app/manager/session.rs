@@ -382,8 +382,9 @@ impl RemoteManager {
 
         let already_accepted = {
             let mut inner = self.lock_inner();
-            // 按 `target_client` 取最早一条匹配的请求还原模式；无匹配回退 `Control`。
-            let mode = match inner
+            // 按 `target_client` 取最早一条匹配的请求还原模式与前后台属性；无匹配回退
+            // `Control` / 前台（用户主动连接）。
+            let (mode, background) = match inner
                 .pending_connects
                 .iter()
                 .position(|req| req.target_client == target_client)
@@ -391,8 +392,8 @@ impl RemoteManager {
                 Some(pos) => inner
                     .pending_connects
                     .remove(pos)
-                    .map_or(RemoteMode::Control, |req| req.mode),
-                None => RemoteMode::Control,
+                    .map_or((RemoteMode::Control, false), |req| (req.mode, req.background)),
+                None => (RemoteMode::Control, false),
             };
             // 同 id 的旧槽位（理论上不该出现，服务端按会话签发唯一 id）：先移除并取消，避免
             // 表里出现两个同 id 槽位让查找出现二义。
@@ -424,8 +425,11 @@ impl RemoteManager {
                 peer_client: target_client.clone(),
                 readings: SessionReadings::default(),
             });
-            // 新会话成为焦点：单会话时与旧行为完全一致；多开时切到最新受理的一条。
-            inner.focus = Some(session_id.to_owned());
+            // 新会话默认成为焦点（单会话时与旧行为一致；多开时切到最新受理的一条）；
+            // 但**后台重连**不抢焦点：用户已聚焦某条会话时保持不动，只在没有焦点时接管。
+            if !background || inner.focus.is_none() {
+                inner.focus = Some(session_id.to_owned());
+            }
             inner.pending_grants.push(PendingGrant {
                 session_id: session_id.to_owned(),
                 token,
@@ -576,6 +580,8 @@ impl RemoteManager {
         if let Err(err) = tokio::fs::create_dir_all(&self.cfg.download_dir).await {
             warn!(error = %err, dir = %self.cfg.download_dir.display(), "创建下载目录失败");
         }
+        // 解码器工厂：惰性探测模式下这是第一次控制器会话的探测点（此后走缓存）。
+        let (h264_decoder_factory, h265_decoder_factory) = self.controller_decoder_factories();
         let config = ControllerConfig {
             // 下面还要用 `session_id` 绑定统计/传输泵，这里克隆一份交给会话循环。
             session_id: session_id.clone(),
@@ -584,8 +590,8 @@ impl RemoteManager {
             local_name,
             mode,
             stats,
-            h264_decoder_factory: self.cfg.h264_decoder_factory.clone(),
-            h265_decoder_factory: self.cfg.h265_decoder_factory.clone(),
+            h264_decoder_factory,
+            h265_decoder_factory,
             // 控制端请求偏好：会话开始时读入，经 `CodecOffer` 上线；是否采纳由对端决定。
             prefer_h265: self.controller_prefer_h265.load(Ordering::Relaxed),
             prefer_444: self.controller_prefer_444.load(Ordering::Relaxed),

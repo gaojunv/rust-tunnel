@@ -823,6 +823,7 @@ fn valid_frame_dims_checks_length_and_nonzero_size() {
         rgba: vec![0; 16],
         nv12: None,
         capture_ts_us: 0,
+        surface_id: 0,
     };
     assert_eq!(valid_frame_dims(&frame), Some((2, 2)));
     // 像素数据长度与尺寸不符 → 拒。
@@ -883,6 +884,7 @@ fn patch_path_reuses_the_shared_buffer_without_cloning() {
             uv: vec![0x22; 32],
         }),
         capture_ts_us: 0,
+        surface_id: 0,
     });
     let first = shared
         .lock()
@@ -984,6 +986,7 @@ fn patch_is_dropped_without_a_matching_composite() {
             uv: vec![0x22; 32],
         }),
         capture_ts_us: 0,
+        surface_id: 0,
     });
     let composite = shared.lock().unwrap().composite.clone().unwrap();
     assert!(composite.take_upload(false).is_some());
@@ -1045,6 +1048,7 @@ fn sink_records_capture_timestamp_of_applied_frames() {
         rgba: vec![0; 64],
         nv12: None,
         capture_ts_us: 1234,
+        surface_id: 0,
     });
     assert_eq!(shared.lock().unwrap().last_capture_ts_us, Some(1234));
     // 对端未填（旧协议/降级）→ 回到未知，不把 0 当成一个真实时刻。
@@ -1056,6 +1060,7 @@ fn sink_records_capture_timestamp_of_applied_frames() {
         rgba: vec![0; 64],
         nv12: None,
         capture_ts_us: 0,
+        surface_id: 0,
     });
     assert_eq!(shared.lock().unwrap().last_capture_ts_us, None);
 }
@@ -1070,6 +1075,7 @@ fn valid_frame_dims_accepts_packed_nv12() {
         rgba: Vec::new(),
         nv12: Some(DecodedNv12 { y, uv }),
         capture_ts_us: 0,
+        surface_id: 0,
     };
     // 4×4 → Y 16 字节、UV 8 字节。
     assert_eq!(
@@ -1152,6 +1158,7 @@ fn reset_session_clears_stale_frames() {
             rgba: vec![9; 16],
             nv12: None,
             capture_ts_us: 123,
+            surface_id: 0,
         });
         guard.composite = CompositeFrame::new(
             2,

@@ -40,7 +40,7 @@ pub enum ApprovalPolicy {
 }
 
 /// 待用户确认的接入请求（UI 弹窗数据）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
     /// 会话 ID。
     pub session_id: String,

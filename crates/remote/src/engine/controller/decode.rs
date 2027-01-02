@@ -1444,6 +1444,7 @@ pub(super) async fn decode_loop(
                         rgba: frame.rgba,
                         nv12: frame.nv12,
                         capture_ts_us,
+                        surface_id: frame.surface_id,
                     };
                     // 呈现节流（W4-2）：**解码全部、呈现最新**（见 [`DECODE_QUEUE`] /
                     // [`STALE_BACKLOG_MIN`] / [`STALE_PRESENT_EVERY`]）。解码已照常完成（参考链

@@ -270,6 +270,7 @@ pub(crate) fn manager_config(config: &ControllerConfig) -> RemoteManagerConfig {
         h264_decoder_factory: config.h264_decoder_factory.clone(),
         h265_encoder_factory: None,
         h265_decoder_factory: config.h265_decoder_factory.clone(),
+        lazy_decoder_factories: None,
         // 控制端请求：是否优先请求 H.265 / 请求 4:4:4 均只由本端决定（会话开始时读入、写进 CodecOffer）。
         controller_prefer_h265: config.prefer_h265,
         controller_prefer_444: false,

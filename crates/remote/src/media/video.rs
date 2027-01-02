@@ -544,6 +544,12 @@ pub struct DecodedVideoFrame {
     pub rgba: Vec<u8>,
     /// 紧包 NV12（H.264 硬件路径）；VP9 解码器恒为 `None`。
     pub nv12: Option<DecodedNv12>,
+    /// 平台零拷贝占位帧的产出适配器编号（`0` = 无 / 普通整帧或 NV12 帧）。
+    ///
+    /// Windows `GpuShared` 路径把像素留在解码器的 GPU 共享纹理里，向上只交占位帧
+    /// （`rgba` 空、`nv12: None`）；本字段与平台侧收件箱的 `decoder` 对齐，多会话
+    /// 并流时 `FrameSink` 据此只认领本会话解码器的那一帧，不会串取其它会话的画面。
+    pub surface_id: u64,
 }
 
 /// VP9 解码器。
@@ -651,6 +657,7 @@ impl VideoDecoder {
                     height: u32::try_from(height).unwrap_or(u32::MAX),
                     rgba,
                     nv12: None,
+                    surface_id: 0,
                 });
             }
         }

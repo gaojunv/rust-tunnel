@@ -11,9 +11,11 @@ use rust_tunnel_common::protocol::RemoteMode;
 use rust_tunnel_remote::screen::CursorShape;
 use rust_tunnel_remote::Clipboard as _;
 use rust_tunnel_remote::{
-    DisplayInfo, InputEvent, MouseButton, QualityPreset, RemoteUiState, SessionHandle, SessionRole,
+    DisplayInfo, InputEvent, MouseButton, QualityPreset, RemoteUiState, SessionRole,
     DEFAULT_FRAME_RATE,
 };
+
+use super::frontend::SessionBackend;
 
 // 剪贴板序列号门控只在 Windows 的轮询路径使用（其它平台没有廉价的序列号探测）。
 #[cfg(target_os = "windows")]
@@ -512,6 +514,9 @@ pub struct RemoteView {
     pub(crate) window_focused: bool,
     /// 是否已锁定初始窗口尺寸（远端首帧到达后置 true，之后不跟用户拖拽打架）。
     pub(crate) size_initialized: bool,
+    /// 会话面板里用户改了窗口尺寸档：下一次单窗口 `show` 收编 `inner_size` 并下发
+    /// `InnerSize`（单窗口缓存了初始尺寸，不置位的话改档不生效）。
+    pub(crate) window_resize_requested: bool,
     /// 当前（控制器）会话 ID；用于识别新会话：开窗、复位、重开统计。
     pub(super) last_session_id: Option<String>,
     /// 断线自动重连状态机（用户在窗口里点「立即重试 / 停止」也直接改它）。
@@ -614,6 +619,7 @@ impl RemoteView {
             fullscreen_hint_at: None,
             window_focused: false,
             size_initialized: false,
+            window_resize_requested: false,
             last_session_id: None,
             reconnect: ReconnectState::default(),
             reconnect_note: None,
@@ -803,6 +809,7 @@ impl RemoteView {
         self.confirm_lock = false;
         self.file_transfer_side_opened = false;
         self.window_focused = false;
+        self.window_resize_requested = false;
         // 本机文件浏览器的展开态与目录列表属于上一场会话的 UI 状态；传输采样也随会话作废。
         // （`session_hint_dismissed` 是跨会话的持久化镜像，**不在这里复位**。）
         self.inputs.reset_picker();
@@ -833,9 +840,10 @@ impl RemoteView {
         if let Some(old) = stale_gpu {
             zero_copy::release_present(&old);
         }
-        // 收件箱里上一场遗留的 GPU 帧逐帧补发 release，并清掉消费端按句柄缓存的对象
-        //（新会话的解码器会创建新的共享句柄，旧缓存不能复用）。
-        zero_copy::reset_session();
+        // 收件箱 / 消费端缓存按**本解码器**清理：旧会话的解码器销毁（MfDecoderAdapter::Drop）
+        // 或重建时已 `release_inbox_for_decoder` + `invalidate_consumer_cache_for` 清掉自己的
+        // 遗留帧与句柄缓存；这里不能再清空进程级收件箱——多会话并流时那会把**其它会话**正在
+        // 消费的 GPU 帧一并释放（串帧/漏屏障）。（`release_gpu_paint` 已在上文补发本视图旧帧。）
         self.present_window.clear();
         self.present_window_at = Instant::now();
         // GPU 回调的上屏埋点同样按会话隔离：新会话的 present_ms 不能混入上一场的样本。
@@ -898,7 +906,7 @@ impl RemoteView {
     /// 切换帧率上限：更新本地镜像（由父窗口回写 `gui.toml`）并立刻下发给被控端。
     ///
     /// 会话建立时的自动下发走 [`Self::reconcile`]，与本方法共用同一个偏好值。
-    pub fn set_frame_rate(&mut self, fps: u8, session: &SessionHandle) {
+    pub fn set_frame_rate(&mut self, fps: u8, session: &dyn SessionBackend) {
         self.frame_rate = fps;
         session.set_frame_rate(fps);
     }
@@ -906,7 +914,7 @@ impl RemoteView {
     /// 切换画质档位：更新本地镜像（由父窗口回写 `gui.toml`）并立刻下发给被控端。
     ///
     /// 会话建立时的自动下发走 [`Self::reconcile`]，与本方法共用同一个偏好值。
-    pub fn set_quality(&mut self, preset: QualityPreset, session: &SessionHandle) {
+    pub fn set_quality(&mut self, preset: QualityPreset, session: &dyn SessionBackend) {
         self.quality = preset;
         session.set_quality(preset);
     }
@@ -923,7 +931,7 @@ impl RemoteView {
     }
 
     /// 切换观看的显示器：同步引擎，并作废本地纹理（新显示器尺寸不同，等下一个关键帧重建）。
-    pub fn set_selected_display(&mut self, id: u32, session: &SessionHandle) {
+    pub fn set_selected_display(&mut self, id: u32, session: &dyn SessionBackend) {
         if self.selected_display != Some(id) {
             self.selected_display = Some(id);
             self.texture = None;
@@ -1103,7 +1111,7 @@ impl RemoteView {
         clippy::too_many_lines,
         reason = "输入捕获按事件类型逐段处理；拆成子函数会让「指针在不在画面上」这份共享判据与各门控状态更难对齐"
     )]
-    pub fn capture_input(&mut self, ui: &egui::Ui, session: &SessionHandle, rect: egui::Rect) {
+    pub fn capture_input(&mut self, ui: &egui::Ui, session: &dyn SessionBackend, rect: egui::Rect) {
         // 独占键盘的退出组合键**先**拦截：命中即关闭独占、本帧不转发任何输入（组合键不能泄给远端）。
         // 不置 `capture_this_frame`，让窗口回调在本帧补发一次抬起——刚改了键盘语义，先松开最安全。
         if self.exclusive_keyboard && exit_combo_pressed(ui.ctx()) {
@@ -1304,7 +1312,7 @@ impl RemoteView {
     ///
     /// 捕获路径**一律**经此投递，避免漏计；`release_input` / `end_session` 的收尾补发走
     /// [`InputGate::release_all`] 直接 `send_input`，那是清理而非用户输入，不计入速率。
-    fn forward_input(&mut self, session: &SessionHandle, event: InputEvent) {
+    fn forward_input(&mut self, session: &dyn SessionBackend, event: InputEvent) {
         self.input_count = self.input_count.wrapping_add(1);
         session.send_input(event);
     }
@@ -1336,12 +1344,12 @@ impl RemoteView {
     /// 收敛该会话本地的展示状态（新会话开窗复位、自动下发画质/帧率、会话消失时收尾）。
     ///
     /// 与多开改造前的区别：**只认 `state.active` 里 `session_id == session.id()` 的控制器会话**。
-    /// 传进来的 `state` 是本槽位自己的 [`SessionHandle::snapshot`]（`snapshot_for`），但会话刚
+    /// 传进来的 `state` 是本槽位自己的 [`SessionBackend::snapshot`]（`snapshot_for`），但会话刚
     /// 被删时会回退成全局快照——那时 `state.active` 可能是引擎焦点上的**别的**会话；不加
     /// `session_id` 过滤，焦点一切换本视图就会把别人的会话当成自己的，或把已结束的会话误判成
     /// 仍在进行。断线重连的「开始」由 `SessionViews::sync` 在槽位消失时判定（它能同时看到
     /// 槽位表与 `session_end`），推进由 [`Self::poll_reconnect`] 负责，这里不再掺和。
-    pub fn reconcile(&mut self, session: &SessionHandle, state: &RemoteUiState) {
+    pub fn reconcile(&mut self, session: &dyn SessionBackend, state: &RemoteUiState) {
         // 只关心控制器侧；被控端的画面发送由引擎负责。
         let active_controller = state.active.as_ref().filter(|active| {
             active.role == SessionRole::Controller && active.session_id == session.id()
@@ -1390,10 +1398,10 @@ impl RemoteView {
     /// `Retry` 时用 `session.request_connect` 重发连接请求（经管理器全局排队，不影响其它会话）；
     /// 结果同时落成本帧展示文案（`reconnect_note` / `reconnect_active`，UI 只读）。
     /// 返回值交给调用方判断是否已放弃（`Exhausted`）或用户已停止（`Idle` 且不再 active）。
-    pub fn poll_reconnect(&mut self, session: &SessionHandle, now: Instant) -> ReconnectStep {
+    pub fn poll_reconnect(&mut self, session: &dyn SessionBackend, now: Instant) -> ReconnectStep {
         let step = self.reconnect.poll(now);
         if let ReconnectStep::Retry { target, .. } = &step {
-            session.request_connect(&target.client_name, target.mode);
+            session.request_reconnect(&target.client_name, target.mode);
         }
         self.reconnect_active = self.reconnect.is_active();
         self.reconnect_note = match &step {
@@ -1453,7 +1461,7 @@ impl RemoteView {
     }
 
     /// 会话结束：补发一次输入抬起、复位视图、关掉窗口（重连若需要会重新开窗）。
-    fn end_session(&mut self, session: &SessionHandle) {
+    fn end_session(&mut self, session: &dyn SessionBackend) {
         for event in self.gate.release_all() {
             session.send_input(event);
         }
@@ -1480,7 +1488,7 @@ impl RemoteView {
     /// 会话结束后补发一次输入抬起并复位视图（供**窗口回调**在关窗路径上复用；父窗口路径走
     /// [`Self::end_session`]）。窗口回调不能改 `GuiApp` 状态，故这里只做与本视图有关的清理，
     /// 真正的会话中断由回调调用 `session.abort()` 完成。
-    pub fn release_input(&mut self, session: &SessionHandle) {
+    pub fn release_input(&mut self, session: &dyn SessionBackend) {
         for event in self.gate.release_all() {
             session.send_input(event);
         }
@@ -1517,7 +1525,7 @@ impl RemoteView {
 
     /// 剪贴板：入向把对端文本写本机（自动同步开时）、出向轮询本机剪贴板发给对端、并取回后台读取
     /// 的结果。由父窗口每帧调用一次（不依赖窗口是否可见——最小化时仍应同步）。
-    pub fn poll_clipboard(&mut self, session: &SessionHandle, active: bool, now: Instant) {
+    pub fn poll_clipboard(&mut self, session: &dyn SessionBackend, active: bool, now: Instant) {
         // 入向：对端发来的文本。始终留在本地输入态供展示；自动同步开时才写本机剪贴板。
         if let Some(text) = self.take_clipboard() {
             self.inputs.clipboard_in = Some(text.clone());

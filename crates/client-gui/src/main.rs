@@ -44,6 +44,13 @@ use rust_tunnel_remote::{
 
 use service_watch::IdentityOwner;
 
+/// GUI 进程 tokio 运行时的 worker 线程数（见 `spawn_runtime`）。
+///
+/// 与 `instance.rs` 的 `INSTANCE_WORKER_THREADS` 同值同理：这只跑控制通道 / 隧道转发 /
+/// 远程引擎 / 更新这些等 I/O 的活，采集/编码/注入在 `spawn_blocking` 池上按需增长；
+/// 默认按核数（本机 20）起 worker 纯属白占线程栈与调度器状态。
+const GUI_WORKER_THREADS: usize = 4;
+
 pub(crate) fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     let bytes: &[u8] = include_bytes!("../icons/icon.png");
     let Some((rgba, w, h)) = tray::load_icon_rgba(bytes) else {
@@ -159,6 +166,8 @@ struct GuiApp {
     last_shown_tab: usize,
     /// 切页 fade 的起始时刻（`ctx.input(|i| i.time)`，秒）；`None` = 无动画。
     page_fade_start: Option<f64>,
+    /// 会话窗口子进程桥（拆分模式：子进程生命周期、帧槽路由、状态推送；进程内模式下空闲）。
+    window_host: remote::window_bridge::WindowHost,
 }
 
 impl GuiApp {
@@ -204,6 +213,7 @@ impl GuiApp {
             remote_page: initial_remote_page(),
             last_shown_tab: initial_tab(),
             page_fade_start: None,
+            window_host: remote::window_bridge::WindowHost::new(),
         }
     }
 
@@ -742,7 +752,12 @@ fn handle_main_switch_shortcuts(
         ui::session_window::consume_switch_shortcut(ctx, current, state.sessions.len())
     {
         let target = &state.sessions[idx];
-        sessions.activate(ctx, manager, &target.session_id, target.role);
+        sessions.activate(
+            ctx,
+            &|id| manager.focus_session(id),
+            &target.session_id,
+            target.role,
+        );
     }
 }
 
@@ -969,7 +984,13 @@ impl eframe::App for GuiApp {
         // 同步与帧率结算。全部经 `SessionViews` 按 `session_id` 分槽，互不串台。
         let now = Instant::now();
         if let (Some(manager), Some(state)) = (remote_manager.as_ref(), remote_state.as_ref()) {
-            self.sessions.install_factory(ctx, manager);
+            if remote::window_bridge::split_enabled() {
+                // 拆分模式：帧写入共享内存槽交给会话窗口子进程（不在本进程建会话视图纹理）。
+                self.sessions
+                    .install_external_factory(manager, self.window_host.sink_factory());
+            } else {
+                self.sessions.install_factory(ctx, manager);
+            }
             let alerts = self
                 .sessions
                 .sync(manager, state, self.prefs.remote_auto_reconnect, now);
@@ -1184,9 +1205,15 @@ impl eframe::App for GuiApp {
         // 接入确认弹窗常驻所有 Tab 之上（与 `controlled_banner` 同理）。
         ui::remote::approval_modal(ctx, &mut self.approval_remember, remote_manager.as_ref());
 
-        // 独立会话窗口本体（仅控制器会话且窗口应存在时注册）。
-        if let Some(manager) = remote_manager.as_ref() {
-            ui::session_window::show(ctx, &self.sessions, manager);
+        // 独立会话窗口本体：拆分模式下由子进程桥（`WindowHost::tick`）拉起/驱动独立进程的
+        // wgpu 会话窗口；进程内模式（macOS / `RUST_TUNNEL_SESSION_WINDOW=inline`）仍在本进程
+        // 注册延迟视口。
+        if remote::window_bridge::split_enabled() {
+            if let (Some(manager), Some(state)) = (remote_manager.as_ref(), remote_state.as_ref()) {
+                self.window_host.tick(ctx, &self.sessions, state, manager);
+            }
+        } else if let Some(manager) = remote_manager.as_ref() {
+            ui::session_window::show(ctx, &self.sessions, &remote::frontend::ui_state_source(manager));
         }
 
         self.sync_display_prefs();
@@ -1265,24 +1292,29 @@ fn build_remote_manager(
     opts: ManagerOptions,
 ) -> (Arc<RemoteManager>, Option<Arc<dyn remote::SessionRelease>>) {
     let establisher = Arc::new(remote::LazyTransport::new(config.server.clone()));
-    // Windows 上探测 NVENC/MFT 的 H.264 与 H.265 编解码器、以及 Media Foundation
-    // 解码器；缺失的组合让协商按 H.265 → H.264 → VP9 逐级回退。其他平台四个都是 `None`。
-    // 无人值守实例**永远不发起**控制，解码器工厂 100% 用不到（只有 `controller.rs` 读）。
-    // 这里在**探测之前**就把解码器关掉：能力探测会真实创建 `MSH264DecoderMFT` /
+    // Windows 上探测 NVENC/MFT 的 H.264 与 H.265 编解码器；缺失的组合让协商按
+    // H.265 → H.264 → VP9 逐级回退。其他平台四个都是 `None`。
+    //
+    // **解码器一律不在启动时探测**：能力探测会真实创建 `MSH264DecoderMFT` /
     // `MSH265DecoderMFT` 再丢弃，Intel 驱动下这份内存不回收（实测两者叠加约 43 MB
-    // working set，占实例启动占用的绝大部分），探测完再把工厂置 `None` 是没用的。
-    // 编码器探测照旧（被控端需要 H.264/H.265 编码）；GUI 路径也照旧（它随时可能去解码
-    // 对端画面）。
-    let probe_decoders = !matches!(
-        opts.platform_mode,
-        remote::PlatformMode::Instance | remote::PlatformMode::LoginWindow
-    );
+    // working set，占实例启动占用的绝大部分）。无人值守实例永远不发起控制、根本用不到；
+    // GUI 则改为**惰性**——由引擎在第一次构造控制器会话配置时才调一次
+    // `lazy_decoder_factories`（见 `RemoteManager::controller_decoder_factories`），
+    // 纯被控用户因此完全不付这份钱。编码器探测照旧（被控端需要 H.264/H.265 编码）。
     let remote::HardwareFactories {
         h264_encoder: h264_encoder_factory,
-        h264_decoder: h264_decoder_factory,
+        h264_decoder: _,
         h265_encoder: h265_encoder_factory,
-        h265_decoder: h265_decoder_factory,
-    } = remote::hardware_factories_with_decoders(probe_decoders);
+        h265_decoder: _,
+    } = remote::hardware_factories_with_decoders(false);
+    let lazy_decoder_factories = if matches!(
+        opts.platform_mode,
+        remote::PlatformMode::Instance | remote::PlatformMode::LoginWindow
+    ) {
+        None
+    } else {
+        Some(remote::lazy_decoder_probe())
+    };
     let audio = remote::audio_endpoints();
     let manager = RemoteManager::new(RemoteManagerConfig {
         server_host: config.server.clone(),
@@ -1298,9 +1330,11 @@ fn build_remote_manager(
         download_dir: opts.download_dir,
         // Windows 硬件编解码实现由 `remote::win_video` 注入；其他平台保持 VP9。
         h264_encoder_factory,
-        h264_decoder_factory,
+        // 解码器工厂启动时恒为 `None`，由 `lazy_decoder_factories` 在首次控制会话时填充。
+        h264_decoder_factory: None,
         h265_encoder_factory,
-        h265_decoder_factory,
+        h265_decoder_factory: None,
+        lazy_decoder_factories,
         // 控制端请求（会话开始时读取）：H.265 优先；任一侧缺能力或环境变量禁用则回退 H.264/VP9。
         controller_prefer_h265: opts.controller_prefer_h265,
         // 控制端请求（会话开始时读取）：文字优先请求 4:4:4；对端未允许/能力不足时自动回退。
@@ -1393,7 +1427,12 @@ fn spawn_runtime(
     initial_trusted_peers: Vec<String>,
 ) {
     std::thread::spawn(move || {
+        // 显式钉住 worker 数（与 `instance.rs` 的 `INSTANCE_WORKER_THREADS` 同一个理由）：
+        // 默认按核数起线程（20 核机器 = 20 个 worker + 各自栈与调度器状态）。这里的工作
+        // （控制通道、隧道转发、远程控制引擎、更新）几乎全是等 I/O，采集/编码/注入都在
+        // `spawn_blocking` 池上（按需增长）。4 个 worker 足够覆盖同时活跃的会话。
         let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(GUI_WORKER_THREADS)
             .enable_all()
             .build()
         {
@@ -1915,6 +1954,14 @@ enum LaunchMode {
     },
     /// 卸载登录窗口 LaunchAgent（macOS，需要 root）。
     UninstallLoginAgent,
+    /// 会话窗口子进程（内部模式）：由主进程以 `--session-window <port> --session-shm <name>`
+    /// 拉起，跑独立 eframe + wgpu 的远程会话窗口，帧走共享内存、命令/状态走回环 IPC。
+    SessionWindow {
+        /// 主进程回环 IPC 端口。
+        port: u16,
+        /// 帧槽共享内存区名字。
+        shm: String,
+    },
 }
 
 /// 解析命令行。
@@ -1945,6 +1992,8 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
     let mut share_dir: Option<PathBuf> = None;
     let mut download_dir: Option<PathBuf> = None;
     let mut apply_update: Option<PathBuf> = None;
+    let mut session_window_port: Option<String> = None;
+    let mut session_shm: Option<String> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -1956,6 +2005,16 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
             "--login-agent" => login_agent = true,
             "--install-login-agent" => install_login_agent = true,
             "--uninstall-login-agent" => uninstall_login_agent = true,
+            "--session-window" | "--session-shm" => {
+                let Some(value) = iter.next() else {
+                    return Err(format!("{arg} 需要一个参数\n\n{USAGE}"));
+                };
+                if arg == "--session-window" {
+                    session_window_port = Some(value);
+                } else {
+                    session_shm = Some(value);
+                }
+            }
             "--config" | "--host-config" | "--share" | "--download" | "--apply-update" => {
                 let Some(value) = iter.next() else {
                     return Err(format!("{arg} 需要一个路径参数\n\n{USAGE}"));
@@ -1980,7 +2039,8 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
         + u8::from(login_agent)
         + u8::from(install_login_agent)
         + u8::from(uninstall_login_agent)
-        + u8::from(apply_update.is_some());
+        + u8::from(apply_update.is_some())
+        + u8::from(session_window_port.is_some() || session_shm.is_some());
     if mode_count > 1 {
         return Err(format!(
             "--instance / --service-run / --unattended-install / --unattended-uninstall / \
@@ -2076,6 +2136,25 @@ fn parse_launch_mode<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMo
             "--config / --share / --download 只能与 --instance / --login-agent / \
              --install-login-agent 一起用\n\n{USAGE}"
         ));
+    }
+    if session_window_port.is_some() || session_shm.is_some() {
+        if config_path.is_some()
+            || host_config_path.is_some()
+            || share_dir.is_some()
+            || download_dir.is_some()
+        {
+            return Err(format!("--session-window 不接受其它参数\n\n{USAGE}"));
+        }
+        let Some(port_text) = session_window_port else {
+            return Err(format!("--session-window 需要端口参数\n\n{USAGE}"));
+        };
+        let Some(shm) = session_shm else {
+            return Err(format!("--session-window 需要 --session-shm <名字>\n\n{USAGE}"));
+        };
+        let Ok(port) = port_text.parse::<u16>() else {
+            return Err(format!("--session-window 端口非法：{port_text}\n\n{USAGE}"));
+        };
+        return Ok(LaunchMode::SessionWindow { port, shm });
     }
     Ok(LaunchMode::Gui)
 }
@@ -2380,31 +2459,6 @@ fn run_unattended_uninstall_mode() -> Result<(), String> {
     Err(String::from("--unattended-uninstall 仅在 Windows 上可用"))
 }
 
-/// 把 wgpu 枚举到的 adapter 写进启动日志。
-///
-/// 现场高 CPU 诊断：如果选中的是 WARP/软件适配器（`device_type: Cpu`），
-/// 高 CPU 是软件光栅化的必然结果，不是 GUI 逻辑在空转。
-#[cfg(target_os = "windows")]
-fn log_wgpu_adapters(path: &std::path::Path) {
-    let instance = egui_wgpu::wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(egui_wgpu::wgpu::Backends::all());
-    if adapters.is_empty() {
-        append_startup_log(path, "wgpu: 没有枚举到任何 adapter");
-        return;
-    }
-    for adapter in adapters {
-        let info = adapter.get_info();
-        append_startup_log(
-            path,
-            &format!("wgpu adapter: {}", egui_wgpu::adapter_info_summary(&info)),
-        );
-    }
-}
-
-/// 启动日志里的 `renderer: Wgpu` 已能确认 macOS 上的选择；这里只在 Windows 枚举 adapter。
-#[cfg(not(target_os = "windows"))]
-fn log_wgpu_adapters(_path: &std::path::Path) {}
-
 /// 以当前 exe 与原命令行参数重新拉起一个新进程（macOS 授权后「立即重启」用）。
 ///
 /// 不等待子进程结束：调用方随后置 `should_exit` 并发送 `ViewportCommand::Close` 退出当前进程。
@@ -2447,7 +2501,7 @@ fn relaunch_with_renderer(value: &str) -> bool {
 /// `Cargo.toml` 的 `wgpu` 依赖打开）。显式设置了 `WGPU_BACKEND` 时尊重用户选择——选了非
 /// DX12 后端时零拷贝直出自然不可用（解码器回退 CPU NV12，NV12 着色器上屏照常）。其它平台
 /// 沿用 egui-wgpu 的默认后端集合。
-fn wgpu_setup() -> egui_wgpu::WgpuSetup {
+pub(crate) fn wgpu_setup() -> egui_wgpu::WgpuSetup {
     #[allow(unused_mut, reason = "非 Windows 平台不需要改后端的默认配置")]
     let mut create_new = egui_wgpu::WgpuSetupCreateNew::default();
     #[cfg(target_os = "windows")]
@@ -2467,7 +2521,20 @@ fn wgpu_setup() -> egui_wgpu::WgpuSetup {
 /// - `RUST_TUNNEL_RENDERER=glow|wgpu` 显式覆盖；wgpu 只在 Windows/macOS 上被采纳。
 fn select_renderer() -> eframe::Renderer {
     let requested = std::env::var("RUST_TUNNEL_RENDERER").ok();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
+    if cfg!(target_os = "windows") {
+        match requested.as_deref() {
+            Some("glow") => eframe::Renderer::Glow,
+            Some("wgpu") => eframe::Renderer::Wgpu,
+            // Windows 默认主窗口走 **Glow**：主窗口 UI 不需要 wgpu，启动即加载 wgpu/DX12 会
+            // 常驻 ~170 MB 工作集 / ~490 MB 私有提交（实测）。远程会话窗口改由独立子进程用
+            // wgpu 渲染（见 `remote::window_bridge`），子进程随会话窗开关生灭。
+            // `RUST_TUNNEL_SESSION_WINDOW=inline` 回退旧的进程内 wgpu 单进程路径（排障用）。
+            _ if std::env::var("RUST_TUNNEL_SESSION_WINDOW").as_deref() != Ok("inline") => {
+                eframe::Renderer::Glow
+            }
+            _ => eframe::Renderer::Wgpu,
+        }
+    } else if cfg!(target_os = "macos") {
         match requested.as_deref() {
             Some("glow") => eframe::Renderer::Glow,
             _ => eframe::Renderer::Wgpu,
@@ -2538,6 +2605,9 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
         // 自更新收尾：无窗口、无桌面要求，必须在托盘/eframe 之前分派。
         Ok(LaunchMode::ApplyUpdate(target)) => {
             return update::run_apply_update(&target);
+        }
+        Ok(LaunchMode::SessionWindow { port, shm }) => {
+            return remote::window_bridge::run_session_window(port, shm);
         }
         Ok(LaunchMode::Gui) => {}
         Err(message) => {
@@ -2649,6 +2719,12 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
     // 渲染器要先选出来，透明开关（根视口的 transparent 是 egui-wgpu 的进程级透明 backbuffer
     // 开关）才能定；根视口与会话窗口一起在 `configure_for_renderer` 里定调。
     let renderer = select_renderer();
+    // 会话窗口拆分：Windows + Glow（主窗口不进 wgpu）且未显式要求回退。
+    let session_window_split = matches!(renderer, eframe::Renderer::Glow)
+        && cfg!(target_os = "windows")
+        && std::env::var("RUST_TUNNEL_SESSION_WINDOW").as_deref() != Ok("inline")
+        && std::env::var("RUST_TUNNEL_RENDERER").ok().as_deref() != Some("wgpu");
+    remote::window_bridge::set_split_enabled(session_window_split);
     crate::backdrop::configure_for_renderer(matches!(renderer, eframe::Renderer::Wgpu));
     let alpha = crate::backdrop::real_alpha();
     let viewport = {
@@ -2685,11 +2761,12 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
 
     // Windows 默认 wgpu（NV12 着色器上屏需要它），可用 RUST_TUNNEL_RENDERER 覆盖。
     let renderer_env = std::env::var("RUST_TUNNEL_RENDERER").ok();
+    // 现场高 CPU 诊断要的「选中的是不是 WARP/软件适配器（`device_type: Cpu`）」改由真实
+    // render state 的 adapter 打出（见下方闭包里的 `wgpu adapter` 行）：旧实现在这里另建
+    // 一个 `Instance::default()` 枚举**全部后端**（Vulkan + DX12 + GL），把本进程根本不用
+    // 的 Vulkan ICD / GL 驱动栈也加载进来常驻（实测几个到上百 MB 私有提交），只为写一行日志。
     if let Some(path) = log_path {
         append_startup_log(path, &format!("renderer: {renderer:?}"));
-        if matches!(renderer, eframe::Renderer::Wgpu) {
-            log_wgpu_adapters(path);
-        }
     }
 
     // 上屏交换链只保留 1 帧在排队（wgpu 默认 2）。远程画面是**实时**内容：多排一帧就等于
@@ -2727,10 +2804,21 @@ fn run_app(log_path: Option<&std::path::Path>) -> anyhow::Result<()> {
             // `wgpu_render_state` 是「本次运行真的在 wgpu 上」的唯一判据：有它才能用 GPU
             // 着色器上屏，否则 NV12 走 CPU 回退。把目标格式记进启动日志，便于现场确认
             // sRGB/非 sRGB 选对了片元入口。
-            let wgpu_target_format = cc
-                .wgpu_render_state
-                .as_ref()
-                .map(|state| state.target_format);
+            //
+            // 顺带把**实际选中**的 adapter 记下来（现场高 CPU 诊断：落到 `device_type: Cpu`
+            // 的 WARP/软件光栅化就是根因）。只读真实 render state，不再另建实例枚举全后端。
+            let wgpu_target_format = cc.wgpu_render_state.as_ref().map(|state| {
+                if let Some(path) = startup_log.as_deref() {
+                    append_startup_log(
+                        path,
+                        &format!(
+                            "wgpu adapter: {}",
+                            egui_wgpu::adapter_info_summary(&state.adapter.get_info())
+                        ),
+                    );
+                }
+                state.target_format
+            });
             // 零拷贝直出上屏：登记 wgpu 上屏适配器的真实 LUID（只有 DX12 后端拿得到）。解码器
             // 在会话建立时据此判断「解码适配器 == wgpu 上屏适配器」；不是 DX12 / Glow / 不同卡
             // 都会让 `zero_copy::present_enabled()` 为假，解码器继续输出紧包 NV12（CPU 回退路径）。

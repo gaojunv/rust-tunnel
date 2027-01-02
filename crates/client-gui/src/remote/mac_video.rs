@@ -62,21 +62,41 @@ pub fn factories(probe_decoders: bool) -> HardwareFactories {
     }
 
     if probe_decoders {
-        if rust_tunnel_mac_video::decoder_available(CodecKind::H264) {
-            info!("VideoToolbox H.264 硬件解码已注入");
-            out.h264_decoder = Some(Arc::new(VtDecoderFactory::new(CodecKind::H264)));
-        }
-        if !super::h265_disabled_by_env()
-            && rust_tunnel_mac_video::decoder_available(CodecKind::H265)
-        {
-            info!("VideoToolbox H.265 硬件解码已注入");
-            out.h265_decoder = Some(Arc::new(VtDecoderFactory::new(CodecKind::H265)));
-        }
+        let (h264, h265) = decoder_factories();
+        out.h264_decoder = h264;
+        out.h265_decoder = h265;
     } else {
-        info!("跳过解码器探测（无人值守实例不发起控制）");
+        info!("跳过解码器探测（改为首次控制会话时惰性探测）");
     }
 
     out
+}
+
+/// 只探测控制器侧解码器（VideoToolbox H.264 / H.265），返回 `(h264, h265)` 工厂对。
+///
+/// 与 [`factories`] 里的解码器分支同一套实现，供 GUI 的惰性探测回调在第一次发起控制会话
+/// 时调用一次（见 `RemoteManagerConfig::lazy_decoder_factories`）。
+#[must_use]
+pub fn decoder_factories() -> super::DecoderFactoryPair {
+    if std::env::var_os("RUST_TUNNEL_DISABLE_HWCODEC").is_some() {
+        info!("RUST_TUNNEL_DISABLE_HWCODEC 已设置，跳过 VideoToolbox 解码探测");
+        return (None, None);
+    }
+    let h264 = if rust_tunnel_mac_video::decoder_available(CodecKind::H264) {
+        info!("VideoToolbox H.264 硬件解码已注入");
+        Some(Arc::new(VtDecoderFactory::new(CodecKind::H264)) as Arc<dyn VideoDecoderFactory>)
+    } else {
+        None
+    };
+    let h265 = if !super::h265_disabled_by_env()
+        && rust_tunnel_mac_video::decoder_available(CodecKind::H265)
+    {
+        info!("VideoToolbox H.265 硬件解码已注入");
+        Some(Arc::new(VtDecoderFactory::new(CodecKind::H265)) as Arc<dyn VideoDecoderFactory>)
+    } else {
+        None
+    };
+    (h264, h265)
 }
 
 fn codec_id(codec: CodecKind) -> CodecId {
@@ -462,6 +482,7 @@ impl VideoDecoderApi for VtDecoderAdapter {
                 y: frame.y,
                 uv: frame.uv,
             }),
+            surface_id: 0,
         }))
     }
 

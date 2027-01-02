@@ -730,6 +730,7 @@ impl VideoDecoderApi for RecordingDecoder {
             height: 2,
             rgba: vec![0u8; 2 * 2 * 4],
             nv12: None,
+            surface_id: 0,
         }))
     }
 }
@@ -1577,6 +1578,7 @@ impl VideoDecoderApi for TimedDecoder {
             height: 2,
             rgba: vec![0_u8; 2 * 2 * 4],
             nv12: None,
+            surface_id: 0,
         }))
     }
 }
@@ -2635,6 +2637,7 @@ impl VideoDecoderApi for DropCountingDecoder {
             height: 2,
             rgba: vec![0_u8; 2 * 2 * 4],
             nv12: None,
+            surface_id: 0,
         }))
     }
 }
@@ -3238,6 +3241,7 @@ impl VideoDecoderApi for DecodeThreadProbeDecoder {
             height: 2,
             rgba: vec![0_u8; 2 * 2 * 4],
             nv12: None,
+            surface_id: 0,
         }))
     }
 }

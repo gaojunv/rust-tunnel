@@ -327,6 +327,7 @@ fn manager_with_dirs(
         h264_decoder_factory: None,
         h265_encoder_factory: None,
         h265_decoder_factory: None,
+        lazy_decoder_factories: None,
         controller_prefer_h265: true,
         controller_prefer_444: false,
         allow_444: false,

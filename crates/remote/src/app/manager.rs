@@ -50,8 +50,8 @@ pub(crate) use state::SessionReadings;
 #[cfg(test)]
 use state::{now_ms, ActiveHandle, SessionSlot};
 pub use state::{
-    ActiveSessionInfo, RemoteManagerConfig, RemoteUiState, SessionRole, SessionState,
-    SessionSummary, DEFAULT_FRAME_RATE,
+    ActiveSessionInfo, DecoderFactoryPair, DecoderFactoryProbe, RemoteManagerConfig, RemoteUiState,
+    SessionRole, SessionState, SessionSummary, DEFAULT_FRAME_RATE,
 };
 use state::{
     FrameSinkFactory, Inner, PendingConnectRequest, PlatformHandles, Projection, ShareDir,
@@ -60,7 +60,7 @@ use state::{
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
 #[cfg(test)]
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify};
@@ -95,6 +95,8 @@ pub struct RemoteManager {
     frame_sink: RwLock<Option<Arc<dyn FrameSink>>>,
     /// 按会话 ID 生成专属 [`FrameSink`] 的工厂（控制器会话槽位创建时调用一次并固定下来）。
     frame_sink_factory: RwLock<Option<Arc<FrameSinkFactory>>>,
+    /// 惰性解码器探测的结果缓存：第一次构造控制器会话配置时探测一次，之后跨会话复用。
+    lazy_decoder_factories: OnceLock<DecoderFactoryPair>,
     /// 被控端剪贴板实现。
     clipboard: RwLock<Option<Arc<dyn Clipboard>>>,
     /// 被控端共享目录（`share_dir` 为 `None` 时此处也是 `None`）。
@@ -304,9 +306,14 @@ impl SessionHandle {
         self.mgr.abort_session(&self.session_id);
     }
 
-    /// 再发起一个新会话（**全局**操作：不改动本句柄对应的会话，供重连/多开用）。
+    /// 再发起一个新会话（**全局**操作：不改动本句柄对应的会话，供多开用）。
     pub fn request_connect(&self, target_client: &str, mode: RemoteMode) {
         self.mgr.request_connect(target_client, mode);
+    }
+
+    /// 后台重连：新会话建好后不抢占当前焦点（不把用户正在看的会话标签切走）。
+    pub fn request_reconnect(&self, target_client: &str, mode: RemoteMode) {
+        self.mgr.request_connect_background(target_client, mode);
     }
 
     /// 取控制端播放读数（无播放能力时为 `None`）。
@@ -379,6 +386,7 @@ impl RemoteManager {
             platform: RwLock::new(None),
             frame_sink: RwLock::new(None),
             frame_sink_factory: RwLock::new(None),
+            lazy_decoder_factories: OnceLock::new(),
             clipboard: RwLock::new(None),
             share,
             self_weak: weak.clone(),
@@ -405,6 +413,20 @@ impl RemoteManager {
     #[must_use]
     pub fn share_dir(&self) -> Option<&std::path::Path> {
         self.share.as_ref().map(|s| s.path.as_path())
+    }
+
+    /// 控制器会话用的解码器工厂对：配置了惰性探测且尚未探测过时，**此刻**探测一次并缓存。
+    ///
+    /// 只在构造控制器会话配置（`start_controller`）时调用：GUI 启动路径因此不再为用不到的
+    /// 解码器探测付驱动侧常驻内存，直到用户真的第一次去控制别人（或重连）。
+    fn controller_decoder_factories(&self) -> DecoderFactoryPair {
+        if let Some(probe) = self.cfg.lazy_decoder_factories.as_ref() {
+            return self.lazy_decoder_factories.get_or_init(|| probe()).clone();
+        }
+        (
+            self.cfg.h264_decoder_factory.clone(),
+            self.cfg.h265_decoder_factory.clone(),
+        )
     }
 
     /// 取桥接句柄，交给 `crates/client` 的控制通道。
@@ -502,6 +524,17 @@ impl RemoteManager {
     /// `(target_client, mode)`，等 `RemoteConnectGrant` 到达时按 `target_client` 取最早一条
     /// 匹配项还原模式（无匹配回退 [`RemoteMode::Control`]）。
     pub fn request_connect(&self, target_client: &str, mode: RemoteMode) {
+        self.request_connect_with(target_client, mode, false);
+    }
+
+    /// 后台重连请求（断线自动重试 / 重连条「立即重试」）：建出的新会话**不抢焦点**，
+    /// 用户正看着的其它会话（单窗口里显示的标签）不被切走；仅在当前没有任何会话时成为焦点。
+    pub fn request_connect_background(&self, target_client: &str, mode: RemoteMode) {
+        self.request_connect_with(target_client, mode, true);
+    }
+
+    /// 发起一次连接请求；`background` 决定授权到达、建出新会话时是否抢占焦点。
+    fn request_connect_with(&self, target_client: &str, mode: RemoteMode, background: bool) {
         if !self.ui_tx.borrow().capability {
             self.update_ui(|s| s.last_error = Some("服务端未启用远程控制".to_owned()));
             return;
@@ -516,6 +549,7 @@ impl RemoteManager {
             inner.pending_connects.push_back(PendingConnectRequest {
                 target_client: target_client.to_owned(),
                 mode,
+                background,
             });
         }
         self.update_ui(|s| s.last_error = None);

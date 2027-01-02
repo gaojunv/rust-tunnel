@@ -113,7 +113,13 @@ name = "rust-tunnel-client-gui"
 # 0.42.2 = MFT/QSV 被控端缺省 QP 上限 20→30（RUST_TUNNEL_MAX_QP 可覆盖）：修复远程到
 #          QSV 被控端最大化/最小化浏览器时整屏重绘帧过大被出码令牌桶跳过导致的画面卡顿。
 #          数据面仍 v16，与 0.42.x 可互控。
-version = "0.42.2"
+# 0.43.0 = Windows 启动/空闲内存大幅下降：主窗口默认改 Glow（不再加载 wgpu/DX12 驱动栈，
+#          实测空闲工作集 306→97 MB / 私有提交 639→127 MB）+ Windows 字体只读 mmap + 解码器
+#          探测延迟到首次控制会话 + 自更新下载流式落盘 + tokio worker 固定 4 + 删 wgpu 全后端
+#          枚举；会话窗口拆为独立子进程（共享内存三缓冲帧桥 + 回环 IPC，子进程 wgpu 随窗生灭，
+#          RUST_TUNNEL_SESSION_RENDERER=glow 可再降开窗内存，RUST_TUNNEL_SESSION_WINDOW=inline
+#          回退单进程）；多会话零拷贝收件箱按解码器隔离 + 后台重连不抢焦点。数据面仍 v16，与 0.42.x 可互控。
+version = "0.43.0"
 edition = "2021"
 description = "rust-tunnel desktop tray client (winit + tray-icon + eframe)"
 license = "MIT OR Apache-2.0"
@@ -135,6 +141,9 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# 会话窗口 IPC 消息编解码（`remote/session_ipc.rs`；与 `crates/remote` 数据面/控制消息同一套
+# bincode 1.x 口径，见根 `Cargo.toml`）。
+bincode = { workspace = true }
 # 自更新包的 SHA-256 校验（服务端从 SHA256SUMS 下发摘要，客户端校验通过才替换本机程序）。
 sha2 = { workspace = true }
 tracing = { workspace = true }
@@ -276,6 +285,9 @@ windows-sys = { workspace = true, features = [
     # 内存遥测（`GetProcessMemoryInfo` / `PROCESS_MEMORY_COUNTERS_EX`；见 mem.rs）。
     # feature 是叠加的，工作区清单里没有这一项，必须在这里显式声明。
     "Win32_System_ProcessStatus",
+    # 字体文件只读映射（`CreateFileMappingW` / `MapViewOfFile`；见 fonts.rs 的
+    # `mmap_readonly_windows`）。
+    "Win32_System_Memory",
     # 线程数（`CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` + `Thread32First/Next`；
     # 见 mem.rs）。与 win-platform 的进程枚举用的是同一个 feature。
     "Win32_System_Diagnostics_ToolHelp",

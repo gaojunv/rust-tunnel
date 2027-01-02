@@ -49,7 +49,7 @@ pub const CHUNK_SIZE: usize = 16 * 1024;
 pub const CHUNK_PAUSE: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// 传输方向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransferDirection {
     /// 被控端 → 控制器。
     Download,
@@ -69,7 +69,7 @@ impl TransferDirection {
 }
 
 /// 一次传输的进度快照（UI 展示）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransferProgress {
     /// 传输 ID。
     pub id: u64,

@@ -109,6 +109,7 @@ fn manager_with(enabled: bool, establisher: Arc<dyn TransportEstablisher>) -> Ar
         h264_decoder_factory: None,
         h265_encoder_factory: None,
         h265_decoder_factory: None,
+        lazy_decoder_factories: None,
         controller_prefer_h265: true,
         controller_prefer_444: false,
         allow_444: false,
@@ -277,6 +278,7 @@ fn manager(enabled: bool) -> Arc<RemoteManager> {
         h264_decoder_factory: None,
         h265_encoder_factory: None,
         h265_decoder_factory: None,
+        lazy_decoder_factories: None,
         controller_prefer_h265: true,
         controller_prefer_444: false,
         allow_444: false,
@@ -1391,6 +1393,53 @@ async fn abort_session_only_ends_that_session() {
     assert!(mgr.session_handle("s-b").is_alive());
 }
 
+/// 后台重连（`request_connect_background`）建出的新会话不抢焦点：多开时用户正在看的那条
+/// 会话保持焦点（单窗口里不被切标签）；但没有会话焦点时仍接管。
+#[tokio::test]
+async fn background_reconnect_does_not_steal_focus() {
+    let mgr = manager(true);
+    mgr.handle_control_message(ControlMessage::RemoteCapability {
+        params: Some(params()),
+    });
+    grant_controller(&mgr, "s-a", "peer-a");
+    assert_eq!(
+        mgr.snapshot().active.as_ref().map(|a| a.session_id.as_str()),
+        Some("s-a")
+    );
+
+    mgr.request_connect_background("peer-b", RemoteMode::Control);
+    grant_controller(&mgr, "s-b", "peer-b");
+    let snap = mgr.snapshot();
+    assert_eq!(snap.sessions.len(), 2);
+    assert_eq!(
+        snap.active.as_ref().map(|a| a.session_id.as_str()),
+        Some("s-a"),
+        "后台重连建出的会话不得抢走焦点"
+    );
+    assert!(
+        snap.sessions
+            .iter()
+            .any(|s| s.session_id == "s-b" && !s.focused),
+        "新会话应存在但非焦点"
+    );
+
+    // 没有任何会话时，后台重连仍要接管焦点（否则会话窗口不显示它）。
+    let empty = manager(true);
+    empty.handle_control_message(ControlMessage::RemoteCapability {
+        params: Some(params()),
+    });
+    empty.request_connect_background("peer-c", RemoteMode::ViewOnly);
+    grant_controller(&empty, "s-c", "peer-c");
+    assert_eq!(
+        empty
+            .snapshot()
+            .active
+            .as_ref()
+            .map(|a| a.session_id.as_str()),
+        Some("s-c")
+    );
+}
+
 /// ④ request_connect 可并发多次：各 grant 按 target_client 取各自最早一条请求的 mode。
 #[tokio::test]
 async fn request_connect_matches_each_grant_by_target_fifo() {
@@ -1693,5 +1742,55 @@ async fn session_scoped_commands_do_not_leak_between_sessions() {
     assert!(
         grant_b.cmd_rx.try_recv().is_err(),
         "b 的命令通道不得收到 a 的命令"
+    );
+}
+
+/// 惰性解码器探测：构造管理器不探测；第一次取控制器解码器工厂才调一次，此后走缓存。
+#[test]
+fn lazy_decoder_probe_runs_once_on_first_controller_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mgr = RemoteManager::new(RemoteManagerConfig {
+        server_host: "tunnel.example:8080".to_owned(),
+        self_client_name: "lazy-probe".to_owned(),
+        platform: "linux".to_owned(),
+        displays: 1,
+        enabled: false,
+        establisher: Arc::new(NeverEstablisher),
+        allow_native_resolution: false,
+        encode: EncodeOptions::default(),
+        share_dir: None,
+        download_dir: std::env::temp_dir(),
+        approval_policy: ApprovalPolicy::Auto,
+        h264_encoder_factory: None,
+        h264_decoder_factory: None,
+        h265_encoder_factory: None,
+        h265_decoder_factory: None,
+        lazy_decoder_factories: Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (None, None)
+        })),
+        controller_prefer_h265: true,
+        controller_prefer_444: false,
+        allow_444: false,
+        audio_source: None,
+        audio_sink: None,
+        audio_enabled: false,
+        audio_allowed: Arc::new(AtomicBool::new(true)),
+        punch_migration: false,
+    });
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "构造管理器阶段不得探测解码器"
+    );
+    let _ = mgr.controller_decoder_factories();
+    let _ = mgr.controller_decoder_factories();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "只在第一次构造控制器会话时探测一次，之后走缓存"
     );
 }

@@ -634,7 +634,7 @@ fn devices_section(
                 if let Some(session) = existing {
                     sessions.activate(
                         ui.ctx(),
-                        manager,
+                        &|id| manager.focus_session(id),
                         &session.session_id,
                         SessionRole::Controller,
                     );
@@ -753,7 +753,7 @@ fn show_reconnect(ui: &mut Ui, sessions: &Arc<SessionViews>, manager: &Arc<Remot
                 ui.horizontal(|ui| {
                     if widgets::button(ui, "立即重试", None, ButtonKind::Secondary).clicked() {
                         if let Some(target) = v.reconnect.retry_now(Instant::now()) {
-                            manager.request_connect(&target.client_name, target.mode);
+                            manager.request_connect_background(&target.client_name, target.mode);
                         }
                     }
                     if widgets::button(ui, "停止", None, ButtonKind::Ghost).clicked() {

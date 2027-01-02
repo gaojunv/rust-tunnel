@@ -261,9 +261,13 @@ impl GuiFrameSink {
     /// - 收件箱为空（会话复位后的残留占位帧 / 解码器没走 `GpuShared`）→ 丢弃并保留上一帧；
     /// - 零拷贝上屏已失败锁存 → 立刻补发 release（不呈现），解码器下一帧退回紧包 NV12；
     /// - 共享槽里原有的待呈现 GPU 帧（`upload()` 还没取走、也没画过）被替换时立刻补发 release。
-    fn on_surface_frame(&self, capture_ts: Option<u64>) {
-        let Some(entry) = zero_copy::pop() else {
-            tracing::debug!("收到零拷贝占位帧但收件箱为空（会话已复位或未启用），保留上一帧");
+    fn on_surface_frame(&self, capture_ts: Option<u64>, decoder: u64) {
+        // 多会话并流：只认领**本会话解码器**产出的那一帧（全局 FIFO 会取到别的会话的画面）。
+        let Some(entry) = zero_copy::pop_for_decoder(decoder) else {
+            tracing::debug!(
+                decoder,
+                "收到零拷贝占位帧但收件箱里没有本解码器的帧（会话已复位或未启用），保留上一帧"
+            );
             return;
         };
         let present = Arc::new(GpuPresentFrame::new(entry));
@@ -311,7 +315,7 @@ impl FrameSink for GuiFrameSink {
         // `on_frame_stale`），否则解码器 slot 环复用时的等待会卡死。
         if !self.wakeup.load(Ordering::Relaxed) {
             if frame.is_surface_frame() {
-                if let Some(entry) = zero_copy::pop() {
+                if let Some(entry) = zero_copy::pop_for_decoder(frame.surface_id) {
                     zero_copy::release_gpu(&entry.gpu);
                 }
             }
@@ -323,7 +327,7 @@ impl FrameSink for GuiFrameSink {
         // ① 零拷贝占位帧（`is_surface_frame`：`rgba` 空、`nv12` 为 `None`）：像素在解码器的 GPU
         // 共享纹理里，收件箱里有对应帧。取出来交给渲染回调零拷贝上屏；被替换的旧待呈现帧立刻释放。
         if frame.is_surface_frame() {
-            self.on_surface_frame(capture_ts);
+            self.on_surface_frame(capture_ts, frame.surface_id);
             return;
         }
         // 把 NV12 **移出**帧（不 clone），整块交给共享合成缓冲。
@@ -380,7 +384,7 @@ impl FrameSink for GuiFrameSink {
     /// release 信号**——否则解码器 3 个 slot 环复用时的 GPU 侧 `Wait` 会卡死。
     fn on_frame_stale(&self, frame: DecodedFrame) {
         if frame.is_surface_frame() {
-            if let Some(entry) = zero_copy::pop() {
+            if let Some(entry) = zero_copy::pop_for_decoder(frame.surface_id) {
                 zero_copy::release_gpu(&entry.gpu);
             }
         }

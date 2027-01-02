@@ -98,7 +98,7 @@ impl KeyframeReason {
 /// 各字段都是「本窗口内新增的事件次数」，由控制器在每秒的 QoS tick 里与上一份
 /// [`crate::reliable::ReliableSnapshot`] 求差得到。直连/中继路径没有可靠层，故此时控制器不发
 /// [`SessionStats::Transport`]。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransportStats {
     /// RTO 超时重传次数。
     pub rto: u32,

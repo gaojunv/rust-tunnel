@@ -3595,7 +3595,12 @@ pub fn session_chip(
     }
     focus_ring(ui, &resp, R_MD, &p);
     if resp.clicked() {
-        sessions.activate(ui.ctx(), manager, &summary.session_id, summary.role);
+        sessions.activate(
+            ui.ctx(),
+            &|id| manager.focus_session(id),
+            &summary.session_id,
+            summary.role,
+        );
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

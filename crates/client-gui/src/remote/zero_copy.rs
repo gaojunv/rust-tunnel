@@ -65,7 +65,7 @@ mod imp {
     pub(super) fn release_info(_info: &GpuFrameInfo, _barrier: bool) {}
 
     /// 没有按句柄缓存的对象可清。
-    pub(super) fn invalidate_cache() {}
+    pub(super) fn invalidate_decoder_cache(_decoder: u64) {}
 
     /// 非 Windows 不安装消费端。
     pub(super) fn install(_device: &wgpu::Device) -> bool {
@@ -118,6 +118,8 @@ pub struct GpuFrameInfo {
     pub release_value: u64,
     /// 本帧占用的 slot 序号（`0..3`）。
     pub slot: u16,
+    /// 产出本帧的解码适配器编号：多会话并流时按它隔离消费端缓存（重建/销毁只清自己的）。
+    pub decoder: u64,
 }
 
 impl GpuFrameInfo {
@@ -152,6 +154,8 @@ pub struct InboxFrame {
 pub struct GpuPresentFrame {
     /// GPU 帧描述。
     info: GpuFrameInfo,
+    /// 产出本帧的解码器编号（多会话隔离；与 `info.decoder` 相同，单独存一份便于直读）。
+    decoder: u64,
     /// 解码器适配器 LUID。
     adapter_luid: Option<u64>,
     /// 进程内唯一编号（渲染回调据此判断「还是同一帧」）。
@@ -180,6 +184,7 @@ impl GpuPresentFrame {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
             info: entry.gpu,
+            decoder: entry.decoder,
             adapter_luid: entry.adapter_luid,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             drawn: AtomicBool::new(false),
@@ -203,6 +208,12 @@ impl GpuPresentFrame {
     #[must_use]
     pub fn height(&self) -> u32 {
         self.info.height
+    }
+
+    /// 产出本帧的解码器编号（多会话隔离：消费端缓存按它分区）。
+    #[must_use]
+    pub fn decoder(&self) -> u64 {
+        self.decoder
     }
 
     /// 解码器 DXVA 设备的适配器 LUID。
@@ -285,7 +296,19 @@ impl InboxState {
         entry
     }
 
+    /// 取走**指定解码器**最早的一帧（多会话并流：每个 FrameSink 只认领自己那条会话的帧）。
+    fn pop_for_decoder(&mut self, decoder: u64) -> Option<InboxFrame> {
+        let index = self
+            .queue
+            .iter()
+            .position(|entry| entry.decoder == decoder)?;
+        let entry = self.queue.remove(index);
+        self.taken = self.taken.saturating_add(1);
+        entry
+    }
+
     /// 取出全部帧（清空）。
+    #[cfg(test)]
     fn clear(&mut self) -> Vec<InboxFrame> {
         let drained: Vec<InboxFrame> = self.queue.drain(..).collect();
         self.taken = self.taken.saturating_add(drained.len() as u64);
@@ -332,24 +355,20 @@ pub fn push(entry: InboxFrame) {
     }
 }
 
-/// 从收件箱取走最旧的一帧（FIFO；与解码线程的 `on_frame` / `on_frame_stale` 调用顺序一一对应）。
+/// 从收件箱取走**指定解码器**最早的一帧（多会话并流用；`decoder == 0` 时退回全局 FIFO）。
 #[must_use]
-pub fn pop() -> Option<InboxFrame> {
-    inbox().pop()
+pub fn pop_for_decoder(decoder: u64) -> Option<InboxFrame> {
+    if decoder == 0 {
+        inbox().pop()
+    } else {
+        inbox().pop_for_decoder(decoder)
+    }
 }
 
 /// 把指定解码器遗留在收件箱里的帧全部取出并补发 release（解码器重置 / 销毁前调用）。
 pub fn release_inbox_for_decoder(decoder: u64) {
     let removed = inbox().remove_decoder(decoder);
     for entry in removed {
-        release_gpu(&entry.gpu);
-    }
-}
-
-/// 清空收件箱：取出所有帧并逐帧补发 release（会话复位 / 关窗时调用）。
-pub fn clear_inbox() {
-    let drained = inbox().clear();
-    for entry in drained {
         release_gpu(&entry.gpu);
     }
 }
@@ -369,17 +388,12 @@ pub fn release_present(frame: &GpuPresentFrame) {
     imp::release_info(&frame.info, frame.is_drawn());
 }
 
-/// 会话复位时调用：清空收件箱（逐帧补发 release）、清掉按句柄缓存的导入对象。
+/// 清掉指定解码器在消费端缓存的已打开纹理/栅栏（解码器重建、句柄数值可能被复用前调用）。
 ///
-/// 消费端（D3D12 设备/队列）保留复用；新会话的解码器会创建新的共享句柄，缓存必须作废。
-pub fn reset_session() {
-    clear_inbox();
-    imp::invalidate_cache();
-}
-
-/// 清掉消费端按句柄缓存的已打开纹理/栅栏（解码器重建、句柄数值可能被复用前调用）。
-pub fn invalidate_consumer_cache() {
-    imp::invalidate_cache();
+/// 多会话并流时**只清自己**：其它会话的帧还在用各自的缓存条目（尤其 `release_info` 要靠
+/// 缓存里的纹理做 COMMON 屏障回退，清掉会漏屏障）。
+pub fn invalidate_consumer_cache_for(decoder: u64) {
+    imp::invalidate_decoder_cache(decoder);
 }
 
 /// 把渲染回调拿到的 wgpu 设备登记为 D3D12 消费端（幂等；首次 `prepare` 调用）。
@@ -509,12 +523,15 @@ mod tests {
             release_fence_handle: 0x3000,
             release_value: value,
             slot,
+            decoder: 0,
         }
     }
 
     fn entry(decoder: u64, value: u64, slot: u16) -> InboxFrame {
+        let mut gpu = info(value, slot);
+        gpu.decoder = decoder;
         InboxFrame {
-            gpu: info(value, slot),
+            gpu,
             decoder,
             adapter_luid: Some(0x1234),
         }
@@ -595,6 +612,31 @@ mod tests {
     }
 
     #[test]
+    fn pop_for_decoder_only_takes_that_decoders_frame() {
+        let mut state = InboxState::new();
+        assert!(state.push(entry(1, 1, 0)).is_none());
+        assert!(state.push(entry(2, 2, 1)).is_none());
+        assert!(state.push(entry(1, 3, 2)).is_none());
+        assert!(state.push(entry(2, 4, 0)).is_none());
+        // 解码器 2 先取：只拿自己的最旧一帧（值 2），不动解码器 1 的队首。
+        let b1 = state.pop_for_decoder(2).expect("解码器 2 的帧");
+        assert_eq!(b1.gpu.produce_value, 2);
+        let a1 = state.pop_for_decoder(1).expect("解码器 1 的帧");
+        assert_eq!(a1.gpu.produce_value, 1);
+        assert_eq!(
+            state.pop_for_decoder(1).map(|e| e.gpu.produce_value),
+            Some(3),
+            "同一解码器内保持 FIFO"
+        );
+        assert_eq!(
+            state.pop_for_decoder(2).map(|e| e.gpu.produce_value),
+            Some(4)
+        );
+        assert!(state.pop_for_decoder(1).is_none());
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
     fn clear_inbox_drains_everything() {
         let mut state = InboxState::new();
         for value in 1..=5 {
@@ -663,6 +705,7 @@ mod tests {
             height: 360,
             rgba: Vec::new(),
             nv12: None,
+            surface_id: 0,
         };
         assert!(placeholder.rgba.is_empty() && placeholder.nv12.is_none());
         let cpu_fallback = rust_tunnel_remote::DecodedVideoFrame {
@@ -673,6 +716,7 @@ mod tests {
                 y: vec![0; 16],
                 uv: vec![0; 8],
             }),
+            surface_id: 0,
         };
         assert!(
             !(cpu_fallback.rgba.is_empty() && cpu_fallback.nv12.is_none()),

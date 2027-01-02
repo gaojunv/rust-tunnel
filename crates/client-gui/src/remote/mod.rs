@@ -86,6 +86,33 @@ mod capture;
 mod files;
 /// 多会话语视图容器：每个控制端会话一份 [`RemoteView`] 与帧通道工厂。
 pub mod sessions;
+/// 会话窗口的引擎前端接口（`SessionBackend` / `UiStateSource`）：窗口只经这里读写引擎侧状态。
+pub mod frontend;
+/// 帧桥协议（B1 第 2 阶段）：主进程引擎 → 会话窗口子进程的共享内存帧槽线格式与三缓冲索引机。
+///
+/// 目前只有协议定义与单测，尚未接入运行路径（第 3 阶段接映射层/子进程入口）；接入后移除
+/// 下面的死代码豁免。
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "B1 第 2 阶段先定义协议与单测，第 3 阶段接入子进程后移除")
+)]
+pub mod frame_bridge;
+/// 会话窗口 IPC 协议（B1 第 3 阶段）：主进程 ↔ 会话窗口子进程的管道消息定义、帧格式与单测。
+///
+/// 与 `frame_bridge` 相同：目前只有协议定义与单测，后续阶段接入命名管道与子进程入口。
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "B1 第 3 阶段先定义协议与单测，接入子进程后移除")
+)]
+pub mod session_ipc;
+/// 会话窗口桥传输层（B1 第 3 阶段）：回环 TCP 承载 IPC 消息 + Windows 共享内存承载帧槽。
+///
+/// 与 `session_ipc` 相同：单测先行，后续接入子进程入口后移除死代码豁免。
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "B1 第 3 阶段先定义传输层与单测，接入子进程后移除")
+)]
+pub mod session_io;
 // 会话视图状态：RemoteView / SessionInputs / FramePaint / 坐标与光标换算。
 mod view;
 // 会话视图的纯换算辅助（帧校验/转换、坐标缩放、光标图标、退出组合键）。
@@ -105,11 +132,33 @@ pub(crate) use platform::login_window_handles;
 #[cfg(target_os = "macos")]
 pub(crate) use platform::request_screen_capture;
 pub use platform::{
-    download_dir, effective_prefer_h265, h265_disabled_by_env, hardware_factories_with_decoders,
-    install_platform, open_permission_settings, permissions, platform_name, request_permission,
-    share_dir, HardwareFactories, PermissionKind, Permissions, PlatformHandles, PlatformMode,
-    SessionRelease, SystemClipboard,
+    decoder_factories, download_dir, effective_prefer_h265, h265_disabled_by_env,
+    hardware_factories_with_decoders, install_platform, open_permission_settings, permissions,
+    platform_name, request_permission, share_dir, HardwareFactories, PermissionKind, Permissions,
+    PlatformHandles, PlatformMode, SessionRelease, SystemClipboard,
 };
+
+/// `(H.264 解码器, H.265 解码器)` 工厂对（控制器侧；引擎的惰性探测回调返回它）。
+pub type DecoderFactoryPair = rust_tunnel_remote::DecoderFactoryPair;
+
+/// 交给引擎的**惰性解码器探测**回调（`RemoteManagerConfig::lazy_decoder_factories`）。
+///
+/// 引擎在第一次构造控制器会话配置时调用它一次并缓存结果；启动阶段、纯被控用户因此都不再
+/// 为解码器探测付驱动侧常驻内存（见 `platform::decoder_factories` 的说明）。
+#[must_use]
+pub fn lazy_decoder_probe() -> rust_tunnel_remote::DecoderFactoryProbe {
+    std::sync::Arc::new(|| {
+        let started = std::time::Instant::now();
+        let (h264, h265) = decoder_factories();
+        tracing::info!(
+            h264 = h264.is_some(),
+            h265 = h265.is_some(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "首次控制会话：解码器探测完成（惰性，仅一次）"
+        );
+        (h264, h265)
+    })
+}
 
 pub use input::{
     code_to_enigo, code_to_vk, egui_key_to_code, egui_modifiers, EnigoInput, InputGate,
@@ -191,3 +240,5 @@ pub use rust_tunnel_remote::signaling::LazyTransport;
 
 #[cfg(test)]
 mod tests;
+/// 会话窗口子进程拆分（B1 第 3 阶段落地）：主进程桥接 + 子进程会话窗口入口。
+pub mod window_bridge;

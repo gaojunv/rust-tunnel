@@ -903,6 +903,7 @@ impl MediaCodecEngine {
                         height: u32::try_from(self.fmt_height).unwrap_or(0),
                         rgba: Vec::new(),
                         nv12: None,
+                        surface_id: 0,
                     })
                 } else {
                     if !is_config {
@@ -1018,6 +1019,7 @@ impl MediaCodecEngine {
                 y: packed.y,
                 uv: packed.uv,
             }),
+            surface_id: 0,
         }))
     }
 

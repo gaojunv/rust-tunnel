@@ -8,7 +8,9 @@
 //! 1. 服务端注册后下发 [`ControlMessage::ClientUpdateAvailable`]（或
 //!    `ClientUpdateUpToDate`，它同时是「服务端支持自更新」的能力信号）。
 //! 2. GUI 弹窗显示新版本号；用户确认后 `start_download` 发 `ClientUpdateRequest`。
-//! 3. 服务端按分片回传；本模块在内存中拼装、校验 SHA-256、写入临时目录。
+//! 3. 服务端按分片回传；本模块**流式**写入临时文件（每个分片到达即 `write_all`，同时
+//!    增量更新 SHA-256），收完后校验摘要并原子改名——整包不再驻留内存（旧实现用
+//!    `Vec<u8>` 拼装，下载期间峰值 = 安装包大小）。
 //! 4. GUI 线程取走 `take_staged`，调用 [`spawn_apply`]：
 //!    - **Windows** 不能覆盖正在运行的 exe，故以**下载到的新 exe** 作为 updater
 //!      （`--apply-update <target>`）拉起，本进程退出；updater 轮询到文件锁释放后
@@ -25,6 +27,7 @@
 //!
 //! 只更新一个文件：服务主机与实例就是同一个 exe，不再有第二份服务程序需要同步版本。
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
@@ -38,7 +41,7 @@ use tokio::sync::mpsc::Sender;
 /// 自动检查更新的间隔（6 小时）。服务端在每次注册时也会主动推送一次。
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(6);
 
-/// 单个更新文件的合理上限（512 MiB）：防止异常清单把内存打爆。
+/// 单个更新文件的合理上限（512 MiB）：防止异常清单把临时目录写爆。
 const MAX_UPDATE_SIZE: u64 = 512 * 1024 * 1024;
 
 /// 无人值守实例自动更新失败后的重试冷却。
@@ -169,8 +172,21 @@ struct Download {
     file: ClientUpdateFile,
     /// 已接收字节数（同时也是下一分片的期望偏移）。
     received: u64,
-    /// 已接收的完整内容。
-    buffer: Vec<u8>,
+    /// 流式落盘的半成品路径（`<staging>.part`）：分片到达即写入，不再整包驻留内存。
+    part: PathBuf,
+    /// 半成品文件的写入句柄（收完/中止时置 `None` 以在改名/删除前关闭句柄）。
+    sink: Option<std::fs::File>,
+    /// 增量 SHA-256：与分片写入同步更新，收完后 `finalize` 与清单摘要比对。
+    hasher: Sha256,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        // 中止路径（乱序 / 超长 / 断线 / 校验失败）落地清理：先关句柄（Windows 上打开着的
+        // 文件删不掉），再删半成品。成功路径里半成品已被 rename 成正式文件，remove 失败无害。
+        drop(self.sink.take());
+        let _ = std::fs::remove_file(&self.part);
+    }
 }
 
 /// GUI 客户端自更新桥接。
@@ -330,18 +346,37 @@ impl UpdateBridge {
             return Err(msg);
         }
         let transfer_id = next_transfer_id();
+        // 半成品文件现在就建好：后面每个分片直接写进去，不再在内存里攒整包。
+        let version = available.version.clone();
+        let part = part_path(&version);
+        if let Some(parent) = part.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let msg = format!("更新包临时目录创建失败：{e}");
+                shared.error = Some(msg.clone());
+                return Err(msg);
+            }
+        }
+        let sink = match std::fs::File::create(&part) {
+            Ok(file) => file,
+            Err(e) => {
+                let msg = format!("更新包临时文件创建失败：{e}");
+                shared.error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
         shared.download = Some(Download {
             transfer_id,
-            version: available.version.clone(),
+            version: version.clone(),
             file: available.file.clone(),
             received: 0,
-            buffer: Vec::new(),
+            part,
+            sink: Some(sink),
+            hasher: Sha256::new(),
         });
         shared.error = None;
         shared.dismissed = false;
         shared.applying = false;
         let file = available.file.name;
-        let version = available.version;
         drop(shared);
 
         sender
@@ -538,7 +573,19 @@ impl UpdateBridge {
             shared.error = Some("更新包内容超过服务端声明的长度".to_owned());
             return;
         }
-        download.buffer.extend_from_slice(data);
+        // 流式落盘：分片顺序与偏移已校验，直接追加写 + 增量更新摘要。
+        let written = match download.sink.as_mut() {
+            Some(sink) => sink
+                .write_all(data)
+                .map_err(|e| format!("更新包写入失败：{e}")),
+            None => Err("更新包写入句柄已关闭".to_owned()),
+        };
+        if let Err(msg) = written {
+            shared.download = None;
+            shared.error = Some(msg);
+            return;
+        }
+        download.hasher.update(data);
         download.received = next;
 
         if !last {
@@ -581,9 +628,18 @@ fn select_offer(files: Vec<ClientUpdateFile>) -> Option<ClientUpdateFile> {
     })
 }
 
-/// 校验并落盘一个已完成下载。
-fn finish_download(inner: &Inner, download: Download) {
-    let actual = sha256_hex(&download.buffer);
+/// 校验并落盘一个已完成下载（内容已在 `download.part` 里，这里只做收尾）。
+fn finish_download(inner: &Inner, mut download: Download) {
+    // 先关闭写入句柄再校验/改名：Windows 上还开着的文件无法 rename。
+    let closed = match download.sink.take() {
+        Some(mut sink) => sink.flush(),
+        None => Ok(()),
+    };
+    if let Err(e) = closed {
+        set_error(inner, format!("更新包写入失败：{e}"));
+        return;
+    }
+    let actual = format!("{:x}", download.hasher.clone().finalize());
     if !actual.eq_ignore_ascii_case(&download.file.sha256) {
         set_error(
             inner,
@@ -604,7 +660,7 @@ fn finish_download(inner: &Inner, download: Download) {
         );
         return;
     }
-    let path = match stage_file(&download.version, &download.buffer) {
+    let path = match promote_part_file(&download.part, &download.version) {
         Ok(path) => path,
         Err(e) => {
             set_error(inner, format!("更新包写入失败：{e}"));
@@ -619,9 +675,9 @@ fn finish_download(inner: &Inner, download: Download) {
     let mut shared = inner.shared.lock().unwrap_or_else(PoisonError::into_inner);
     shared.error = None;
     shared.staged = Some(StagedUpdate {
-        version: download.version,
+        version: download.version.clone(),
         gui_path: path,
-        gui_sha256: download.file.sha256,
+        gui_sha256: download.file.sha256.clone(),
     });
 }
 
@@ -697,20 +753,21 @@ fn swap_in_file(source: &Path, target: &Path) -> Result<SwapOutcome, String> {
 }
 
 /// 把校验通过的字节写到临时目录，返回落盘路径。
-fn stage_file(version: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+/// 把下载中的半成品文件转正：补可执行权限（Unix）后原子改名为正式落盘路径。
+fn promote_part_file(part: &Path, version: &str) -> std::io::Result<PathBuf> {
     let path = staging_path(version);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("part");
-    std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(part, &path)?;
     Ok(path)
+}
+
+/// 半成品文件路径（`<staging>.part`）：目录与正式路径相同，确保随后的 rename 同盘原子。
+fn part_path(version: &str) -> PathBuf {
+    staging_path(version).with_extension("part")
 }
 
 /// 更新包的临时落盘路径（单文件）。

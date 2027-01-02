@@ -154,14 +154,77 @@ fn font_bytes(path: &str) -> Option<&'static [u8]> {
     })
 }
 
-/// 取得字体文件字节：macOS 走只读 `mmap`，其余平台（或映射失败时）`fs::read` 后 `Box::leak`。
+/// 取得字体文件字节：macOS / Windows 走只读映射，其余平台（或映射失败时）`fs::read` 后
+/// `Box::leak`。
+///
+/// Windows 不映射的代价很实在：`msyh.ttc`（19 MB）+ `msyhbd.ttc`（17 MB）+ 拉丁/等宽
+/// 三份小字体共约 39 MB 会全部进**私有提交**（`fs::read` 的 `Vec` 再 `leak`，进程退出前
+/// 不还）。映射后它们只是文件页缓存里的 clean 页，任务管理器「内存」与私有提交都不再计入。
 fn map_font_file(path: &str) -> Option<&'static [u8]> {
     #[cfg(target_os = "macos")]
     if let Some(bytes) = mmap_readonly(path) {
         return Some(bytes);
     }
+    #[cfg(target_os = "windows")]
+    if let Some(bytes) = mmap_readonly_windows(path) {
+        return Some(bytes);
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(Box::leak(bytes.into_boxed_slice()))
+}
+
+/// Windows 只读映射：`CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_READ)`，
+/// 返回与进程同生命周期的切片。
+///
+/// 与 macOS 的 `mmap_readonly` 同构：页是 file-backed clean 页（按需缺页、内存吃紧时系统
+/// 可直接丢弃），文件句柄与映射句柄在建立视图后立刻关闭（视图本身持有 section 引用，关闭
+/// 句柄不影响有效性）；有意不 `UnmapViewOfFile`（与进程同生命周期）。
+#[cfg(target_os = "windows")]
+fn mmap_readonly_windows(path: &str) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let raw = file.as_raw_handle();
+    // `HANDLE` 在 windows-sys 里是 `*mut c_void`；`as_raw_handle` 给的是 `*mut c_void` 的
+    // 包装（RawHandle），用指针 cast 转成裸句柄。句柄所有权仍在 `file`，这里只借用。
+    let handle = raw as HANDLE;
+    // SAFETY: `handle` 是 `file` 持有的有效文件句柄（只读打开）；匿名映射（`lpname` 为空）、
+    // `PAGE_READONLY` 只读保护、大小传 0 表示映射整个文件。
+    let mapping = unsafe {
+        CreateFileMappingW(
+            handle,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if mapping.is_null() {
+        return None;
+    }
+    // SAFETY: `mapping` 是刚成功创建的映射对象句柄；偏移 0、长度 0 = 映射全文件、只读视图。
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    // 视图建立后映射句柄即可关闭：视图自身持有 section 引用，句柄泄漏没有意义。
+    // SAFETY: `mapping` 有效且只在此处关闭一次。
+    unsafe {
+        CloseHandle(mapping);
+    }
+    if view.Value.is_null() {
+        return None;
+    }
+    // SAFETY: `view.Value` 是长度为 `len`（文件元数据大小）的有效只读映射首地址；不解除映射
+    // （与进程同生命周期），期间地址空间不会被复用，故按 `'static` 借用是安全的。
+    Some(unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), len) })
 }
 
 /// 以只读私有映射打开字体文件，返回与进程同生命周期的切片（不解除映射）。
@@ -441,5 +504,24 @@ mod tests {
         assert_eq!(ttc_face_count(b"ttcf\x00\x01\x00\x00\x00\x00\x00\x18"), Some(24));
         assert_eq!(ttc_face_count(b"\x00\x01\x00\x00"), None);
         assert_eq!(ttc_face_count(b"ttcf"), None);
+    }
+
+    /// Windows 的只读映射必须与 `fs::read` 读出逐字节一致的切片（长度、内容）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_readonly_mapping_matches_file_contents() {
+        let path = std::env::temp_dir().join(format!(
+            "rust-tunnel-font-map-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let payload: Vec<u8> = (0..4096_u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let mapped = super::map_font_file(path.to_str().unwrap()).expect("应能只读映射");
+        assert_eq!(mapped.len(), payload.len());
+        assert_eq!(mapped, payload.as_slice());
+        let _ = std::fs::remove_file(&path);
     }
 }

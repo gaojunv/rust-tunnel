@@ -13,6 +13,7 @@ use crate::stats::TransportStats;
 use crate::transfer::TransferProgress;
 use crate::transport::{TransportEstablisher, TransportPath};
 use rust_tunnel_common::protocol::{RemoteMode, RemoteParams, RemotePeerInfo};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -42,7 +43,7 @@ pub(super) const MAX_PENDING_CONNECTS: usize = 64;
 pub(super) const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 本端在会话中的角色。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionRole {
     /// 控制方。
     Controller,
@@ -51,7 +52,7 @@ pub enum SessionRole {
 }
 
 /// 会话生命周期状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionState {
     /// 已受理，正在协商。
     Negotiating,
@@ -64,7 +65,7 @@ pub enum SessionState {
 }
 
 /// 当前会话的只读快照（UI 展示用，`Clone` 廉价）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSessionInfo {
     /// 会话 ID。
     pub session_id: String,
@@ -91,7 +92,7 @@ pub struct ActiveSessionInfo {
 /// 只含展示所需的轻量字段；完整读数（编码/解码遥测、文件浏览等）用
 /// [`crate::manager::RemoteManager::snapshot_for`] 按会话现取。列表由 [`RemoteUiState::sessions`] 按
 /// `started_at_ms` 升序给出，`focused` 标记当前焦点会话。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     /// 会话 ID。
     pub session_id: String,
@@ -272,7 +273,7 @@ impl SessionReadings {
 pub const DEFAULT_FRAME_RATE: u8 = 30;
 
 /// UI 可见的远程控制状态。`Clone` + 适合 `watch`（只含小对象）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 // 四个以上的独立开关会被 clippy 判为「该拆状态机」；但这里每个 bool 都是互不相关的用户
 // 偏好/能力位，拆成枚举只会让 UI 读取更绕。
 #[expect(
@@ -472,6 +473,16 @@ impl RemoteUiState {
     }
 }
 
+/// `(H.264 解码器, H.265 解码器)` 工厂对（控制器侧）。
+pub type DecoderFactoryPair = (
+    Option<Arc<dyn VideoDecoderFactory>>,
+    Option<Arc<dyn VideoDecoderFactory>>,
+);
+
+/// 控制器解码器工厂的**惰性探测**回调（见
+/// [`RemoteManagerConfig::lazy_decoder_factories`]）。
+pub type DecoderFactoryProbe = Arc<dyn Fn() -> DecoderFactoryPair + Send + Sync>;
+
 /// [`crate::manager::RemoteManager`] 的构造参数。
 #[expect(
     clippy::struct_excessive_bools,
@@ -523,6 +534,15 @@ pub struct RemoteManagerConfig {
     ///
     /// `None` = 本端不能解 H.265，协商时不会向被控端声明 H.265 能力。
     pub h265_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
+    /// 控制器解码器工厂的**惰性探测**回调（`None` = 直接由上两个字段给定）。
+    ///
+    /// 为什么惰性：解码器能力探测要真实创建 `MSH264DecoderMFT` / `MSH265DecoderMFT` 再丢弃，
+    /// 厂商驱动下这份内存放弃实例后也不回收（Intel 核显实测 H.264 约 23 MB、HEVC 约 34 MB），
+    /// 而 GUI 用户开机后往往很久才第一次当控制端（甚至从不当）。给 `Some` 后，管理器在
+    /// **第一次构造控制器会话配置**（`start_controller`）前调用一次并缓存结果；
+    /// 此时 `h264_decoder_factory` / `h265_decoder_factory` 应留 `None`（被控端与
+    /// 无人值守实例永远不需要它们，因此可以一直不探测）。
+    pub lazy_decoder_factories: Option<DecoderFactoryProbe>,
     /// **控制端**是否**请求优先 H.265/HEVC**（默认 `true`，由 GUI 层决定）。
     ///
     /// 这是控制端的请求偏好：本端作为控制器发起会话时经 `CodecOffer.h265` / `h265_444` 上线；
@@ -615,6 +635,9 @@ pub(super) struct PendingConnectRequest {
     pub(super) target_client: String,
     /// 请求的会话模式。
     pub(super) mode: RemoteMode,
+    /// 是否后台重连（断线自动重试 / 重连条「立即重试」）：授权到达时**不抢焦点**，
+    /// 免得用户正看着另一条会话时被后台会话的重连强行切走。
+    pub(super) background: bool,
 }
 
 /// 被控端当前待用户确认的接入请求（内部）。

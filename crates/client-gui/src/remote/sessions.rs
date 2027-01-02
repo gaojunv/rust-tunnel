@@ -26,10 +26,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rust_tunnel_common::protocol::RemoteMode;
-use rust_tunnel_remote::{
-    FrameSink, RemoteManager, RemoteUiState, SessionHandle, SessionRole, SessionSummary,
-};
+use rust_tunnel_remote::{FrameSink, RemoteManager, RemoteUiState, SessionRole, SessionSummary};
 
+use super::frontend::SessionBackend;
 use crate::prefs::GuiPrefs;
 use crate::ui::session_window::window_viewport_id;
 
@@ -70,12 +69,16 @@ struct SessionInner {
     audio_focus: Option<String>,
     /// 用户已发起、但会话尚未出现的连接意图（FIFO，按目标客户端名认领；带登记时刻用于过期）。
     pending_targets: VecDeque<(ReconnectTarget, Instant)>,
-    /// 单窗口已下发给 builder 的初始内尺寸缓存。
+    /// 单窗口已下发给 builder 的内尺寸缓存。
     ///
     /// eframe 每帧用 `ViewportBuilder::patch` 比对：`inner_size` 一变就发 `InnerSize` 命令把
     /// 窗口改回该值。多会话共用一扇窗口时不能跟着当前显示的视图换尺寸（切标签会把用户
-    /// 拖过的窗改回去），故只在窗口从无到有时取一次；窗口隐藏 / 销毁后清空，重开时重取。
+    /// 拖过的窗改回去），故只在窗口从无到有时取一次；用户主动在面板改「窗口尺寸」档时由
+    /// `RemoteView::window_resize_requested` 触发收编。窗口隐藏 / 销毁后清空，重开时重取。
     window_size: Option<egui::Vec2>,
+    /// `window_size` 还是首帧到达前的占位值：下一帧继续按远端真实分辨率重算，直到首帧
+    /// 到达把 `size_initialized` 置真（旧版逐会话窗口的收敛行为在单窗口下不能丢）。
+    window_size_pending: bool,
     /// 单窗口上一次渲染的会话 ID（检测切换：换下来的视图要补发输入抬起）。
     displayed: Option<String>,
 }
@@ -85,7 +88,10 @@ struct SessionSlot {
     /// 该会话的 GUI 侧视图（单窗口换会话时由 `displayed_window` 取用它的 `Arc`）。
     view: Arc<Mutex<RemoteView>>,
     /// 绑定到该会话的句柄（重连改绑新会话时整体替换）。
-    handle: SessionHandle,
+    ///
+    /// 类型是前端接口而非具体的 `SessionHandle`：进程内是 `SessionHandle` 转发；会话窗口
+    /// 跑在独立子进程时是 IPC 实现（命令走管道、快照读同步缓存）。
+    handle: Arc<dyn SessionBackend>,
     /// 控制端会话的目标客户端名：重连成功时新会话按它认领回旧槽位。
     peer_client: String,
     /// 是否处于断线自动重连等待中（此时该会话已不在引擎的 `sessions` 列表里）。
@@ -155,7 +161,7 @@ fn ensure_slot_locked(
     // 新会话默认允许显示在会话窗口里；「隐藏窗口」把所有控制器视图置 false，槽位与视图保留供召回。
     view.set_window_open(true);
     let view = Arc::new(Mutex::new(view));
-    let handle = manager.session_handle(session_id);
+    let handle: Arc<dyn SessionBackend> = Arc::new(manager.session_handle(session_id));
     inner.insert_slot(
         session_id,
         SessionSlot {
@@ -235,6 +241,7 @@ impl SessionViews {
                 audio_focus: None,
                 pending_targets: VecDeque::new(),
                 window_size: None,
+                window_size_pending: false,
                 displayed: None,
             }),
         }
@@ -274,7 +281,10 @@ impl SessionViews {
 
     /// 取某个会话的视图与会话句柄（会话切换时给换下来的视图补发输入抬起等）。
     #[must_use]
-    pub fn slot(&self, session_id: &str) -> Option<(Arc<Mutex<RemoteView>>, SessionHandle)> {
+    pub fn slot(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<Mutex<RemoteView>>, Arc<dyn SessionBackend>)> {
         lock(&self.inner)
             .slots
             .get(session_id)
@@ -290,8 +300,16 @@ impl SessionViews {
     pub fn displayed_window(
         &self,
         state: &RemoteUiState,
-    ) -> Option<(SessionSummary, Arc<Mutex<RemoteView>>, SessionHandle)> {
-        let candidates: Vec<(SessionSummary, Arc<Mutex<RemoteView>>, SessionHandle)> = {
+    ) -> Option<(
+        SessionSummary,
+        Arc<Mutex<RemoteView>>,
+        Arc<dyn SessionBackend>,
+    )> {
+        let candidates: Vec<(
+            SessionSummary,
+            Arc<Mutex<RemoteView>>,
+            Arc<dyn SessionBackend>,
+        )> = {
             let inner = lock(&self.inner);
             state
                 .sessions
@@ -332,26 +350,49 @@ impl SessionViews {
         ctx: &egui::Context,
         view: &Arc<Mutex<RemoteView>>,
     ) -> egui::Vec2 {
-        if let Some(size) = lock(&self.inner).window_size {
+        let (cached, pending) = {
+            let inner = lock(&self.inner);
+            (inner.window_size, inner.window_size_pending)
+        };
+        let mut v = lock(view);
+        // 面板改「窗口尺寸」档：面板已按会话视口自己的 DPI 算好 `inner_size`，这里只收编。
+        if v.window_resize_requested {
+            v.window_resize_requested = false;
+            let size = v.inner_size;
+            drop(v);
+            let mut inner = lock(&self.inner);
+            inner.window_size = Some(size);
+            inner.window_size_pending = false;
             return size;
         }
-        let computed = {
-            let mut v = lock(view);
-            if !v.size_initialized {
-                let monitor = ctx.input(|i| i.viewport().monitor_size);
-                v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
-                if v.frame_dims().0 > 0 {
-                    v.size_initialized = true;
-                }
+        // 已锁定的窗口尺寸：切会话不重发（单窗口尺寸延续）。
+        if let Some(size) = cached {
+            if !pending {
+                return size;
             }
-            v.inner_size
-        };
-        *lock(&self.inner).window_size.get_or_insert(computed)
+        }
+        // 首次开窗（或首帧尚未到达）：按远端分辨率档重算，直到首帧把 `size_initialized` 置真。
+        if !v.size_initialized {
+            let monitor = ctx.input(|i| i.viewport().monitor_size);
+            v.inner_size = v.desired_inner(monitor, ctx.pixels_per_point());
+            if v.frame_dims().0 > 0 {
+                v.size_initialized = true;
+            }
+        }
+        let computed = v.inner_size;
+        let still_pending = !v.size_initialized;
+        drop(v);
+        let mut inner = lock(&self.inner);
+        inner.window_size = Some(computed);
+        inner.window_size_pending = still_pending;
+        computed
     }
 
     /// 窗口已不存在（无控制器会话 / 全部隐藏）：下次重开时重新取初始尺寸。
     pub fn reset_window_size(&self) {
-        lock(&self.inner).window_size = None;
+        let mut inner = lock(&self.inner);
+        inner.window_size = None;
+        inner.window_size_pending = false;
     }
 
     /// 隐藏窗口时把**其它**会话视图也置 `window_open = false` 并补发输入抬起。
@@ -359,7 +400,7 @@ impl SessionViews {
     /// 当前显示的视图由调用方（持有它的 `Mutex`）直接置位后调这里——不能在这把非重入锁上
     /// 再锁一次自己。
     pub fn hide_other_windows(&self, state: &RemoteUiState, except_session_id: &str) {
-        let others: Vec<(Arc<Mutex<RemoteView>>, SessionHandle)> = {
+        let others: Vec<(Arc<Mutex<RemoteView>>, Arc<dyn SessionBackend>)> = {
             let inner = lock(&self.inner);
             state
                 .sessions
@@ -378,8 +419,14 @@ impl SessionViews {
         };
         for (view, handle) in others {
             let mut guard = lock(&view);
-            guard.release_input(&handle);
+            guard.release_input(handle.as_ref());
             guard.set_window_open(false);
+            // 隐藏的是整扇窗口：其余会话遗留的下拉面板/锁屏确认一并收起，重开时不带回来。
+            guard.panel = None;
+            guard.panel_anim = None;
+            guard.panel_right_inset = None;
+            guard.panel_rect = None;
+            guard.confirm_lock = false;
         }
     }
 
@@ -453,6 +500,52 @@ impl SessionViews {
                 wakeup,
             }) as Arc<dyn FrameSink>
         }));
+    }
+
+    /// 子进程用：不经管理器直接登记一个远程会话槽位（句柄是 IPC 前端实现，视图由 IPC 喂帧）。
+    ///
+    /// 布局与 [`ensure_slot_locked`] 一致（新视图默认 `window_open = true`、`claimed = true`
+    /// 表示已认领来源——子进程没有连接意图队列）。返回槽位视图句柄。
+    pub fn install_remote_slot(
+        &self,
+        session_id: &str,
+        handle: Arc<dyn SessionBackend>,
+        peer_client: &str,
+    ) -> Arc<Mutex<RemoteView>> {
+        let mut inner = lock(&self.inner);
+        let mut view = RemoteView::from_prefs(&inner.prefs, inner.wgpu_target_format);
+        view.set_window_open(true);
+        let view = Arc::new(Mutex::new(view));
+        inner.insert_slot(
+            session_id,
+            SessionSlot {
+                view: Arc::clone(&view),
+                handle,
+                peer_client: peer_client.to_owned(),
+                reconnecting: false,
+                claimed: true,
+                video_paused: false,
+            },
+        );
+        view
+    }
+
+    /// 安装外部的帧通道工厂（拆分模式：帧写共享内存槽，由会话窗口子进程取走渲染）。
+    ///
+    /// 与 [`Self::install_factory`] 同样幂等（只装第一次）。
+    pub fn install_external_factory(
+        self: &Arc<Self>,
+        manager: &Arc<RemoteManager>,
+        factory: Arc<dyn Fn(&str) -> Arc<dyn FrameSink> + Send + Sync>,
+    ) {
+        {
+            let mut inner = lock(&self.inner);
+            if inner.factory_installed {
+                return;
+            }
+            inner.factory_installed = true;
+        }
+        manager.install_frame_sink_factory(factory);
     }
 
     /// 每帧把槽位表与引擎会话列表对齐（由 `GuiApp::update` 调用一次）。
@@ -548,7 +641,7 @@ impl SessionViews {
                         // 没有工厂预建槽位（演示 / 测试 / 未装工厂）：旧槽位直接改绑到新会话，
                         // 复用同一个视图（重连目标与窗口内设置都延续）。
                         if let Some(mut slot) = inner.remove_slot(old_sid) {
-                            slot.handle = manager.session_handle(&summary.session_id);
+                            slot.handle = Arc::new(manager.session_handle(&summary.session_id));
                             slot.reconnecting = false;
                             slot.peer_client.clone_from(&summary.peer_client);
                             // 新会话重新认领一次：可能在重连期间用户又点了「连接」改模式。
@@ -612,7 +705,7 @@ impl SessionViews {
         }
 
         // ── B. 活动槽位：同步元数据，再逐槽位收敛（reconcile / 剪贴板 / 帧率） ──────────
-        let live: Vec<(Arc<Mutex<RemoteView>>, SessionHandle)> = {
+        let live: Vec<(Arc<Mutex<RemoteView>>, Arc<dyn SessionBackend>)> = {
             let mut inner = lock(&self.inner);
             let mut live = Vec::new();
             for summary in &state.sessions {
@@ -660,7 +753,7 @@ impl SessionViews {
         }
 
         // ── C. 重连中的槽位：推进退避状态机；放弃或用户点了「停止」后回收槽位 ──────────
-        let reconnecting: Vec<(String, Arc<Mutex<RemoteView>>, SessionHandle)> = {
+        let reconnecting: Vec<(String, Arc<Mutex<RemoteView>>, Arc<dyn SessionBackend>)> = {
             let inner = lock(&self.inner);
             inner
                 .order
@@ -700,7 +793,7 @@ impl SessionViews {
         }
 
         // ── D. 消失的会话：意外断线且会话由本端作为控制器跟踪 → 保留槽位进入重连；否则回收 ──
-        let vanished: Vec<(String, Arc<Mutex<RemoteView>>, SessionHandle)> = {
+        let vanished: Vec<(String, Arc<Mutex<RemoteView>>, Arc<dyn SessionBackend>)> = {
             let inner = lock(&self.inner);
             inner
                 .order
@@ -768,14 +861,18 @@ impl SessionViews {
     ///
     /// 主窗口会话条、顶栏标签、切换菜单与快捷键共用这一入口，保证几处行为一致。被控会话
     /// 没有窗口，只切焦点（顶部的被控横幅随之可见）。
+    ///
+    /// `focus` 是「把引擎焦点切到 `session_id`」的回调（返回 `false` = 目标已不在活动表里）：
+    /// 进程内传 `|id| manager.focus_session(id)`；会话窗口在独立进程时传其前端实现——本函数
+    /// 因此不直接依赖 `RemoteManager`（方案 B 的接口边界，见 `remote::frontend`）。
     pub fn activate(
         &self,
         ctx: &egui::Context,
-        manager: &Arc<RemoteManager>,
+        focus: &dyn Fn(&str) -> bool,
         session_id: &str,
         role: SessionRole,
     ) {
-        if !manager.focus_session(session_id) {
+        if !focus(session_id) {
             return;
         }
         if role == SessionRole::Controller {
@@ -813,7 +910,7 @@ impl SessionViews {
             if open {
                 guard.set_window_open(true);
             } else {
-                guard.release_input(&handle);
+                guard.release_input(handle.as_ref());
                 guard.set_window_open(false);
             }
         }
@@ -877,6 +974,7 @@ mod tests {
             h264_decoder_factory: None,
             h265_encoder_factory: None,
             h265_decoder_factory: None,
+            lazy_decoder_factories: None,
             controller_prefer_h265: false,
             controller_prefer_444: false,
             allow_444: false,
@@ -1219,6 +1317,50 @@ mod tests {
             let inner = lock(&views.inner);
             assert!(!inner.slots["s1"].video_paused, "窗口重开后应恢复视频解码");
         }
+    }
+
+    /// 单窗口初始尺寸缓存：用户改「窗口尺寸」档（`window_resize_requested`）必须被收编并
+    /// 在下一次 `show` 下发，而不是一直返回打开窗口时的旧缓存（多开改单窗口回归）。
+    #[test]
+    fn window_inner_size_adopts_panel_resize_request() {
+        let views = SessionViews::new(GuiPrefs::default(), None);
+        let ctx = egui::Context::default();
+        let view = Arc::new(Mutex::new(RemoteView::from_prefs(
+            &GuiPrefs::default(),
+            None,
+        )));
+        {
+            let mut v = lock(&view);
+            v.inner_size = egui::vec2(960.0, 600.0);
+            v.size_initialized = true;
+        }
+        assert_eq!(
+            views.window_inner_size(&ctx, &view),
+            egui::vec2(960.0, 600.0),
+            "首次开窗取视图当前内尺寸"
+        );
+        // 面板改档：视图已按自身 DPI 算好 inner_size 并置 resize 请求。
+        {
+            let mut v = lock(&view);
+            v.inner_size = egui::vec2(1280.0, 720.0);
+            v.size_initialized = true;
+            v.window_resize_requested = true;
+        }
+        assert_eq!(
+            views.window_inner_size(&ctx, &view),
+            egui::vec2(1280.0, 720.0),
+            "改档后的内尺寸必须替换单窗口缓存（下一次 builder patch 才会发 InnerSize）"
+        );
+        // 请求只收编一次；之后切会话仍返回缓存，不会被别的视图改回。
+        {
+            let mut v = lock(&view);
+            v.inner_size = egui::vec2(1600.0, 900.0);
+        }
+        assert_eq!(
+            views.window_inner_size(&ctx, &view),
+            egui::vec2(1280.0, 720.0),
+            "未再请求改档时保持已下发的窗口尺寸"
+        );
     }
 
     /// 单窗口显示选择：焦点控制器会话优先；它被隐藏则退到第一枚未隐藏的控制器会话；

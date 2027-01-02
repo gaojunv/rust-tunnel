@@ -16,7 +16,8 @@
 //!   （`create_texture_from_hal` 把 tracker 状态标成 `UNINITIALIZED`，hal 把它映射成 `COMMON`）。
 //!
 //! 句柄由解码器持有并关闭（解码器 Drop/重建），这里**只打开不关闭**；按句柄值缓存已打开的
-//! COM 对象，解码器重建/会话复位时用 [`invalidate_cache`] 清空（句柄数值可能被系统复用）。
+//! COM 对象，解码器重建/销毁时用 [`invalidate_decoder_cache`] 只清该解码器的条目（句柄数值
+//! 可能被系统复用）；多会话并流时其它会话的缓存（含状态回退所需的纹理）必须保留。
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -67,6 +68,8 @@ struct OpenedTexture {
     resource: ID3D12Resource,
     /// 最近一次导入时 wgpu 纹理的 usage（`TEXTURE_BINDING` 等）；为 `None` 表示从未导入过。
     usage: Option<wgpu::TextureUsages>,
+    /// 产出该共享句柄的解码器编号（按解码器局部失效，避免误清其它会话的缓存）。
+    decoder: u64,
 }
 
 /// D3D12 消费端（wgpu 的 DX12 设备/队列 + 按句柄缓存的对象 + 屏障命令列表环）。
@@ -77,10 +80,10 @@ struct Consumer {
     queue: ID3D12CommandQueue,
     /// 设备所在适配器的 LUID（与解码器 `gpu_adapter_luid()` 对比）。
     luid: u64,
-    /// 已打开的共享纹理（按 NT 句柄值缓存；解码器重建/会话复位时清空）。
+    /// 已打开的共享纹理（按 NT 句柄值缓存；只按所属解码器清）。
     textures: HashMap<isize, OpenedTexture>,
-    /// 已打开的共享栅栏（produce / release 共用一张表，按 NT 句柄值缓存）。
-    fences: HashMap<isize, ID3D12Fence>,
+    /// 已打开的共享栅栏（produce / release 共用一张表，按 NT 句柄值缓存；值为 `(栅栏, 解码器)`）。
+    fences: HashMap<isize, (ID3D12Fence, u64)>,
     /// 状态回退屏障用的命令分配器/命令列表环。
     ring: Vec<BarrierSlot>,
     /// 下一次使用的 `ring` 槽位。
@@ -205,12 +208,18 @@ impl Consumer {
     /// 打开（或取缓存的）共享纹理，并记录本次导入的 usage（供释放时的状态回退使用）。
     fn open_texture(
         &mut self,
+        decoder: u64,
         handle: isize,
         usage: wgpu::TextureUsages,
     ) -> Result<ID3D12Resource, String> {
         if let Some(opened) = self.textures.get_mut(&handle) {
-            opened.usage = Some(usage);
-            return Ok(opened.resource.clone());
+            // 同解码器复用的句柄直接命中；不同解码器句柄数值相同说明旧对象已销毁、句柄被
+            // 系统复用——必须重开，不能拿旧 COM 对象。
+            if opened.decoder == decoder {
+                opened.usage = Some(usage);
+                return Ok(opened.resource.clone());
+            }
+            self.textures.remove(&handle);
         }
         let mut out: Option<ID3D12Resource> = None;
         // SAFETY: `handle` 是解码器持有的 NT 共享句柄；`out` 指向本栈帧。
@@ -228,15 +237,19 @@ impl Consumer {
             OpenedTexture {
                 resource: resource.clone(),
                 usage: Some(usage),
+                decoder,
             },
         );
         Ok(resource)
     }
 
     /// 打开（或取缓存的）共享栅栏（produce / release 同一张缓存表）。
-    fn open_fence(&mut self, handle: isize) -> Result<ID3D12Fence, String> {
-        if let Some(fence) = self.fences.get(&handle) {
-            return Ok(fence.clone());
+    fn open_fence(&mut self, decoder: u64, handle: isize) -> Result<ID3D12Fence, String> {
+        if let Some((fence, owner)) = self.fences.get(&handle) {
+            if *owner == decoder {
+                return Ok(fence.clone());
+            }
+            self.fences.remove(&handle);
         }
         let mut out: Option<ID3D12Fence> = None;
         // SAFETY: `handle` 是解码器持有的 NT 共享栅栏句柄；D3D12 没有独立的 OpenSharedFence，
@@ -250,7 +263,7 @@ impl Consumer {
         .map_err(|err| format!("OpenSharedHandle(共享栅栏 {handle:#x}) 失败: {err}"))?;
         let fence =
             out.ok_or_else(|| format!("OpenSharedHandle(共享栅栏 {handle:#x}) 返回空对象"))?;
-        self.fences.insert(handle, fence.clone());
+        self.fences.insert(handle, (fence.clone(), decoder));
         Ok(fence)
     }
 
@@ -258,7 +271,7 @@ impl Consumer {
     ///
     /// 之后 wgpu `submit` 的采样/拷贝命令排在同一条队列上，因此天然位于 Wait 之后。
     fn wait_produce(&mut self, info: &GpuFrameInfo) -> Result<(), String> {
-        let fence = self.open_fence(info.produce_fence_handle)?;
+        let fence = self.open_fence(info.decoder, info.produce_fence_handle)?;
         // SAFETY: 栅栏有效；Wait 排在之后提交的所有队列工作之前。
         unsafe { self.queue.Wait(&fence, info.produce_value) }
             .map_err(|err| format!("队列 Wait(produce={}) 失败: {err}", info.produce_value))
@@ -266,7 +279,7 @@ impl Consumer {
 
     /// 在 raw 队列上排队 `Signal(release_fence, release_value)`。
     fn signal_release(&mut self, info: &GpuFrameInfo) -> Result<(), String> {
-        let fence = self.open_fence(info.release_fence_handle)?;
+        let fence = self.open_fence(info.decoder, info.release_fence_handle)?;
         // SAFETY: 栅栏有效；Signal 排在此前已提交的队列工作（含本帧的采样绘制）之后。
         unsafe { self.queue.Signal(&fence, info.release_value) }
             .map_err(|err| format!("队列 Signal(release={}) 失败: {err}", info.release_value))
@@ -388,6 +401,7 @@ fn drain_pending_releases(consumer: &mut Consumer) {
             release_fence_handle: handle,
             release_value: value,
             slot: 0,
+            decoder: 0,
         };
         signal_release_on(consumer, &info);
     }
@@ -419,11 +433,14 @@ pub(super) fn release_info(info: &GpuFrameInfo, barrier: bool) {
     signal_release_on(consumer, info);
 }
 
-/// 清空按句柄缓存的已打开纹理/栅栏（解码器重建、会话复位时调用；句柄数值可能被复用）。
-pub(super) fn invalidate_cache() {
+/// 清掉**指定解码器**的已打开纹理/栅栏缓存（解码器重建 / 销毁时调用；句柄数值可能被复用）。
+///
+/// 多会话并流时只清自己：其它会话的帧仍在消费端流转，清掉它们的缓存会让 `release_info`
+/// 找不到纹理做 COMMON 状态回退（漏屏障可能挂死 GPU 队列）。
+pub(super) fn invalidate_decoder_cache(decoder: u64) {
     if let Some(consumer) = consumer().as_mut() {
-        consumer.textures.clear();
-        consumer.fences.clear();
+        consumer.textures.retain(|_, v| v.decoder != decoder);
+        consumer.fences.retain(|_, (_, owner)| *owner != decoder);
     }
 }
 
@@ -501,7 +518,7 @@ pub(super) fn import_texture(
                 consumer.luid
             ));
         }
-        let resource = consumer.open_texture(info.texture_handle, usage)?;
+        let resource = consumer.open_texture(frame.decoder(), info.texture_handle, usage)?;
         consumer.wait_produce(&info)?;
         resource
     };
